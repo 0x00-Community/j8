@@ -27,7 +27,7 @@ use module::EVAL_FILE;
 
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
-pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly};
+pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmCtx, WasmJitFunction, WasmScalar, WasmTier};
 pub use event_loop::{EventLoop, EventLoopSet, Ticket, CHECK, SLICE};
 pub use interrupt::Interrupter;
 pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
