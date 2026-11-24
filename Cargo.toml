@@ -66,6 +66,8 @@ j8executor.workspace = true
 j8builtins = { workspace = true, features = ["intl"] }
 j8platform.workspace = true
 j8jit.workspace = true
+j8bytecode.workspace = true
+j8compiler.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 wast = "263"
@@ -257,6 +259,7 @@ icu_provider = { version = "~2.4", default-features = false, features = ["sync"]
 fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
 writeable = { version = "~0.6", default-features = false }
 jiff = { version = "~1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
