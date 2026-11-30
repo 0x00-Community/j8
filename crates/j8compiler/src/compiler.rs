@@ -211,6 +211,8 @@ struct Frame<'a> {
     eval: bool,
     prologue: bool,
     simple_params: bool,
+    param_dead_zone: u16,
+    param_names: Vec<(&'a str, u16)>,
 }
 
 impl Frame<'_> {
@@ -913,6 +915,15 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub fn load_at(&mut self, name: &'a str, pos: u32) {
+        if self.frame().prologue {
+            let current = self.frame().param_dead_zone;
+            let later = self.frame().param_names.iter().any(|&(n, index)| n == name && index >= current);
+            if later {
+                self.b().load_the_hole();
+                self.b().throw_reference_error_if_hole(name);
+                return;
+            }
+        }
         let r = self.resolve(name);
         match r.place {
             Place::Reg(reg) => self.b().ldar(reg),
@@ -1016,6 +1027,8 @@ impl<'a> Compiler<'a, '_> {
             eval: false,
             prologue: false,
             simple_params,
+            param_dead_zone: 0,
+            param_names: Vec::new(),
         });
         if flavor.generator || flavor.asynchronous {
             let g = self.temp();
@@ -1178,9 +1191,22 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn prologue(&mut self, params: &'a FormalParameters<'a>) -> Result<(), Error> {
+        if !self.frame().simple_params {
+            let names: Vec<(&'a str, u16)> = params
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| match &p.pattern {
+                    BindingPattern::BindingIdentifier(id) => Some((id.name.as_str(), u16::try_from(i).unwrap_or(u16::MAX))),
+                    _ => None,
+                })
+                .collect();
+            self.frame().param_names = names;
+        }
         for (i, p) in (0u16..).zip(&params.items) {
             let reg = Register::parameter(i32::from(i) + 1);
             if let Some(init) = &p.initializer {
+                self.frame().param_dead_zone = i;
                 self.b().ldar(reg);
                 let mut skip = Label::default();
                 self.b().jump(Bytecode::JumpIfNotUndefined, &mut skip);
@@ -1202,6 +1228,7 @@ impl<'a> Compiler<'a, '_> {
                 pat => self.bind_pattern(pat, reg, true)?,
             }
         }
+        self.frame().param_names.clear();
         if let Some(r) = &params.rest {
             self.b().create_rest_parameter();
             let t = self.temp();
@@ -2396,6 +2423,8 @@ impl<'a> Compiler<'a, '_> {
             eval: false,
             prologue: false,
             simple_params: false,
+            param_dead_zone: 0,
+            param_names: Vec::new(),
         });
         if !asynchronous {
             self.module_statements(program)?;
@@ -2511,6 +2540,8 @@ impl<'a> Compiler<'a, '_> {
             eval: eval && direct,
             prologue: false,
             simple_params: false,
+            param_dead_zone: 0,
+            param_names: Vec::new(),
         });
         let completion = self.temp();
         self.frame().completion = Some(completion);
@@ -2884,7 +2915,7 @@ impl<'a> Compiler<'a, '_> {
         self.release(token);
         Ok(())
     }
-
+    
     fn catch_clause(&mut self, c: &'a CatchClause<'a>, ctx: Register) -> Result<(), Error> {
         let Some(p) = &c.param else {
             self.b().load_the_hole();
