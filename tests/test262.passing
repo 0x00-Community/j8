@@ -43397,7 +43397,6 @@ staging/sm/String/split.js
 staging/sm/String/string-code-point-upper-lower-mapping.js
 staging/sm/String/string-pad-start-end.js
 staging/sm/String/string-space-trim.js
-staging/sm/String/string-upper-lower-mapping.js
 staging/sm/String/thisv-error.js
 staging/sm/String/two-length-nonlatin-indexOf.js
 staging/sm/String/unicode-braced.js
