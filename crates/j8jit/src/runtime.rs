@@ -50,6 +50,9 @@ pub struct Ctx {
     pub scope: *mut core::ffi::c_void,
     pub jit: *const Jit,
     pub error: Option<Error>,
+    /// Set when a deopt of the outermost native frame handed its frames back to the interpreter that entered it,
+    /// so `run_native` resumes there instead of taking the native code's return value.
+    pub resumed: bool,
 }
 
 impl Ctx {
@@ -97,6 +100,7 @@ impl Ctx {
             c.exe = exe;
             c.scope = agent;
             c.error = None;
+            c.resumed = false;
             return c;
         }
         let mut c = Box::new(Ctx {
@@ -125,6 +129,7 @@ impl Ctx {
             scope: agent,
             jit,
             error: None,
+            resumed: false,
         });
         c.refresh_ptrs(a);
         c
@@ -234,6 +239,11 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = helper(jit, exe, a, h, ops, ctx.epoch, &mut keep);
+    if a.stop.is_set() {
+        // As in the interpreter: what the helper allocated may have asked for a collection or crossed the heap
+        // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more back edges
+        ctx.budget = 0;
+    }
     if !keep && !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::StoreCell | Helper::Alloc(_) | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..) | Helper::GlobalProbe(_)) {
         ctx.epoch = jit.bump();
     }
@@ -489,8 +499,8 @@ fn poll(ctx: *mut Ctx) -> u64 {
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_deopt(ctx: *mut Ctx, id: u64) -> Ret {
-        Ret { value: deopt(ctx, id), int: 0 }
+    pub fn j8_deopt(ctx: *mut Ctx, id: u64, fp: u64) -> Ret {
+        Ret { value: deopt(ctx, id, fp), int: 0 }
     }
 }
 
@@ -504,7 +514,7 @@ impl Ret {
     pub const INT: u64 = 1 << 32;
 }
 
-fn deopt(ctx: *mut Ctx, id: u64) -> u64 {
+fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     let d = jit.deopt(id);
@@ -513,6 +523,17 @@ fn deopt(ctx: *mut Ctx, id: u64) -> u64 {
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
     let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };
+    // The frame that deopts is the outermost native one when Rust called it (its return address, kept above its
+    // frame pointer by both backends, is outside the JIT's code) and an interpreter entered it. Its frames then go
+    // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
+    // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
+    if d.native && !ctx.entry.is_null() && fp != 0 && !jit.owns_code(unsafe { *((fp as usize + 8) as *const usize) }) {
+        let e = unsafe { ctx.entry() };
+        e.resume(frames);
+        ctx.resumed = true;
+        ctx.error = throw;
+        return 0;
+    }
     if d.native {
         ctx.pending = 0;
         let thrown = match throw {
@@ -649,6 +670,10 @@ impl Arena {
         let len = mem.len();
         core::mem::forget(mem);
         Some((Mapped { at, len }, Mapped { at, len }))
+    }
+
+    pub fn owns(&self, addr: usize) -> bool {
+        self.chunks.iter().any(|(_, x)| (x.at as usize..x.at as usize + x.len).contains(&addr))
     }
 
     pub fn place(&mut self, bytes: &[u8], patch: impl FnOnce(&mut [u8], usize)) -> Option<usize> {

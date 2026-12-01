@@ -50,6 +50,11 @@ fn growing_in_a_module_stops_compiled() {
 }
 
 #[test]
+fn growing_in_a_module_body_stops_compiled() {
+    stops("{ const keep = []; for (let i = 0; i < 65536; i++) keep.push(new Array(1000).fill(0)) }", true);
+}
+
+#[test]
 fn growing_in_a_promise_callback_stops() {
     stops(GROW_IN_A_CALLBACK, false);
 }
