@@ -55,11 +55,23 @@ pub unsafe trait Class<'scope>: Trace + Send + Sync + Sized + 'scope {
 pub trait Object {
     const NAME: &'static str;
     const MEMBERS: &'static [Member];
+    /// Names of members installed as enumerable own properties, so that `Object.keys`, `{ ...o }` and
+    /// `Object.assign` see them (V8's `ObjectTemplate` default). `#[j8::object(enumerable)]` lists every member,
+    /// `#[js(enumerable)]` on a method lists that one.
+    const ENUMERABLE: &'static [&'static str] = &[];
 
     fn install<'scope>(a: &mut Scope<'scope, '_>, target: JsObject<'scope>) -> JsObject<'scope> {
         let o = a.object();
         for m in Self::MEMBERS {
             Glue::member(a, o, o, m);
+            let name = match *m {
+                Member::Method { name, .. } | Member::Static { name, .. } | Member::Accessor { name, .. } => name,
+            };
+            if Self::ENUMERABLE.contains(&name)
+                && let Some(p) = o.borrow().get_own(a.mc, name)
+            {
+                o.borrow_mut(a.mc).define(name, Property { enumerable: true, ..p });
+            }
         }
         target.borrow_mut(a.mc).define(Self::NAME, Property::hidden(o.into()));
         o

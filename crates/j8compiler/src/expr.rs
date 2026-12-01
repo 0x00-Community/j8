@@ -464,6 +464,7 @@ impl<'a> Compiler<'a, '_> {
             ArrowFunctionBody::FunctionBody(b) => Flavor::use_strict(&b.directives),
             _ => false,
         };
+        self.next_source = Some(a.span);
         let n = self.function(name, Flavor { kind: Kind::Arrow, generator: false, asynchronous: a.r#async, strict, statik: false }, None, None, Some(&a.params), body)?;
         self.closure(n);
         Ok(())
@@ -936,7 +937,8 @@ impl<'a> Compiler<'a, '_> {
         if eval {
             self.resolve_possibly_direct_eval(callee, args, c.span);
         }
-        self.b().at(Self::call_position(&c.callee));
+        let at = self.call_position(&c.callee);
+        self.b().at(at);
         match (receiver, spread) {
             (_, Spread::Array) => {
                 let this = match receiver {
@@ -966,12 +968,12 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    fn call_position(callee: &Expression<'_>) -> u32 {
+    fn call_position(&self, callee: &Expression<'_>) -> u32 {
         match callee {
+            Expression::Identifier(id) => id.span.start,
             Expression::StaticMemberExpression(m) => m.property.span.start,
-            Expression::ComputedMemberExpression(m) => m.span.end,
             Expression::PrivateFieldExpression(p) => p.field.span.start,
-            e => e.span().start,
+            e => self.arguments_start(e.span().end),
         }
     }
 
@@ -1447,6 +1449,7 @@ impl<'a> Compiler<'a, '_> {
                 if home {
                     self.next_home = Some(Hidden::HOME);
                 }
+                self.next_source = Some(p.span);
                 let n = self.method(fname, f, kind)?;
                 if accessor {
                     let args = self.b().new_register_list(5);

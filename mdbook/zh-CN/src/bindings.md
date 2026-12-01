@@ -97,6 +97,7 @@ import fs, { existsSync } from "node:fs";
 | `#[js(static)]` | 静态方法（没有 `self` 的方法缺省就是） |
 | `#[js(name = "…")]` | JS 里的名字 |
 | `#[js(skip)]` | 不导出 |
+| `#[js(enumerable)]` | 用在 `#[j8::object]` 的成员上：做成可枚举的自有属性，`Object.keys`、`{ ...o }`、`Object.assign` 都能拿到（`#[j8::object("name", enumerable)]` 让所有成员都这样，和 V8 的 `ObjectTemplate` 一致） |
 
 ## 参数与返回值
 

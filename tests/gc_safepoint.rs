@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 
 use j8builtins::Builtins;
 use j8executor::Executor;
-use j8framework::{CreateParams, Isolate, Source};
+use j8framework::{CodeKind, CreateParams, Isolate, Source};
 use j8platform::DefaultPlatform;
 
 const THRESHOLD: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
@@ -117,4 +117,72 @@ fn a_map_callback_is_collected_while_it_runs() {
             assert!(collections >= MIN_COLLECTIONS, "only {collections} collections, so none ran inside the callbacks");
         }
     }
+}
+
+fn eval_from_rust(safe: bool) -> (String, u64) {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let before = isolate.gc_cycles();
+    isolate.enter(&cx, &executor, |a| {
+        let r = if safe { a.eval_code_safe(SCRIPT, CodeKind::Script) } else { a.eval_code(SCRIPT, CodeKind::Script) };
+        r.map(drop).expect("the script runs");
+    });
+    let collections = isolate.gc_cycles() - before;
+    let result = executor.eval(&mut isolate, &cx, &Source { text: "result", file: "result.js" }).expect("the result");
+    let text = isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&result);
+        String::from(&**a.to_string(v).expect("ToString"))
+    });
+    (text, collections)
+}
+
+#[test]
+fn a_script_evaluated_safely_from_rust_is_collected_while_it_runs() {
+    let (result, collections) = eval_from_rust(true);
+    assert_eq!(result, SCRIPT_EXPECTED);
+    assert!(collections >= MIN_COLLECTIONS, "only {collections} collections, so none ran inside the script");
+    let (result, collections) = eval_from_rust(false);
+    assert_eq!(result, SCRIPT_EXPECTED);
+    assert!(collections < MIN_COLLECTIONS, "eval_code is no safe point: {collections} collections inside the script");
+}
+
+#[test]
+fn a_safe_script_that_fails_before_it_runs_leaves_no_safe_mark() {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let make = format!("function Make() {{ {SCRIPT} }}");
+    executor.eval(&mut isolate, &cx, &Source { text: &make, file: "make.js" }).expect("Make is defined");
+    let before = isolate.gc_cycles();
+    isolate.enter(&cx, &executor, |a| {
+        assert!(a.eval_code_safe("let NaN = 2", CodeKind::Script).is_err(), "NaN is a global that cannot be redeclared");
+        _ = a.take_exception();
+        let make = a.get_named(a.context.global.into(), "Make").expect("Make");
+        a.construct(make, &[], make).map(drop).expect("Make runs");
+    });
+    let collections = isolate.gc_cycles() - before;
+    assert!(collections < MIN_COLLECTIONS, "the failed eval_code_safe made the next construct a safe point: {collections} collections");
+}
+
+#[test]
+fn integer_keys_of_an_ordinary_object_are_read_and_written_without_garbage() {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let setup = "var o = {}; for (let i = 0; i < 100; i++) Object.defineProperty(o, i, { value: {}, enumerable: true, writable: true }); var el = o[50];";
+    executor.eval(&mut isolate, &cx, &Source { text: setup, file: "setup.js" }).expect("setup");
+    let before = isolate.gc_cycles();
+    let text = "var found = 0; for (let i = 0; i < 20000; i++) { for (let j = 0; j < 100; j++) if (o[j] === el) { found++; break; } o[i % 100] = o[i % 100]; } found";
+    let r = executor.eval(&mut isolate, &cx, &Source { text, file: "keys.js" }).expect("the loop runs");
+    let collections = isolate.gc_cycles() - before;
+    let found = isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("ToString"))
+    });
+    assert_eq!(found, "20000");
+    assert!(collections < MIN_COLLECTIONS, "2 M keyed reads made garbage: {collections} collections");
 }
