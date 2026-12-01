@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor};
-use j8framework::{Error, HeapLimitCallback, ScriptKind, Source, Value};
+use j8framework::{CodeKind, Error, HeapLimitCallback, ScriptKind, Source, Value};
 use j8platform::DefaultPlatform;
 
 const LIMIT: usize = 32 << 20;
@@ -148,4 +148,12 @@ fn the_callback_is_asked_again_while_it_raises_and_the_heap_is_still_over() {
     });
     let calls = calls.lock().unwrap();
     assert_eq!(calls.last(), Some(&(LIMIT + (4 << 20))), "the callback saw the call it declined: {calls:?}");
+}
+
+#[test]
+fn growing_in_a_script_evaluated_safely_from_rust_stops() {
+    limited(false, None, |js| {
+        let r = js.enter(|a| a.eval_code_safe("const keep = []; for (;;) keep.push(new Array(1000).fill(0))", CodeKind::Script).map(drop));
+        assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
+    });
 }
