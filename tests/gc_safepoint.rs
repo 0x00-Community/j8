@@ -166,3 +166,23 @@ fn a_safe_script_that_fails_before_it_runs_leaves_no_safe_mark() {
     let collections = isolate.gc_cycles() - before;
     assert!(collections < MIN_COLLECTIONS, "the failed eval_code_safe made the next construct a safe point: {collections} collections");
 }
+
+#[test]
+fn integer_keys_of_an_ordinary_object_are_read_and_written_without_garbage() {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let setup = "var o = {}; for (let i = 0; i < 100; i++) Object.defineProperty(o, i, { value: {}, enumerable: true, writable: true }); var el = o[50];";
+    executor.eval(&mut isolate, &cx, &Source { text: setup, file: "setup.js" }).expect("setup");
+    let before = isolate.gc_cycles();
+    let text = "var found = 0; for (let i = 0; i < 20000; i++) { for (let j = 0; j < 100; j++) if (o[j] === el) { found++; break; } o[i % 100] = o[i % 100]; } found";
+    let r = executor.eval(&mut isolate, &cx, &Source { text, file: "keys.js" }).expect("the loop runs");
+    let collections = isolate.gc_cycles() - before;
+    let found = isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("ToString"))
+    });
+    assert_eq!(found, "20000");
+    assert!(collections < MIN_COLLECTIONS, "2 M keyed reads made garbage: {collections} collections");
+}
