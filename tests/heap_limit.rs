@@ -60,6 +60,11 @@ fn growing_in_a_promise_callback_stops() {
 }
 
 #[test]
+fn growing_in_a_promise_callback_stops_compiled() {
+    stops(GROW_IN_A_CALLBACK, true);
+}
+
+#[test]
 fn garbage_inside_one_module_is_collected_before_the_limit_stops_it() {
     for jit in [false, true] {
         limited(jit, None, |js| {

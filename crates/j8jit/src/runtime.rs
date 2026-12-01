@@ -186,6 +186,9 @@ unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
         Rep::F64 => Value::Number(f64::from_bits(bits)),
         Rep::Bool => Value::Bool(bits & 1 != 0),
         Rep::Ptr => unsafe { val(bits | OBJECT_TAG) },
+        // No context is undefined, as the interpreter keeps it: a context word with a null address reads as none but the
+        // collector, which takes every word at or above WORD_POINTER_MIN for a pointer, would follow it
+        Rep::Ctx if bits & ValueBits::PAYLOAD == 0 => Value::Undefined,
         Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
         Rep::Word | Rep::None => unsafe { val(bits) },
     }
@@ -601,7 +604,10 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &crate::Deopt) -> Vec
         regs: f.regs.iter().map(slot).collect(),
         context: {
             let c = slot(&f.context);
-            if c.as_context().is_some() || c.bits() == ValueBits::UNDEFINED || c.bits() == ValueBits::UNINIT { c } else {
+            if c.as_context().is_some() || c.bits() == ValueBits::UNDEFINED || c.bits() == ValueBits::UNINIT { c } else if c.bits() & ValueBits::PAYLOAD == 0 {
+                // No context (see `boxed`): never a context word with a null address, which the collector would follow
+                Value::Undefined
+            } else {
                 unsafe { val::<'scope>((c.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }
             }
         },
