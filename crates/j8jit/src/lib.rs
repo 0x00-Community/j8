@@ -288,6 +288,10 @@ impl Jit {
         self.st.borrow().shapes.get(k as usize).copied().flatten()
     }
 
+    fn owns_code(&self, addr: usize) -> bool {
+        self.st.borrow().code.owns(addr)
+    }
+
     fn deopt(&self, id: u64) -> Rc<Deopt> {
         self.st.borrow().deopts[usize::try_from(id).unwrap_or(0)].clone()
     }
@@ -550,6 +554,11 @@ impl Jit {
             f(&raw mut *ctx, callee, words[0], words[1], words[2], words[3])
         };
         drop(depth);
+        if core::mem::take(&mut ctx.resumed) {
+            let threw = ctx.error.take();
+            self.recycle(ctx);
+            return threw.map_or(Tiered::Resumed, Tiered::Threw);
+        }
         let threw = (ctx.pending != 0).then(|| ctx.error.take().unwrap_or(j8framework::Error::Terminated));
         self.recycle(ctx);
         if let Some(err) = threw {
