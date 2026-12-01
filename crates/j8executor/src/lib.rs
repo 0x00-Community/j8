@@ -1389,7 +1389,12 @@ impl Executor<'_> {
     }
 
     pub fn run_script<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId) -> Result<Value<'scope>, Error> {
+        self.run_script_from(a, main, false)
+    }
+
+    fn run_script_from<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId, safe: bool) -> Result<Value<'scope>, Error> {
         let st = self.script_state(a, main)?;
+        self.safe_next.set(safe);
         self.execute(a, st, &mut None).map(Outcome::returned)
     }
 
@@ -2794,6 +2799,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
+        let safe = a.gc_safe.replace(false);
         let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
         let module = match Module::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
             Ok(m) => m,
@@ -2803,7 +2809,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let main = self.load_script(a.mc, module, file, Arc::from(src));
         let level = self.deeper(a)?;
         self.note_user();
-        self.deep(level, || self.run_script(a, main))
+        self.deep(level, || self.run_script_from(a, main, safe))
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
