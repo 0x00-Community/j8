@@ -265,3 +265,49 @@ mod json {
         });
     }
 }
+
+struct Shown;
+
+#[j8::object("shown", enumerable)]
+impl Shown {
+    fn twice(x: f64) -> f64 {
+        x * 2.0
+    }
+
+    #[js(getter)]
+    fn answer() -> f64 {
+        42.0
+    }
+}
+
+struct Partly;
+
+#[j8::object("partly")]
+impl Partly {
+    #[js(enumerable)]
+    fn seen() -> f64 {
+        1.0
+    }
+
+    fn hidden() -> f64 {
+        2.0
+    }
+}
+
+j8::runtime! {
+    Enumerables {
+        globals: [Shown, Partly],
+    }
+}
+
+#[test]
+fn enumerable_object_methods_are_copied_by_spread() {
+    let platform = Enumerables::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Enumerables::runtime(set, Executor::default()).expect("runtime");
+        let r = rt
+            .eval("const copy = { ...shown }; [Object.keys(shown).join(), copy.twice(4), copy.answer, Object.keys(partly).join(), Object.assign({}, partly).seen()].join(' ')", "spread.js")
+            .expect("script runs");
+        assert_eq!(rt.text(&r), "twice,answer 8 42 seen 1");
+    });
+}

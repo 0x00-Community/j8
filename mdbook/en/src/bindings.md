@@ -101,6 +101,7 @@ import fs, { existsSync } from "node:fs";
 | `#[js(static)]` | a static method (the default for methods without `self`) |
 | `#[js(name = "…")]` | the name in JS |
 | `#[js(skip)]` | not exported |
+| `#[js(enumerable)]` | on a `#[j8::object]` member: an enumerable own property, so `Object.keys`, `{ ...o }` and `Object.assign` copy it (`#[j8::object("name", enumerable)]` does this for every member, as V8's `ObjectTemplate` does) |
 
 ## Parameters and return values
 

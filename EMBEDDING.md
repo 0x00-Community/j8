@@ -140,7 +140,9 @@ Both samples split the work the same way:
 
 The JS name is the macro argument (`#[j8::object("env")]` ⇒ `env`). Without one, it is the Rust type name
 (`#[j8::class] impl KvStore` ⇒ `KvStore`). Methods are renamed to camelCase (`exists_sync` ⇒ `existsSync`) unless
-`#[js(name = "…")]` says otherwise.
+`#[js(name = "…")]` says otherwise. Members of a `#[j8::object]` are non-enumerable unless the object is declared
+`#[j8::object("name", enumerable)]` (every member, as V8's `ObjectTemplate` does) or the method is marked
+`#[js(enumerable)]`; then `Object.keys`, `{ ...o }` and `Object.assign` see them.
 
 `__j8_native` is a non-enumerable property of the global object. User code can still reach it, so treat it as hidden
 from casual use, not as a security boundary. The conventional prelude shape is an IIFE that takes it:
