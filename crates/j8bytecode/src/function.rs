@@ -158,8 +158,7 @@ pub enum CatchPrediction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourcePosition {
     pub offset: u32,
-    pub line: u32,
-    pub column: u32,
+    pub source: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +211,7 @@ pub struct SharedFunction {
     pub length: u16,
     pub formal_parameters: u16,
     pub scope: Option<ScopeInfo>,
+    pub source: Option<core::ops::Range<u32>>,
     pub bytecode: BytecodeArray,
 }
 

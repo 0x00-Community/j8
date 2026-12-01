@@ -5,8 +5,6 @@ use alloc::vec::Vec;
 use j8bytecode::{Bytecode, BytecodeArray, CatchPrediction, Constant, DebugTable, Encoder, FeedbackSlotKind, HandlerEntry, Intrinsic, LocalVariable, NativeContextIndex, OperandScale, OperandValue, Register, Runtime, SourcePosition};
 use j8framework::{BinaryOp, CompareOp};
 
-use crate::lines::Lines;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisterList {
     pub first: Register,
@@ -41,10 +39,11 @@ pub struct Builder {
     enc: Encoder,
     constants: Vec<Constant>,
     handlers: Vec<HandlerEntry>,
-    positions: Vec<(u32, u32)>,
+    positions: Vec<SourcePosition>,
     latent: Option<u32>,
-    statements: Vec<(u32, u32)>,
+    statements: Vec<SourcePosition>,
     latent_statement: Option<u32>,
+    latent_is_statement: bool,
     variables: Vec<LocalVariable>,
     feedback: Vec<FeedbackSlotKind>,
     parameter_count: u16,
@@ -52,7 +51,7 @@ pub struct Builder {
     next: i32,
     max: i32,
     unbound: usize,
-    reserved: usize,
+    free: Vec<usize>,
     slot_cache: Vec<(FeedbackSlotKind, alloc::string::String, usize)>,
     boolean: bool,
     stored: Option<Register>,
@@ -62,22 +61,22 @@ pub struct Builder {
 
 impl Builder {
     pub fn new(parameter_count: u16, locals: i32) -> Self {
-        Self { enc: Encoder::default(), constants: Vec::new(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, variables: Vec::new(), feedback: Vec::new(), parameter_count, locals, next: locals, max: locals, unbound: 0, reserved: 0, slot_cache: Vec::new(), boolean: false, stored: None, dead: false, new_target_or_generator: None }
+        Self { enc: Encoder::default(), constants: Vec::new(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), feedback: Vec::new(), parameter_count, locals, next: locals, max: locals, unbound: 0, free: Vec::new(), slot_cache: Vec::new(), boolean: false, stored: None, dead: false, new_target_or_generator: None }
     }
 
-    pub fn finish(self, lines: &Lines<'_>) -> BytecodeArray {
+    pub fn finish(mut self) -> BytecodeArray {
         debug_assert_eq!(self.unbound, 0, "every label is bound");
-        let locate = |&(offset, pos): &(u32, u32)| {
-            let (line, column) = lines.locate(pos);
-            SourcePosition { offset, line, column }
-        };
-        let positions = self.positions.iter().map(locate).collect();
-        let debug = (!self.statements.is_empty() || !self.variables.is_empty()).then(|| Box::new(DebugTable { statements: self.statements.iter().map(locate).collect(), locals: self.variables }));
+        self.free.sort_unstable();
+        while self.free.last().is_some_and(|&i| i + 1 == self.constants.len()) {
+            self.free.pop();
+            self.constants.pop();
+        }
+        let debug = (!self.statements.is_empty() || !self.variables.is_empty()).then(|| Box::new(DebugTable { statements: self.statements, locals: self.variables }));
         BytecodeArray {
             code: self.enc.code.into_boxed_slice(),
             constants: self.constants,
             handlers: self.handlers,
-            positions,
+            positions: self.positions,
             debug,
             parameter_count: self.parameter_count,
             register_count: u32::try_from(self.max).unwrap_or(0),
@@ -96,14 +95,15 @@ impl Builder {
         }
         let at = self.enc.emit(b, ops).expect("operands match the bytecode");
         let offset = u32::try_from(at).unwrap_or(u32::MAX);
-        if let Some(pos) = self.latent_statement.take() {
-            self.statements.push((offset, pos));
+        if let Some(source) = self.latent_statement.take() {
+            self.statements.push(SourcePosition { offset, source });
         }
-        if let Some(pos) = self.latent.take()
-            && self.positions.last().is_none_or(|&(_, last)| last != pos)
+        if let Some(source) = self.latent.take()
+            && self.positions.last().is_none_or(|last| last.source != source)
         {
-            self.positions.push((offset, pos));
+            self.positions.push(SourcePosition { offset, source });
         }
+        self.latent_is_statement = false;
         self.boolean = matches!(b, Bytecode::TestEqual | Bytecode::TestEqualStrict | Bytecode::TestLessThan | Bytecode::TestGreaterThan | Bytecode::TestLessThanOrEqual | Bytecode::TestGreaterThanOrEqual | Bytecode::TestReferenceEqual | Bytecode::TestInstanceOf | Bytecode::TestIn | Bytecode::TestUndetectable | Bytecode::TestNull | Bytecode::TestUndefined | Bytecode::TestTypeOf | Bytecode::LogicalNot | Bytecode::ToBooleanLogicalNot | Bytecode::LdaTrue | Bytecode::LdaFalse);
         self.stored = None;
         self.dead = matches!(b, Bytecode::Return | Bytecode::Throw | Bytecode::ReThrow | Bytecode::Jump | Bytecode::JumpConstant | Bytecode::JumpLoop | Bytecode::Abort);
@@ -111,12 +111,17 @@ impl Builder {
     }
 
     pub fn at(&mut self, pos: u32) {
-        self.latent = Some(pos);
+        if !self.latent_is_statement {
+            self.latent = Some(pos);
+        }
     }
 
-    pub fn at_statement(&mut self, pos: u32) {
-        self.latent_statement = Some(pos);
-        self.at(pos);
+    pub fn at_statement(&mut self, pos: u32, step: bool) {
+        if step {
+            self.latent_statement = Some(pos);
+        }
+        self.latent = Some(pos);
+        self.latent_is_statement = true;
     }
 
     pub fn open_local(&mut self, name: &str, register: Register) {
@@ -169,8 +174,19 @@ impl Builder {
         if shared && let Some(i) = self.constants.iter().position(|x| *x == c) {
             return i;
         }
-        self.constants.push(c);
-        self.constants.len() - 1
+        let i = self.reserve();
+        self.constants[i] = c;
+        i
+    }
+
+    fn reserve(&mut self) -> usize {
+        match self.free.iter().enumerate().min_by_key(|&(_, &i)| i) {
+            Some((at, _)) => self.free.swap_remove(at),
+            None => {
+                self.constants.push(Constant::Reserved);
+                self.constants.len() - 1
+            }
+        }
     }
 
     pub fn name(&mut self, s: &str) -> usize {
@@ -508,8 +524,7 @@ impl Builder {
             (Bytecode::JumpIfToBooleanFalse, true) => Bytecode::JumpIfFalse,
             (b, _) => b,
         };
-        let entry = self.constants.len() + self.reserved;
-        self.reserved += 1;
+        let entry = self.reserve();
         let placeholder: OperandValue = match OperandScale::for_unsigned(u32::try_from(entry).unwrap_or(u32::MAX)) {
             OperandScale::Single => 0,
             OperandScale::Double => 0x100,
@@ -537,7 +552,7 @@ impl Builder {
         }
     }
 
-    fn patch(&mut self, at: usize, _entry: usize, target: usize) {
+    fn patch(&mut self, at: usize, entry: usize, target: usize) {
         let code = &mut self.enc.code;
         let (scale, start) = match Bytecode::from_u8(code[at]).and_then(Bytecode::prefix_scale) {
             Some(s) => (s, at + 1),
@@ -545,14 +560,14 @@ impl Builder {
         };
         let delta = u32::try_from(target - start).unwrap_or(u32::MAX);
         let width = usize::from(j8bytecode::OperandSize::from(scale));
-        self.reserved -= 1;
         let value = if OperandScale::for_unsigned(delta) <= scale {
+            self.free.push(entry);
             delta
         } else {
             let b = Bytecode::from_u8(code[start]).expect("a jump");
             code[start] = Self::with_constant_operand(b) as u8;
-            self.constants.push(Constant::Offset(delta));
-            u32::try_from(self.constants.len() - 1).unwrap_or(u32::MAX)
+            self.constants[entry] = Constant::Offset(delta);
+            u32::try_from(entry).unwrap_or(u32::MAX)
         };
         let code = &mut self.enc.code;
         code[start + 1..start + 1 + width].copy_from_slice(&value.to_le_bytes()[..width]);

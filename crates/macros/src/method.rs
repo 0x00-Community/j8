@@ -36,6 +36,7 @@ pub(crate) struct Method {
     pub(crate) length: u32,
     returns_result: bool,
     is_async: bool,
+    pub(crate) enumerable: bool,
 }
 
 pub(crate) struct Names;
@@ -74,6 +75,7 @@ impl Method {
     pub(crate) fn parse_parts(attrs: &mut Vec<syn::Attribute>, sig: &syn::Signature) -> syn::Result<Self> {
         let mut role = None;
         let mut name = None;
+        let mut enumerable = false;
         let mut err = None;
         attrs.retain(|attr| {
             if !attr.path().is_ident("js") {
@@ -90,7 +92,11 @@ impl Method {
                         name = Some(m.value()?.parse::<LitStr>()?.value());
                         return Ok(());
                     }
-                    _ => return Err(m.error("expected constructor / getter / setter / static / skip / name = \"…\"")),
+                    Some("enumerable") => {
+                        enumerable = true;
+                        return Ok(());
+                    }
+                    _ => return Err(m.error("expected constructor / getter / setter / static / skip / enumerable / name = \"…\"")),
                 };
                 role = Some(kind);
                 Ok(())
@@ -137,7 +143,7 @@ impl Method {
         if is_async && (receiver != Receiver::None || params.iter().any(|p| !matches!(p, Param::Arg(..)))) {
             return Err(syn::Error::new_spanned(&sig.ident, "an async binding takes owned parameters only (no self, &str, Scope, This or Rest): its future runs later on the event loop"));
         }
-        Ok(Self { rust, js, role, receiver, params, length: u32::try_from(index).unwrap_or(u32::MAX), returns_result, is_async })
+        Ok(Self { rust, js, role, receiver, params, length: u32::try_from(index).unwrap_or(u32::MAX), returns_result, is_async, enumerable })
     }
 
     pub(crate) fn wrapper_name(&self) -> Ident {

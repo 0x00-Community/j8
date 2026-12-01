@@ -240,10 +240,11 @@ impl Jit {
         let w0 = if n > 0 { args[0].bits() } else { undef };
         let w1 = if n > 1 { args[1].bits() } else { undef };
         let w2 = if n > 2 { args[2].bits() } else { undef };
-        let r = unsafe {
+        let exe: &j8executor::Executor<'_> = unsafe { &*ctx.exe.cast() };
+        let r = exe.jit_raw(a.stop, || unsafe {
             let code: StubFn = core::mem::transmute::<usize, StubFn>(cb.code);
             code(core::ptr::from_mut(&mut **ctx), cb.callee.bits(), cb.this.bits(), w0, w1, w2).value
-        };
+        });
         prep.seen_epoch = jit.epoch.get();
         prep.seen_entries = jit.entries.get();
         if prep.ctx.pending != 0 {

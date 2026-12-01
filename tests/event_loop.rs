@@ -166,8 +166,13 @@ fn the_queue_is_checked_between_slices_of_a_script() {
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let lp = set.spawn(Executor::default(), &Builtins);
+        // The future's delay follows the script's own speed, so the script still has most of its run left when the
+        // future is ready, on a fast release build as on a slow debug one
+        let measured = Instant::now();
+        lp.eval(&Source { text: &format!("{{ {} }}", long(0)), file: "measure.js" }, ScriptKind::Classic).expect("runs");
+        let after = measured.elapsed() / 5;
         let ready_at = Arc::new(OnceLock::new());
-        let delayed = Delayed { after: Duration::from_millis(20), started: None, ready_at: Arc::clone(&ready_at) };
+        let delayed = Delayed { after, started: None, ready_at: Arc::clone(&ready_at) };
         lp.enter(move |a| {
             let promise = a.new_promise();
             let (resolve, reject) = a.promise_resolvers(promise);
