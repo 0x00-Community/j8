@@ -919,6 +919,7 @@ impl<'a> Compiler<'a, '_> {
             let current = self.frame().param_dead_zone;
             let later = self.frame().param_names.iter().any(|&(n, index)| n == name && index >= current);
             if later {
+                self.b().at(pos);
                 self.b().load_the_hole();
                 self.b().throw_reference_error_if_hole(name);
                 return;
@@ -1210,8 +1211,8 @@ impl<'a> Compiler<'a, '_> {
         }
         for (i, p) in (0u16..).zip(&params.items) {
             let reg = Register::parameter(i32::from(i) + 1);
+            self.frame().param_dead_zone = i;
             if let Some(init) = &p.initializer {
-                self.frame().param_dead_zone = i;
                 self.b().ldar(reg);
                 let mut skip = Label::default();
                 self.b().jump(Bytecode::JumpIfNotUndefined, &mut skip);
@@ -2960,7 +2961,7 @@ impl<'a> Compiler<'a, '_> {
         self.release(token);
         Ok(())
     }
-    
+
     fn catch_clause(&mut self, c: &'a CatchClause<'a>, ctx: Register) -> Result<(), Error> {
         let Some(p) = &c.param else {
             self.b().load_the_hole();
