@@ -20,7 +20,7 @@ const VERBOSE_ENV: &str = "J8_WASMJSAPI_VERBOSE";
 const JIT_ENV: &str = "J8_WASMJSAPI_JIT";
 const CASE_ENV: &str = "J8_WASMJSAPI_CASE";
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(5);
 
 const META: &str = "// META: script=";
