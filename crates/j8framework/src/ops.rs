@@ -266,6 +266,35 @@ fn index_of_number(x: f64) -> Option<u32> {
     (f64::from(n) == x && x <= MAX_INDEX).then_some(n)
 }
 
+/// The canonical text of an array index, kept on the stack: a keyed access with an integer key on an object
+/// without an elements store looks the property up by this text instead of allocating a string for it.
+struct IndexText {
+    digits: [u8; 10],
+    start: usize,
+}
+
+impl IndexText {
+    fn new(mut i: u32) -> Self {
+        let mut digits = [0u8; 10];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            #[expect(clippy::cast_possible_truncation, reason = "a decimal digit")]
+            let d = (i % 10) as u8;
+            digits[start] = b'0' + d;
+            i /= 10;
+            if i == 0 {
+                break;
+            }
+        }
+        Self { digits, start }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.digits[self.start..]).unwrap_or_default()
+    }
+}
+
 pub(crate) fn index_of_str(s: &str) -> Option<u32> {
     let canonical = s == "0" || (!s.starts_with('0') && !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
     canonical.then(|| s.parse().ok()).flatten().filter(|&i| f64::from(i) <= MAX_INDEX)
@@ -961,6 +990,11 @@ impl<'scope> Scope<'scope, '_> {
             let k = self.to_string(key)?;
             return Err(self.nullish_error(target, "read", &k));
         }
+        if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
+            && let Some(i) = index_of_number(x)
+        {
+            return self.get_named(target, IndexText::new(i).as_str());
+        }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.get_symbol(target, k, target),
             PropertyKey::String(k) => self.get_named(target, &k),
@@ -999,6 +1033,11 @@ impl<'scope> Scope<'scope, '_> {
         if target.is_nullish() {
             let k = self.to_string(key)?;
             return Err(self.nullish_error(target, "set", &k));
+        }
+        if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
+            && let Some(i) = index_of_number(x)
+        {
+            return self.try_set_named(target, IndexText::new(i).as_str(), value);
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.try_set_symbol(target, k, value),
