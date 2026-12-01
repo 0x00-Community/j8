@@ -332,6 +332,14 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
 }
 
 impl Executor<'_> {
+    /// Runs `f`, machine code the tier entered without going through the executor (a compiled callback a built-in
+    /// calls), as a raw frame: the code may hold values in registers while a native it calls makes a safe call, so a
+    /// collection waits until it is left, as it does for every other entry into the tier.
+    pub fn jit_raw<R>(&self, stop: &j8framework::Termination, f: impl FnOnce() -> R) -> R {
+        let _raw = self.raw_frame(stop);
+        f()
+    }
+
     pub fn jit_function(&self, f: FuncId) -> Function<'_> {
         Function(self.function(f))
     }
