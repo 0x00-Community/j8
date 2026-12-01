@@ -529,7 +529,6 @@ impl<'g> Gen<'g> {
         self.values.push(map);
         self.a.mov_rr(RDI, R15);
         self.a.mov_ri(RSI, u64::from(self.deopt_base + id));
-        self.a.mov_rr(RDX, RBP);
         let at = self.a.call_abs(0);
         self.relocs.push((at, Sym::Deopt));
         self.epilogue();
