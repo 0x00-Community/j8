@@ -181,6 +181,24 @@ impl<'scope> Scope<'scope, '_> {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }
 
+    /// The collection the heap limit asked for cannot run yet: raw frames are on the stack (compiled code that called JS through a helper,
+    /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the limit is watched at twice
+    /// its value: a heap that doubles past the limit without a chance to collect is judged as it is (the callback may still raise it),
+    /// instead of growing without bound. Garbage made in the meantime gets the other half as room.
+    pub fn defer_heap_limit(&self) {
+        let Some(limit) = self.heap_limit else { return };
+        if !limit.pending().get() {
+            return;
+        }
+        let gc = self.mc.gc_scope();
+        let doubled = limit.current().saturating_mul(2);
+        if gc.used() > doubled {
+            self.recheck_heap_limit();
+        } else {
+            gc.set_limit(Some(doubled));
+        }
+    }
+
     pub fn recheck_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         if !limit.pending().replace(false) {
