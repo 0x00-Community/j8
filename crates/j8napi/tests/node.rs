@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn napi_release_threadsafe_function(f: *mut c_void, mode: i32) -> Status;
     fn napi_ref_threadsafe_function(env: *mut Env, f: *mut c_void) -> Status;
     fn napi_unref_threadsafe_function(env: *mut Env, f: *mut c_void) -> Status;
+    fn node_api_create_external_string_latin1(env: *mut Env, str: *const c_char, length: usize, cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>, hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Status;
+    fn node_api_create_external_string_utf16(env: *mut Env, str: *const u16, length: usize, cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>, hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Status;
 }
 
 const SUM_TO: u32 = 1000;
@@ -197,5 +199,47 @@ fn async_work_and_threadsafe_functions() {
             String::from(&**a.to_string(v).expect("ToString"))
         });
         assert_eq!(text, "1 2 3 sum 500500");
+    });
+}
+
+unsafe extern "C" fn count_finalize(_: *mut Env, data: *mut c_void, hint: *mut c_void) {
+    assert!(!data.is_null() && !hint.is_null());
+    let hits = unsafe { &*hint.cast::<std::sync::atomic::AtomicU32>() };
+    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+static EXTERNAL_FINALIZED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn register_external_strings(env: *mut Env, exports: Handle) -> Handle {
+    const LATIN1: &core::ffi::CStr = c"caf\xe9";
+    const UTF16: [u16; 5] = [b'h' as u16, b'i' as u16, 0x00e9, b'!' as u16, 0];
+    let (mut s1, mut s2, mut s3) = (Handle::default(), Handle::default(), Handle::default());
+    let (mut copied_latin1, mut copied_utf16, mut copied_utf16_auto) = (false, false, false);
+    let hint = (&raw const EXTERNAL_FINALIZED).cast_mut().cast::<c_void>();
+    unsafe {
+        assert_eq!(node_api_create_external_string_latin1(env, LATIN1.as_ptr(), j8napi::AUTO_LENGTH, Some(count_finalize), hint, &raw mut s1, &raw mut copied_latin1), Status::Ok);
+        assert_eq!(node_api_create_external_string_utf16(env, UTF16.as_ptr(), 3, Some(count_finalize), hint, &raw mut s2, &raw mut copied_utf16), Status::Ok);
+        assert_eq!(node_api_create_external_string_utf16(env, UTF16.as_ptr(), j8napi::AUTO_LENGTH, None, null_mut(), &raw mut s3, &raw mut copied_utf16_auto), Status::Ok);
+        assert!(copied_latin1 && copied_utf16 && copied_utf16_auto);
+        napi_set_named_property(env, exports, c"s1".as_ptr(), s1);
+        napi_set_named_property(env, exports, c"s2".as_ptr(), s2);
+        napi_set_named_property(env, exports, c"s3".as_ptr(), s3);
+    }
+    exports
+}
+
+#[test]
+fn external_strings_copy_report_copied_and_finalize() {
+    EXTERNAL_FINALIZED.store(0, std::sync::atomic::Ordering::SeqCst);
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let env = Env::open(a, register_external_strings).expect("open");
+            a.set_named(a.context.global.into(), "ext", env).expect("global");
+        });
+        assert_eq!(text(&l, "[ext.s1, ext.s2, ext.s3].join('|')"), "café|hié|hié!");
+        l.run().expect("loop runs finalizers");
+        assert_eq!(EXTERNAL_FINALIZED.load(std::sync::atomic::Ordering::SeqCst), 2);
     });
 }

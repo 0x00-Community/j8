@@ -143,8 +143,21 @@ impl Strings {
     fn last_index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let u = Self::units(a, this)?;
         let n: Vec<u16> = a.to_string(args.at(0))?.encode_utf16().collect();
-        let last = u.len().checked_sub(n.len());
-        Ok(last.and_then(|l| (0..=l).rev().find(|&i| u[i..].starts_with(&n))).map_or(Value::Number(-1.0), Self::count))
+        let len = u.len();
+        let num_pos = a.to_number(args.at(1))?;
+        let start = if num_pos.is_nan() {
+            len
+        } else {
+            let x = libm::trunc(num_pos);
+            let len_f = f64::from(u32::try_from(len).unwrap_or(u32::MAX));
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
+            let r = if x <= 0.0 { 0 } else { x.min(len_f) as usize };
+            r
+        };
+        let Some(from) = len.checked_sub(n.len()).map(|last| start.min(last)) else {
+            return Ok(Value::Number(-1.0));
+        };
+        Ok((0..=from).rev().find(|&i| u[i..].starts_with(&n)).map_or(Value::Number(-1.0), Self::count))
     }
 
     fn needle<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<(JsString<'scope>, JsString<'scope>), Error> {

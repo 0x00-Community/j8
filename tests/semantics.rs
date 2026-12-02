@@ -45,6 +45,20 @@ const CASES: &[(&str, &str)] = &[
          [f('k0'), f('k150'), f('k299'), f('none')].join()",
         "0,150,299,-1",
     ),
+    // String.prototype.lastIndexOf 遵循 ECMA-262 的 fromIndex 语义
+    (
+        "['abc'.lastIndexOf('b'), 'abc'.lastIndexOf('b', undefined), 'abc'.lastIndexOf('b', NaN), 'abc'.lastIndexOf('b', -1), 'abc'.lastIndexOf('b', -Infinity), 'abc'.lastIndexOf('b', Infinity), 'abc'.lastIndexOf('a', 0), 'ababa'.lastIndexOf('ba', 2), 'abc'.lastIndexOf('', -2), 'abc'.lastIndexOf('', 99), 'a😀b'.lastIndexOf('😀', 1), 'a😀b'.lastIndexOf('😀', 0)].join(',')",
+        "1,1,1,-1,-1,1,0,1,0,3,1,-1",
+    ),
+    (
+        "(function () { var hit = 0; var r = 'a'.lastIndexOf('abcd', { valueOf() { hit++; return 0; } }); return r + ':' + hit; })()",
+        "-1:1",
+    ),
+    // 跨大块字节码且中间穿插常量分配的跳转，不会错位读到常量槽
+    (
+        "(function () { var x = 'ok'; if (false) { var s = ''; s += 'c0'; s += 'c1'; s += 'c2'; s += 'c3'; s += 'c4'; s += 'c5'; s += 'c6'; s += 'c7'; s += 'c8'; s += 'c9'; s += 'c10'; s += 'c11'; s += 'c12'; s += 'c13'; s += 'c14'; s += 'c15'; s += 'c16'; s += 'c17'; s += 'c18'; s += 'c19'; s += 'c20'; s += 'c21'; s += 'c22'; s += 'c23'; s += 'c24'; s += 'c25'; s += 'c26'; s += 'c27'; s += 'c28'; s += 'c29'; s += 'c30'; s += 'c31'; s += 'c32'; s += 'c33'; s += 'c34'; s += 'c35'; s += 'c36'; s += 'c37'; s += 'c38'; s += 'c39'; x = s; } return x; })()",
+        "ok",
+    ),
 ];
 
 struct Host {
