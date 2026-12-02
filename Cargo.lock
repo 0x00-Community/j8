@@ -1234,7 +1234,7 @@ dependencies = [
 [[package]]
 name = "paragc"
 version = "0.7.3"
-source = "git+https://github.com/0x00-Community/paragc?branch=main#bcd4d477d237557f0f19b4c4df486a1f155a2179"
+source = "git+https://github.com/0x00-Community/paragc?branch=main#db9d2559bb63cab4f44a270932c496dad4170ffe"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
@@ -1245,7 +1245,7 @@ dependencies = [
 [[package]]
 name = "paragc-macros"
 version = "0.7.3"
-source = "git+https://github.com/0x00-Community/paragc?branch=main#bcd4d477d237557f0f19b4c4df486a1f155a2179"
+source = "git+https://github.com/0x00-Community/paragc?branch=main#db9d2559bb63cab4f44a270932c496dad4170ffe"
 dependencies = [
  "proc-macro2",
  "quote",
