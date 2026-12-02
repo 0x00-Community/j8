@@ -231,7 +231,7 @@ j8napi = { version = "0.5.1", path = "crates/j8napi" }
 j8 = { version = "0.5.1", path = "." }
 moremath = { version = "=0.2.3", default-features = false }
 libm = "0.2"
-paragc = "0.7.2"
+paragc = { git = "https://github.com/0x00-Community/paragc", branch = "main" }
 j8lockfree = { version = "0.5.1", path = "crates/j8lockfree" }
 j8taskqueue = { version = "0.5.1", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
