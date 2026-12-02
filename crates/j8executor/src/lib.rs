@@ -1502,6 +1502,7 @@ impl Executor<'_> {
         }
         if self.raw.get() > 0 {
             self.deferred.set(true);
+            a.defer_heap_limit();
             return false;
         }
         self.collect_at_safepoint(a)
