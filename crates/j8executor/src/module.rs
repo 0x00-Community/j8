@@ -9,8 +9,19 @@ use crate::Executor;
 pub const EVAL_FILE: &str = "[eval]";
 const SOURCE_URL: &str = "//# sourceURL=";
 
+struct ResolvingGuard<'a>(&'a core::cell::Cell<bool>);
+
+impl Drop for ResolvingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl Executor<'_> {
     pub fn load_module(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
+        if self.resolving.get() {
+            return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
+        }
         if let Some(i) = a.modules().iter().position(|m| **m.path == *path) {
             return Ok(u32::try_from(i).unwrap_or(u32::MAX));
         }
@@ -43,16 +54,39 @@ impl Executor<'_> {
             namespace: None,
             meta: None,
         };
+        let mark = a.modules().len();
         let index = a.push_module(&record);
         self.module_of.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
         for spec in &info.requests {
             let platform = a.platform;
-            let (p, t) = platform.load_module(a, path, spec)?;
-            requested.push(self.load_module(a, &p, &t)?);
+            let resolved = {
+                let _guard = ResolvingGuard(&self.resolving);
+                self.resolving.set(true);
+                platform.load_module(a, path, spec)
+            };
+            let loaded = resolved.and_then(|(p, t)| self.load_module(a, &p, &t));
+            match loaded {
+                Ok(dep) => requested.push(dep),
+                Err(e) => {
+                    self.rollback_modules(a, mark);
+                    return Err(e);
+                }
+            }
         }
         a.update_module(index, |r| r.requested.clone_from(&requested));
         Ok(index)
+    }
+
+    fn rollback_modules(&self, a: &Scope<'_, '_>, mark: usize) {
+        let mods = a.modules();
+        if mods.len() > mark {
+            let mut map = self.module_of.borrow_mut();
+            for r in &mods[mark..] {
+                map.remove(&(r.main.0 - j8bytecode::Module::MAIN));
+            }
+            a.truncate_modules(mark);
+        }
     }
 
     pub fn link(a: &mut Scope<'_, '_>, m: u32, seen: &mut Vec<u32>) -> Result<(), Error> {
@@ -141,11 +175,37 @@ impl Executor<'_> {
         Ok(promise)
     }
 
+    /// Load and evaluate an ES module synchronously, returning its namespace object (`require(esm)`).
+    /// A graph with top-level `await` cannot finish synchronously and throws a `TypeError`.
+    pub fn require_module<'scope>(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
+        let mark = a.modules().len();
+        let module = match self.load_module(a, path, text) {
+            Ok(m) => m,
+            Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = Self::link(a, module, &mut Vec::new()) {
+            self.rollback_modules(a, mark);
+            return match e {
+                Error::Syntax(m) => Err(a.throw(ErrorKind::Syntax, &m)),
+                other => Err(other),
+            };
+        }
+        a.evaluate_module_sync(module)
+    }
+
     pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
         let r = (|| -> Result<JsObject<'scope>, Error> {
+            if self.resolving.get() {
+                return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
+            }
             let spec = a.to_string(specifier)?;
             let platform = a.platform;
-            let (path, text) = platform.load_module(a, referrer, &spec)?;
+            let (path, text) = {
+                let _guard = ResolvingGuard(&self.resolving);
+                self.resolving.set(true);
+                platform.load_module(a, referrer, &spec)?
+            };
             self.import(a, &path, &text)
         })();
         let reason = match r {

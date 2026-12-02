@@ -617,6 +617,7 @@ pub struct Executor<'p> {
     raw: Cell<usize>,
     deferred: Cell<bool>,
     safe_next: Cell<bool>,
+    resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
 }
 
@@ -2803,6 +2804,10 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
+    }
+
+    fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
+        self.require_module(a, path, text)
     }
 
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
