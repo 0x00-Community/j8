@@ -66,7 +66,6 @@ isolate.enter(&cx, &executor, |scope| {
 ## 🚀 快速开始
 
 ```sh
-cd dune && cargo run --release -- examples/node.js         # dune: 兼容 Node 的运行时 (--web、-p、REPL、--jit)
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
 cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
 cd samples/benchv8 && cargo run --release                   # 和 V8 对比的基准
@@ -88,7 +87,7 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 | `j8napi` | Node-API |
 | `j8taskqueue` / `j8lockfree` | 无锁任务队列与数据结构 |
 
-`dune/` 和 `samples/*` 是独立的包, 依赖已发布的 `j8`.
+`samples/*` 是独立的包, 依赖已发布的 `j8`. dune（基于 j8 的 Node 兼容运行时）在独立仓库: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 
 ## 📜 test262
 
