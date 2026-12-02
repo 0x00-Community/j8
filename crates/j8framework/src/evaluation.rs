@@ -66,6 +66,42 @@ impl<'scope> Scope<'scope, '_> {
         Ok(promise)
     }
 
+    fn check_sync_graph(&self, m: u32, seen: &mut Vec<u32>) -> Result<(), Error> {
+        if seen.contains(&m) {
+            return Ok(());
+        }
+        seen.push(m);
+        let (top_level_await, status, requested) = {
+            let r = &self.modules()[m as usize];
+            (r.info.top_level_await, r.status, r.requested.clone())
+        };
+        if top_level_await || status == ModuleStatus::EvaluatingAsync {
+            return Err(self.throw(crate::ErrorKind::Type, "require() of an ES module with top-level await; use import()"));
+        }
+        if status == ModuleStatus::Evaluating {
+            return Err(self.throw(crate::ErrorKind::Type, "require() cannot re-enter an ES module that is currently evaluating"));
+        }
+        for req in requested {
+            self.check_sync_graph(req, seen)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluate module `m` synchronously and return its namespace object, for `require(esm)`.
+    /// Rejects graphs with top-level `await` or currently evaluating modules before executing any code.
+    pub fn evaluate_module_sync(&mut self, m: u32) -> Result<JsObject<'scope>, Error> {
+        self.check_sync_graph(m, &mut Vec::new())?;
+        let promise = self.evaluate_module(m)?;
+        self.set_promise_handled(promise, true);
+        match Scope::promise_state(promise.into()) {
+            Some(crate::Settled::Fulfilled(_)) => Ok(self.module_namespace(m)),
+            Some(crate::Settled::Rejected(reason)) => Err(self.throw_value(reason)),
+            Some(crate::Settled::Pending) | None => {
+                Err(self.throw(crate::ErrorKind::Type, "require() of an ES module with top-level await; use import()"))
+            }
+        }
+    }
+
     pub fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
         let slots = alloc::vec![self.module_namespace(m).into(), promise.into()];
         let on_fulfilled = self.import_reaction(Import::fulfilled, slots.clone());
