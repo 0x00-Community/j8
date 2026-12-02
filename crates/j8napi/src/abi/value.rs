@@ -1,12 +1,12 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 
-use j8framework::{ObjectKind, SymbolData, Value, ValueKind};
+use j8framework::{ObjectKind, Scope, SymbolData, Value, ValueKind};
 use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::convert::Ffi;
-use crate::{Env, Handle, Status, ValueType, napi};
+use crate::{Env, Finalize, Handle, Status, ValueType, napi};
 
 const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
 
@@ -56,6 +56,44 @@ impl Env<'_> {
 
     fn kind_is(&self, h: Handle, test: impl FnOnce(&ObjectKind<'_>) -> bool) -> Result<bool, Status> {
         Ok(self.value(h)?.as_object().is_some_and(|o| test(&o.borrow().kind)))
+    }
+
+    fn latin1_string<'scope>(a: &Scope<'scope, '_>, str: *const c_char, length: usize) -> Result<Value<'scope>, Status> {
+        let s: alloc::string::String = Ffi::bytes(str, length)?.iter().map(|&b| char::from(b)).collect();
+        Ok(a.string(&s).into())
+    }
+
+    fn utf16_string<'scope>(a: &Scope<'scope, '_>, str: *const u16, length: usize) -> Result<Value<'scope>, Status> {
+        let units = if length == crate::AUTO_LENGTH {
+            if str.is_null() {
+                return Err(Status::InvalidArg);
+            }
+            let mut n = 0;
+            while unsafe { str.add(n).read() } != 0 {
+                n += 1;
+            }
+            Ffi::slice(str, n)?
+        } else {
+            Ffi::slice(str, length)?
+        };
+        Ok(a.string(&alloc::string::String::from_utf16_lossy(units)).into())
+    }
+
+    fn create_external_string(
+        &self,
+        v: Value<'_>,
+        data: *mut c_void,
+        finalize_callback: Finalize,
+        finalize_hint: *mut c_void,
+        result: *mut Handle,
+        copied: *mut bool,
+    ) -> Result<(), Status> {
+        self.out(result, v)?;
+        Ffi::put_opt(copied, true);
+        if let Some(cb) = finalize_callback {
+            self.post(crate::Pending { cb, data, hint: finalize_hint });
+        }
+        Ok(())
     }
 }
 
@@ -186,25 +224,24 @@ napi! {
 
     fn napi_create_string_latin1(env, str: *const c_char, length: usize, result: *mut Handle) {
         let a = env.scope()?;
-        let s: alloc::string::String = Ffi::bytes(str, length)?.iter().map(|&b| char::from(b)).collect();
-        env.out(result, a.string(&s).into())
+        env.out(result, Env::latin1_string(a, str, length)?)
     }
 
     fn napi_create_string_utf16(env, str: *const u16, length: usize, result: *mut Handle) {
         let a = env.scope()?;
-        let units = if length == crate::AUTO_LENGTH {
-            if str.is_null() {
-                return Err(Status::InvalidArg);
-            }
-            let mut n = 0;
-            while unsafe { str.add(n).read() } != 0 {
-                n += 1;
-            }
-            Ffi::slice(str, n)?
-        } else {
-            Ffi::slice(str, length)?
-        };
-        env.out(result, a.string(&alloc::string::String::from_utf16_lossy(units)).into())
+        env.out(result, Env::utf16_string(a, str, length)?)
+    }
+
+    fn node_api_create_external_string_latin1(env, str: *const c_char, length: usize, finalize_callback: Finalize, finalize_hint: *mut c_void, result: *mut Handle, copied: *mut bool) {
+        let a = env.scope()?;
+        let v = Env::latin1_string(a, str, length)?;
+        env.create_external_string(v, str.cast_mut().cast(), finalize_callback, finalize_hint, result, copied)
+    }
+
+    fn node_api_create_external_string_utf16(env, str: *const u16, length: usize, finalize_callback: Finalize, finalize_hint: *mut c_void, result: *mut Handle, copied: *mut bool) {
+        let a = env.scope()?;
+        let v = Env::utf16_string(a, str, length)?;
+        env.create_external_string(v, str.cast_mut().cast(), finalize_callback, finalize_hint, result, copied)
     }
 
     fn napi_get_value_string_utf8(env, value: Handle, buf: *mut c_char, bufsize: usize, result: *mut usize) {
