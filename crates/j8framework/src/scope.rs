@@ -48,6 +48,13 @@ pub trait Invoke<'scope> {
     fn construct(&self, agent: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error>;
 
     fn eval_code(&self, agent: &mut Scope<'scope, '_>, src: &str, kind: CodeKind, hidden: bool) -> Result<Value<'scope>, Error>;
+
+    /// Load and evaluate an ES module synchronously, returning its namespace object (`require(esm)`).
+    /// Fails if the graph uses top-level `await` or cannot complete synchronously.
+    fn require_module(&self, agent: &mut Scope<'scope, '_>, _path: &str, _text: &str) -> Result<crate::JsObject<'scope>, Error> {
+        Err(agent.throw(crate::ErrorKind::Type, "require_module is not supported by this executor"))
+    }
+
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
 
     fn resume(&self, agent: &mut Scope<'scope, '_>, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error>;
@@ -286,6 +293,12 @@ impl<'scope> Scope<'scope, '_> {
     pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.call(self, callee, this, args)
+    }
+
+    /// Load and evaluate an ES module synchronously, returning its namespace object.
+    pub fn require_module(&mut self, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
+        let invoke = self.invoke;
+        invoke.require_module(self, path, text)
     }
 
     pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
