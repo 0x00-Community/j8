@@ -122,6 +122,14 @@ impl<'scope> Scope<'scope, '_> {
         })
     }
 
+    pub fn truncate_modules(&self, len: usize) {
+        self.context.modules.update(self.mc, |mods| {
+            let mut mods = mods.clone();
+            mods.truncate(len);
+            mods
+        });
+    }
+
     fn module_info(&self, m: u32) -> (alloc::sync::Arc<ModuleInfo>, JsEnv<'scope>, Vec<u32>) {
         let r = &self.modules()[m as usize];
         (r.info.clone(), r.env, r.requested.clone())
