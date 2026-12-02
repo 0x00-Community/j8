@@ -27,6 +27,11 @@ const CASES: &[(&str, &str)] = &[
     // join 中途抛错后不留下正在 join 的记录
     ("var bad = [{ toString() { throw 0; } }]; try { String(bad); } catch (e) {} bad[0] = 1; String([bad, bad])", "1,1"),
     ("var o = {}; o.o = o; try { JSON.stringify(o); } catch (e) { e.name; }", "TypeError"),
+    // 跨大块字节码且中间穿插常量分配的跳转，不会错位读到常量槽
+    (
+        "(function () { var x = 'ok'; if (false) { var s = ''; s += 'c0'; s += 'c1'; s += 'c2'; s += 'c3'; s += 'c4'; s += 'c5'; s += 'c6'; s += 'c7'; s += 'c8'; s += 'c9'; s += 'c10'; s += 'c11'; s += 'c12'; s += 'c13'; s += 'c14'; s += 'c15'; s += 'c16'; s += 'c17'; s += 'c18'; s += 'c19'; s += 'c20'; s += 'c21'; s += 'c22'; s += 'c23'; s += 'c24'; s += 'c25'; s += 'c26'; s += 'c27'; s += 'c28'; s += 'c29'; s += 'c30'; s += 'c31'; s += 'c32'; s += 'c33'; s += 'c34'; s += 'c35'; s += 'c36'; s += 'c37'; s += 'c38'; s += 'c39'; x = s; } return x; })()",
+        "ok",
+    ),
 ];
 
 struct Host {
