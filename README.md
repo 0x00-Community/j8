@@ -66,7 +66,6 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.a
 ## 🚀 Quick start
 
 ```sh
-cd dune && cargo run --release -- examples/node.js         # dune: a Node-compatible runtime (--web, -p, REPL, --jit)
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
 cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
 cd samples/benchv8 && cargo run --release                   # benchmarks against V8
@@ -88,7 +87,7 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 | `j8napi` | Node-API |
 | `j8taskqueue` / `j8lockfree` | Lock-free task queue and data structures |
 
-`dune/` and `samples/*` are separate packages that depend on the published `j8`.
+`samples/*` are separate packages that depend on the published `j8`. dune, the Node-compatible runtime built on j8, lives in its own repository: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 
 ## 📜 test262
 

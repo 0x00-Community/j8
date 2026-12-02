@@ -614,22 +614,24 @@ impl Builder {
 
     fn patch(&mut self, at: usize, entry: usize, target: usize) {
         let code = &mut self.enc.code;
-        let (scale, start) = match Bytecode::from_u8(code[at]).and_then(Bytecode::prefix_scale) {
+        // Layout is [prefix][opcode][operands]; `Decoded::start` points at the opcode,
+        // which is the base the executor adds a jump displacement to.
+        let (scale, opcode_at) = match Bytecode::from_u8(code[at]).and_then(Bytecode::prefix_scale) {
             Some(s) => (s, at + 1),
             None => (OperandScale::Single, at),
         };
-        let delta = u32::try_from(target - start).unwrap_or(u32::MAX);
+        let delta = u32::try_from(target - opcode_at).unwrap_or(u32::MAX);
         let width = usize::from(j8bytecode::OperandSize::from(scale));
         let value = if OperandScale::for_unsigned(delta) <= scale {
             self.constants.slices[entry].reserved -= 1;
             delta
         } else {
-            let b = Bytecode::from_u8(code[start]).expect("a jump");
-            code[start] = Self::with_constant_operand(b) as u8;
+            let b = Bytecode::from_u8(code[opcode_at]).expect("a jump");
+            code[opcode_at] = Self::with_constant_operand(b) as u8;
             u32::try_from(self.constants.commit(entry, delta)).unwrap_or(u32::MAX)
         };
         let code = &mut self.enc.code;
-        code[start + 1..start + 1 + width].copy_from_slice(&value.to_le_bytes()[..width]);
+        code[opcode_at + 1..opcode_at + 1 + width].copy_from_slice(&value.to_le_bytes()[..width]);
         self.unbound -= 1;
     }
 
@@ -815,8 +817,12 @@ impl Builder {
         self.out(Bytecode::ForInStep, &[i32::from(index).into()]);
     }
 
+    /// The registers a suspension must carry: every register the function allocates, not
+    /// just the ones live at this point. `next` shrinks on release, so a register assigned
+    /// later in the same block would be missing from the suspended image and read back as
+    /// `undefined` after the resume; `max` is the peak and covers them all.
     pub fn live_registers(&self) -> RegisterList {
-        RegisterList { first: Register(0), count: u32::try_from(self.next).unwrap_or(0) }
+        RegisterList { first: Register(0), count: u32::try_from(self.max).unwrap_or(0) }
     }
 
     pub fn suspend_generator(&mut self, generator: Register, registers: RegisterList, suspend_id: u32) {

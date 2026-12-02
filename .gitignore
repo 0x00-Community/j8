@@ -2,3 +2,6 @@
 **/target/
 # nightly builds of the samples (threaded-code tail calls)
 **/target-nightly/
+
+# dune is its own repo (0x00-Community/dune), cloned here, not tracked
+/dune/
