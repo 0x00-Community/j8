@@ -7,7 +7,7 @@
 **A bytecode interpreter, a JIT and a parallel garbage-collected heap ([paragc](https://crates.io/crates/paragc)).**
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
-[![test262](https://img.shields.io/badge/test262-42%2C500%20passing-success?style=for-the-badge)](#-test262)
+[![test262](https://img.shields.io/badge/test262-43%2C983%20passing-success?style=for-the-badge)](#-test262)
 [![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-license)
 
 **🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md)
@@ -30,7 +30,7 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 | Check | Result |
 | --- | --- |
-| test262 baseline | **42,500** passing, interpreter and JIT, no regression allowed |
+| test262 baseline | **43,983** passing, interpreter and JIT, no regression allowed |
 | vs V8 jitless | **0.4×** the time (geometric mean over 11 benchmarks) |
 | vs V8 (with JIT) | **1.1×** the time, see [benchmark.md](samples/benchv8/benchmark.md) |
 
