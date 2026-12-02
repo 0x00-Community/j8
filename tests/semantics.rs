@@ -27,6 +27,15 @@ const CASES: &[(&str, &str)] = &[
     // join 中途抛错后不留下正在 join 的记录
     ("var bad = [{ toString() { throw 0; } }]; try { String(bad); } catch (e) {} bad[0] = 1; String([bad, bad])", "1,1"),
     ("var o = {}; o.o = o; try { JSON.stringify(o); } catch (e) { e.name; }", "TypeError"),
+    // String.prototype.lastIndexOf 遵循 ECMA-262 的 fromIndex 语义
+    (
+        "['abc'.lastIndexOf('b'), 'abc'.lastIndexOf('b', undefined), 'abc'.lastIndexOf('b', NaN), 'abc'.lastIndexOf('b', -1), 'abc'.lastIndexOf('b', -Infinity), 'abc'.lastIndexOf('b', Infinity), 'abc'.lastIndexOf('a', 0), 'ababa'.lastIndexOf('ba', 2), 'abc'.lastIndexOf('', -2), 'abc'.lastIndexOf('', 99), 'a😀b'.lastIndexOf('😀', 1), 'a😀b'.lastIndexOf('😀', 0)].join(',')",
+        "1,1,1,-1,-1,1,0,1,0,3,1,-1",
+    ),
+    (
+        "(function () { var hit = 0; var r = 'a'.lastIndexOf('abcd', { valueOf() { hit++; return 0; } }); return r + ':' + hit; })()",
+        "-1:1",
+    ),
 ];
 
 struct Host {
