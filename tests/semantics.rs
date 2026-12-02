@@ -45,6 +45,15 @@ const CASES: &[(&str, &str)] = &[
          [f('k0'), f('k150'), f('k299'), f('none')].join()",
         "0,150,299,-1",
     ),
+    // String.prototype.lastIndexOf 遵循 ECMA-262 的 fromIndex 语义
+    (
+        "['abc'.lastIndexOf('b'), 'abc'.lastIndexOf('b', undefined), 'abc'.lastIndexOf('b', NaN), 'abc'.lastIndexOf('b', -1), 'abc'.lastIndexOf('b', -Infinity), 'abc'.lastIndexOf('b', Infinity), 'abc'.lastIndexOf('a', 0), 'ababa'.lastIndexOf('ba', 2), 'abc'.lastIndexOf('', -2), 'abc'.lastIndexOf('', 99), 'a😀b'.lastIndexOf('😀', 1), 'a😀b'.lastIndexOf('😀', 0)].join(',')",
+        "1,1,1,-1,-1,1,0,1,0,3,1,-1",
+    ),
+    (
+        "(function () { var hit = 0; var r = 'a'.lastIndexOf('abcd', { valueOf() { hit++; return 0; } }); return r + ':' + hit; })()",
+        "-1:1",
+    ),
 ];
 
 struct Host {
