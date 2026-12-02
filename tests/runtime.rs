@@ -125,3 +125,26 @@ fn rejections_keep_their_own_reasons() {
         assert_eq!(rt.text(&r), "a:first|b:second|clean");
     });
 }
+
+#[test]
+fn async_suspend_preserves_high_water_registers() {
+    let platform = Async::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Async::runtime(set, Executor::default()).expect("runtime");
+        let src = "
+            function f(a, b, c, d, e, g) { return a + b + c + d + e + g; }
+            let out;
+            (async function () {
+                const kept = f(1, 2, 3, 4, 5, 6);
+                const extra = ((10 + 20) + (30 + 40)) + ((1 + 2) + (3 + 4));
+                const awaited = await later.echo(kept + extra);
+                const callRes = f(1, 2, 3, 4, 5, await later.echo(6));
+                out = kept + ':' + awaited + ':' + callRes;
+            })();
+        ";
+        rt.eval(src, "main.js").expect("script runs");
+        rt.run_until_idle().expect("loop runs");
+        let r = rt.eval("out", "check.js").expect("runs");
+        assert_eq!(rt.text(&r), "21:131:21");
+    });
+}
