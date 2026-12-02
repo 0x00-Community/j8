@@ -20,12 +20,14 @@ mod jit;
 mod module;
 mod source;
 mod threaded;
+mod wasm;
 mod event_loop;
 mod interrupt;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
+pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmCtx, WasmJitFunction, WasmScalar, WasmTier, WasmMachine};
 pub use event_loop::{EventLoop, EventLoopSet, Ticket, CHECK, SLICE};
 pub use interrupt::Interrupter;
 pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
@@ -670,6 +672,10 @@ impl Executor<'_> {
     pub fn with_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
         self.tier = Some(Box::new(tier));
         self
+    }
+
+    pub fn wasm_tier(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
+        self.tier.as_ref().and_then(|t| t.wasm())
     }
 
     #[must_use]
