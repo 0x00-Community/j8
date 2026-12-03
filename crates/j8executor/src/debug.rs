@@ -289,7 +289,7 @@ impl Executor<'_> {
     }
 
     fn arm(&self, (f, i): Site) {
-        if let Some(d) = self.live_function(f).and_then(|l| l.insns.get(i)) {
+        if let Some(d) = self.live_function(f).and_then(|l| l.prepared().insns.get(i)) {
             d.handler.set(threaded::brk);
         }
     }
@@ -298,7 +298,7 @@ impl Executor<'_> {
         if d.has_breakpoint(site) {
             return;
         }
-        if let Some(insn) = self.live_function(site.0).and_then(|l| l.insns.get(site.1)) {
+        if let Some(insn) = self.live_function(site.0).and_then(|l| l.prepared().insns.get(site.1)) {
             insn.handler.set(crate::Insn::handler(insn.bytecode));
         }
     }
@@ -344,7 +344,7 @@ impl Executor<'_> {
     }
 
     fn locals<'scope>(st: &State<'scope>, f: &Frame, loaded: &Loaded) -> Vec<(Box<str>, Value<'scope>)> {
-        let at = loaded.insns.get(f.insn).map_or(0, |d| d.start);
+        let at = loaded.prepared().insns.get(f.insn).map_or(0, |d| d.start);
         let count = loaded.func.bytecode.parameter_count;
         loaded.func.bytecode.locals_at(at).map(|l| {
             let v = Executor::reg(&st.regs, f, Loaded::register(i64::from(i32::from(Register(l.register))), count));
@@ -393,7 +393,7 @@ impl Executor<'_> {
     fn caught(&self) -> bool {
         for (st, f) in self.frames() {
             let loaded = unsafe { f.loaded.get() };
-            let at = loaded.insns.get(f.insn).map_or(u32::MAX, |d| d.start);
+            let at = loaded.prepared().insns.get(f.insn).map_or(u32::MAX, |d| d.start);
             let mut handlers: Vec<_> = loaded.func.bytecode.handlers.iter().filter(|h| h.start <= at && at < h.end).collect();
             handlers.sort_by_key(|h| h.end - h.start);
             for h in handlers {
