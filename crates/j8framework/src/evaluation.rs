@@ -33,9 +33,13 @@ impl Import {
 
 impl<'scope> Scope<'scope, '_> {
     pub fn evaluate_module(&mut self, m: u32) -> Result<JsObject<'scope>, Error> {
-        let module = match self.modules()[m as usize].status {
-            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => self.modules()[m as usize].evaluation.cycle_root.unwrap_or(m),
-            _ => m,
+        let module = {
+            let modules = self.modules();
+            let record = &modules[m as usize];
+            match record.status {
+                ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => record.evaluation.cycle_root.unwrap_or(m),
+                _ => m,
+            }
         };
         if let Some(promise) = self.modules()[module as usize].capability {
             return Ok(promise);
@@ -114,13 +118,19 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn inner_module_evaluation(&mut self, m: u32, stack: &mut Vec<u32>, index: u32) -> Result<u32, Error> {
-        let record = &self.modules()[m as usize];
-        match record.status {
-            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => return record.error.map_or(Ok(index), |e| Err(self.throw_value(e))),
-            ModuleStatus::Evaluating => return Ok(index),
-            ModuleStatus::Linked => {}
-        }
-        let requested = record.requested.clone();
+        let requested = {
+            let modules = self.modules();
+            let record = &modules[m as usize];
+            match record.status {
+                ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
+                    let error = record.error;
+                    drop(modules);
+                    return error.map_or(Ok(index), |e| Err(self.throw_value(e)));
+                }
+                ModuleStatus::Evaluating => return Ok(index),
+                ModuleStatus::Linked => record.requested.clone(),
+            }
+        };
         self.update_module(m, |r| {
             r.status = ModuleStatus::Evaluating;
             r.evaluation.dfs_index = index;
@@ -131,14 +141,18 @@ impl<'scope> Scope<'scope, '_> {
         stack.push(m);
         for required in requested {
             index = self.inner_module_evaluation(required, stack, index)?;
-            let r = &self.modules()[required as usize];
-            let dependency = if r.status == ModuleStatus::Evaluating {
-                let ancestor = r.evaluation.dfs_ancestor;
+            let (status, evaluation) = {
+                let r = &self.modules()[required as usize];
+                (r.status, r.evaluation)
+            };
+            let dependency = if status == ModuleStatus::Evaluating {
+                let ancestor = evaluation.dfs_ancestor;
                 self.update_module(m, |r| r.evaluation.dfs_ancestor = r.evaluation.dfs_ancestor.min(ancestor));
                 required
             } else {
-                let root = r.evaluation.cycle_root.unwrap_or(required);
-                if let Some(e) = self.modules()[root as usize].error {
+                let root = evaluation.cycle_root.unwrap_or(required);
+                let error = self.modules()[root as usize].error;
+                if let Some(e) = error {
                     return Err(self.throw_value(e));
                 }
                 root
@@ -148,10 +162,12 @@ impl<'scope> Scope<'scope, '_> {
                 self.update_module(dependency, |r| r.async_parents.push(m));
             }
         }
-        let record = &self.modules()[m as usize];
-        if record.evaluation.pending > 0 || record.info.top_level_await {
+        let (pending, top_level_await) = {
+            let record = &self.modules()[m as usize];
+            (record.evaluation.pending, record.info.top_level_await)
+        };
+        if pending > 0 || top_level_await {
             let order = self.context.async_evaluation_order.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let pending = record.evaluation.pending;
             self.update_module(m, |r| r.evaluation.order = Some(order));
             if pending == 0 {
                 self.execute_async_module(m)?;
@@ -159,8 +175,8 @@ impl<'scope> Scope<'scope, '_> {
         } else {
             self.execute_module(m)?;
         }
-        let record = &self.modules()[m as usize];
-        if record.evaluation.dfs_ancestor == record.evaluation.dfs_index {
+        let evaluation = self.modules()[m as usize].evaluation;
+        if evaluation.dfs_ancestor == evaluation.dfs_index {
             while let Some(s) = stack.pop() {
                 let status = if self.modules()[s as usize].evaluation.order.is_some() { ModuleStatus::EvaluatingAsync } else { ModuleStatus::Evaluated };
                 self.update_module(s, |r| {
@@ -195,15 +211,17 @@ impl<'scope> Scope<'scope, '_> {
         )
     }
 
-    fn gather_available_ancestors(&self, m: u32, list: &mut Vec<u32>) {
-        for parent in self.modules()[m as usize].async_parents.clone() {
-            let record = &self.modules()[parent as usize];
-            let root = record.evaluation.cycle_root.unwrap_or(parent);
+    fn gather_available_ancestors(&mut self, m: u32, list: &mut Vec<u32>) {
+        let parents = self.modules()[m as usize].async_parents.clone();
+        for parent in parents {
+            let (root, pending, top_level_await) = {
+                let record = &self.modules()[parent as usize];
+                (record.evaluation.cycle_root.unwrap_or(parent), record.evaluation.pending, record.info.top_level_await)
+            };
             if list.contains(&parent) || self.modules()[root as usize].error.is_some() {
                 continue;
             }
-            let pending = record.evaluation.pending.saturating_sub(1);
-            let top_level_await = record.info.top_level_await;
+            let pending = pending.saturating_sub(1);
             self.update_module(parent, |r| r.evaluation.pending = pending);
             if pending == 0 {
                 list.push(parent);
@@ -223,11 +241,14 @@ impl<'scope> Scope<'scope, '_> {
         self.gather_available_ancestors(m, &mut list);
         list.sort_by_key(|&x| self.modules()[x as usize].evaluation.order);
         for x in list {
-            let record = &self.modules()[x as usize];
-            if record.status == ModuleStatus::Evaluated {
+            let (status, top_level_await) = {
+                let record = &self.modules()[x as usize];
+                (record.status, record.info.top_level_await)
+            };
+            if status == ModuleStatus::Evaluated {
                 continue;
             }
-            let executed = if record.info.top_level_await { self.execute_async_module(x) } else { self.execute_module(x).and_then(|()| self.module_evaluated(x)) };
+            let executed = if top_level_await { self.execute_async_module(x) } else { self.execute_module(x).and_then(|()| self.module_evaluated(x)) };
             match executed {
                 Ok(()) => {}
                 Err(Error::Exception) => {
@@ -245,7 +266,8 @@ impl<'scope> Scope<'scope, '_> {
             r.evaluation.order = None;
             r.status = ModuleStatus::Evaluated;
         });
-        match self.modules()[m as usize].capability {
+        let capability = self.modules()[m as usize].capability;
+        match capability {
             Some(promise) => self.resolve_promise(promise, Value::Undefined),
             None => Ok(()),
         }
@@ -259,10 +281,14 @@ impl<'scope> Scope<'scope, '_> {
             r.error = Some(error);
             r.status = ModuleStatus::Evaluated;
         });
-        if let Some(promise) = self.modules()[m as usize].capability {
+        let (capability, parents) = {
+            let record = &self.modules()[m as usize];
+            (record.capability, record.async_parents.clone())
+        };
+        if let Some(promise) = capability {
             self.reject_promise(promise, error);
         }
-        for parent in self.modules()[m as usize].async_parents.clone() {
+        for parent in parents {
             self.async_module_rejected(parent, error);
         }
     }

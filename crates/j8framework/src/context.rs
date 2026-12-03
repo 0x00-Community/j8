@@ -2,7 +2,7 @@ use core::fmt;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Collect, Cow, ScopeLocal, GcQueue, Mutation};
+use crate::{Collect, Cow, GcCell, ScopeLocal, GcQueue, Mutation};
 use crate::GcSlot as Slot;
 
 use crate::{ErrorKind, Job, JsObject, JsString, JsSymbol, Native, NativeFn, ObjectData, ObjectKind, Property, SymbolData, Value};
@@ -97,7 +97,7 @@ pub struct Context<'scope> {
     pub typed_protos: [JsObject<'scope>; 12],
     pub script_scope: JsObject<'scope>,
     pub symbols: WellKnown<'scope>,
-    pub modules: Cow<'scope, alloc::vec::Vec<crate::ModuleRecord<'scope>>>,
+    pub(crate) modules: GcCell<'scope, alloc::vec::Vec<crate::ModuleRecord<'scope>>>,
     pub symbol_registry: Cow<'scope, alloc::vec::Vec<(JsString<'scope>, JsSymbol<'scope>)>>,
     pub random_state: AtomicU64,
     pub jobs: GcQueue<'scope, Job<'scope>>,
@@ -316,7 +316,7 @@ impl<'scope> Context<'scope> {
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
             symbol_registry: Cow::new(mc, alloc::vec::Vec::new()),
-            modules: Cow::new(mc, alloc::vec::Vec::new()),
+            modules: GcCell::new(mc, alloc::vec::Vec::new()),
             random_state: AtomicU64::new(0),
             templates: Cow::new(mc, alloc::collections::BTreeMap::new()),
             string_constants: Cow::new(mc, alloc::collections::BTreeMap::new()),

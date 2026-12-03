@@ -368,3 +368,54 @@ fn require_module_rejects_reentrant_resolver_callback() {
         });
     });
 }
+
+struct DepPlatform(DefaultPlatform);
+
+impl j8::frame::Pool for DepPlatform {
+    fn threads(&self) -> usize {
+        self.0.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.0.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for DepPlatform {
+    fn now(&self) -> std::time::Duration {
+        self.0.now()
+    }
+
+    fn load_module(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), j8::frame::Error> {
+        match specifier {
+            "./dep.mjs" => Ok((String::from("dep.mjs"), String::from("export const x = 42;"))),
+            _ => Err(scope.module_not_found(referrer, specifier)),
+        }
+    }
+
+    fn print(&self, line: &str) {
+        self.0.print(line);
+    }
+}
+
+#[test]
+fn module_body_loads_other_modules_and_reuses_import_meta_and_namespace() {
+    let platform = SyncHost::platform(DepPlatform(DefaultPlatform::default()));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = SyncHost::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module(
+            "
+            import * as dep from './dep.mjs';
+            const beforeMeta = import.meta.url;
+            for (let i = 0; i < 8; i++) {
+                reenter.syncRequire(`extra-${i}.mjs`, `export const v = ${i};`);
+            }
+            globalThis.out = `${beforeMeta}|${import.meta.url}|${dep.x}`;
+            ",
+            "entry.mjs",
+        )
+        .expect("entry module runs");
+        let got = rt.eval("globalThis.out", "check.js").expect("check");
+        assert_eq!(rt.text(&got), "entry.mjs|entry.mjs|42");
+    });
+}
