@@ -60,7 +60,7 @@ impl Executor<'_> {
             meta: None,
         };
         let mark = a.modules().len();
-        let index = a.push_module(&record);
+        let index = a.push_module(record);
         self.module_of.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
         for spec in &info.requests {
@@ -73,7 +73,7 @@ impl Executor<'_> {
                 }
             }
         }
-        a.update_module(index, |r| r.requested.clone_from(&requested));
+        a.update_module(index, |r| r.requested = requested);
         Ok(index)
     }
 
@@ -88,8 +88,7 @@ impl Executor<'_> {
             platform.load_module_with_cache(a, referrer, specifier, &|path, fingerprint| {
                 let ctx = mc.fetch(&request_context);
                 let found = ctx
-                    .modules
-                    .get()
+                    .module_table()
                     .iter()
                     .enumerate()
                     .find(|(_, m)| **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
@@ -110,8 +109,7 @@ impl Executor<'_> {
                     matched_id == index
                         && usize::try_from(index)
                             .ok()
-                            .and_then(|i| a.modules().get(i))
-                            .is_some_and(|r| r.main == matched_main)
+                            .is_some_and(|i| a.modules().get(i).is_some_and(|r| r.main == matched_main))
                 });
                 if !valid {
                     return Err(a.module_not_found(referrer, specifier));
@@ -129,13 +127,14 @@ impl Executor<'_> {
         }
     }
 
-    fn rollback_modules(&self, a: &Scope<'_, '_>, mark: usize) {
+    fn rollback_modules(&self, a: &mut Scope<'_, '_>, mark: usize) {
         let mods = a.modules();
         if mods.len() > mark {
             let mut map = self.module_of.borrow_mut();
             for r in &mods[mark..] {
                 map.remove(&(r.main.0 - j8bytecode::Module::MAIN));
             }
+            drop(mods);
             a.truncate_modules(mark);
         }
     }
@@ -173,7 +172,7 @@ impl Executor<'_> {
                 return Err(Error::Syntax(alloc::format!("{path}: cannot resolve export '{name}'")));
             }
         }
-        a.update_module(m, |r| r.imports.clone_from(&imports));
+        a.update_module(m, |r| r.imports = imports);
         Ok(())
     }
 
@@ -208,7 +207,8 @@ impl Executor<'_> {
 
     pub fn import_meta<'scope>(&self, a: &mut Scope<'scope, '_>, base: u32) -> Result<Value<'scope>, Error> {
         let Some(m) = self.module_index(base) else { return Err(a.throw(ErrorKind::Syntax, "Cannot use 'import.meta' outside a module")) };
-        if let Some(meta) = a.modules()[m as usize].meta {
+        let meta = a.modules()[m as usize].meta;
+        if let Some(meta) = meta {
             return Ok(meta.into());
         }
         let meta = ObjectData::default().alloc(a.mc);

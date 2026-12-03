@@ -68,8 +68,20 @@ pub struct ScopeLayout {
     pub slots: usize,
 }
 
+/// Isolate-thread view of a loaded function; `!Send` and `!Sync` because lazy execution data
+/// (`OnceCell`) and inline-cache cells are only modified or inspected on the isolate thread.
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<j8executor::JitFunction<'_>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<j8executor::JitFunction<'_>>();
+/// ```
 #[derive(Clone, Copy)]
-pub struct Function<'e>(&'e Loaded);
+pub struct Function<'e>(&'e Loaded, core::marker::PhantomData<*const ()>);
 
 impl<'e> Function<'e> {
     pub fn id(self) -> FuncId {
@@ -81,16 +93,16 @@ impl<'e> Function<'e> {
     }
 
     pub fn len(self) -> usize {
-        self.0.insns.len()
+        self.0.prepared().insns.len()
     }
 
     pub fn is_empty(self) -> bool {
-        self.0.insns.is_empty()
+        self.0.prepared().insns.is_empty()
     }
 
     pub fn insn(self, i: usize) -> Insn<'e> {
-        let d = &self.0.insns[i];
-        Insn { bytecode: d.bytecode, operands: &d.operands.all()[..d.bytecode.operand_types().len()], target: d.target as usize, start: d.start }
+        let d = &self.0.prepared().insns[i];
+        Insn { bytecode: d.bytecode, operands: &d.operands[..d.bytecode.operand_types().len()], target: d.target as usize, start: d.start }
     }
 
     pub fn index_of(self, byte: usize) -> usize {
@@ -128,37 +140,37 @@ impl<'e> Function<'e> {
     }
 
     pub fn property(self, slot: OperandValue) -> Option<PropertyFeedback> {
-        self.0.ics.get(usize::try_from(slot).ok()?)?.feedback()
+        self.0.prepared.get()?.property_ic(usize::try_from(slot).ok()?)?.feedback()
     }
 
     pub fn string_property(self, slot: OperandValue) -> Option<StringFeedback> {
-        self.0.ics.get(usize::try_from(slot).ok()?)?.string_feedback()
+        self.0.prepared.get()?.property_ic(usize::try_from(slot).ok()?)?.string_feedback()
     }
 
     pub fn global(self, slot: OperandValue) -> Option<GlobalFeedback> {
-        self.0.globals.get(usize::try_from(slot).ok()?)?.feedback()
+        self.0.prepared.get()?.global_ic(usize::try_from(slot).ok()?)?.feedback()
     }
 
     pub fn call_target(self, slot: OperandValue) -> Option<FuncId> {
-        match self.0.call_ics.get(usize::try_from(slot).ok()?)?.get() {
+        match self.0.prepared.get()?.call_ic(usize::try_from(slot).ok()?)?.function.get() {
             0 | u32::MAX => None,
             f => Some(FuncId(f - 1)),
         }
     }
 
     pub fn call_native(self, slot: OperandValue) -> Option<usize> {
-        let i = usize::try_from(slot).ok()?;
-        if self.0.call_ics.get(i)?.get() != 0 {
+        let ic = self.0.prepared.get()?.call_ic(usize::try_from(slot).ok()?)?;
+        if ic.function.get() != 0 {
             return None;
         }
-        match self.0.native_ics.get(i)?.get() {
+        match ic.native.get() {
             0 | u64::MAX => None,
             p => usize::try_from(p).ok(),
         }
     }
 
     pub fn literal_shape(self, k: OperandValue) -> Option<ShapeKey> {
-        self.0.literals.get(usize::try_from(k).ok()?)?.get()
+        self.0.prepared.get()?.literals.get(usize::try_from(k).ok()?)?.get()
     }
 
     pub fn scope(self, k: OperandValue) -> Option<ScopeLayout> {
@@ -180,7 +192,7 @@ impl<'e> Function<'e> {
 
     pub fn plain(self) -> bool {
         let l = self.0;
-        !(l.class_constructor || l.generator || l.asynchronous || l.keeps_args || l.extension)
+        !(l.class_constructor || l.generator || l.asynchronous || l.extension || l.prepared().keeps_args)
     }
 
     pub fn extension(self) -> bool {
@@ -209,6 +221,10 @@ impl<'e> Function<'e> {
 
     pub fn tier_word(self) -> &'e Cell<usize> {
         &self.0.tier
+    }
+
+    pub fn is_prepared(self) -> bool {
+        self.0.prepared.get().is_some()
     }
 }
 
@@ -242,7 +258,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     }
 
     pub fn function(&self) -> Function<'r> {
-        Function(unsafe { self.st.f().loaded.get() })
+        Function(unsafe { self.st.f().loaded.get() }, core::marker::PhantomData)
     }
 
     pub fn r0(&mut self) -> *mut Value<'scope> {
@@ -346,11 +362,11 @@ impl Executor<'_> {
     }
 
     pub fn jit_function(&self, f: FuncId) -> Function<'_> {
-        Function(self.function(f))
+        Function(self.function(f), core::marker::PhantomData)
     }
 
     pub fn jit_live_function(&self, f: FuncId) -> Option<Function<'_>> {
-        self.live_function(f).map(Function)
+        self.live_function(f).map(|l| Function(l, core::marker::PhantomData))
     }
 
     pub fn jit_keep(&self, f: FuncId, shapes: &[ShapeKey], codes: &[FuncId]) {
@@ -360,7 +376,7 @@ impl Executor<'_> {
     }
 
     pub fn jit_closure_function(&self, c: &Closure<'_>) -> Function<'_> {
-        Function(self.code(c))
+        Function(self.code(c), core::marker::PhantomData)
     }
 
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
@@ -420,7 +436,7 @@ impl Executor<'_> {
     pub fn jit_global_load<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, k: OperandValue, slot: OperandValue, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         let l = self.function(f);
         let name = Self::name_at(l, k);
-        let ic = l.globals.get(usize::try_from(slot).unwrap_or(usize::MAX)).ok_or_else(|| a.throw(j8framework::ErrorKind::Reference, "no global cache"))?;
+        let ic = l.prepared().global_ic(usize::try_from(slot).unwrap_or(usize::MAX)).ok_or_else(|| a.throw(j8framework::ErrorKind::Reference, "no global cache"))?;
         self.global_load(a, ic, name, inside_typeof)
     }
 }

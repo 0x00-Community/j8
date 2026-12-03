@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
 use j8bytecode::{Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, Operands, OperandValue, Register, Runtime, ScopeInfo, ScopeType, SharedFunction};
@@ -64,9 +64,81 @@ const TIER_CALLS: u32 = 64;
 struct Insn {
     handler: Cell<threaded::Handler>,
     bytecode: Bytecode,
-    operands: Operands,
+    operands: [OperandValue; Operands::MAX],
     start: u32,
     target: u32,
+}
+
+enum FeedbackSlot {
+    Property(u32),
+    Global(u32),
+    Call(u32),
+    Unused,
+}
+
+#[derive(Default)]
+struct CallIc {
+    function: Cell<u32>,
+    native: Cell<u64>,
+}
+
+/// Interpreter instructions and feedback are needed only once a function runs or is inspected.
+struct ExecutionData {
+    insns: Box<[Insn]>,
+    feedback_slots: Box<[FeedbackSlot]>,
+    calls: Box<[CallIc]>,
+    ics: Box<[ic::Ic]>,
+    globals: Box<[ic::GlobalIc]>,
+    literals: Box<[Cell<Option<ShapeKey>>]>,
+    keeps_args: bool,
+}
+
+impl ExecutionData {
+    #[cold]
+    fn new(bc: &j8bytecode::BytecodeArray) -> Self {
+        let insns = Loaded::decode(bc);
+        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
+        use j8bytecode::FeedbackSlotKind as Kind;
+        let (mut properties, mut globals, mut calls) = (0, 0, 0);
+        let index = |count: &mut u32| {
+            let i = *count;
+            *count += 1;
+            i
+        };
+        let feedback_slots = bc.feedback.iter().map(|kind| match kind {
+            Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
+            Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
+            Kind::Call => FeedbackSlot::Call(index(&mut calls)),
+            _ => FeedbackSlot::Unused,
+        }).collect();
+        Self {
+            insns,
+            feedback_slots,
+            calls: (0..calls).map(|_| CallIc::default()).collect(),
+            ics: (0..properties).map(|_| ic::Ic::default()).collect(),
+            globals: (0..globals).map(|_| ic::GlobalIc::default()).collect(),
+            literals: bc.constants.iter().map(|_| Cell::new(None)).collect(),
+            keeps_args,
+        }
+    }
+
+    #[inline]
+    fn property_ic(&self, slot: usize) -> Option<&ic::Ic> {
+        let FeedbackSlot::Property(i) = *self.feedback_slots.get(slot)? else { return None };
+        self.ics.get(i as usize)
+    }
+
+    #[inline]
+    fn global_ic(&self, slot: usize) -> Option<&ic::GlobalIc> {
+        let FeedbackSlot::Global(i) = *self.feedback_slots.get(slot)? else { return None };
+        self.globals.get(i as usize)
+    }
+
+    #[inline]
+    fn call_ic(&self, slot: usize) -> Option<&CallIc> {
+        let FeedbackSlot::Call(i) = *self.feedback_slots.get(slot)? else { return None };
+        self.calls.get(i as usize)
+    }
 }
 
 #[repr(C)]
@@ -75,14 +147,9 @@ struct Loaded {
     base: u32,
     id: FuncId,
     calls: Cell<u32>,
-    call_ics: Box<[Cell<u32>]>,
-    native_ics: Box<[Cell<u64>]>,
     tier: Cell<usize>,
     func: SharedFunction,
-    insns: Box<[Insn]>,
-    ics: Box<[ic::Ic]>,
-    globals: Box<[ic::GlobalIc]>,
-    literals: Box<[Cell<Option<ShapeKey>>]>,
+    prepared: OnceCell<ExecutionData>,
     function_shape: Cell<Option<ShapeKey>>,
     prototype_shape: Cell<Option<ShapeKey>>,
     this: Cell<usize>,
@@ -99,7 +166,6 @@ struct Loaded {
     asynchronous: bool,
     no_prototype: bool,
     wraps_this: bool,
-    keeps_args: bool,
     instance_size: Cell<u8>,
     prototype: ic::Ic,
 }
@@ -119,15 +185,10 @@ impl Loaded {
 
     fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
         let bc = &func.bytecode;
-        let call_ics = bc.feedback.iter().map(|_| Cell::new(0)).collect();
-        let native_ics = bc.feedback.iter().map(|_| Cell::new(0)).collect();
-        let ics = bc.feedback.iter().map(|_| ic::Ic::default()).collect();
-        let globals = bc.feedback.iter().map(|_| ic::GlobalIc::default()).collect();
         let shapes = bc.constants.iter().map(|c| match c {
             Constant::Scope(s) => Some((Self::add_shape(table, s), u32::try_from(Self::shape(s).names.len()).expect("fewer than 2^32 slots"))),
             _ => None,
         }).collect();
-        let literals = bc.constants.iter().map(|_| Cell::new(None)).collect();
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
@@ -137,19 +198,12 @@ impl Loaded {
         let class_constructor = matches!(k, F::BaseConstructor | F::DerivedConstructor | F::DefaultBaseConstructor | F::DefaultDerivedConstructor);
         let derived = matches!(k, F::DerivedConstructor | F::DefaultDerivedConstructor);
         let normal = matches!(k, F::NormalFunction);
-        let insns = Self::decode(bc);
-        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         Self {
             base,
             id,
             calls: Cell::new(0),
-            call_ics,
-            native_ics,
             tier: Cell::new(0),
-            insns,
-            ics,
-            globals,
-            literals,
+            prepared: OnceCell::new(),
             info: FunctionInfo { name: SmallStr::from(&*func.name), length: func.length },
             function_shape: Cell::new(None),
             prototype_shape: Cell::new(None),
@@ -166,12 +220,16 @@ impl Loaded {
             generator,
             asynchronous,
             no_prototype: !normal && !generator,
-            keeps_args,
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
             prototype: ic::Ic::default(),
             func,
         }
+    }
+
+    #[inline]
+    fn prepared(&self) -> &ExecutionData {
+        self.prepared.get_or_init(|| ExecutionData::new(&self.func.bytecode))
     }
 
     fn decode(bc: &j8bytecode::BytecodeArray) -> Box<[Insn]> {
@@ -189,21 +247,21 @@ impl Loaded {
                     b if b.is_jump() => index(d.start() + usize::try_from(d.operands[0]).unwrap_or(0)),
                     _ => 0,
                 };
-                let mut operands = d.operands;
+                let mut operands = *d.operands.all();
                 for (v, t) in operands.iter_mut().zip(d.bytecode.operand_types()) {
                     if t.is_register() {
                         *v = Self::register(*v, bc.parameter_count);
                     }
                 }
                 let bytecode = if d.bytecode.is_short_star() {
-                    operands = Operands::from(&[OperandValue::from(d.bytecode.short_star_register().0)][..]);
+                    operands[0] = OperandValue::from(d.bytecode.short_star_register().0);
                     Bytecode::Star
                 } else {
                     d.bytecode
                 };
                 Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target }
             })
-            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: Operands::default(), start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0 }))
+            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0 }))
             .collect()
     }
 
@@ -230,7 +288,7 @@ impl Loaded {
     }
 
     fn index_of(&self, byte: usize) -> usize {
-        self.insns.partition_point(|d| (d.start as usize) < byte)
+        self.prepared().insns.partition_point(|d| (d.start as usize) < byte)
     }
 
     #[inline]
@@ -300,16 +358,21 @@ impl LoadedRef {
 
 j8framework::paragc::brand!(LoadedBrand = for<'heap, 'scope> Loaded);
 
+// SAFETY: `Loaded` is only mutated or lazily prepared on its owning isolate thread;
+// cross-thread `Sync` access happens only while execution is paused at a GC safepoint for tracing/relocation.
 unsafe impl Send for Loaded {}
 
 unsafe impl Sync for Loaded {}
 
 unsafe impl j8framework::Trace for Loaded {
     fn trace(&self, t: &mut j8framework::Tracer<'_>) {
-        self.ics.iter().for_each(|ic| ic.trace_keys(t));
-        self.globals.iter().for_each(|ic| ic.trace_keys(t));
+        if let Some(prepared) = self.prepared.get() {
+            prepared.ics.iter().for_each(|ic| ic.trace_keys(t));
+            prepared.globals.iter().for_each(|ic| ic.trace_keys(t));
+            prepared.literals.iter().filter_map(Cell::get).for_each(|k| k.trace(t));
+        }
         self.prototype.trace_keys(t);
-        let cells = self.literals.iter().chain([&self.function_shape, &self.prototype_shape]);
+        let cells = [&self.function_shape, &self.prototype_shape].into_iter();
         cells.filter_map(Cell::get).for_each(|k| k.trace(t));
         if let Some(u) = self.unit.get() {
             u.trace(t);
@@ -774,7 +837,7 @@ impl Executor<'_> {
             ValueKind::Object(_) | ValueKind::Uninit => this,
             prim => a.to_object(Value::from(prim)).map_or(Value::from(prim), Value::Object),
         };
-        let kept = if loaded.keeps_args { Value::Object(a.array(args.to_vec(regs))) } else { Value::Undefined };
+        let kept = if loaded.prepared().keeps_args { Value::Object(a.array(args.to_vec(regs))) } else { Value::Undefined };
         let params = regs.len();
         let formals = usize::from(f.bytecode.parameter_count).saturating_sub(1);
         regs.push(receiver);
@@ -1039,7 +1102,7 @@ impl Executor<'_> {
         let k = usize::try_from(k).unwrap_or(0);
         let Some(Constant::Object(b)) = loaded.func.bytecode.constants.get(k) else { unreachable!("an object boilerplate") };
         let ob = a.object_with(b.properties.len());
-        let cache = &loaded.literals[k];
+        let cache = &loaded.prepared().literals[k];
         let value = |v: &Option<LiteralValue>| v.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v));
         match cache.get() {
             Some(shape) => {
@@ -1411,7 +1474,7 @@ impl Executor<'_> {
                 return false;
             }
             let loaded = unsafe { st.f().loaded.get() };
-            let at = loaded.insns.get(st.f().insn).map_or(u32::MAX, |d| d.start);
+            let at = loaded.prepared().insns.get(st.f().insn).map_or(u32::MAX, |d| d.start);
             let h = loaded.func.bytecode.handlers.iter().filter(|h| h.start <= at && at < h.end).min_by_key(|h| h.end - h.start).copied();
             if let Some(h) = h {
                 let ctx = Self::reg(&st.regs, st.f(), OperandValue::from(h.context));
@@ -1474,7 +1537,7 @@ impl Executor<'_> {
             }
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let generation = a.mc.generation();
-            let mut cx = threaded::Cx { exe: self, a, st, loaded, budget, generation };
+            let mut cx = threaded::Cx { exe: self, a, st, loaded, prepared: loaded.prepared(), budget, generation };
             match Self::threaded(&mut cx) {
                 threaded::Exit::Frame => {}
                 threaded::Exit::Done(o) => return Ok(Some(o)),
@@ -1593,24 +1656,24 @@ impl Executor<'_> {
     }
 
     #[inline]
-    fn record_call(loaded: &Loaded, fb: OperandValue, f: FuncId) {
-        if let Some(ic) = loaded.call_ics.get(usize::try_from(fb).unwrap_or(usize::MAX)) {
+    fn record_call(prepared: &ExecutionData, fb: OperandValue, f: FuncId) {
+        if let Some(ic) = prepared.call_ic(usize::try_from(fb).unwrap_or(usize::MAX)) {
             let id = f.0.wrapping_add(1);
-            match ic.get() {
-                0 => ic.set(id),
-                x if x != id => ic.set(u32::MAX),
+            match ic.function.get() {
+                0 => ic.function.set(id),
+                x if x != id => ic.function.set(u32::MAX),
                 _ => {}
             }
         }
     }
 
     #[inline]
-    fn record_native(loaded: &Loaded, fb: OperandValue, f: j8framework::NativeFn) {
-        if let Some(n) = loaded.native_ics.get(usize::try_from(fb).unwrap_or(usize::MAX)) {
+    fn record_native(prepared: &ExecutionData, fb: OperandValue, f: j8framework::NativeFn) {
+        if let Some(ic) = prepared.call_ic(usize::try_from(fb).unwrap_or(usize::MAX)) {
             let p = f as usize as u64;
-            let seen = n.get();
+            let seen = ic.native.get();
             if seen != p {
-                n.set(if seen == 0 { p } else { u64::MAX });
+                ic.native.set(if seen == 0 { p } else { u64::MAX });
             }
         }
     }
@@ -1673,7 +1736,7 @@ impl Executor<'_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
-    fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+    fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
         let o = &d.operands;
         let State { regs, frames, acc, message, .. } = st;
         let f = frames.last_mut().expect("a running frame");
@@ -1740,13 +1803,15 @@ impl Executor<'_> {
             }
             B::LdaGlobal | B::LdaGlobalInsideTypeof => {
                 let name = Self::name_at(loaded, o[0]);
-                *acc = self.global_load(a, &loaded.globals[usize::try_from(o[1]).unwrap_or(0)], name, d.bytecode == B::LdaGlobalInsideTypeof)?;
+                let ic = prepared.global_ic(usize::try_from(o[1]).unwrap_or(0)).expect("a global feedback slot");
+                *acc = self.global_load(a, ic, name, d.bytecode == B::LdaGlobalInsideTypeof)?;
             }
             B::StaGlobal => {
                 let name = Self::name_at(loaded, o[0]);
                 let slot = usize::try_from(o[1]).unwrap_or(0);
                 let strict_slot = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::StoreGlobalStrict);
-                self.global_store(a, &loaded.globals[slot], name, *acc, strict_slot || strict)?;
+                let ic = prepared.global_ic(slot).expect("a global feedback slot");
+                self.global_store(a, ic, name, *acc, strict_slot || strict)?;
             }
             B::LdaModuleVariable => {
                 let cell = o[0];
@@ -1819,7 +1884,7 @@ impl Executor<'_> {
             B::GetNamedProperty => {
                 let obj = r!(0);
                 let name = Self::name_at(loaded, o[1]);
-                let ic = &loaded.ics[usize::try_from(o[2]).unwrap_or(0)];
+                let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
                 *acc = match obj.kind() {
                     ValueKind::Object(ob) => match ic.get(ob) {
                         Some(v) => v,
@@ -1849,7 +1914,7 @@ impl Executor<'_> {
                 let name = Self::name_at(loaded, o[1]);
                 let slot = usize::try_from(o[2]).unwrap_or(0);
                 let s = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::SetNamedStrict);
-                let ic = &loaded.ics[slot];
+                let ic = prepared.property_ic(slot).expect("a property feedback slot");
                 match obj.kind() {
                     ValueKind::Object(ob) => {
                         if !ic.set(a.mc, ob, *acc, true) {
@@ -1864,7 +1929,7 @@ impl Executor<'_> {
             B::DefineNamedOwnProperty => {
                 let name = Self::name_at(loaded, o[1]);
                 if let Some(ob) = r!(0).as_object() {
-                    let ic = &loaded.ics[usize::try_from(o[2]).unwrap_or(0)];
+                    let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
                     if !ic.set(a.mc, ob, *acc, false) {
                         let before = ic::Before::from(ob);
                         a.define(ob, name, Property::data(*acc))?;
@@ -2784,7 +2849,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {
         let captured = |(st, f): (&State<'_>, &Frame)| {
             let loaded = unsafe { f.loaded.get() };
-            j8framework::Captured { code: f.loaded.0, at: loaded.insns.get(f.insn).map_or(0, |d| d.start), constructor: f.constructing(&st.regs) }
+            j8framework::Captured { code: f.loaded.0, at: loaded.prepared().insns.get(f.insn).map_or(0, |d| d.start), constructor: f.constructing(&st.regs) }
         };
         self.frames().take(limit).map(captured).collect()
     }
@@ -3102,6 +3167,119 @@ impl<'p> Executor<'p> {
             if let Some(g) = self.resume(isolate, cx, &mut job, &mut j8framework::Quota::from(Self::SLICE))? {
                 return Ok(g);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use j8compiler::Compile;
+
+    #[test]
+    fn execution_data_is_lazy_and_partitions_feedback_slots() {
+        use j8bytecode::FeedbackSlotKind as Kind;
+        let text = "function cold(o) { return globalVar + o.prop + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
+        let compiled = <Module as Compile>::compile_direct(&j8framework::Source { text, file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
+        let cold_func = compiled.functions.iter().find(|f| &*f.name == "cold").expect("cold function").clone();
+        let warm_func = compiled.functions.iter().find(|f| &*f.name == "warm").expect("warm function").clone();
+
+        let shapes = SegVec::default();
+        let cold = Loaded::new(0, FuncId(0), cold_func.clone(), &shapes);
+        assert!(cold.prepared.get().is_none());
+
+        let prepared = cold.prepared();
+        assert!(prepared.keeps_args);
+        assert_eq!(prepared.insns.last().map(|i| i.bytecode), Some(Bytecode::Illegal));
+
+        for (slot, kind) in cold_func.bytecode.feedback.iter().enumerate() {
+            match kind {
+                Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => {
+                    assert!(prepared.property_ic(slot).is_some());
+                    assert!(prepared.global_ic(slot).is_none());
+                    assert!(prepared.call_ic(slot).is_none());
+                }
+                Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => {
+                    assert!(prepared.global_ic(slot).is_some());
+                    assert!(prepared.property_ic(slot).is_none());
+                    assert!(prepared.call_ic(slot).is_none());
+                }
+                Kind::Call => {
+                    assert!(prepared.call_ic(slot).is_some());
+                    assert!(prepared.property_ic(slot).is_none());
+                    assert!(prepared.global_ic(slot).is_none());
+                }
+                _ => {
+                    assert!(prepared.property_ic(slot).is_none());
+                    assert!(prepared.global_ic(slot).is_none());
+                    assert!(prepared.call_ic(slot).is_none());
+                }
+            }
+        }
+        assert!(prepared.property_ic(cold_func.bytecode.feedback.len()).is_none());
+
+        let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
+        assert!(warm.prepared.get().is_none());
+        assert!(!warm.prepared().keeps_args);
+
+        // Explicitly verify two interleaved slots per used kind and `Invalid` continuation slots.
+        let synthetic = j8bytecode::BytecodeArray {
+            code: Box::new([]),
+            constants: Vec::new(),
+            handlers: Vec::new(),
+            positions: Vec::new(),
+            debug: None,
+            parameter_count: 1,
+            register_count: 0,
+            feedback: alloc::vec![
+                Kind::LoadProperty,
+                Kind::LoadGlobalNotInsideTypeof,
+                Kind::Call,
+                Kind::Invalid,
+                Kind::SetNamedSloppy,
+                Kind::StoreGlobalStrict,
+                Kind::Call,
+                Kind::Invalid,
+            ],
+            new_target_or_generator: None,
+        };
+        let data = ExecutionData::new(&synthetic);
+
+        let p0 = data.property_ic(0).expect("slot 0 property");
+        let p1 = data.property_ic(4).expect("slot 4 property");
+        assert!(!core::ptr::eq(p0, p1));
+        p0.note_length();
+        assert!(p0.names_length());
+        assert!(!p1.names_length());
+
+        let g0 = data.global_ic(1).expect("slot 1 global");
+        let g1 = data.global_ic(5).expect("slot 5 global");
+        assert!(!core::ptr::eq(g0, g1));
+        let platform = j8platform::DefaultPlatform::default();
+        let mut isolate = j8framework::Isolate::new(&platform, j8framework::CreateParams::default());
+        let cx = isolate.create_context(&j8builtins::Builtins);
+        let executor = Executor::default();
+        isolate.enter(&cx, &executor, |a| {
+            a.define(a.context.script_scope, "gX", j8framework::Property::data(Value::Number(7.0))).expect("global slot property");
+            g0.fill(a.mc, a.context.script_scope, a.context.global, "gX");
+            assert!(g0.feedback().is_some());
+            assert!(g1.feedback().is_none());
+        });
+
+        let c0 = data.call_ic(2).expect("slot 2 call");
+        let c1 = data.call_ic(6).expect("slot 6 call");
+        assert!(!core::ptr::eq(c0, c1));
+        c0.function.set(11);
+        c0.native.set(22);
+        assert_eq!(c0.function.get(), 11);
+        assert_eq!(c0.native.get(), 22);
+        assert_eq!(c1.function.get(), 0);
+        assert_eq!(c1.native.get(), 0);
+
+        for invalid in [3usize, 7, 8] {
+            assert!(data.property_ic(invalid).is_none());
+            assert!(data.global_ic(invalid).is_none());
+            assert!(data.call_ic(invalid).is_none());
         }
     }
 }
