@@ -5,11 +5,13 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use mlirpass::mlirformat::llvm::{FCmpPredicate, ICmpPredicate};
-use mlirpass::mlirformat::llvm_types::LlvmType;
-use mlirpass::mlirformat::{Attribute, Error, FloatKind, Type};
+use mliruno::format::llvm::{FCmpPredicate, ICmpPredicate};
+use mliruno::format::llvm_types::LlvmType;
+use mliruno::format::{Attribute, Error, FloatKind, Type};
 
-use mlirpass::{Attrs, Body, BlockId, Emit, Hole, HoleKind, OpId, Stencil, StencilEmit, ValueId};
+use mliruno::format::{BlockId, OpId, ValueId};
+use mliruno::llvm::{Hole, HoleKind, Stencil, StencilEmit};
+use mliruno::pass::{Attrs, Body, Emit};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X86_64Code {
@@ -29,7 +31,7 @@ pub struct X86_64Emit;
 impl Emit for X86_64Emit {
     type Output = Vec<X86_64Code>;
 
-    fn emit(&self, body: &Body<'_>, op: OpId) -> Result<Vec<X86_64Code>, Error> {
+    fn emit<X: moremath::Executor + Sync>(&self, body: &Body<'_>, op: OpId, _x: &X) -> Result<Vec<X86_64Code>, Error> {
         let mut out = Vec::new();
         Self::collect(body, op, &mut out)?;
         Ok(out)
@@ -38,15 +40,15 @@ impl Emit for X86_64Emit {
 
 impl X86_64Emit {
     fn collect(body: &Body<'_>, op: OpId, out: &mut Vec<X86_64Code>) -> Result<(), Error> {
-        if body[op].name == "llvm.func" {
-            if let Some(&region) = body[op].regions.first()
+        if body[op].name() == "llvm.func" {
+            if let Some(&region) = body[op].regions().first()
                 && !body[region].blocks.is_empty()
             {
                 out.push(X86_64Code::of(body, op)?);
             }
             return Ok(());
         }
-        for &region in body[op].regions.iter() {
+        for &region in body[op].regions().iter() {
             for &block in body[region].blocks.iter() {
                 for child in body.block_ops(block) {
                     Self::collect(body, child, out)?;
@@ -308,15 +310,15 @@ impl X86_64Code {
 impl<'b, 'a> Lower<'b, 'a> {
     fn new(body: &'b Body<'a>, f: OpId) -> Result<Self, Error> {
         let stencil = Stenciled::of(body, f);
-        let region = body[f].regions[0];
+        let region = body[f].regions()[0];
         let blocks: Vec<BlockId> = body[region].blocks.iter().copied().collect();
         let mut widest_copy = 0usize;
         for &block in &blocks {
             for op in body.block_ops(block) {
-                if !body[op].regions.is_empty() {
-                    return Err(Error(format!("{} has regions", body[op].name)));
+                if !body[op].regions().is_empty() {
+                    return Err(Error(format!("{} has regions", body[op].name())));
                 }
-                widest_copy = widest_copy.max(body[op].operands.len());
+                widest_copy = widest_copy.max(body[op].operands().len());
             }
         }
         let mut intervals = crate::live::Interval::of(body, &blocks)?;
@@ -433,7 +435,7 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn function(&mut self, f: OpId) -> Result<(), Error> {
         let body = self.body;
-        let region = body[f].regions[0];
+        let region = body[f].regions()[0];
         let blocks: Vec<BlockId> = body[region].blocks.iter().copied().collect();
         if self.stencil.is_some() {
             return self.stencil_body(&blocks);
@@ -520,11 +522,11 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn operand(&self, op: OpId, i: usize) -> Result<ValueId, Error> {
-        self.body[op].operands.get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body[op].name)))
+        self.body[op].operands().get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body[op].name())))
     }
 
     fn result(&self, op: OpId) -> Result<(ValueId, Loc), Error> {
-        let r = *self.body[op].results.first().ok_or_else(|| Error(format!("{} has no result", self.body[op].name)))?;
+        let r = *self.body[op].results.first().ok_or_else(|| Error(format!("{} has no result", self.body[op].name())))?;
         Ok((r, self.slot(r)?))
     }
 
@@ -560,7 +562,7 @@ impl<'b, 'a> Lower<'b, 'a> {
         {
             return Ok(());
         }
-        let name: &str = &body[op].name;
+        let name: &str = &body[op].name();
         match name {
             "llvm.mlir.constant" => self.constant(op),
             "llvm.mlir.zero" | "llvm.mlir.undef" | "llvm.mlir.poison" => {
@@ -606,7 +608,7 @@ impl<'b, 'a> Lower<'b, 'a> {
     fn constant(&mut self, op: OpId) -> Result<(), Error> {
         let (r, at) = self.result(op)?;
         let value = self.body[op].get("value").ok_or_else(|| Error("llvm.mlir.constant without a value".into()))?;
-        let bits: u64 = match (value, self.kind(r)?) {
+        let bits: u64 = match (&value, self.kind(r)?) {
             (Attribute::Bool(b), _) => u64::from(*b),
             (Attribute::Float { lit, .. }, Kind::F64) => match lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
                 Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad float {lit}")))?,
@@ -614,7 +616,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             },
             (Attribute::Int { lit, .. }, _) => match lit.strip_prefix("0x") {
                 Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad integer {lit}")))?,
-                None => Attrs::as_int(value)?.cast_unsigned(),
+                None => Attrs::as_int(&value)?.cast_unsigned(),
             },
             (a, _) => return Err(Error(format!("constant {a} is not supported"))),
         };
@@ -704,8 +706,8 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn predicate(&self, op: OpId) -> Result<i64, Error> {
         match self.body[op].get("predicate") {
-            Some(a @ Attribute::Int { .. }) => Attrs::as_int(a),
-            _ => Err(Error(format!("{} without a predicate", self.body[op].name))),
+            Some(a @ Attribute::Int { .. }) => Attrs::as_int(&a),
+            _ => Err(Error(format!("{} without a predicate", self.body[op].name()))),
         }
     }
 
@@ -813,7 +815,7 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn int_to_float(&mut self, op: OpId) -> Result<(), Error> {
         let (_, at) = self.result(op)?;
-        let signed = self.body[op].name == "llvm.sitofp";
+        let signed = self.body[op].name() == "llvm.sitofp";
         self.int(Gpr::Rax, self.operand(op, 0)?, signed)?;
         self.asm.rr(Some(0xf2), true, &[0x0f, 0x2a], 0, Gpr::Rax as u8);
         self.putsd(at, 0);
@@ -901,7 +903,7 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn call(&mut self, op: OpId) -> Result<(), Error> {
         let callee = match self.body[op].get("callee") {
-            Some(a) => Attrs::as_symbol(a)?.to_string(),
+            Some(a) => Attrs::as_symbol(&a)?.to_string(),
             None => return Err(Error("an indirect call is not supported".into())),
         };
         if self.stencil.is_some() {
@@ -922,7 +924,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             }
         }
         let (mut ints, mut floats) = (0usize, 0u8);
-        let args: Vec<ValueId> = self.body[op].operands.iter().copied().collect();
+        let args: Vec<ValueId> = self.body[op].operands().iter().copied().collect();
         for v in args {
             let at = self.slot(v)?;
             match self.kind(v)? {
@@ -982,21 +984,24 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn branch(&mut self, op: OpId) -> Result<(), Error> {
-        let to = *self.body[op].successors.first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
-        let values: Vec<ValueId> = self.body[op].operands.iter().copied().collect();
+        let to = *self.body[op].successors().first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
+        let values: Vec<ValueId> = self.body[op].operands().iter().copied().collect();
         self.pass(&values, to)?;
         self.jump_to(None, to);
         Ok(())
     }
 
     fn cond_branch(&mut self, op: OpId) -> Result<(), Error> {
-        let succ: Vec<BlockId> = self.body[op].successors.iter().copied().collect();
+        let succ: Vec<BlockId> = self.body[op].successors().iter().copied().collect();
         let [t, f] = succ[..] else { return Err(Error("llvm.cond_br needs two successors".into())) };
-        let sizes: Vec<usize> = match self.body[op].get("operandSegmentSizes") {
+        let n = &self.body[op];
+        // a typed op keeps its operand groups: its generic form's properties carry the sizes
+        let segs = n.get("operandSegmentSizes").or_else(|| n.properties().into_iter().find(|a| a.name == "operandSegmentSizes").and_then(|a| a.value));
+        let sizes: Vec<usize> = match segs {
             Some(Attribute::DenseArray { values, .. }) => values.iter().map(|v| v.parse::<usize>().unwrap_or(0)).collect(),
             _ => std::vec![1, 0, 0],
         };
-        let ops: Vec<ValueId> = self.body[op].operands.iter().copied().collect();
+        let ops: Vec<ValueId> = self.body[op].operands().iter().copied().collect();
         let (nt, nf) = (sizes.get(1).copied().unwrap_or(0), sizes.get(2).copied().unwrap_or(0));
         let cond = self.slot(ops[0])?;
         self.get64(Gpr::Rax, cond);
@@ -1013,13 +1018,13 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn ret(&mut self, op: OpId) -> Result<(), Error> {
         if let Some(st) = self.stencil.as_mut() {
-            if !self.body[op].operands.is_empty() {
+            if !self.body[op].operands().is_empty() {
                 return Err(Error("a stencil returns nothing".into()));
             }
             st.ends.push(self.asm.jump(None));
             return Ok(());
         }
-        if let Some(&v) = self.body[op].operands.first() {
+        if let Some(&v) = self.body[op].operands().first() {
             let at = self.slot(v)?;
             match self.kind(v)? {
                 Kind::Int(_) => self.get64(Gpr::Rax, at),
@@ -1052,6 +1057,6 @@ impl StencilEmit for X86_64Emit {
 
 impl crate::Backend for X86_64Emit {
     fn emit(&self, body: &Body<'_>, root: OpId) -> Result<Vec<crate::MachineCode>, Error> {
-        Emit::emit(self, body, root).map(|codes| codes.into_iter().map(Into::into).collect())
+        Emit::emit(self, body, root, &moremath::ThreadSingle).map(|codes| codes.into_iter().map(Into::into).collect())
     }
 }

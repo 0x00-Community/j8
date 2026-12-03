@@ -3,10 +3,12 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use mlirpass::mlirformat::llvm::{FCmpPredicate, ICmpPredicate};
-use mlirpass::mlirformat::llvm_types::LlvmType;
-use mlirpass::mlirformat::{Attribute, Error, FloatKind, Type};
-use mlirpass::{Attrs, Body, BlockId, Hole, HoleKind, OpId, Stencil, StencilEmit, ValueId};
+use mliruno::format::llvm::{FCmpPredicate, ICmpPredicate};
+use mliruno::format::llvm_types::LlvmType;
+use mliruno::format::{Attribute, Error, FloatKind, Type};
+use mliruno::format::{BlockId, OpId, ValueId};
+use mliruno::llvm::{Hole, HoleKind, Stencil, StencilEmit};
+use mliruno::pass::{Attrs, Body};
 
 use crate::live::{Interval, Predicate, Template};
 
@@ -135,7 +137,7 @@ struct A64<'b, 'a> {
 impl<'b, 'a> A64<'b, 'a> {
     fn new(body: &'b Body<'a>, f: OpId) -> Result<Self, Error> {
         let slots = Template::slots(body, f).ok_or_else(|| Error("not a stencil".into()))?;
-        let region = body[f].regions[0];
+        let region = body[f].regions()[0];
         let blocks: Vec<BlockId> = body[region].blocks.iter().copied().collect();
         let args = &body[blocks[0]].args;
         if args.len() != 2 {
@@ -338,16 +340,16 @@ impl<'b, 'a> A64<'b, 'a> {
     }
 
     fn operand(&self, op: OpId, i: usize) -> Result<ValueId, Error> {
-        self.body[op].operands.get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body[op].name)))
+        self.body[op].operands().get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body[op].name())))
     }
 
     fn result(&self, op: OpId) -> Result<ValueId, Error> {
-        self.body[op].results.first().copied().ok_or_else(|| Error(format!("{} has no result", self.body[op].name)))
+        self.body[op].results.first().copied().ok_or_else(|| Error(format!("{} has no result", self.body[op].name())))
     }
 
     fn function(&mut self, f: OpId) -> Result<(), Error> {
         let body = self.body;
-        let region = body[f].regions[0];
+        let region = body[f].regions()[0];
         let blocks: Vec<BlockId> = body[region].blocks.iter().copied().collect();
         for &b in &blocks {
             self.blocks.insert(b, self.here());
@@ -388,7 +390,7 @@ impl<'b, 'a> A64<'b, 'a> {
         {
             return Ok(());
         }
-        let name: &str = &body[op].name;
+        let name: &str = &body[op].name();
         match name {
             "llvm.mlir.constant" => self.constant(op),
             "llvm.mlir.zero" | "llvm.mlir.undef" | "llvm.mlir.poison" => {
@@ -459,18 +461,18 @@ impl<'b, 'a> A64<'b, 'a> {
             "llvm.store" => self.store(op),
             "llvm.call" => self.call(op),
             "llvm.br" => {
-                if !body[op].operands.is_empty() {
+                if !body[op].operands().is_empty() {
                     return Err(Error("a stencil passes no block arguments".into()));
                 }
-                let to = *body[op].successors.first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
+                let to = *body[op].successors().first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
                 self.branch(to, Fix::Branch, 0x1400_0000);
                 Ok(())
             }
             "llvm.cond_br" => {
-                if body[op].operands.len() != 1 {
+                if body[op].operands().len() != 1 {
                     return Err(Error("a stencil passes no block arguments".into()));
                 }
-                let succ: Vec<BlockId> = body[op].successors.iter().copied().collect();
+                let succ: Vec<BlockId> = body[op].successors().iter().copied().collect();
                 let [t, f] = succ[..] else { return Err(Error("llvm.cond_br needs two successors".into())) };
                 let c = self.get(self.operand(op, 0)?, X::T0)?;
                 self.branch(t, Fix::Cond, 0xB500_0000 | c);
@@ -478,7 +480,7 @@ impl<'b, 'a> A64<'b, 'a> {
                 Ok(())
             }
             "llvm.return" => {
-                if !body[op].operands.is_empty() {
+                if !body[op].operands().is_empty() {
                     return Err(Error("a stencil returns nothing".into()));
                 }
                 self.ends.push(self.here());
@@ -505,7 +507,7 @@ impl<'b, 'a> A64<'b, 'a> {
         let r = self.result(op)?;
         let value = self.body[op].get("value").ok_or_else(|| Error("llvm.mlir.constant without a value".into()))?;
         let ty = self.ty(r)?;
-        let bits: u64 = match (value, ty) {
+        let bits: u64 = match (&value, ty) {
             (Attribute::Bool(b), _) => u64::from(*b),
             (Attribute::Float { lit, .. }, Ty::F64) => match lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
                 Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad float {lit}")))?,
@@ -513,7 +515,7 @@ impl<'b, 'a> A64<'b, 'a> {
             },
             (Attribute::Int { lit, .. }, _) => match lit.strip_prefix("0x") {
                 Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad integer {lit}")))?,
-                None => Attrs::as_int(value)?.cast_unsigned(),
+                None => Attrs::as_int(&value)?.cast_unsigned(),
             },
             (a, _) => return Err(Error(format!("constant {a} is not supported"))),
         };
@@ -644,8 +646,8 @@ impl<'b, 'a> A64<'b, 'a> {
 
     fn predicate(&self, op: OpId) -> Result<i64, Error> {
         match self.body[op].get("predicate") {
-            Some(a @ Attribute::Int { .. }) => Attrs::as_int(a),
-            _ => Err(Error(format!("{} without a predicate", self.body[op].name))),
+            Some(a @ Attribute::Int { .. }) => Attrs::as_int(&a),
+            _ => Err(Error(format!("{} without a predicate", self.body[op].name()))),
         }
     }
 
@@ -741,7 +743,7 @@ impl<'b, 'a> A64<'b, 'a> {
             self.literal64(d, &callee);
             return self.set(r, d);
         }
-        let args: Vec<ValueId> = self.body[op].operands.iter().copied().collect();
+        let args: Vec<ValueId> = self.body[op].operands().iter().copied().collect();
         if args.len() > X::ARGS.len() {
             return Err(Error("a call with more than eight arguments".into()));
         }

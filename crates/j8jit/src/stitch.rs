@@ -6,7 +6,7 @@ use core::fmt::Write;
 
 use j8executor::FrameSlots;
 use j8framework::{Layout, Value, ValueBits};
-use mlirpass::{HoleKind, Stencil, Stencils};
+use mliruno::llvm::{HoleKind, Stencil, Stencils};
 
 use crate::asm::{Asm, Label, RAX, RCX, RDI, RDX, RSI, R15, R8, R9, RBP};
 use crate::build::{Kind, OBJECT_TAG, STRING_TAG};

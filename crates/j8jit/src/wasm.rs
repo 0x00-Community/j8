@@ -7,7 +7,7 @@ use core::fmt::Write;
 use j8bytecode::{Decoded, OperandValue, WasmBytecode};
 use j8executor::{WasmCtx, WasmJitFunction, WasmMachine, WasmScalar, WasmTier};
 use j8lockfree::{AtomicRefCell, OnceBox};
-use mlirpass::{HoleKind, Stencil, Stencils};
+use mliruno::llvm::{HoleKind, Stencil, Stencils};
 
 use crate::asm::{Alu, Asm, Cc, Label, RAX, RCX, RBP, RDI, RSI, R15};
 use crate::live::Template;

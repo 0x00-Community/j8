@@ -135,6 +135,6 @@ the JIT gives up on it, and it is interpreted from then on.
 ## The MLIR path
 
 j8jit also exports `Compiler` / `Backend` / `MachineCode` (`compile.rs`, `x86_64.rs`): MLIR (`llvm` dialect) through
-[mlirpass](https://crates.io/crates/mlirpass) (`mem2reg`, `canonicalize`, `cse`), then j8jit's own x86-64 back end,
+[mliruno](https://crates.io/crates/mliruno) (`mem2reg`, `canonicalize`, `cse`), then j8jit's own x86-64 back end,
 without LLVM. That was the road of the earlier first-tier JIT; the hot path today is the graph ⇒ machine code above,
 and lowering V8 bytecode to MLIR is being rewritten.
