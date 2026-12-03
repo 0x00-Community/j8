@@ -2,7 +2,7 @@ use alloc::string::String;
 use j8compiler::Compile;
 use alloc::vec::Vec;
 
-use j8framework::{Scope, Closure, Error, ErrorKind, ImportName, JsObject, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Value};
+use j8framework::{Closure, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
 use crate::Executor;
 
@@ -19,6 +19,10 @@ impl Drop for ResolvingGuard<'_> {
 
 impl Executor<'_> {
     pub fn load_module(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
+        self.load_module_source(a, path, text, None)
+    }
+
+    fn load_module_source(&self, a: &mut Scope<'_, '_>, path: &str, text: &str, source_fingerprint: Option<ModuleFingerprint>) -> Result<u32, Error> {
         if self.resolving.get() {
             return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
         }
@@ -39,6 +43,7 @@ impl Executor<'_> {
         let function = self.function_object(a, Closure::new(main, Some(env)));
         let record = j8framework::ModuleRecord {
             path: a.string(path),
+            source_fingerprint,
             env,
             info: alloc::sync::Arc::clone(&info),
             main,
@@ -59,13 +64,7 @@ impl Executor<'_> {
         self.module_of.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
         for spec in &info.requests {
-            let platform = a.platform;
-            let resolved = {
-                let _guard = ResolvingGuard(&self.resolving);
-                self.resolving.set(true);
-                platform.load_module(a, path, spec)
-            };
-            let loaded = resolved.and_then(|(p, t)| self.load_module(a, &p, &t));
+            let loaded = self.request_module(a, path, spec).and_then(|load| self.load_request(a, load));
             match loaded {
                 Ok(dep) => requested.push(dep),
                 Err(e) => {
@@ -76,6 +75,58 @@ impl Executor<'_> {
         }
         a.update_module(index, |r| r.requested.clone_from(&requested));
         Ok(index)
+    }
+
+    fn request_module<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: &str) -> Result<ModuleLoad, Error> {
+        let mc = a.mc;
+        let request_context = mc.stash::<j8framework::ContextBrand>(a.context);
+        let last_match: core::cell::Cell<Option<(u32, j8framework::FuncId)>> = core::cell::Cell::new(None);
+        let platform = a.platform;
+        let result = {
+            let _guard = ResolvingGuard(&self.resolving);
+            self.resolving.set(true);
+            platform.load_module_with_cache(a, referrer, specifier, &|path, fingerprint| {
+                let ctx = mc.fetch(&request_context);
+                let found = ctx
+                    .modules
+                    .get()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
+                    .and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
+                last_match.set(found);
+                found.map(|(id, _)| id)
+            })
+        };
+        let expected = mc.fetch(&request_context);
+        drop(request_context);
+        if !j8framework::ScopeLocal::ptr_eq(expected, a.context) {
+            a.context = expected;
+            return Err(a.throw(ErrorKind::Type, "module resolver cannot switch realms"));
+        }
+        match result? {
+            ModuleLoad::Cached(index) => {
+                let valid = last_match.get().is_some_and(|(matched_id, matched_main)| {
+                    matched_id == index
+                        && usize::try_from(index)
+                            .ok()
+                            .and_then(|i| a.modules().get(i))
+                            .is_some_and(|r| r.main == matched_main)
+                });
+                if !valid {
+                    return Err(a.module_not_found(referrer, specifier));
+                }
+                Ok(ModuleLoad::Cached(index))
+            }
+            load => Ok(load),
+        }
+    }
+
+    fn load_request(&self, a: &mut Scope<'_, '_>, load: ModuleLoad) -> Result<u32, Error> {
+        match load {
+            ModuleLoad::Cached(index) => Ok(index),
+            ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint),
+        }
     }
 
     fn rollback_modules(&self, a: &Scope<'_, '_>, mark: usize) {
@@ -169,6 +220,10 @@ impl Executor<'_> {
 
     pub fn import<'scope>(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
         let module = self.load_module(a, path, text)?;
+        Self::import_loaded(a, module)
+    }
+
+    fn import_loaded<'scope>(a: &mut Scope<'scope, '_>, module: u32) -> Result<JsObject<'scope>, Error> {
         Self::link(a, module, &mut Vec::new())?;
         let promise = a.new_promise();
         a.enqueue_job(j8framework::Job::Import { module, promise });
@@ -199,14 +254,10 @@ impl Executor<'_> {
             if self.resolving.get() {
                 return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
             }
-            let spec = a.to_string(specifier)?;
-            let platform = a.platform;
-            let (path, text) = {
-                let _guard = ResolvingGuard(&self.resolving);
-                self.resolving.set(true);
-                platform.load_module(a, referrer, &spec)?
-            };
-            self.import(a, &path, &text)
+            let spec = String::from(&**a.to_string(specifier)?);
+            let load = self.request_module(a, referrer, &spec)?;
+            let module = self.load_request(a, load)?;
+            Self::import_loaded(a, module)
         })();
         let reason = match r {
             Ok(promise) => return Ok(promise.into()),
