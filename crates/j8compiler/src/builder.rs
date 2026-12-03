@@ -94,7 +94,12 @@ impl Pool {
 
     fn finish(self) -> Vec<Constant> {
         let last = self.slices.iter().rposition(|s| !s.items.is_empty()).unwrap_or(0);
-        let mut out = Vec::new();
+        if last == 0 {
+            let [mut first, ..] = self.slices;
+            first.items.shrink_to_fit();
+            return first.items;
+        }
+        let mut out = Vec::with_capacity(Self::start(last) + self.slices[last].items.len());
         for (i, s) in self.slices.into_iter().enumerate().take(last + 1) {
             let n = s.items.len();
             out.extend(s.items);
@@ -868,5 +873,45 @@ impl Builder {
 
     pub fn raw(&mut self, b: Bytecode, ops: &[OperandValue]) -> usize {
         self.out(b, ops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_finish_empty_and_single_slice_shrink_to_fit() {
+        let empty = Pool::default().finish();
+        assert_eq!(empty, []);
+        assert_eq!(empty.capacity(), 0);
+
+        let mut pool = Pool::default();
+        for i in 0..5u32 {
+            assert_eq!(pool.allocate(Constant::Offset(i), 1), i as usize);
+        }
+        let out = pool.finish();
+        assert_eq!(out.len(), 5);
+        assert_eq!(out.capacity(), 5);
+        for (expected, actual) in (0..5u32).zip(out.iter()) {
+            assert!(matches!(actual, Constant::Offset(v) if *v == expected));
+        }
+    }
+
+    #[test]
+    fn pool_finish_multi_slice_reserves_exact_capacity_and_pads() {
+        let mut pool = Pool::default();
+        assert_eq!(pool.push(0, Constant::Offset(1), 1), 0);
+        assert_eq!(pool.push(0, Constant::Offset(2), 1), 1);
+        let second_start = Pool::start(1);
+        assert_eq!(pool.push(1, Constant::Offset(99), 1), second_start);
+
+        let out = pool.finish();
+        assert_eq!(out.len(), second_start + 1);
+        assert_eq!(out.capacity(), second_start + 1);
+        assert!(matches!(out[0], Constant::Offset(1)));
+        assert!(matches!(out[1], Constant::Offset(2)));
+        assert!(out[2..second_start].iter().all(|c| matches!(c, Constant::Reserved)));
+        assert!(matches!(out[second_start], Constant::Offset(99)));
     }
 }
