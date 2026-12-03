@@ -52,6 +52,24 @@ impl<'i> Timers<'i> {
     }
 }
 
+/// An opaque host fingerprint for source bytes and the mode used to load them.
+pub type ModuleFingerprint = [u8; 32];
+
+/// The current realm's lookup for a previously transformed module.
+pub type ModuleLookup<'a> = dyn Fn(&str, &ModuleFingerprint) -> Option<u32> + 'a;
+
+pub enum ModuleLoad {
+    Source { path: alloc::string::String, text: alloc::string::String, fingerprint: Option<ModuleFingerprint> },
+    /// Reuse the ID returned by the most recent lookup in this load request.
+    Cached(u32),
+}
+
+impl From<(alloc::string::String, alloc::string::String)> for ModuleLoad {
+    fn from((path, text): (alloc::string::String, alloc::string::String)) -> Self {
+        Self::Source { path, text, fingerprint: None }
+    }
+}
+
 pub trait Platform: Sync + Pool {
     fn now(&self) -> Duration;
 
@@ -61,6 +79,17 @@ pub trait Platform: Sync + Pool {
 
     fn load_module(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(alloc::string::String, alloc::string::String), crate::Error> {
         Err(scope.module_not_found(referrer, specifier))
+    }
+
+    /// Resolve and validate the request as usual. A host may consult `cached` before
+    /// transforming freshly read bytes if its fingerprint covers all transform inputs.
+    /// A cached response must echo that lookup's successful result for this request.
+    /// An ID from an earlier request or a lookup followed by a miss is invalid.
+    /// When `cached` misses, falling back to `ModuleLoad::Source` still reuses an already
+    /// loaded module at the same canonical path in the current realm (ES module map semantics)
+    /// rather than replacing it.
+    fn load_module_with_cache(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, _cached: &ModuleLookup<'_>) -> Result<ModuleLoad, crate::Error> {
+        self.load_module(scope, referrer, specifier).map(ModuleLoad::from)
     }
 
     fn locale(&self) -> Option<alloc::string::String> {
