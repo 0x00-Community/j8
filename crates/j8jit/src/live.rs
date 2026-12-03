@@ -4,9 +4,10 @@ use std::vec::Vec;
 
 use std::format;
 
-use mlirpass::mlirformat::llvm::{FCmpPredicate, ICmpPredicate};
-use mlirpass::mlirformat::{Error, FloatKind, Type};
-use mlirpass::{Attrs, Body, BlockId, OpId, ValueId};
+use mliruno::format::llvm::{FCmpPredicate, ICmpPredicate};
+use mliruno::format::{Error, FloatKind, Type};
+use mliruno::format::{BlockId, OpId, ValueId};
+use mliruno::pass::{Attrs, Body};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Interval {
@@ -21,7 +22,7 @@ impl Interval {
     const PSEUDO: [&str; 3] = [Template::HOLE, Template::SLOT, Template::JUMP];
 
     fn clobbers(body: &Body<'_>, op: OpId) -> bool {
-        body[op].name == "llvm.call" && !body[op].get("callee").and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
+        body[op].name() == "llvm.call" && !body[op].get("callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
     }
 
     pub fn of(body: &Body<'_>, blocks: &[BlockId]) -> Result<Vec<Interval>, Error> {
@@ -59,7 +60,7 @@ impl Interval {
                 if Self::clobbers(body, op) {
                     calls.push(pos);
                 }
-                succs[bi] = body[op].successors.iter().filter_map(|s| block_at.get(s).copied()).collect();
+                succs[bi] = body[op].successors().iter().filter_map(|s| block_at.get(s).copied()).collect();
             }
             end[bi] = pos;
             pos += 1;
@@ -72,7 +73,7 @@ impl Interval {
             }
             for op in body.block_ops(b) {
                 at += 1;
-                for &v in body[op].operands.iter() {
+                for &v in body[op].operands().iter() {
                     let k = *index.get(&v).ok_or_else(|| Error("a value defined outside the function".into()))?;
                     used[k as usize] = used[k as usize].max(at);
                     let local = seen[k as usize] == u32::try_from(bi).unwrap_or(u32::MAX) && def[k as usize] < at;
@@ -155,22 +156,22 @@ impl Template {
     pub const SLOT: &str = "slot.";
     pub const JUMP: &str = "jump.";
 
-    pub fn callee<'s>(body: &'s Body<'_>, op: OpId) -> Option<&'s str> {
-        (body[op].name == "llvm.call").then(|| body[op].get("callee").and_then(|a| Attrs::as_symbol(a).ok())).flatten()
+    pub fn callee(body: &Body<'_>, op: OpId) -> Option<String> {
+        (body[op].name() == "llvm.call").then(|| body[op].get("callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok().map(String::from))).flatten()
     }
 
     pub fn slots(body: &Body<'_>, f: OpId) -> Option<BTreeMap<ValueId, String>> {
         if !body[f].has_flag(Self::ATTR) {
             return None;
         }
-        let region = body[f].regions[0];
+        let region = body[f].regions()[0];
         let frame = body[region].blocks.first().and_then(|b| body[*b].args.get(1).copied());
         let mut slots: BTreeMap<ValueId, String> = BTreeMap::new();
         for &b in body[region].blocks.iter() {
             for op in body.block_ops(b) {
                 let virt = match Self::callee(body, op) {
                     Some(c) if c.starts_with(Self::SLOT) => Some(String::from(c)),
-                    _ => match (&*body[op].name, body[op].operands.first(), body[op].operands.get(1)) {
+                    _ => match (&*body[op].name(), body[op].operands().first(), body[op].operands().get(1)) {
                         ("llvm.add", Some(&a), Some(o)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.add", Some(o), Some(&a)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.inttoptr", Some(a), _) => slots.get(a).cloned(),
@@ -187,10 +188,10 @@ impl Template {
 
     pub fn stencils(body: &Body<'_>, root: OpId) -> Vec<(String, OpId)> {
         let mut out = Vec::new();
-        for &region in body[root].regions.iter() {
+        for &region in body[root].regions().iter() {
             for &block in body[region].blocks.iter() {
                 for f in body.block_ops(block) {
-                    if body[f].name == "llvm.func" && body[f].has_flag(Self::ATTR)
+                    if body[f].name() == "llvm.func" && body[f].has_flag(Self::ATTR)
                         && let Some(name) = body[f].get_str("sym_name")
                     {
                         out.push((String::from(name), f));

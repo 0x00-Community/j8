@@ -1,8 +1,8 @@
 #![cfg(target_arch = "x86_64")]
 
-use mlirpass::mlirformat::MlirOpt;
+use mliruno::format::MlirOpt;
 use j8jit::{sysv, X86_64Code, X86_64Emit};
-use mlirpass::{Body, Ctx, Emit, Interfaces};
+use mliruno::pass::{Body, Ctx, Emit, Interfaces};
 
 struct Mapped {
     at: *mut u8,

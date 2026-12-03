@@ -122,5 +122,5 @@ Ctx  +0 预算  +8 待处理  +16 全局对象  +24 脚本作用域  +32 Object.
 ## MLIR 那条路
 
 j8jit 还导出 `Compiler` / `Backend` / `MachineCode`（`compile.rs`、`x86_64.rs`）：MLIR（`llvm` 方言）经
-[mlirpass](https://crates.io/crates/mlirpass)（`mem2reg`、`canonicalize`、`cse`）再由 j8jit 自己的 x86-64 后端出机器码，
+[mliruno](https://crates.io/crates/mliruno)（`mem2reg`、`canonicalize`、`cse`）再由 j8jit 自己的 x86-64 后端出机器码，
 不需要 LLVM。这是更早的第一档 JIT 走的路；现在热路径上用的是上面的图 ⇒ 机器码直出，V8 字节码到 MLIR 的下降正在重写。
