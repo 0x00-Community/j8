@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{Scope, Error, ErrorKind, HeapLimitCallback, Platform, Pool, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
+use j8framework::{Scope, Error, ErrorKind, HeapLimitCallback, ModuleLoad, ModuleLookup, Platform, Pool, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
 
 pub trait Host {
     fn install(a: &mut Scope<'_, '_>);
@@ -51,6 +51,13 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
         match H::module_source(specifier) {
             Some(text) => Ok((specifier.to_owned(), text)),
             None => self.inner.load_module(scope, referrer, specifier),
+        }
+    }
+
+    fn load_module_with_cache(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, cached: &ModuleLookup<'_>) -> Result<ModuleLoad, Error> {
+        match H::module_source(specifier) {
+            Some(text) => Ok((specifier.to_owned(), text).into()),
+            None => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
         }
     }
 

@@ -368,3 +368,296 @@ fn require_module_rejects_reentrant_resolver_callback() {
         });
     });
 }
+
+struct CachedPlatform {
+    inner: DefaultPlatform,
+    transforms: std::sync::atomic::AtomicUsize,
+}
+
+impl CachedPlatform {
+    fn new() -> Self {
+        Self { inner: DefaultPlatform::default(), transforms: std::sync::atomic::AtomicUsize::new(0) }
+    }
+}
+
+impl j8::frame::Pool for CachedPlatform {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.inner.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for CachedPlatform {
+    fn now(&self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+
+    fn load_module_with_cache(
+        &self,
+        scope: &mut j8::frame::Scope<'_, '_>,
+        referrer: &str,
+        specifier: &str,
+        cached: &j8::frame::ModuleLookup<'_>,
+    ) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+        let fp1 = [1u8; 32];
+        let fp2 = [2u8; 32];
+        let fp_tla = [3u8; 32];
+        let fp_cyc_a = [4u8; 32];
+        let fp_cyc_b = [5u8; 32];
+        match specifier {
+            "./dep.mjs" => {
+                if let Some(id) = cached("dep.mjs", &fp1) {
+                    return Ok(j8::frame::ModuleLoad::Cached(id));
+                }
+                self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(j8::frame::ModuleLoad::Source { path: String::from("dep.mjs"), text: String::from("export const value = 41;"), fingerprint: Some(fp1) })
+            }
+            "./dep_same_path_miss.mjs" => {
+                // `dep.mjs` is already loaded under `fp1`; a different fingerprint at the same
+                // canonical path must miss, and the Source fallback still keeps the existing module.
+                assert!(cached("dep.mjs", &fp2).is_none(), "mismatched fingerprint must not match cached module");
+                self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(j8::frame::ModuleLoad::Source { path: String::from("dep.mjs"), text: String::from("export const value = 777;"), fingerprint: Some(fp2) })
+            }
+            "./forged_without_lookup.mjs" => Ok(j8::frame::ModuleLoad::Cached(0)),
+            "./cached_after_miss.mjs" => {
+                let hit = cached("dep.mjs", &fp1).expect("dep.mjs should still be cached");
+                assert!(cached("missing.mjs", &fp1).is_none());
+                Ok(j8::frame::ModuleLoad::Cached(hit))
+            }
+            "./cached_wrong_id.mjs" => {
+                let hit = cached("dep.mjs", &fp1).expect("dep.mjs should still be cached");
+                Ok(j8::frame::ModuleLoad::Cached(hit + 100))
+            }
+            "./tla_leaf.mjs" => {
+                if let Some(id) = cached("tla_leaf.mjs", &fp_tla) {
+                    return Ok(j8::frame::ModuleLoad::Cached(id));
+                }
+                self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(j8::frame::ModuleLoad::Source {
+                    path: String::from("tla_leaf.mjs"),
+                    text: String::from("await Promise.resolve(1); export const t = 5;"),
+                    fingerprint: Some(fp_tla),
+                })
+            }
+            "./cycle_a.mjs" => {
+                if let Some(id) = cached("cycle_a.mjs", &fp_cyc_a) {
+                    return Ok(j8::frame::ModuleLoad::Cached(id));
+                }
+                self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(j8::frame::ModuleLoad::Source {
+                    path: String::from("cycle_a.mjs"),
+                    text: String::from("import { b } from './cycle_b.mjs'; export const a = 10; export function sum() { return a + b; }"),
+                    fingerprint: Some(fp_cyc_a),
+                })
+            }
+            "./cycle_b.mjs" => {
+                if let Some(id) = cached("cycle_b.mjs", &fp_cyc_b) {
+                    return Ok(j8::frame::ModuleLoad::Cached(id));
+                }
+                self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(j8::frame::ModuleLoad::Source {
+                    path: String::from("cycle_b.mjs"),
+                    text: String::from("import { a } from './cycle_a.mjs'; export const b = 32; export function readA() { return a; }"),
+                    fingerprint: Some(fp_cyc_b),
+                })
+            }
+            "./safepoint_both.mjs" => {
+                let gen_before = scope.mc.generation();
+                let before = cached("dep.mjs", &fp1).expect("dep.mjs cached before safepoint");
+                let _ = scope.eval_code_safe("(() => { let s = []; for (let i = 0; i < 1500; i++) s = [{ a: new Array(100), k: 'v' + i }]; })();", j8::frame::CodeKind::Script)?;
+                assert_ne!(scope.mc.generation(), gen_before, "expected moving GC generation bump inside callback");
+                let after = cached("dep.mjs", &fp1).expect("dep.mjs cached after safepoint");
+                assert_eq!(before, after);
+                Ok(j8::frame::ModuleLoad::Cached(after))
+            }
+            "./safepoint_prehit.mjs" => {
+                let gen_before = scope.mc.generation();
+                let before = cached("dep.mjs", &fp1).expect("dep.mjs cached before safepoint");
+                let _ = scope.eval_code_safe("(() => { let s = []; for (let i = 0; i < 1500; i++) s = [{ a: new Array(100), k: 'w' + i }]; })();", j8::frame::CodeKind::Script)?;
+                assert_ne!(scope.mc.generation(), gen_before, "expected moving GC generation bump inside callback");
+                Ok(j8::frame::ModuleLoad::Cached(before))
+            }
+            "./dyn_safepoint_invalid.mjs" => {
+                let gen_before = scope.mc.generation();
+                let _ = cached("dep.mjs", &fp1);
+                let _ = scope.eval_code_safe("(() => { let s = []; for (let i = 0; i < 1500; i++) s = [{ a: new Array(100), k: 'd' + i }]; })();", j8::frame::CodeKind::Script)?;
+                assert_ne!(scope.mc.generation(), gen_before, "expected moving GC generation bump inside dynamic import callback");
+                Ok(j8::frame::ModuleLoad::Cached(9999))
+            }
+            "./switch_source.mjs" => {
+                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                Ok(j8::frame::ModuleLoad::Source { path: String::from("other_realm.mjs"), text: String::from("export const z = 1;"), fingerprint: None })
+            }
+            "./switch_cached.mjs" => {
+                let hit = cached("dep.mjs", &fp1).expect("dep.mjs cached");
+                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                Ok(j8::frame::ModuleLoad::Cached(hit))
+            }
+            "./switch_err.mjs" => {
+                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                Err(scope.module_not_found(referrer, specifier))
+            }
+            "./other.mjs" => Ok(j8::frame::ModuleLoad::Source { path: String::from("other.mjs"), text: String::from("export const value = 2;"), fingerprint: Some(fp2) }),
+            "./replaced_slot.mjs" => {
+                let hit = cached("dep.mjs", &fp1).expect("dep.mjs cached");
+                let replacement = scope.modules().last().expect("other.mjs loaded").clone();
+                assert_ne!(scope.modules()[hit as usize].main, replacement.main);
+                scope.truncate_modules(hit as usize);
+                let new_id = scope.push_module(&replacement);
+                assert_eq!(new_id, hit);
+                Ok(j8::frame::ModuleLoad::Cached(hit))
+            }
+            _ => Err(scope.module_not_found(referrer, specifier)),
+        }
+    }
+}
+
+#[test]
+fn module_load_with_cache_reuses_hits_and_rejects_invalid_cached_ids() {
+    let platform = Base::platform(CachedPlatform::new());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+
+        // First import transforms `./dep.mjs` once; second import hits the fingerprint cache.
+        rt.eval_module("import { value } from './dep.mjs'; globalThis.first = value;", "entry1.mjs").expect("entry1");
+        assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        rt.eval_module("import { value } from './dep.mjs'; import('./dep.mjs').then(m => { globalThis.dyn = m.value; }); globalThis.second = value;", "entry2.mjs").expect("entry2");
+        rt.run_until_idle().expect("dynamic import settles");
+        assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let res = rt.eval("[first, second, dyn].join(',')", "check1.js").expect("check1");
+        assert_eq!(rt.text(&res), "41,41,41");
+
+        // Same canonical path with a different fingerprint misses cache and keeps existing module identity.
+        rt.eval_module("import { value } from './dep_same_path_miss.mjs'; globalThis.missSame = value;", "entry_mismatch.mjs").expect("mismatch");
+        assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let mm = rt.eval("missSame", "check2.js").expect("check2");
+        assert_eq!(rt.text(&mm), "41");
+
+        // Forged, post-miss, and mismatched Cached(id) responses fail cleanly and roll back outer state.
+        for (idx, (entry, spec)) in [
+            ("fail_forged.mjs", "./forged_without_lookup.mjs"),
+            ("fail_after_miss.mjs", "./cached_after_miss.mjs"),
+            ("fail_wrong_id.mjs", "./cached_wrong_id.mjs"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = rt.eval_module(&format!("import '{spec}';"), entry).err().expect("invalid Cached(id) must be rejected");
+            assert!(matches!(err, j8::frame::Error::Exception));
+            rt.enter(|a| {
+                let _ = a.take_exception();
+            });
+            // After failure rollback, loading a replacement module at the same path runs its body.
+            rt.eval_module("import { value } from './dep.mjs'; globalThis.retryRuns = (globalThis.retryRuns || 0) + 1; globalThis.recovered = value;", entry).expect("rollback allows retry");
+            let state = rt.eval("[retryRuns, recovered].join(',')", "retry_check.js").expect("retry check");
+            assert_eq!(rt.text(&state), format!("{},41", idx + 1));
+        }
+        assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Cached transitive TLA must be rejected by require_module before any body executes.
+        rt.eval_module("import { t } from './tla_leaf.mjs'; globalThis.tlaVal = t;", "tla_host.mjs").expect("tla host");
+        rt.run_until_idle().expect("tla settles");
+        let before_tla_transforms = platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed);
+        rt.enter(|a| {
+            let err = a.require_module("req_cached_tla.mjs", "globalThis.cachedTlaBodyRan = true; import { t } from './tla_leaf.mjs'; export { t };").expect_err("cached TLA rejected");
+            assert!(matches!(err, j8::frame::Error::Exception));
+            let ex = a.take_exception();
+            assert!(String::from(&**a.to_string(ex).expect("str")).starts_with("TypeError:"));
+        });
+        assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), before_tla_transforms, "cached TLA lookup must not retransform");
+        let ran = rt.eval("String(globalThis.cachedTlaBodyRan)", "check_tla_side.js").expect("side");
+        assert_eq!(rt.text(&ran), "undefined");
+
+        // Synchronous static cycle loads via require_module and can be reused via fingerprint cache hit.
+        rt.enter(|a| {
+            let ns = a.require_module("cycle_entry.mjs", "import { sum } from './cycle_a.mjs'; export const total = sum();").expect("sync cycle");
+            assert_eq!(a.get_named(ns.into(), "total").expect("total").as_number(), Some(42.0));
+            let before_cyc_transforms = platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed);
+            let hit = a.require_module("cycle_reentry.mjs", "import { a } from './cycle_a.mjs'; import { readA } from './cycle_b.mjs'; export const v = a + readA();").expect("cached cycle hit");
+            assert_eq!(platform.inner().transforms.load(std::sync::atomic::Ordering::Relaxed), before_cyc_transforms, "cached cycle reentry must not retransform");
+            assert_eq!(a.get_named(hit.into(), "v").expect("v").as_number(), Some(20.0));
+        });
+    });
+}
+
+#[test]
+fn module_load_with_cache_handles_safepoints_realm_switches_and_slot_replacement() {
+    let platform = CachedPlatform::new();
+    let threshold = std::num::NonZeroUsize::new(128 << 10).unwrap();
+    let mut isolate = j8::frame::Isolate::new(&platform, j8::frame::CreateParams { collect_threshold: Some(threshold), ..j8::frame::CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&j8::builtins::Builtins);
+    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { value } from './dep.mjs'; globalThis.init = value;", file: "init.mjs" }).expect("init");
+
+    // Moving GC safepoint during resolver callback keeps lookup valid both before and after.
+    let before_cycles = isolate.gc_cycles();
+    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { value } from './safepoint_both.mjs'; globalThis.spBoth = value;", file: "sp_both.mjs" }).expect("safepoint both");
+    let mid_cycles = isolate.gc_cycles();
+    assert!(mid_cycles > before_cycles, "expected GC cycle during safepoint_both callback");
+
+    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { value } from './safepoint_prehit.mjs'; globalThis.spPre = value;", file: "sp_pre.mjs" }).expect("safepoint prehit");
+    assert!(isolate.gc_cycles() > mid_cycles, "expected GC cycle during safepoint_prehit callback");
+
+    // Dynamic import with an owned specifier across a moving GC safepoint + invalid Cached(id)
+    // must keep the specifier intact when constructing the rejection error message.
+    executor.eval_module(
+        &mut isolate,
+        &cx,
+        &j8::frame::Source {
+            text: "const spec = './dyn_' + 'safepoint_invalid.mjs'; import(spec).catch(e => { globalThis.dynSpErr = e.name + ':' + e.message; });",
+            file: "dyn_sp.mjs",
+        },
+    )
+    .expect("dyn_sp module runs");
+
+    let sp = executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "[spBoth, spPre, dynSpErr].join('|')", file: "check_sp.js" }).expect("check sp");
+    isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&sp);
+        let msg = String::from(&**a.to_string(v).expect("str"));
+        assert!(msg.starts_with("41|41|"), "unexpected sp output: {msg}");
+        assert!(msg.contains("./dyn_safepoint_invalid.mjs"), "missing specifier in rejection message: {msg}");
+    });
+
+    let base_platform = Base::platform(CachedPlatform::new());
+    j8::EventLoopSet::scope(&base_platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import { value } from './dep.mjs'; globalThis.init = value;", "init.mjs").expect("init");
+
+        // Switching realms during resolver fails across Source, Cached, and Err outcomes,
+        // restores the request realm, and rolls back the original realm's in-flight module.
+        for (entry, spec) in [
+            ("switch_src_entry.mjs", "./switch_source.mjs"),
+            ("switch_cached_entry.mjs", "./switch_cached.mjs"),
+            ("switch_err_entry.mjs", "./switch_err.mjs"),
+        ] {
+            let realm_before = rt.enter(|a| a.mc.stash::<j8::frame::ContextBrand>(a.context));
+            let err = rt.eval_module(&format!("import '{spec}';"), entry).err().expect("realm switch must fail");
+            assert!(matches!(err, j8::frame::Error::Exception));
+            rt.enter(|a| {
+                let ex = a.take_exception();
+                assert!(String::from(&**a.to_string(ex).expect("str")).starts_with("TypeError:"));
+                let expected = a.mc.fetch(&realm_before);
+                assert!(j8::frame::ScopeLocal::ptr_eq(a.context, expected), "request realm must be restored");
+                assert!(!a.modules().iter().any(|m| &**m.path == entry), "original realm must roll back {entry}");
+            });
+        }
+
+        // Replaced record at the same numeric index after lookup must be rejected.
+        rt.eval_module("import { value } from './other.mjs'; globalThis.other = value;", "load_other.mjs").expect("other");
+        let err = rt.eval_module("import './replaced_slot.mjs';", "replaced_entry.mjs").err().expect("replaced slot must be rejected");
+        assert!(matches!(err, j8::frame::Error::Exception));
+        rt.enter(|a| {
+            let _ = a.take_exception();
+        });
+    });
+}
