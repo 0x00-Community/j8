@@ -236,6 +236,12 @@ impl fmt::Debug for Context<'_> {
 }
 
 impl<'scope> Context<'scope> {
+    /// The realm's module table, read only: a lookup that runs no JS (`Scope::modules` holds the
+    /// same guard while a scope is at hand)
+    pub fn module_table(&self) -> crate::CellRef<'_, alloc::vec::Vec<crate::ModuleRecord<'scope>>> {
+        self.modules.borrow()
+    }
+
     fn new(mc: &Mutation<'scope>) -> Self {
         let object_proto = ObjectData::default().alloc(mc);
         let derived = |proto: JsObject<'scope>| ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(mc);

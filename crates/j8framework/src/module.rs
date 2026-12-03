@@ -60,6 +60,7 @@ pub enum ResolvedBinding<'scope> {
 #[collect(no_drop)]
 pub struct ModuleRecord<'scope> {
     pub path: JsString<'scope>,
+    pub source_fingerprint: Option<crate::ModuleFingerprint>,
     pub env: JsEnv<'scope>,
     #[collect(require_static)]
     pub info: alloc::sync::Arc<ModuleInfo>,
