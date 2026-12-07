@@ -205,11 +205,7 @@ fn replace_all(g: &mut Graph, from: V, to: V) {
     };
     for st in &mut g.states {
         for fr in &mut st.frames {
-            slot(&mut fr.callee);
-            fr.params.iter_mut().for_each(slot);
             fr.regs.iter_mut().for_each(slot);
-            slot(&mut fr.context);
-            slot(&mut fr.acc);
             if let Some((a, b)) = &mut fr.construct {
                 slot(a);
                 slot(b);
@@ -306,11 +302,7 @@ fn dead(g: &mut Graph) {
                 }
             };
             for fr in &st.frames {
-                slot(&fr.callee, &mut vals);
-                fr.params.iter().for_each(|s| slot(s, &mut vals));
                 fr.regs.iter().for_each(|s| slot(s, &mut vals));
-                slot(&fr.context, &mut vals);
-                slot(&fr.acc, &mut vals);
                 if let Some((a, b)) = &fr.construct {
                     slot(a, &mut vals);
                     slot(b, &mut vals);

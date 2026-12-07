@@ -100,16 +100,22 @@ impl Executor<'_> {
             Op::Jump => jump(st, i64::from(w.off())),
             Op::JumpLong => jump(st, i64::from(w.imm32().cast_signed())),
             Op::JumpLoop => {
-                Self::count_loop(prepared, f.insn);
+                let n = Self::count_loop(prepared, f.insn);
                 jump(st, i64::from(w.off()));
+                if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                    return Ok(Flow::Frame);
+                }
                 return Ok(self.back_edge(a, budget));
             }
             Op::LoopInc => {
                 let v = Self::binary(a, BinaryOp::Add, st.regs[x], Value::Number(1.0))?;
                 st.regs[x] = v;
                 if Self::compare(a, CompareOp::Lt, v, st.regs[y])? {
-                    Self::count_loop(prepared, f.insn);
+                    let n = Self::count_loop(prepared, f.insn);
                     jump(st, i64::from(w.off()));
+                    if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                        return Ok(Flow::Frame);
+                    }
                     return Ok(self.back_edge(a, budget));
                 }
             }
@@ -394,7 +400,7 @@ impl Executor<'_> {
                 let (argc, win) = (usize::from(w.a()), y);
                 let receiver = st.regs[win + 1];
                 let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = a.get_named(receiver, name)?;
+                let callee = Self::get_named(a, prepared.property_ic(f.insn), receiver, name)?;
                 st.regs[win] = callee;
                 Self::record_call(prepared, f.insn, callee);
                 return self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win);
@@ -553,9 +559,11 @@ impl Executor<'_> {
 
     /// A loop instruction took its back edge: the counter tier-up reads.
     #[inline]
-    fn count_loop(prepared: &ExecutionData, pc: usize) {
+    fn count_loop(prepared: &ExecutionData, pc: usize) -> u32 {
         let c = prepared.loop_counter(pc);
-        c.set(c.get().saturating_add(1));
+        let n = c.get().saturating_add(1);
+        c.set(n);
+        n
     }
 
     fn back_edge<'scope>(&self, a: &mut Scope<'scope, '_>, budget: &mut Budget<'_>) -> Flow<'scope> {
@@ -598,7 +606,7 @@ impl Executor<'_> {
     }
 
     /// The value of pool constant `k`; a constant that is not a JS value (a class, declarations…) is its own index.
-    fn pool_value<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Value<'scope> {
+    pub(crate) fn pool_value<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Value<'scope> {
         let slot = u32::try_from(k).unwrap_or(u32::MAX);
         match loaded.func.code.constants.get(k) {
             Some(Constant::String(s)) => a.constant_string(loaded.id.0, slot, s).into(),

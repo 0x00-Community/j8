@@ -20,6 +20,7 @@ mod source;
 mod wasm;
 mod event_loop;
 mod interrupt;
+mod jit;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
@@ -27,6 +28,7 @@ pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, P
 pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmScalar, WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
 pub use event_loop::{EventLoop, EventLoopSet, Ticket, CHECK, SLICE};
 pub use interrupt::Interrupter;
+pub use jit::{CallSeen, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 
 const STACK_LIMIT: usize = 10_000;
 
@@ -91,7 +93,7 @@ impl ExecutionData {
             i
         };
         let feedback = code.insns.iter().map(|w| match w.op() {
-            Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed) => next(&mut properties),
+            Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
             Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
             Some(op) => match op.spec().feedback() {
                 FeedbackKind::TypeHistory => next(&mut types),
@@ -169,6 +171,13 @@ struct Loaded {
     wraps_this: bool,
     instance_size: Cell<u8>,
     prototype: ic::Ic,
+    /// Calls since the tier last looked at the function.
+    calls: Cell<u32>,
+    /// The tier's word (see `JitFunction::tier_word`).
+    tier: Cell<u32>,
+    /// Shapes and code the tier's code for the function relies on.
+    jit_shapes: RefCell<Vec<ShapeKey>>,
+    jit_codes: RefCell<Vec<Code>>,
 }
 
 impl Loaded {
@@ -222,6 +231,10 @@ impl Loaded {
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
             prototype: ic::Ic::default(),
+            calls: Cell::new(0),
+            tier: Cell::new(0),
+            jit_shapes: RefCell::new(Vec::new()),
+            jit_codes: RefCell::new(Vec::new()),
             func,
         }
     }
@@ -330,6 +343,8 @@ unsafe impl j8framework::Trace for Loaded {
         if let Some(u) = self.unit.get() {
             u.trace(t);
         }
+        self.jit_shapes.borrow().iter().for_each(|k| k.trace(t));
+        self.jit_codes.borrow().iter().for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut j8framework::Tracer<'_>) {
@@ -595,6 +610,7 @@ pub struct Executor<'p> {
     safe_next: Cell<bool>,
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
+    tier: Option<Box<dyn Tier + Send>>,
 }
 
 #[derive(Collect)]
@@ -649,6 +665,16 @@ enum Flow<'scope> {
 }
 
 impl Executor<'_> {
+    #[must_use]
+    pub fn with_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
+        self.tier = Some(Box::new(tier));
+        self
+    }
+
+    pub fn wasm_tier(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
+        self.tier.as_ref().and_then(|t| t.wasm())
+    }
+
     #[must_use]
     pub fn with_cache(mut self, cache: Arc<CodeCache>) -> Self {
         self.cache = Some(cache);
@@ -1422,6 +1448,9 @@ impl Executor<'_> {
                 return Ok(None);
             }
             // A collection may move the code: everything below is reloaded after one.
+            if self.tier.is_some() && st.f().pc == 0 && self.tier_enter(a, st, budget)? {
+                continue;
+            }
             let generation = a.mc.generation();
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let prepared = loaded.prepared();

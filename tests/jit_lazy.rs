@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
-use j8executor::{Entry, Executor, JitFunction, Tier as ExecutorTier, Tiered, WasmTier};
-use j8framework::{Callback, CreateParams, Error, FuncId, Isolate, Scope, Source, Value};
+use j8executor::{Entry, Executor, Tier as ExecutorTier, Tiered, WasmTier};
+use j8framework::{CreateParams, FuncId, Isolate, Source};
 use j8platform::DefaultPlatform;
 
 #[derive(Clone, Copy)]
@@ -124,31 +124,8 @@ impl ExecutorTier for SpyTier {
         r
     }
 
-    fn resume(&self, e: &mut Entry<'_, '_, '_, '_, '_>, pc: usize) -> Tiered {
-        let id = e.function().id();
-        let r = self.inner.resume(e, pc);
-        self.record(id, &r);
-        r
-    }
-
-    fn eager(&self) -> bool {
-        self.inner.eager()
-    }
-
-    fn call<'scope>(&self, exe: &Executor, a: &mut Scope<'scope, '_>, f: FuncId, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>> {
-        let res = self.inner.call(exe, a, f, callee, this, args);
-        if res.is_some() {
-            self.executed_compiled.lock().expect("lock").insert(f);
-        }
-        res
-    }
-
-    fn callback<'scope>(&self, exe: &Executor, a: &mut Scope<'scope, '_>, f: JitFunction<'_>, callee: Value<'scope>, this: Value<'scope>) -> Option<Callback<'scope>> {
-        self.inner.callback(exe, a, f, callee, this)
-    }
-
-    fn entered(&self) {
-        self.inner.entered();
+    fn threshold(&self) -> u32 {
+        self.inner.threshold()
     }
 
     fn wasm(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {

@@ -6,9 +6,9 @@ use j8executor::{DeoptFrame, Entry, Executor};
 use j8framework::{Scope, Error, ObjectData, Slot as PropSlot, Value, ValueBits};
 
 use crate::build::{CONTEXT_TAG, OBJECT_TAG};
-use crate::ir::{Helper, Rep, Slot};
+use crate::ir::{Helper, Rep, Slot, Store};
 use crate::codegen::{Reason, RESUMED, THREW};
-use crate::Jit;
+use crate::js::{Deopt, Jit, Src};
 
 pub const BUF_WORDS: usize = 2048;
 
@@ -63,7 +63,6 @@ impl Ctx {
     pub const OBJECT_PROTO: i32 = 32;
     pub const RET: i32 = 40;
     pub const RET_PC: i32 = 48;
-    pub const ACC: i32 = 56;
     pub const EPOCH: i32 = 80;
     pub const MISS: i32 = 88;
     pub const STACK_FLOOR: i32 = 96;
@@ -74,11 +73,9 @@ impl Ctx {
     pub const BUF: i32 = 272;
 
     pub fn new(e: &mut Entry<'_, '_, '_, '_, '_>, jit: &Jit) -> Box<Ctx> {
-        let acc = e.acc().bits();
         let entry: *mut core::ffi::c_void = core::ptr::from_mut(e).cast();
         let exe = e.executor();
         let mut c = Self::bare(exe, e.scope(), jit);
-        c.acc = acc;
         c.entry = entry;
         c
     }
@@ -290,29 +287,25 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             a.construct(v(0), &args, v(1))?.bits()
         }
         Helper::GetNamed(f, k) => {
-            let name = exe.jit_function(f).name(i64::from(k));
+            let name = exe.jit_function(f).name(k as usize);
             a.get_named(v(0), name)?.bits()
         }
-        Helper::SetNamed(f, k, assign) => {
-            let name = exe.jit_function(f).name(i64::from(k));
-            match (assign, v(0).as_object()) {
-                (false, Some(o)) => a.define(o, name, j8framework::Property::data(v(1)))?,
-                _ => a.put_named(v(0), name, v(1), exe.jit_function(f).strict())?,
+        Helper::SetNamed(f, k, store) => {
+            let name = exe.jit_function(f).name(k as usize);
+            match (store, v(0).as_object()) {
+                (Store::Define, Some(o)) => a.define(o, name, j8framework::Property::data(v(1)))?,
+                _ => a.put_named(v(0), name, v(1), store != Store::Sloppy)?,
             }
             0
         }
-        Helper::CreateClosure(f, k) => Value::Object(exe.jit_create_closure(a, f, i64::from(k), v(0).as_context())).bits(),
+        Helper::CreateClosure(f, k) => Value::Object(exe.jit_create_closure(a, f, k as usize, v(0).as_context())).bits(),
         Helper::CreateContext(shape, n) => Value::context(j8framework::Env::context(n as usize, Value::Undefined, v(0).as_context(), Some(shape), None).alloc(a.mc)).bits(),
-        Helper::ObjectLiteral(f, k) => Value::Object(exe.jit_object_literal(a, f, i64::from(k))).bits(),
-        Helper::RegExpLiteral(f, pat, bits) => {
-            let (v, keep_epoch) = exe.jit_regexp_literal(a, f, i64::from(pat), i64::from(bits))?;
-            *keep = keep_epoch;
-            v.bits()
-        }
-        Helper::Constant(f, k) => match exe.jit_function(f).constant(i64::from(k)) {
+        Helper::ObjectLiteral(f, k) => Value::Object(exe.jit_object_literal(a, f, k as usize)).bits(),
+        Helper::RegExpLiteral(f, pat, bits) => exe.jit_regexp_literal(a, f, pat as usize, u16::try_from(bits).unwrap_or(0))?.bits(),
+        Helper::Constant(f, k) => match exe.jit_function(f).constant(k as usize) {
             Some(j8bytecode::Constant::String(s)) => Value::String(a.constant_string(f.0, k, s)).bits(),
             Some(j8bytecode::Constant::Utf16(u)) => Value::String(a.constant_units(f.0, k, u)).bits(),
-            _ => ValueBits::UNDEFINED,
+            _ => exe.jit_constant(a, f, k as usize).bits(),
         },
         Helper::Concat => {
             let (value, keep_epoch) = a.concat_add(v(0), v(1))?;
@@ -326,10 +319,10 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             cell.set(a.mc, v(1));
             0
         }
-        Helper::LoadGlobal(f, k, slot, inside_typeof) => exe.jit_global_load(a, f, i64::from(k), i64::from(slot), inside_typeof)?.bits(),
+        Helper::LoadGlobal(f, pc, inside_typeof) => exe.jit_global_load(a, f, pc as usize, inside_typeof)?.bits(),
         Helper::GlobalProbe(k) => {
-            let (f, name, slot, expect) = jit.site(k);
-            let v = exe.jit_global_load(a, f, i64::from(name), i64::from(slot), false)?;
+            let (f, _, pc, expect) = jit.site(k);
+            let v = exe.jit_global_load(a, f, pc as usize, false)?;
             if let Some(want) = expect
                 && v.as_object().and_then(|o| o.closure()).is_none_or(|c| c.func != want)
             {
@@ -349,6 +342,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             0
         }
         Helper::Unary(op) => a.unary(op, v(0))?.bits(),
+        Helper::Increment(n) => a.increment(v(0), n)?.bits(),
         Helper::LooseEquals => u64::from(a.loose_equals(v(0), v(1))?),
         Helper::InstanceOf => u64::from(a.instance_of(v(0), v(1))?),
         Helper::Compare(op) => u64::from(a.compare(op, v(0), v(1))?),
@@ -445,14 +439,14 @@ fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     }
 }
 
-fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &crate::Deopt) -> Vec<DeoptFrame<'scope>> {
+fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptFrame<'scope>> {
     let st = d.state();
     let mut objs: Vec<Option<Value<'scope>>> = alloc::vec![None; st.objects.len()];
     let get = |v: u32| -> Value<'scope> {
         let (rep, src) = d.value(v);
         let bits = match src {
-            crate::Src::Buf(i) => ctx.buf[i as usize],
-            crate::Src::Const(b) => b,
+            Src::Buf(i) => ctx.buf[i as usize],
+            Src::Const(b) => b,
         };
         unsafe { boxed(rep, bits) }
     };
@@ -461,7 +455,6 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &crate::Deopt) -> Vec
         match s {
             Slot::Value(v) => get(*v),
             Slot::Virtual(i) => cell.borrow()[*i as usize].unwrap_or(Value::Undefined),
-            Slot::Closure => Value::Uninit,
         }
     };
     for i in (0..st.objects.len()).rev() {
@@ -483,21 +476,9 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &crate::Deopt) -> Vec
     }
     st.frames.iter().map(|f| DeoptFrame {
         func: f.func,
-        callee: slot(&f.callee),
-        params: f.params.iter().map(slot).collect(),
-        argc: if f.argc == u32::MAX { f.params.len().saturating_sub(1) } else { f.argc as usize },
-        regs: f.regs.iter().map(slot).collect(),
-        context: {
-            let c = slot(&f.context);
-            if c.as_context().is_some() || c.bits() == ValueBits::UNDEFINED || c.bits() == ValueBits::UNINIT { c } else if c.bits() & ValueBits::PAYLOAD == 0 {
-                // No context (see `boxed`): never a context word with a null address, which the collector would follow
-                Value::Undefined
-            } else {
-                unsafe { val::<'scope>((c.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }
-            }
-        },
-        acc: slot(&f.acc),
         pc: f.pc as usize,
+        regs: f.regs.iter().map(slot).collect(),
+        argc: if f.argc == u32::MAX { usize::MAX } else { f.argc as usize },
         construct: f.construct.as_ref().map(|(n, t)| (slot(n), slot(t))),
     }).collect()
 }
@@ -517,7 +498,7 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
     if let Some(c) = f.as_object().and_then(|o| o.closure()) {
         jit.native_hot(exe, a, c.func);
     }
-    let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).shared().formal_parameters as usize).min(3);
+    let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
     let r = a.call(f, t, &args[..n]);
     ctx.epoch = jit.bump();
     match r {

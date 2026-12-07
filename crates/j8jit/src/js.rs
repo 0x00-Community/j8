@@ -1,45 +1,5 @@
-extern crate alloc;
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! sysv {
-    ($(#[$m:meta])* $v:vis fn $name:ident($($p:tt)*) $(-> $ret:ty)? $body:block) => { $(#[$m])* $v extern "sysv64" fn $name($($p)*) $(-> $ret)? $body };
-    (unsafe fn($($p:ty),* $(,)?) -> $ret:ty) => { unsafe extern "sysv64" fn($($p),*) -> $ret };
-    (fn($($p:ty),* $(,)?) -> $ret:ty) => { extern "sysv64" fn($($p),*) -> $ret };
-}
-
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! sysv {
-    ($(#[$m:meta])* $v:vis fn $name:ident($($p:tt)*) $(-> $ret:ty)? $body:block) => { $(#[$m])* $v extern "C" fn $name($($p)*) $(-> $ret)? $body };
-    (unsafe fn($($p:ty),* $(,)?) -> $ret:ty) => { unsafe extern "C" fn($($p),*) -> $ret };
-    (fn($($p:ty),* $(,)?) -> $ret:ty) => { extern "C" fn($($p),*) -> $ret };
-}
-
-mod aarch64;
-mod build;
-mod asm;
-mod cfg;
-mod codegen;
-mod compile;
-mod helper;
-mod ir;
-mod live;
-mod stitch;
-mod opt;
-mod runtime;
-mod stencil;
-mod wasm;
-mod x86_64;
-
-pub use build::Kind;
-pub use compile::{Backend, CompileError, Compiler, MachineCode};
-pub use helper::Helper as NumberHelper;
-pub use aarch64::AArch64Emit;
-pub use x86_64::{X86_64Code, X86_64Emit, X86_64Reloc};
-pub use wasm::WasmJit;
+//! The optimizing tier for JS functions: graphs built from the instruction set (`build`), simplified (`opt`) and
+//! stitched into machine code (`stitch`); deoptimization hands the frames back to the interpreter (`runtime`).
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -50,11 +10,12 @@ use core::cell::RefCell;
 use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
-use build::{Builder, Hints, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE};
-use ir::{FrameState, Helper, Op, Rep, V};
-use codegen::{Reason, RESUMED, RETURNED, THREW};
-use arena::{Arena, Trampolines};
-use runtime::Ctx;
+use crate::arena::{Arena, Trampolines};
+use crate::build::{self, Builder, Hints, Kind, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE};
+use crate::codegen::{self, Reason, RETURNED, THREW};
+use crate::ir::{self, FrameState, Helper, Op, Rep, V};
+use crate::runtime::{self, Ctx};
+use crate::{stitch, Compiler, WasmJit};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Src {
@@ -69,23 +30,23 @@ pub struct Meta {
 }
 
 pub struct Deopt {
-    meta: Rc<Meta>,
+    pub(crate) meta: Rc<Meta>,
     fs: u32,
     slots: Vec<(V, u32)>,
-    reason: Reason,
+    pub(crate) reason: Reason,
     op: u32,
     hint_at: Option<(FuncId, u32)>,
-    native: bool,
+    pub(crate) native: bool,
     root: FuncId,
     kind: Kind,
 }
 
 impl Deopt {
-    fn state(&self) -> &FrameState {
+    pub(crate) fn state(&self) -> &FrameState {
         &self.meta.states[self.fs as usize]
     }
 
-    fn value(&self, v: V) -> (Rep, Src) {
+    pub(crate) fn value(&self, v: V) -> (Rep, Src) {
         let rep = self.meta.reps.get(v as usize).copied().unwrap_or(Rep::Word);
         match self.slots.iter().find(|(x, _)| *x == v) {
             Some((_, i)) => (rep, Src::Buf(*i)),
@@ -166,13 +127,7 @@ impl Debug {
 
 const MAX_DEOPTS: u32 = 24;
 
-struct Prepared {
-    ctx: Box<Ctx>,
-    seen_epoch: u64,
-    seen_entries: u64,
-    generation: u64,
-}
-
+/// Compiled code entered from an interpreter frame: the context, the frame's window `r0…` and its header.
 type EntryFn = sysv!(unsafe fn(*mut Ctx, *mut Value<'static>, *mut Value<'static>) -> i64);
 
 impl Jit {
@@ -182,15 +137,15 @@ impl Jit {
         self.threshold
     }
 
-    fn call(&self, id: u64) -> (Helper, usize) {
+    pub(crate) fn call(&self, id: u64) -> (Helper, usize) {
         self.st.borrow().calls[usize::try_from(id).unwrap_or(0)]
     }
 
-    fn spare_ctx(&self) -> Option<Box<Ctx>> {
+    pub(crate) fn spare_ctx(&self) -> Option<Box<Ctx>> {
         self.ctx.take().or_else(|| self.ctxs.borrow_mut().pop())
     }
 
-    fn recycle(&self, ctx: Box<Ctx>) {
+    pub(crate) fn recycle(&self, ctx: Box<Ctx>) {
         if let Some(prev) = self.ctx.replace(Some(ctx)) {
             let mut v = self.ctxs.borrow_mut();
             if v.len() < 8 {
@@ -199,65 +154,7 @@ impl Jit {
         }
     }
 
-    fn watch_realm(ctx: &mut Ctx, a: &j8framework::Scope<'_, '_>) {
-        ctx.refresh_ptrs(a);
-    }
-
-    unsafe fn release_callback(env: *mut ()) {
-        let prep = unsafe { Box::from_raw(env.cast::<Prepared>()) };
-        let jit = unsafe { &*prep.ctx.jit };
-        jit.recycle(prep.ctx);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn refresh_callback(prep: &mut Prepared, a: &j8framework::Scope<'_, '_>, jit: &Jit) {
-        let generation = a.mc.generation();
-        if generation != prep.generation {
-            Self::watch_realm(&mut prep.ctx, a);
-            prep.generation = generation;
-        }
-        prep.ctx.epoch = jit.bump();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn callback_error(ctx: &mut Ctx) -> j8framework::Error {
-        ctx.error.take().unwrap_or(j8framework::Error::Terminated)
-    }
-
-    #[expect(clippy::unnecessary_wraps, reason = "the callback hook declines a call by returning None")]
-    unsafe fn run_callback<'scope>(a: &mut j8framework::Scope<'scope, '_>, cb: &j8framework::Callback<'scope>, args: &[Value<'scope>]) -> Option<Result<Value<'scope>, j8framework::Error>> {
-        type StubFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> runtime::Ret);
-        let prep = unsafe { &mut *cb.env.cast::<Prepared>() };
-        let jit = unsafe { &*prep.ctx.jit };
-        if !cb.quiet.get() || jit.epoch.get() != prep.seen_epoch || jit.entries.get() != prep.seen_entries || a.mc.generation() != prep.generation {
-            Self::refresh_callback(prep, a, jit);
-        }
-        let ctx = &mut prep.ctx;
-        ctx.scope = core::ptr::from_mut(a).cast();
-        ctx.budget = runtime::BUDGET_CHUNK;
-        ctx.pending = 0;
-        ctx.miss = 0;
-        let undef = j8framework::ValueBits::UNDEFINED;
-        let n = cb.arity.min(args.len());
-        let w0 = if n > 0 { args[0].bits() } else { undef };
-        let w1 = if n > 1 { args[1].bits() } else { undef };
-        let w2 = if n > 2 { args[2].bits() } else { undef };
-        let exe: &j8executor::Executor<'_> = unsafe { &*ctx.exe.cast() };
-        let r = exe.jit_raw(a.stop, || unsafe {
-            let code: StubFn = core::mem::transmute::<usize, StubFn>(cb.code);
-            code(core::ptr::from_mut(&mut **ctx), cb.callee.bits(), cb.this.bits(), w0, w1, w2).value
-        });
-        prep.seen_epoch = jit.epoch.get();
-        prep.seen_entries = jit.entries.get();
-        if prep.ctx.pending != 0 {
-            return Some(Err(Self::callback_error(&mut prep.ctx)));
-        }
-        Some(Ok(unsafe { Value::from_bits(r) }))
-    }
-
-    fn stack_floor(&self) -> u64 {
+    pub(crate) fn stack_floor(&self) -> u64 {
         if self.floor.get() == 0 {
             let here = 0u8;
             let at = core::ptr::from_ref(&here) as u64;
@@ -276,27 +173,27 @@ impl Jit {
         at > self.stack_floor() + runtime::NATIVE_STACK / 4
     }
 
-    fn bump(&self) -> u64 {
+    pub(crate) fn bump(&self) -> u64 {
         let e = self.epoch.get() + 1;
         self.epoch.set(e);
         e
     }
 
-    fn site(&self, k: u32) -> (FuncId, u32, u32, Option<FuncId>) {
+    pub(crate) fn site(&self, k: u32) -> (FuncId, u32, u32, Option<FuncId>) {
         let st = self.st.borrow();
         let s = &st.sites[k as usize];
         (s.func, s.name, s.slot, s.expect)
     }
 
-    fn shape(&self, k: u32) -> Option<ShapeKey> {
+    pub(crate) fn shape(&self, k: u32) -> Option<ShapeKey> {
         self.st.borrow().shapes.get(k as usize).copied().flatten()
     }
 
-    fn owns_code(&self, addr: usize) -> bool {
+    pub(crate) fn owns_code(&self, addr: usize) -> bool {
         self.st.borrow().code.owns(addr)
     }
 
-    fn deopt(&self, id: u64) -> Rc<Deopt> {
+    pub(crate) fn deopt(&self, id: u64) -> Rc<Deopt> {
         self.st.borrow().deopts[usize::try_from(id).unwrap_or(0)].clone()
     }
 
@@ -308,7 +205,7 @@ impl Jit {
         &mut st.funcs[i]
     }
 
-    fn learn(&self, d: &Deopt) {
+    pub(crate) fn learn(&self, d: &Deopt) {
         let Some(fr) = d.state().frames.last() else { return };
         if self.debug.log {
             std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, d.reason, d.op);
@@ -390,7 +287,7 @@ impl Jit {
         s
     }
 
-    fn native_hot(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId) {
+    pub(crate) fn native_hot(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId) {
         {
             let mut st = self.st.borrow_mut();
             let fs = Self::func(&mut st, f);
@@ -402,7 +299,7 @@ impl Jit {
                 return;
             }
         }
-        let formals = usize::from(exe.jit_function(f).shared().formal_parameters).min(3);
+        let formals = exe.jit_function(f).params().min(3);
         match self.compile(exe, a, f, Kind::Native(formals)) {
             Some(addr) => {
                 let mut st = self.st.borrow_mut();
@@ -539,10 +436,18 @@ impl Jit {
         }
     }
 
+    /// The first `return` instruction of `f`: where the interpreter takes over the result native code returned.
+    fn return_pc(f: j8executor::JitFunction<'_>) -> Option<usize> {
+        (0..f.len()).find(|&i| f.insn(i).op() == Some(j8bytecode::Op::Return))
+    }
+
     fn run_native(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize, ret: usize) -> Tiered {
-        let params = e.params();
-        let words: [u64; 4] = core::array::from_fn(|i| if i <= e.function().shared().formal_parameters as usize { unsafe { (*params.add(i)).bits() } } else { j8framework::ValueBits::UNDEFINED });
-        let callee = e.callee().bits();
+        let window = e.window();
+        let formals = e.function().params();
+        let argc = e.argc();
+        let word = |i: usize| unsafe { (*window.add(i)).bits() };
+        let words: [u64; 4] = core::array::from_fn(|i| if i == 0 || (i <= formals && i <= argc) { word(1 + i) } else { j8framework::ValueBits::UNDEFINED });
+        let callee = word(0);
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
         type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
@@ -561,120 +466,59 @@ impl Jit {
         if let Some(err) = threw {
             return Tiered::Threw(err);
         }
-        e.resume_at(ret, unsafe { Value::from_bits(r) });
+        e.returned(ret, unsafe { Value::from_bits(r) });
         Tiered::Resumed
     }
 
     fn run(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize) -> Tiered {
-        let params = e.params().cast::<Value<'static>>();
-        let r0 = e.r0().cast::<Value<'static>>();
+        let window = e.window().cast::<Value<'static>>();
+        let header = e.header().cast::<Value<'static>>();
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
         let status = unsafe {
             let f: EntryFn = core::mem::transmute::<usize, EntryFn>(addr);
-            f(&raw mut *ctx, params, r0)
+            f(&raw mut *ctx, window, header)
         };
         drop(depth);
         let r = match status {
             RETURNED => {
                 let v = unsafe { Value::from_bits(ctx.ret) };
-                e.resume_at(usize::try_from(ctx.ret_pc).unwrap_or(0), v);
+                e.returned(usize::try_from(ctx.ret_pc).unwrap_or(0), v);
                 Tiered::Resumed
             }
-            RESUMED => Tiered::Resumed,
             THREW => Tiered::Threw(ctx.error.take().unwrap_or(j8framework::Error::Terminated)),
             _ => Tiered::Resumed,
         };
         self.recycle(ctx);
         r
     }
+
+    /// Whether `e`'s frame can run native code: a plain call with at most three arguments.
+    fn native_entry(e: &Entry<'_, '_, '_, '_, '_>) -> bool {
+        let f = e.function();
+        f.plain() && !f.class_constructor() && !e.constructing() && f.params() <= 3
+    }
 }
 
 impl Tier for Jit {
-    fn eager(&self) -> bool {
-        self.threshold == 0
-    }
-
-    fn entered(&self) {
-        self.entries.set(self.entries.get().wrapping_add(1));
+    fn threshold(&self) -> u32 {
+        self.threshold
     }
 
     fn wasm(&self) -> Option<alloc::sync::Arc<dyn j8executor::WasmTier + Send + Sync>> {
         Some(self.wasm.clone())
     }
 
-    fn call<'scope>(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'scope, '_>, f: FuncId, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Result<Value<'scope>, j8framework::Error>> {
-        let func = exe.jit_function(f);
-        let formals = usize::from(func.shared().formal_parameters);
-        if formals > 3 || !func.plain() || func.class_constructor() || !self.stack_room() {
-            return None;
-        }
-        let addr = {
-            let mut st = self.st.borrow_mut();
-            Self::func(&mut st, f).native?
-        };
-        let this = if func.wraps_this() {
-            match this.bits() {
-                j8framework::ValueBits::UNDEFINED | j8framework::ValueBits::NULL => Value::Object(a.context.global),
-                _ if this.as_object().is_some() => this,
-                _ => return None,
-            }
-        } else {
-            this
-        };
-        let arg = |i: usize| if i < formals { args.get(i).copied().unwrap_or_default().bits() } else { j8framework::ValueBits::UNDEFINED };
-        let mut ctx = Ctx::bare(exe, a, self);
-        type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
-        let r = unsafe {
-            let code: NativeFn = core::mem::transmute::<usize, NativeFn>(addr);
-            code(&raw mut *ctx, callee.bits(), this.bits(), arg(0), arg(1), arg(2))
-        };
-        let threw = (ctx.pending != 0).then(|| ctx.error.take().unwrap_or(j8framework::Error::Terminated));
-        self.recycle(ctx);
-        Some(match threw {
-            Some(e) => Err(e),
-            None => Ok(unsafe { Value::from_bits(r) }),
-        })
-    }
-
-    fn callback<'scope>(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'scope, '_>, func: j8executor::JitFunction<'_>, callee: Value<'scope>, this: Value<'scope>) -> Option<j8framework::Callback<'scope>> {
-        let arity = usize::from(func.shared().formal_parameters);
-        if arity > 3 || !func.plain() || func.class_constructor() || !self.stack_room() {
-            return None;
-        }
-        let this = if func.wraps_this() {
-            match this.bits() {
-                j8framework::ValueBits::UNDEFINED | j8framework::ValueBits::NULL => Value::Object(a.context.global),
-                _ if this.as_object().is_some() => this,
-                _ => return None,
-            }
-        } else {
-            this
-        };
-        let mut st = self.st.borrow_mut();
-        if Self::func(&mut st, func.id()).native_never {
-            return None;
-        }
-        let code = Self::stub(&mut st, func.id());
-        drop(st);
-        if code == 0 {
-            return None;
-        }
-        let ctx = Ctx::bare(exe, a, self);
-        let prep = Box::new(Prepared { ctx, seen_epoch: self.epoch.get(), seen_entries: self.entries.get(), generation: a.mc.generation() });
-        let env = Box::into_raw(prep).cast::<()>();
-        Some(j8framework::Callback { callee, this, run: Some(Self::run_callback), code, arity, env, release: Some(Self::release_callback), quiet: core::cell::Cell::new(false) })
-    }
-
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
         let f = e.function();
         let id = f.id();
         f.tier_word().set(1);
-        if !self.stack_room() || e.callee().as_object().and_then(|o| o.closure()).is_none() {
+        self.entries.set(self.entries.get().wrapping_add(1));
+        if !self.stack_room() || e.function().code().insns.is_empty() {
             return Tiered::Interpret;
         }
-        let formals = usize::from(f.shared().formal_parameters);
-        if f.plain() && !f.class_constructor() && !e.constructing() && formals <= 3 && e.callee().as_object().and_then(|o| o.closure()).is_some() {
+        if Self::native_entry(e) {
+            let formals = f.params();
             let native = {
                 let mut st = self.st.borrow_mut();
                 let fs = Self::func(&mut st, id);
@@ -698,7 +542,7 @@ impl Tier for Jit {
                     },
                 };
                 if let Some(addr) = addr
-                    && let Some(ret) = (0..f.len()).find(|&i| f.insn(i).bytecode == j8bytecode::Bytecode::Return)
+                    && let Some(ret) = Self::return_pc(f)
                 {
                     return self.run_native(e, addr, ret);
                 }
@@ -726,26 +570,6 @@ impl Tier for Jit {
             },
         };
         self.run(e, addr)
-    }
-
-    fn resume(&self, e: &mut Entry<'_, '_, '_, '_, '_>, pc: usize) -> Tiered {
-        let f = e.function();
-        let id = f.id();
-        if !self.stack_room() {
-            return Tiered::Interpret;
-        }
-        let code = {
-            let mut st = self.st.borrow_mut();
-            let fs = Self::func(&mut st, id);
-            if fs.never {
-                return Tiered::Interpret;
-            }
-            fs.osr.iter().find(|(at, _)| f.insn(**at).target == pc).map(|(_, a)| *a)
-        };
-        match code {
-            Some(addr) => self.run(e, addr),
-            None => Tiered::Interpret,
-        }
     }
 
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {

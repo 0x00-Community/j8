@@ -3,12 +3,12 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use j8bytecode::{Bytecode, Constant, LiteralValue, OperandValue};
-use j8executor::{Executor, JitFunction as Function, JitReg as Reg};
+use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc, Tier as InsnTier};
+use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
-use crate::ir::{Cond, FloatOp, Frame, FrameState, Graph, Helper, IntOp, Op, Rep, Slot, VirtualObject, B, Fs, V};
+use crate::ir::{Cond, FloatOp, Frame, FrameState, Graph, Helper, IntOp, Op, Rep, Slot, Store, VirtualObject, B, Fs, V};
 use crate::runtime::Ctx;
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
@@ -117,13 +117,8 @@ impl Fact {
     }
 }
 
-#[derive(Clone)]
-struct Regs {
-    params: Vec<V>,
-    regs: Vec<V>,
-    acc: V,
-    ctx: V,
-}
+/// The registers of a frame, `r0…` (Discussion #153, 5a).
+type Regs = Vec<V>;
 
 #[derive(Clone)]
 struct St {
@@ -131,11 +126,10 @@ struct St {
     heap: Heap,
 }
 
+/// The frame of a call the builder inlined: its state at the call, continuing after it.
 struct Caller {
     func: FuncId,
     pc: u32,
-    callee: V,
-    env: V,
     argc: u32,
     r: Regs,
     construct: Option<(V, V)>,
@@ -152,7 +146,6 @@ struct Region {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Reg(usize),
-    Ctx,
     Mem(usize),
 }
 
@@ -178,8 +171,6 @@ struct Act<'e> {
     f: Function<'e>,
     id: FuncId,
     cfg: Rc<Cfg>,
-    callee: V,
-    env: V,
     argc: u32,
     construct: Option<(V, V)>,
     caller: Option<Rc<Caller>>,
@@ -243,8 +234,15 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.cfgs.entry(f.id().0).or_insert_with(|| Rc::new(Cfg::new(f))).clone()
     }
 
+    /// What deoptimizations taught about the instruction at `pc` of `f` and what its type history (Discussion
+    /// #153, 6a) says: strings, BigInts and other values make it generic, non-int32 numbers and overflows make it
+    /// float.
     fn hint(&self, f: FuncId, pc: usize) -> u8 {
-        self.hints.get(&(f.0, u32::try_from(pc).unwrap_or(u32::MAX))).copied().unwrap_or(0)
+        let learned = self.hints.get(&(f.0, u32::try_from(pc).unwrap_or(u32::MAX))).copied().unwrap_or(0);
+        let seen = self.exe.jit_function(f).types(pc);
+        let generic = if seen & (TypeHistory::STRING | TypeHistory::BIGINT | TypeHistory::OTHER) != 0 { HINT_GENERIC } else { 0 };
+        let float = if seen & (TypeHistory::F64 | TypeHistory::OVERFLOW) != 0 { HINT_FLOAT } else { 0 };
+        learned | generic | float
     }
 
     fn emit(&mut self, op: Op, rep: Rep) -> V {
@@ -292,29 +290,21 @@ impl<'e, 'p> Builder<'e, 'p> {
         if !cfg.ok {
             return Err(Reject::Unsupported);
         }
-        let (p, r) = (cfg.params, cfg.regs);
-        self.g.entry_params = p;
-        self.g.entry_regs = r;
-        let mut regs = Regs { params: Vec::new(), regs: Vec::new(), acc: self.undef, ctx: self.undef };
-        let callee;
+        let n = cfg.regs;
+        self.g.entry_regs = n;
+        let at = |i: usize| u32::try_from(i).unwrap_or(0);
+        let mut regs = Vec::with_capacity(n);
         let argc;
         let mut construct = None;
         let regions;
         let start_pc;
         match self.kind {
             Kind::Enter | Kind::Osr(_) => {
-                let at = |i: usize| u32::try_from(i).unwrap_or(0);
-                for i in 0..p {
-                    regs.params.push(self.emit(Op::Param(at(i)), Rep::Word));
+                for i in 0..n {
+                    regs.push(self.emit(Op::Param(at(i)), Rep::Word));
                 }
-                for i in 0..r {
-                    regs.regs.push(self.emit(Op::Param(at(p + i)), Rep::Word));
-                }
-                regs.ctx = self.emit(Op::Param(at(p + r)), Rep::Word);
-                callee = self.emit(Op::Param(at(p + r + 1)), Rep::Word);
-                regs.acc = self.emit(Op::Param(at(p + r + 2)), Rep::Word);
-                let nt = self.emit(Op::Param(at(p + r + 3)), Rep::Word);
-                let this = self.emit(Op::Param(at(p + r + 4)), Rep::Word);
+                let nt = self.emit(Op::Param(at(n)), Rep::Word);
+                let this = self.emit(Op::Param(at(n + 1)), Rep::Word);
                 argc = u32::MAX;
                 if f.constructs() || f.class_constructor() {
                     construct = Some((nt, this));
@@ -331,25 +321,19 @@ impl<'e, 'p> Builder<'e, 'p> {
                     }
                 }
             }
-            Kind::Native(n) => {
-                callee = self.emit(Op::Callee, Rep::Word);
-                for i in 0..p {
-                    let v = if i <= n { self.emit(Op::Param(u32::try_from(i).unwrap_or(0)), Rep::Word) } else { self.undef };
-                    regs.params.push(v);
+            Kind::Native(k) => {
+                regs.push(self.emit(Op::Callee, Rep::Word));
+                for i in 0..=k {
+                    regs.push(self.emit(Op::Param(at(i)), Rep::Word));
                 }
-                regs.regs = vec![self.undef; r];
-                let cp = self.emit(Op::Untag(callee), Rep::Ptr);
-                regs.ctx = self.closure_env(cp);
-                argc = u32::try_from(n).unwrap_or(0);
+                regs.resize(n, self.undef);
+                argc = at(k);
                 regions = vec![Region { start: 0, end: f.len().saturating_sub(1), peel: None }];
                 start_pc = 0;
             }
         }
         let st = St { r: regs, heap: Heap::default() };
-        let mut act = self.activation(f, callee, argc, construct, None, 0, regions);
-        if let Kind::Native(_) = self.kind {
-            act.env = st.r.ctx;
-        }
+        let mut act = self.activation(f, argc, construct, None, 0, regions);
         if let Kind::Native(_) = self.kind {
             let fs = self.state(&act, &st, 0);
             self.emit(Op::Enter(fs), Rep::None);
@@ -388,10 +372,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         out
     }
 
-    fn activation(&mut self, f: Function<'e>, callee: V, argc: u32, construct: Option<(V, V)>, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
+    fn activation(&mut self, f: Function<'e>, argc: u32, construct: Option<(V, V)>, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
         let cfg = self.cfg(f);
         self.instances += 1;
-        Act { f, id: f.id(), cfg, callee, env: u32::MAX, argc, construct, caller, depth, inst: self.instances, regions, edges: BTreeMap::new(), headers: BTreeMap::new(), rets: Vec::new() }
+        Act { f, id: f.id(), cfg, argc, construct, caller, depth, inst: self.instances, regions, edges: BTreeMap::new(), headers: BTreeMap::new(), rets: Vec::new() }
     }
 
     fn walk(&mut self, act: &mut Act<'e>) -> Result<(), Restart> {
@@ -435,26 +419,6 @@ impl<'e, 'p> Builder<'e, 'p> {
             && let Op::Jump(t) = &mut self.g.insts[last as usize].op
         {
             *t = b;
-        }
-    }
-
-    fn get(cfg: &Cfg, r: &Regs, i: usize) -> V {
-        if i < cfg.params {
-            r.params[i]
-        } else if i < cfg.params + cfg.regs {
-            r.regs[i - cfg.params]
-        } else {
-            r.acc
-        }
-    }
-
-    fn put(cfg: &Cfg, r: &mut Regs, i: usize, v: V) {
-        if i < cfg.params {
-            r.params[i] = v;
-        } else if i < cfg.params + cfg.regs {
-            r.regs[i - cfg.params] = v;
-        } else {
-            r.acc = v;
         }
     }
 
@@ -508,7 +472,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn replace(st: &mut St, from: V, to: V) {
         let r = &mut st.r;
-        for v in r.params.iter_mut().chain(r.regs.iter_mut()).chain([&mut r.acc, &mut r.ctx]) {
+        for v in r.iter_mut() {
             if *v == from {
                 *v = to;
             }
@@ -544,13 +508,12 @@ impl<'e, 'p> Builder<'e, 'p> {
     #[expect(clippy::too_many_arguments, reason = "the parts of a merge")]
     fn merge(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, b: B, edges: &[(B, St)], live: &Bits, header: bool) -> St {
         let cfg = act.cfg.clone();
-        let n = cfg.params + cfg.regs + 1;
+        let n = cfg.regs;
         let mut edges: Vec<(B, St)> = edges.to_vec();
         let hkey = |k: Key| (act.inst, ri, bb as usize, k);
-        let slots: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).chain([Key::Ctx]).collect();
+        let slots: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).collect();
         let slot_val = |st: &St, k: Key| match k {
-            Key::Reg(i) => Self::get(&cfg, &st.r, i),
-            Key::Ctx => st.r.ctx,
+            Key::Reg(i) => st.r[i],
             Key::Mem(_) => unreachable!("memory is merged below"),
         };
         loop {
@@ -575,8 +538,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
         }
         let mut out = edges[0].1.clone();
-        out.r.params.iter_mut().chain(out.r.regs.iter_mut()).for_each(|v| *v = self.undef);
-        out.r.acc = self.undef;
+        out.r.iter_mut().for_each(|v| *v = self.undef);
         let mut phis = Vec::new();
         for &k in &slots {
             let vals: Vec<V> = edges.iter().map(|(_, s)| slot_val(s, k)).collect();
@@ -598,8 +560,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 phi
             };
             match k {
-                Key::Reg(i) => Self::put(&cfg, &mut out.r, i, merged),
-                Key::Ctx => out.r.ctx = merged,
+                Key::Reg(i) => out.r[i] = merged,
                 Key::Mem(_) => {}
             }
         }
@@ -633,7 +594,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let flush = header && self.widen.flush.contains_key(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
-        let remap: Vec<(V, V)> = phis.iter().filter_map(|(k, phi)| matches!(k, Key::Ctx | Key::Reg(_)).then(|| (slot_val(&edges[0].1, *k), *phi))).collect();
+        let remap: Vec<(V, V)> = phis.iter().filter_map(|(k, phi)| matches!(k, Key::Reg(_)).then(|| (slot_val(&edges[0].1, *k), *phi))).collect();
         let rekey = |c: V| remap.iter().find(|(from, _)| *from == c).map_or(c, |(_, to)| *to);
         if !flush {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
@@ -723,7 +684,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn reachable(st: &St, id: V) -> bool {
         let r = &st.r;
-        r.params.iter().chain(&r.regs).chain([&r.acc, &r.ctx]).any(|v| *v == id) || st.heap.objs.iter().any(|(o, x)| *o != id && (x.fields.contains(&id) || x.proto == id)) || st.heap.mem.iter().any(|m| m.val == id)
+        r.contains(&id) || st.heap.objs.iter().any(|(o, x)| *o != id && (x.fields.contains(&id) || x.proto == id)) || st.heap.mem.iter().any(|m| m.val == id)
     }
 
     fn write_back(&mut self, st: &mut St, m: &Mem, p: Option<B>) {
@@ -819,9 +780,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         chain.reverse();
         for c in &chain {
-            frames.push(self.frame(st, &mut objects, &mut ids, c.func, c.pc, c.callee, c.argc, &c.r, c.construct, true, c.env));
+            frames.push(self.frame(st, &mut objects, &mut ids, c.func, c.pc, c.argc, &c.r, c.construct));
         }
-        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.callee, act.argc, &st.r, act.construct, false, act.env));
+        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.argc, &st.r, act.construct));
         let mut writes = Vec::new();
         for m in &st.heap.mem {
             if m.dirty {
@@ -833,14 +794,10 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "a frame's parts")]
-    fn frame(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, func: FuncId, pc: u32, callee: V, argc: u32, r: &Regs, construct: Option<(V, V)>, caller: bool, env: V) -> Frame {
-        let callee = self.slot(st, objects, ids, callee);
-        let params = r.params.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
-        let regs = r.regs.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
-        let context = if r.ctx == env { Slot::Closure } else { self.slot(st, objects, ids, r.ctx) };
-        let acc = if caller { Slot::Value(self.undef) } else { self.slot(st, objects, ids, r.acc) };
+    fn frame(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, func: FuncId, pc: u32, argc: u32, r: &Regs, construct: Option<(V, V)>) -> Frame {
+        let regs = r.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
         let construct = construct.map(|(n, t)| (self.slot(st, objects, ids, n), self.slot(st, objects, ids, t)));
-        Frame { func, pc, callee, params, argc, regs, context, acc, construct }
+        Frame { func, pc, regs, argc, construct }
     }
 
     fn slot(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, v: V) -> Slot {
@@ -865,8 +822,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             if self.cur.is_none() {
                 return Ok(());
             }
-            let d = act.f.insn(pc);
-            match self.insn(act, &mut st, pc, d) {
+            let w = act.f.insn(pc);
+            match self.insn(act, &mut st, pc, w) {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Jump(t)) => {
                     self.edge(act, ri, &reg, pc, t, st, false);
@@ -888,6 +845,21 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
                 Ok(Flow::Loop(t)) => {
                     self.edge(act, ri, &reg, pc, t, st, true);
+                    return Ok(());
+                }
+                Ok(Flow::LoopIf(cond, t)) => {
+                    let b = self.cur.expect("a live block");
+                    let (bt, bf) = (self.g.add_block(), self.g.add_block());
+                    self.g.push(b, Op::Branch(cond, bt, bf), Rep::None);
+                    let fs = self.state(act, &st, t);
+                    self.g.push(bt, Op::Poll(fs), Rep::None);
+                    for side in [bt, bf] {
+                        self.g.blocks[side as usize].preds.push(b);
+                        self.g.push(side, Op::Jump(u32::MAX), Rep::None);
+                    }
+                    self.cur = None;
+                    self.edge_from(act, ri, &reg, bt, t, st.clone(), true);
+                    self.edge_from(act, ri, &reg, bf, pc + 1, st, false);
                     return Ok(());
                 }
                 Ok(Flow::End) => return Ok(()),
@@ -972,11 +944,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         let slots: Vec<(Key, V)> = h.phis.clone();
         let hst = h.st.clone();
         let live = cfg.live[cfg.starts[tb as usize]].clone();
-        let n = cfg.params + cfg.regs + 1;
-        let keys: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).chain([Key::Ctx]).collect();
+        let n = cfg.regs;
+        let keys: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).collect();
         let get = |s: &St, k: Key| match k {
-            Key::Reg(i) => Self::get(&cfg, &s.r, i),
-            Key::Ctx => s.r.ctx,
+            Key::Reg(i) => s.r[i],
             Key::Mem(_) => 0,
         };
         for &k in &keys {
@@ -1004,9 +975,16 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
         }
+        // A context slot is keyed by the context's value: at the header a register's phi, on the back edge what the
+        // register holds there (each iteration may make a new context).
+        let reg_back: Vec<(V, V)> = h.phis.iter().filter_map(|(k, p)| match k {
+            Key::Reg(i) => Some((*p, st.r[*i])),
+            Key::Mem(_) => None,
+        }).collect();
+        let cb = |c: V| reg_back.iter().find(|(p, _)| *p == c).map_or(c, |(_, v)| *v);
         for (mi, hm) in hst.heap.mem.iter().enumerate() {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
-            let bv = st.heap.mem.iter().find(|m| m.ctx == hm.ctx && m.idx == hm.idx).map(|m| m.val);
+            let bv = st.heap.mem.iter().find(|m| m.ctx == cb(hm.ctx) && m.idx == hm.idx).map(|m| m.val);
             match bv.and_then(|bv| Self::vobj(&st, bv).map(|bo| (bv, bo.clone()))) {
                 Some((bv, bo)) if Self::same_shape(&ho.shape, &bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
                     Some((_, y)) if *y != bv => {
@@ -1032,10 +1010,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                     return None;
                 }
                 h.phis.iter().find(|(_, x)| *x == p).map(|(k, _)| match k {
-                    Key::Reg(i) => Self::get(&cfg, &st.r, *i),
-                    Key::Ctx => st.r.ctx,
+                    Key::Reg(i) => st.r[*i],
                     Key::Mem(_) => p,
-                }).or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == *c && m.idx == *i).map(|m| m.val)))
+                }).or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == cb(*c) && m.idx == *i).map(|m| m.val)))
                 .or_else(|| {
                     let (hid, phis) = h.objs.iter().find(|(_, ph)| ph.contains(&p))?;
                     let j = phis.iter().position(|x| *x == p)?;
@@ -1079,7 +1056,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         let h = act.headers.get(&(ri, tb)).expect("checked above");
         for (ctx, idx, _) in &h.mem {
-            if !st.heap.mem.iter().any(|m| m.ctx == *ctx && m.idx == *idx) {
+            if !st.heap.mem.iter().any(|m| m.ctx == cb(*ctx) && m.idx == *idx) {
                 self.widen.flush.insert((act.inst, ri, tb as usize), ());
                 fail = true;
             }
@@ -1129,14 +1106,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
         }
         for (ctx, idx, phi) in &h.mem {
-            if let Some(m) = st.heap.mem.iter().find(|m| m.ctx == *ctx && m.idx == *idx) {
+            if let Some(m) = st.heap.mem.iter().find(|m| m.ctx == cb(*ctx) && m.idx == *idx) {
                 inputs.push((*phi, m.val));
             }
         }
         let hm = h.mem.clone();
         let tracked = h.st.heap.mem.clone();
         for m in st.heap.mem.clone() {
-            if m.dirty && !tracked.iter().any(|x| x.ctx == m.ctx && x.idx == m.idx) {
+            if m.dirty && !tracked.iter().any(|x| cb(x.ctx) == m.ctx && x.idx == m.idx) {
                 self.write_back(&mut st, &m, Some(b));
             }
         }
@@ -1186,23 +1163,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn reg(act: &Act<'e>, st: &St, k: OperandValue) -> R<V> {
-        match act.f.reg(k) {
-            Reg::Param(i) => st.r.params.get(i).copied().ok_or(Reject::Unsupported),
-            Reg::Local(i) => st.r.regs.get(i).copied().ok_or(Reject::Unsupported),
-            Reg::Context => Ok(st.r.ctx),
-            Reg::Closure => Ok(act.callee),
-            Reg::Other => Err(Reject::Unsupported),
-        }
+    fn reg(st: &St, r: u16) -> R<V> {
+        st.r.get(usize::from(r)).copied().ok_or(Reject::Unsupported)
     }
 
-    fn set_reg(act: &Act<'e>, st: &mut St, k: OperandValue, v: V) -> R<()> {
-        match act.f.reg(k) {
-            Reg::Param(i) => *st.r.params.get_mut(i).ok_or(Reject::Unsupported)? = v,
-            Reg::Local(i) => *st.r.regs.get_mut(i).ok_or(Reject::Unsupported)? = v,
-            Reg::Context => st.r.ctx = v,
-            _ => return Err(Reject::Unsupported),
-        }
+    fn set_reg(st: &mut St, r: u16, v: V) -> R<()> {
+        *st.r.get_mut(usize::from(r)).ok_or(Reject::Unsupported)? = v;
         Ok(())
     }
 
@@ -1273,7 +1239,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         if !float_hint && lr != Rep::F64 && rr != Rep::F64 {
             let a = self.as_int(act, st, l, pc)?;
             if let Some(a) = a {
-                let r = if st.r.params.contains(&r) || st.r.regs.contains(&r) || st.r.acc == r { r } else { r };
                 let b = self.as_int(act, st, r, pc)?;
                 if let Some(b) = b {
                     return Ok(Some((a, b, true)));
@@ -1471,11 +1436,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.load(st, LOAD_RAW, fast, Self::off(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV))
     }
 
-    fn closure_env(&mut self, f: V) -> V {
-        let fast = self.emit(Op::LoadPtr(f, Self::off(Layout::OBJECT_CALL)), Rep::Ptr);
-        self.emit(Op::LoadRaw(fast, Self::off(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV)), Rep::Ctx)
-    }
-
     fn off(x: usize) -> i32 {
         i32::try_from(x).unwrap_or(i32::MAX)
     }
@@ -1541,7 +1501,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn context_up(&mut self, ctx: V, depth: OperandValue) -> V {
+    fn context_up(&mut self, ctx: V, depth: u16) -> V {
         let mut c = ctx;
         for _ in 0..depth {
             c = self.emit(Op::LoadRaw(c, Self::off(Layout::ENV_PARENT)), Rep::Ctx);
@@ -1591,12 +1551,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn get_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: OperandValue, slot: OperandValue, pc: usize) -> R<V> {
-        let fb = act.f.property(slot);
+    fn get_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, pc: usize) -> R<V> {
+        let fb = act.f.property(pc);
         let key = act.f.name(name);
         if Self::vobj(st, obj).is_none()
             && self.hint(act.id, pc) & HINT_GENERIC == 0
-            && let Some(kind) = act.f.string_property(slot)
+            && let Some(kind) = act.f.string_property(pc)
         {
             match kind {
                 j8executor::StringFeedback::Length => return Ok(self.string_length(act, st, obj, pc)),
@@ -1697,7 +1657,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         v
     }
 
-    fn generic_get(&mut self, act: &Act<'e>, st: &mut St, w: V, name: OperandValue, pc: usize) -> R<V> {
+    fn generic_get(&mut self, act: &Act<'e>, st: &mut St, w: V, name: usize, pc: usize) -> R<V> {
         if self.log {
             std::eprintln!("j8jit: generic get {} at {:?}@{pc}", act.f.name(name), act.id);
         }
@@ -1709,8 +1669,9 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "a store's parts")]
-    fn set_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: OperandValue, slot: OperandValue, v: V, assign: bool, pc: usize) -> R<()> {
-        let fb = act.f.property(slot);
+    fn set_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, v: V, store: Store, pc: usize) -> R<()> {
+        let assign = store != Store::Define;
+        let fb = act.f.property(pc);
         if let Some(o) = Self::vobj(st, obj).cloned()
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
@@ -1732,7 +1693,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                             }
                         }
                         if fb.chain.is_empty() {
-                            return self.generic_set(act, st, obj, name, v, assign, pc);
+                            return self.generic_set(act, st, obj, name, v, store, pc);
                         }
                     }
                     self.keep(&Some(*to));
@@ -1765,14 +1726,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             Self::stored(st);
             return Ok(());
         }
-        self.generic_set(act, st, obj, name, v, assign, pc)
+        self.generic_set(act, st, obj, name, v, store, pc)
     }
 
     #[expect(clippy::too_many_arguments, reason = "a store's parts")]
-    fn generic_set(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: OperandValue, v: V, assign: bool, pc: usize) -> R<()> {
+    fn generic_set(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, v: V, store: Store, pc: usize) -> R<()> {
         if self.log {
             std::eprintln!("j8jit: generic set {} at {:?}@{pc} (virtual {})", act.f.name(name), act.id, Self::is_virtual(st, obj));
-            if let Some(fb) = act.f.property(act.f.insn(pc).operands[2]) {
+            if let Some(fb) = act.f.property(pc) {
                 let vo = Self::vobj(st, obj);
                 std::eprintln!("   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}", fb.shape.map(ShapeKey::id), fb.slot, fb.depth, fb.chain.len(), fb.to.map(ShapeKey::id), vo.map(|o| o.shape.map(ShapeKey::id)), vo.map(|o| o.fields.len()));
             }
@@ -1781,19 +1742,19 @@ impl<'e, 'p> Builder<'e, 'p> {
         let w = self.real(st, v);
         self.flush(st);
         let fs = self.state(act, st, pc);
-        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), assign), vec![o, w], Some(fs)), Rep::None);
+        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), store), vec![o, w], Some(fs)), Rep::None);
         Self::forget(st);
         Ok(())
     }
 
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
-    fn call(&mut self, act: &mut Act<'e>, st: &mut St, callee: V, this: V, args: Vec<V>, fb: OperandValue, pc: usize) -> R<V> {
+    fn call(&mut self, act: &mut Act<'e>, st: &mut St, callee: V, this: V, args: Vec<V>, pc: usize, dest: u16) -> R<V> {
         if self.hint(act.id, pc) & HINT_GENERIC == 0
-            && let Some(d) = self.known_direct(act, fb, args.len())
+            && let Some(d) = self.known_direct(act, pc, args.len())
         {
             return Ok(self.direct_call(act, st, callee, this, args, d, pc));
         }
-        let target = self.known_target(act, st, callee, fb);
+        let target = self.known_target(act, pc);
         if let Some(t) = target
             && self.hint(act.id, pc) & HINT_GENERIC == 0
         {
@@ -1804,7 +1765,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             {
                 let p = self.checked_callee(act, st, callee, t, pc);
                 if self.inlinable(act, tf, pc) {
-                    return self.inline(act, st, p, tf, this, args, None, pc);
+                    return self.inline(act, st, p, tf, this, args, None, pc, dest);
                 }
                 if args.len() <= 3 {
                     let cw = if self.g.rep(callee) == Rep::Word { callee } else { self.to_word(p) };
@@ -1817,7 +1778,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     Self::forget(st);
                     if self.hint(act.id, pc + 1) & HINT_FLOAT == 0 {
                         let mut after = st.clone();
-                        after.r.acc = v;
+                        Self::set_reg(&mut after, dest, v)?;
                         let fs = self.state(act, &after, pc + 1);
                         return Ok(self.emit(Op::UnboxInt(v, fs), Rep::I32));
                     }
@@ -1841,8 +1802,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         Ok(v)
     }
 
-    fn known_direct(&self, act: &Act<'e>, fb: OperandValue, arity: usize) -> Option<Direct> {
-        let native = u64::try_from(act.f.call_native(fb)?).ok()?;
+    fn known_direct(&self, act: &Act<'e>, pc: usize, arity: usize) -> Option<Direct> {
+        let CallSeen::Native(native) = act.f.call(pc) else { return None };
+        let native = u64::try_from(native).ok()?;
         let arity = u8::try_from(arity).ok()?;
         self.directs.iter().copied().find(|d| d.native == native && d.arity == arity)
     }
@@ -1914,8 +1876,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn known_target(&self, act: &Act<'e>, _st: &St, _callee: V, fb: OperandValue) -> Option<FuncId> {
-        act.f.call_target(fb).filter(|&t| self.exe.jit_live_function(t).is_some())
+    fn known_target(&self, act: &Act<'e>, pc: usize) -> Option<FuncId> {
+        let CallSeen::Function(t) = act.f.call(pc) else { return None };
+        self.exe.jit_live_function(t).is_some().then_some(t)
     }
 
     fn inlinable(&self, act: &Act<'e>, tf: Function<'_>, pc: usize) -> bool {
@@ -1934,30 +1897,31 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.cfgs.get(&tf.id().0).map_or_else(|| Cfg::new(tf).ok, |c| c.ok)
     }
 
+    /// Inlines a call of `tf` (Discussion #153, 5a): the callee's window is a fresh set of registers, `r0` the
+    /// closure, `r1` the receiver, then the arguments; its result goes to the caller's `dest`.
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
-    fn inline(&mut self, act: &mut Act<'e>, st: &mut St, fp: V, tf: Function<'e>, this: V, args: Vec<V>, construct: Option<(V, V)>, pc: usize) -> R<V> {
+    fn inline(&mut self, act: &mut Act<'e>, st: &mut St, fp: V, tf: Function<'e>, this: V, args: Vec<V>, construct: Option<(V, V)>, pc: usize, dest: u16) -> R<V> {
         let cfg = self.cfg(tf);
-        let fw = fp;
-        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), callee: act.callee, env: act.env, argc: act.argc, r: st.r.clone(), construct: act.construct, parent: act.caller.clone() });
-        let mut params = vec![this];
-        for i in 0..cfg.params.saturating_sub(1) {
-            params.push(args.get(i).copied().unwrap_or(self.undef));
+        let dest = usize::from(dest);
+        if dest >= st.r.len() {
+            return Err(Reject::Unsupported);
         }
-        let ctx = self.closure_env_on(st, fp);
-        let mut regs = Regs { params, regs: vec![self.undef; cfg.regs], acc: self.undef, ctx };
-        if let (Some((nt, _)), Some(r)) = (construct, tf.shared().bytecode.new_target_or_generator)
-            && let Some(slot) = usize::try_from(r).ok().and_then(|r| regs.regs.get_mut(r))
-        {
-            *slot = nt;
+        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), argc: act.argc, r: st.r.clone(), construct: act.construct, parent: act.caller.clone() });
+        let mut regs = vec![self.undef; cfg.regs];
+        regs[0] = fp;
+        regs[1] = this;
+        for (i, a) in args.iter().take(tf.params()).enumerate() {
+            regs[2 + i] = *a;
         }
         let inner = St { r: regs, heap: core::mem::take(&mut st.heap) };
         let regions = vec![Region { start: 0, end: tf.len().saturating_sub(1), peel: None }];
-        let mut a = self.activation(tf, fw, u32::try_from(args.len()).unwrap_or(0), construct, Some(caller), act.depth + 1, regions);
-        a.env = ctx;
+        let mut a = self.activation(tf, u32::try_from(args.len()).unwrap_or(0), construct, Some(caller), act.depth + 1, regions);
         let start = self.jump(u32::MAX);
         a.edges.entry((0, 0)).or_default().push((start, inner));
         if self.walk(&mut a).is_err() {
-            if self.log { std::eprintln!("j8jit: restart: inline restart"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: inline restart");
+            }
             self.restart = true;
             return Err(Reject::Unsupported);
         }
@@ -1974,36 +1938,29 @@ impl<'e, 'p> Builder<'e, 'p> {
         let mut edges: Vec<(B, St)> = rets.iter().map(|(b, v, s)| {
             let mut s = s.clone();
             s.r = st.r.clone();
-            s.r.acc = *v;
+            s.r[dest] = *v;
             (*b, s)
         }).collect();
         if edges.len() == 1 {
             let (_, s) = edges.pop().expect("one edge");
             self.cur = Some(join);
             st.heap = s.heap;
-            return Ok(s.r.acc);
+            return Ok(s.r[dest]);
         }
-        let live = {
-            let ccfg = act.cfg.clone();
-            let mut b = ccfg.live[pc + 1].clone();
-            let _ = &mut b;
-            b
-        };
-        let _ = live;
-        let accs: Vec<V> = edges.iter().map(|(_, s)| s.r.acc).collect();
+        let results: Vec<V> = edges.iter().map(|(_, s)| s.r[dest]).collect();
         for (p, s) in &mut edges {
-            let v = s.r.acc;
-            if Self::is_virtual(s, v) && !accs.iter().all(|x| *x == v) {
+            let v = s.r[dest];
+            if Self::is_virtual(s, v) && !results.iter().all(|x| *x == v) {
                 self.materialize(s, v, Some(*p));
             }
         }
-        let accs: Vec<V> = edges.iter().map(|(_, s)| s.r.acc).collect();
-        let rep = accs.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
+        let results: Vec<V> = edges.iter().map(|(_, s)| s.r[dest]).collect();
+        let rep = results.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
         let rep = if rep == Rep::Bool { Rep::Word } else { rep };
-        let acc = if accs.iter().all(|x| *x == accs[0]) {
-            accs[0]
+        let result = if results.iter().all(|x| *x == results[0]) {
+            results[0]
         } else {
-            let ins: Vec<V> = edges.iter().zip(&accs).map(|((p, _), v)| self.convert_at(*p, *v, rep)).collect();
+            let ins: Vec<V> = edges.iter().zip(&results).map(|((p, _), v)| self.convert_at(*p, *v, rep)).collect();
             self.g.push_phi(join, ins, rep)
         };
         let mut mem = Vec::new();
@@ -2037,20 +1994,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
         st.heap = Heap { objs, mem, known };
         self.cur = Some(join);
-        Ok(acc)
+        Ok(result)
     }
 
     #[expect(clippy::too_many_arguments, reason = "a construct's parts")]
-    fn construct(&mut self, act: &mut Act<'e>, st: &mut St, callee: V, nt: V, args: Vec<V>, fb: OperandValue, pc: usize) -> R<V> {
-        let target = act.f.call_target(fb).filter(|&t| self.exe.jit_live_function(t).is_some());
-        if let Some(t) = target
+    fn construct(&mut self, act: &mut Act<'e>, st: &mut St, callee: V, nt: V, args: Vec<V>, pc: usize, dest: u16) -> R<V> {
+        if let Some(t) = self.known_target(act, pc)
             && self.hint(act.id, pc) & (HINT_GENERIC | HINT_NO_INLINE) == 0
             && callee == nt
         {
             let tf = self.exe.jit_function(t);
             self.codes.push(t);
-            let returns_undefined = (0..tf.len()).all(|i| tf.insn(i).bytecode != Bytecode::Return || (i > 0 && tf.insn(i - 1).bytecode == Bytecode::LdaUndefined));
-            if (tf.constructs() || tf.class_constructor()) && !tf.derived() && returns_undefined && self.inlinable(act, tf, pc)
+            if (tf.constructs() || tf.class_constructor()) && !tf.derived() && tf.registers_only() && self.inlinable(act, tf, pc)
                 && let Some(pfb) = tf.prototype()
                 && pfb.depth == 0
                 && pfb.to.is_none()
@@ -2065,7 +2020,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let id = self.emit(Op::Word(0), Rep::Ptr);
                 st.heap.objs.push((id, VObj { proto, shape: None, fields: Vec::new() }));
                 let ntw = self.to_word(p);
-                return self.inline(act, st, p, tf, id, args, Some((ntw, id)), pc);
+                return self.inline(act, st, p, tf, id, args, Some((ntw, id)), pc, dest);
             }
         }
         if args.len() + 2 > crate::runtime::ARGS_WORDS {
@@ -2084,190 +2039,266 @@ impl<'e, 'p> Builder<'e, 'p> {
         Ok(v)
     }
 
-    fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, d: j8executor::JitInsn<'e>) -> R<Flow> {
-        use Bytecode as Bc;
-        let o = d.operands;
-        let acc = st.r.acc;
-        macro_rules! set_acc {
-            ($v:expr) => {{
-                let v = $v;
-                st.r.acc = v;
-            }};
-        }
-        match d.bytecode {
-            Bc::LdaZero => set_acc!(self.int(0)),
-            Bc::LdaSmi => set_acc!(self.int(i32::try_from(o[0]).unwrap_or(0))),
-            Bc::LdaUndefined => set_acc!(self.undef),
-            Bc::LdaNull => set_acc!(self.word(ValueBits::NULL)),
-            Bc::LdaTheHole => set_acc!(self.word(ValueBits::UNINIT)),
-            Bc::LdaTrue => set_acc!(self.word(ValueBits::TRUE)),
-            Bc::LdaFalse => set_acc!(self.word(ValueBits::FALSE)),
-            Bc::LdaConstant => match act.f.constant(o[0]) {
-                Some(Constant::Number(x)) => {
-                    #[expect(clippy::cast_possible_truncation, reason = "checked by converting back")]
-                    let i = *x as i32;
-                    let v = if f64::from(i) == *x && !(i == 0 && x.is_sign_negative()) { self.int(i) } else { self.emit(Op::F64(*x), Rep::F64) };
-                    set_acc!(v);
-                }
-                Some(Constant::String(s)) if s.is_empty() => set_acc!(self.string_empty()),
-                Some(Constant::String(s)) if s.len() == 1 && s.as_bytes()[0] < 128 => set_acc!(self.string_byte(s.as_bytes()[0])),
-                Some(Constant::Utf16(u)) if u.is_empty() => set_acc!(self.string_empty()),
-                Some(Constant::Utf16(u)) if u.len() == 1 && u[0] < 128 => set_acc!(self.string_byte(u8::try_from(u[0]).unwrap_or(0))),
-                Some(Constant::String(_) | Constant::Utf16(_)) => {
-                    let v = self.emit(Op::Call(Helper::Constant(act.id, u32::try_from(o[0]).unwrap_or(0)), Vec::new(), None), Rep::Word);
-                    set_acc!(v);
-                }
-                _ => return Err(Reject::Unsupported),
-            },
-            Bc::Ldar => set_acc!(Self::reg(act, st, o[0])?),
-            Bc::Star => Self::set_reg(act, st, o[0], acc)?,
-            Bc::Mov => {
-                let v = Self::reg(act, st, o[0])?;
-                Self::set_reg(act, st, o[1], v)?;
-            }
-            Bc::Add | Bc::Sub | Bc::Mul | Bc::Div | Bc::Mod | Bc::BitwiseAnd | Bc::BitwiseOr | Bc::BitwiseXor | Bc::ShiftLeft | Bc::ShiftRight | Bc::ShiftRightLogical => {
-                let l = Self::reg(act, st, o[0])?;
-                let op = Self::binary_op(d.bytecode);
-                let v = if d.bytecode == Bc::Add && self.hint(act.id, pc) & HINT_GENERIC != 0 { self.concat_values(act, st, l, st.r.acc, pc) } else { self.arith(act, st, op, l, st.r.acc, pc)? };
-                set_acc!(v);
-            }
-            Bc::AddSmi | Bc::SubSmi | Bc::MulSmi | Bc::DivSmi | Bc::ModSmi | Bc::BitwiseAndSmi | Bc::BitwiseOrSmi | Bc::BitwiseXorSmi | Bc::ShiftLeftSmi | Bc::ShiftRightSmi | Bc::ShiftRightLogicalSmi => {
-                let r = self.int(i32::try_from(o[0]).unwrap_or(0));
-                let op = Self::binary_op(d.bytecode);
-                let v = if d.bytecode == Bc::AddSmi && self.hint(act.id, pc) & HINT_GENERIC != 0 { self.concat_values(act, st, acc, r, pc) } else { self.arith(act, st, op, acc, r, pc)? };
-                set_acc!(v);
-            }
-            Bc::Inc | Bc::Dec => {
-                let one = self.int(1);
-                let op = if d.bytecode == Bc::Inc { BinaryOp::Add } else { BinaryOp::Sub };
-                let v = self.arith(act, st, op, acc, one, pc)?;
-                set_acc!(v);
-            }
-            Bc::TestLessThan | Bc::TestGreaterThan | Bc::TestLessThanOrEqual | Bc::TestGreaterThanOrEqual => {
-                let l = Self::reg(act, st, o[0])?;
-                let op = match d.bytecode {
-                    Bc::TestLessThan => CompareOp::Lt,
-                    Bc::TestGreaterThan => CompareOp::Gt,
-                    Bc::TestLessThanOrEqual => CompareOp::Le,
-                    _ => CompareOp::Ge,
-                };
-                let v = self.compare(act, st, op, l, acc, pc)?;
-                set_acc!(v);
-            }
-            Bc::TestEqualStrict => {
-                let l = Self::reg(act, st, o[0])?;
-                let v = self.strict_equals(act, st, l, acc, pc)?;
-                set_acc!(v);
-            }
-            Bc::TestEqual => {
-                let l = Self::reg(act, st, o[0])?;
+    /// The constant `k` as a value: numbers unboxed, short strings from the context's tables.
+    fn pool(&mut self, act: &Act<'e>, k: usize) -> R<V> {
+        Ok(match act.f.constant(k) {
+            Some(Constant::Number(x)) => self.number(*x),
+            Some(Constant::String(s)) if s.is_empty() => self.string_empty(),
+            Some(Constant::String(s)) if s.len() == 1 && s.as_bytes()[0] < 128 => self.string_byte(s.as_bytes()[0]),
+            Some(Constant::Utf16(u)) if u.is_empty() => self.string_empty(),
+            Some(Constant::Utf16(u)) if u.len() == 1 && u[0] < 128 => self.string_byte(u8::try_from(u[0]).unwrap_or(0)),
+            Some(Constant::String(_) | Constant::Utf16(_) | Constant::BigInt(_)) => self.emit(Op::Call(Helper::Constant(act.id, u32::try_from(k).unwrap_or(0)), Vec::new(), None), Rep::Word),
+            _ => return Err(Reject::Unsupported),
+        })
+    }
+
+    fn number(&mut self, x: f64) -> V {
+        #[expect(clippy::cast_possible_truncation, reason = "checked by converting back")]
+        let i = x as i32;
+        if f64::from(i) == x && !(i == 0 && x.is_sign_negative()) { self.int(i) } else { self.emit(Op::F64(x), Rep::F64) }
+    }
+
+    /// The JS binary operation of an arithmetic instruction.
+    fn binary_op(op: Bc) -> Option<BinaryOp> {
+        Some(match op {
+            Bc::Add | Bc::AddImm | Bc::FAdd => BinaryOp::Add,
+            Bc::Sub | Bc::FSub => BinaryOp::Sub,
+            Bc::Mul | Bc::FMul => BinaryOp::Mul,
+            Bc::Div | Bc::FDiv => BinaryOp::Div,
+            Bc::Mod | Bc::FRem => BinaryOp::Rem,
+            Bc::Exp => BinaryOp::Exp,
+            Bc::And | Bc::AndImm => BinaryOp::BitAnd,
+            Bc::Or | Bc::OrImm => BinaryOp::BitOr,
+            Bc::Xor | Bc::XorImm => BinaryOp::BitXor,
+            Bc::Shl | Bc::ShlImm => BinaryOp::Shl,
+            Bc::Sar | Bc::SarImm => BinaryOp::Shr,
+            Bc::Shr | Bc::ShrImm => BinaryOp::UShr,
+            _ => return None,
+        })
+    }
+
+    /// A comparison: what it compares, and whether its result is negated.
+    fn compare_op(op: Bc) -> Option<(CompareOp, bool)> {
+        Some(match op {
+            Bc::Seq | Bc::JumpIfEq | Bc::JumpIfEqImm | Bc::FEq | Bc::JumpIfFEq => (CompareOp::StrictEq, false),
+            Bc::Sne | Bc::JumpIfNe | Bc::JumpIfNeImm | Bc::FNe | Bc::JumpIfFNe => (CompareOp::StrictEq, true),
+            Bc::LooseEq => (CompareOp::Eq, false),
+            Bc::Slt | Bc::JumpIfLt | Bc::JumpIfLtImm | Bc::FLt | Bc::JumpIfFLt => (CompareOp::Lt, false),
+            Bc::Sle | Bc::JumpIfLe | Bc::JumpIfLeImm | Bc::FLe | Bc::JumpIfFLe => (CompareOp::Le, false),
+            Bc::Sgt | Bc::JumpIfGt | Bc::JumpIfGtImm | Bc::FGt | Bc::JumpIfFGt => (CompareOp::Gt, false),
+            Bc::Sge | Bc::JumpIfGe | Bc::JumpIfGeImm | Bc::FGe | Bc::JumpIfFGe => (CompareOp::Ge, false),
+            _ => return None,
+        })
+    }
+
+    fn comparison(&mut self, act: &Act<'e>, st: &mut St, op: CompareOp, negate: bool, l: V, r: V, pc: usize) -> R<V> {
+        let v = match op {
+            CompareOp::StrictEq => self.strict_equals(act, st, l, r, pc)?,
+            CompareOp::Eq => {
                 let num = |r: Rep| matches!(r, Rep::I32 | Rep::F64);
-                let v = if num(self.g.rep(l)) && num(self.g.rep(acc)) {
-                    self.strict_equals(act, st, l, acc, pc)?
-                } else {
-                    self.helper_call(act, st, Helper::LooseEquals, &[l, acc], pc)
+                if num(self.g.rep(l)) && num(self.g.rep(r)) { self.strict_equals(act, st, l, r, pc)? } else { self.helper_call(act, st, Helper::LooseEquals, &[l, r], pc) }
+            }
+            _ => self.compare(act, st, op, l, r, pc)?,
+        };
+        Ok(if negate { self.not(v) } else { v })
+    }
+
+    /// `v === w` for a constant word `w`.
+    fn is_word(&mut self, v: V, w: u64) -> V {
+        let a = self.to_word(v);
+        let k = self.word(w);
+        self.emit(Op::CmpWord(Cond::Eq, a, k), Rep::Bool)
+    }
+
+    fn nullish(&mut self, v: V) -> V {
+        let u = self.is_word(v, ValueBits::UNDEFINED);
+        let n = self.is_word(v, ValueBits::NULL);
+        let either = self.emit(Op::Int(IntOp::Or, u, n, None), Rep::I32);
+        let z = self.int(0);
+        self.emit(Op::CmpInt(Cond::Ne, either, z), Rep::Bool)
+    }
+
+    /// Translates the instruction `w` at `pc` (Discussion #153, topic 4): three-address, every input and the output
+    /// named, so the state is only the registers.
+    fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, w: Insn) -> R<Flow> {
+        let Some(op) = w.op() else { return Err(Reject::Unsupported) };
+        if w.tier() == InsnTier::Raw {
+            return Err(Reject::Unsupported);
+        }
+        let (d, a, b) = (w.d(), w.a(), w.b());
+        let target = |off: i64| Cfg::at(pc, off);
+        let branch_to = target(i64::from(w.off()));
+        match op {
+            Bc::Mov => {
+                let v = Self::reg(st, a)?;
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::LoadInt => {
+                let v = self.int(w.imm32().cast_signed());
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::LoadConst => {
+                let v = self.pool(act, w.imm32() as usize)?;
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::LoadUndefined => Self::set_reg(st, d, self.undef)?,
+            Bc::LoadNull | Bc::LoadTrue | Bc::LoadFalse | Bc::LoadHole => {
+                let bits = match op {
+                    Bc::LoadNull => ValueBits::NULL,
+                    Bc::LoadTrue => ValueBits::TRUE,
+                    Bc::LoadFalse => ValueBits::FALSE,
+                    _ => ValueBits::UNINIT,
                 };
-                set_acc!(v);
+                let v = self.word(bits);
+                Self::set_reg(st, d, v)?;
             }
-            Bc::TestReferenceEqual => {
-                let l = Self::reg(act, st, o[0])?;
-                let (a, b) = (self.real(st, l), self.real(st, acc));
-                set_acc!(self.emit(Op::CmpWord(Cond::Eq, a, b), Rep::Bool));
+            Bc::Add | Bc::Sub | Bc::Mul | Bc::Div | Bc::Mod | Bc::Exp | Bc::And | Bc::Or | Bc::Xor | Bc::Shl | Bc::Sar | Bc::Shr | Bc::FAdd | Bc::FSub | Bc::FMul | Bc::FDiv | Bc::FRem => {
+                let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
+                let bin = Self::binary_op(op).ok_or(Reject::Unsupported)?;
+                let generic = self.hint(act.id, pc) & HINT_GENERIC != 0;
+                let v = match bin {
+                    BinaryOp::Add if generic => self.concat_values(act, st, l, r, pc),
+                    BinaryOp::Exp => self.generic_binary(act, st, bin, l, r, pc)?,
+                    _ => self.arith(act, st, bin, l, r, pc)?,
+                };
+                Self::set_reg(st, d, v)?;
             }
-            Bc::TestInstanceOf => {
-                let l = Self::reg(act, st, o[0])?;
-                set_acc!(self.helper_call(act, st, Helper::InstanceOf, &[l, acc], pc));
+            Bc::AddImm | Bc::AndImm | Bc::OrImm | Bc::XorImm | Bc::ShlImm | Bc::SarImm | Bc::ShrImm => {
+                let l = Self::reg(st, a)?;
+                let r = self.int(i32::from(w.imm16()));
+                let bin = Self::binary_op(op).ok_or(Reject::Unsupported)?;
+                let v = if op == Bc::AddImm && self.hint(act.id, pc) & HINT_GENERIC != 0 {
+                    // `++` / `--` on a non-number: ToNumeric first, so never string concatenation, and BigInt stays
+                    // BigInt.
+                    let n = i8::try_from(w.imm16()).map_err(|_| Reject::Unsupported)?;
+                    self.helper_call(act, st, Helper::Increment(n), &[l], pc)
+                } else {
+                    self.arith(act, st, bin, l, r, pc)?
+                };
+                Self::set_reg(st, d, v)?;
             }
-            Bc::Negate => {
-                let v = match self.as_float(act, st, acc, pc)? {
-                    Some(x) => {
+            Bc::Neg | Bc::FNeg => {
+                let x = Self::reg(st, a)?;
+                let v = match self.as_float(act, st, x, pc)? {
+                    Some(f) => {
                         let m = self.emit(Op::F64(-1.0), Rep::F64);
-                        self.emit(Op::Float(FloatOp::Mul, x, m), Rep::F64)
+                        self.emit(Op::Float(FloatOp::Mul, f, m), Rep::F64)
                     }
-                    None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Neg), &[acc], pc),
+                    None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Neg), &[x], pc),
                 };
-                set_acc!(v);
+                Self::set_reg(st, d, v)?;
             }
-            Bc::BitwiseNot => {
-                let v = match self.as_int(act, st, acc, pc)? {
-                    Some(x) => {
+            Bc::Not => {
+                let x = Self::reg(st, a)?;
+                let v = match self.as_int(act, st, x, pc)? {
+                    Some(i) => {
                         let m = self.int(-1);
-                        self.emit(Op::Int(IntOp::Xor, x, m, None), Rep::I32)
+                        self.emit(Op::Int(IntOp::Xor, i, m, None), Rep::I32)
                     }
-                    None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::BitNot), &[acc], pc),
+                    None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::BitNot), &[x], pc),
                 };
-                set_acc!(v);
+                Self::set_reg(st, d, v)?;
             }
-            Bc::TypeOf => set_acc!(self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Typeof), &[acc], pc)),
-            Bc::ToBoolean => {
-                let f = self.truthy(st, acc);
-                set_acc!(f);
+            Bc::Seq | Bc::Sne | Bc::LooseEq | Bc::Slt | Bc::Sle | Bc::Sgt | Bc::Sge | Bc::FEq | Bc::FNe | Bc::FLt | Bc::FLe | Bc::FGt | Bc::FGe => {
+                let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
+                let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
+                let v = self.comparison(act, st, cmp, negate, l, r, pc)?;
+                Self::set_reg(st, d, v)?;
             }
-            Bc::GetKeyedProperty => {
-                let obj = Self::reg(act, st, o[0])?;
-                set_acc!(self.helper_call(act, st, Helper::GetKeyed, &[obj, acc], pc));
+            Bc::JumpIfEq | Bc::JumpIfNe | Bc::JumpIfLt | Bc::JumpIfLe | Bc::JumpIfGt | Bc::JumpIfGe | Bc::JumpIfFEq | Bc::JumpIfFNe | Bc::JumpIfFLt | Bc::JumpIfFLe | Bc::JumpIfFGt | Bc::JumpIfFGe => {
+                let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
+                let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
+                let flag = self.comparison(act, st, cmp, negate, l, r, pc)?;
+                return Ok(Flow::Branch(flag, branch_to, true));
             }
-            Bc::SetKeyedProperty => {
-                let obj = Self::reg(act, st, o[0])?;
-                let key = Self::reg(act, st, o[1])?;
-                let strict = act.f.strict();
-                self.helper_call(act, st, Helper::SetKeyed(strict), &[obj, key, acc], pc);
+            Bc::JumpIfEqImm | Bc::JumpIfNeImm | Bc::JumpIfLtImm | Bc::JumpIfLeImm | Bc::JumpIfGtImm | Bc::JumpIfGeImm => {
+                let l = Self::reg(st, a)?;
+                let r = self.int(i32::from(b.cast_signed()));
+                let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
+                let flag = self.comparison(act, st, cmp, negate, l, r, pc)?;
+                return Ok(Flow::Branch(flag, branch_to, true));
             }
-            Bc::TestUndetectable | Bc::TestNull | Bc::TestUndefined => {
-                let w = match d.bytecode {
-                    Bc::TestNull => ValueBits::NULL,
-                    _ => ValueBits::UNDEFINED,
-                };
-                if d.bytecode == Bc::TestUndetectable {
-                    return Err(Reject::Unsupported);
-                }
-                let a = self.to_word(acc);
-                let k = self.word(w);
-                set_acc!(self.emit(Op::CmpWord(Cond::Eq, a, k), Rep::Bool));
-            }
-            Bc::LogicalNot | Bc::ToBooleanLogicalNot => {
-                let b = if d.bytecode == Bc::LogicalNot && self.g.rep(acc) == Rep::Bool {
-                    acc
-                } else if d.bytecode == Bc::LogicalNot {
-                    let a = self.to_word(acc);
-                    let t = self.word(ValueBits::TRUE);
-                    self.emit(Op::CmpWord(Cond::Eq, a, t), Rep::Bool)
-                } else {
-                    self.truthy(st, acc)
-                };
-                set_acc!(self.not(b));
-            }
-            Bc::Jump | Bc::JumpConstant => return Ok(Flow::Jump(d.target)),
+            Bc::Jump => return Ok(Flow::Jump(branch_to)),
+            Bc::JumpLong => return Ok(Flow::Jump(target(i64::from(w.imm32().cast_signed())))),
             Bc::JumpLoop => {
-                let fs = self.state(act, st, d.target);
+                let fs = self.state(act, st, branch_to);
                 self.emit(Op::Poll(fs), Rep::None);
-                return Ok(Flow::Loop(d.target));
+                return Ok(Flow::Loop(branch_to));
             }
-            Bc::JumpIfTrue | Bc::JumpIfTrueConstant | Bc::JumpIfFalse | Bc::JumpIfFalseConstant => {
-                let on_true = matches!(d.bytecode, Bc::JumpIfTrue | Bc::JumpIfTrueConstant);
-                let flag = if self.g.rep(acc) == Rep::Bool {
-                    acc
-                } else {
-                    let a = self.to_word(acc);
-                    let t = self.word(ValueBits::TRUE);
-                    self.emit(Op::CmpWord(Cond::Eq, a, t), Rep::Bool)
+            Bc::LoopInc => {
+                let x = Self::reg(st, a)?;
+                let one = self.int(1);
+                let v = self.arith(act, st, BinaryOp::Add, x, one, pc)?;
+                Self::set_reg(st, a, v)?;
+                let limit = Self::reg(st, b)?;
+                let more = self.compare(act, st, CompareOp::Lt, v, limit, pc)?;
+                return Ok(Flow::LoopIf(more, branch_to));
+            }
+            Bc::JumpIfTrue | Bc::JumpIfFalse => {
+                let x = Self::reg(st, a)?;
+                let flag = self.truthy(st, x);
+                return Ok(Flow::Branch(flag, branch_to, op == Bc::JumpIfTrue));
+            }
+            Bc::JumpIfUndefined | Bc::JumpIfNotUndefined | Bc::JumpIfNull | Bc::JumpIfNotNull => {
+                let x = Self::reg(st, a)?;
+                let bits = if matches!(op, Bc::JumpIfNull | Bc::JumpIfNotNull) { ValueBits::NULL } else { ValueBits::UNDEFINED };
+                let eq = self.is_word(x, bits);
+                return Ok(Flow::Branch(eq, branch_to, matches!(op, Bc::JumpIfUndefined | Bc::JumpIfNull)));
+            }
+            Bc::JumpIfNullish | Bc::JumpIfNotNullish => {
+                let x = Self::reg(st, a)?;
+                let flag = self.nullish(x);
+                return Ok(Flow::Branch(flag, branch_to, op == Bc::JumpIfNullish));
+            }
+            Bc::TestNull | Bc::TestUndefined => {
+                let x = Self::reg(st, a)?;
+                let v = self.is_word(x, if op == Bc::TestNull { ValueBits::NULL } else { ValueBits::UNDEFINED });
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::ToBoolean | Bc::LogicalNot => {
+                let x = Self::reg(st, a)?;
+                let f = self.truthy(st, x);
+                let v = if op == Bc::LogicalNot { self.not(f) } else { f };
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::ToNumber | Bc::ToNumeric => {
+                let x = Self::reg(st, a)?;
+                let v = match self.g.rep(x) {
+                    Rep::I32 | Rep::F64 => x,
+                    _ => match self.as_float(act, st, x, pc)? {
+                        Some(f) => f,
+                        None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Plus), &[x], pc),
+                    },
                 };
-                return Ok(Flow::Branch(flag, d.target, on_true));
+                Self::set_reg(st, d, v)?;
             }
-            Bc::JumpIfToBooleanTrue | Bc::JumpIfToBooleanTrueConstant | Bc::JumpIfToBooleanFalse | Bc::JumpIfToBooleanFalseConstant => {
-                let flag = self.truthy(st, acc);
-                return Ok(Flow::Branch(flag, d.target, matches!(d.bytecode, Bc::JumpIfToBooleanTrue | Bc::JumpIfToBooleanTrueConstant)));
+            Bc::TypeOf => {
+                let x = Self::reg(st, a)?;
+                let v = self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Typeof), &[x], pc);
+                Self::set_reg(st, d, v)?;
             }
-            Bc::JumpIfUndefined | Bc::JumpIfUndefinedConstant | Bc::JumpIfNotUndefined | Bc::JumpIfNotUndefinedConstant | Bc::JumpIfNull | Bc::JumpIfNullConstant | Bc::JumpIfNotNull | Bc::JumpIfNotNullConstant => {
-                let w = if matches!(d.bytecode, Bc::JumpIfNull | Bc::JumpIfNullConstant | Bc::JumpIfNotNull | Bc::JumpIfNotNullConstant) { ValueBits::NULL } else { ValueBits::UNDEFINED };
-                let a = self.to_word(acc);
-                let k = self.word(w);
-                let eq = self.emit(Op::CmpWord(Cond::Eq, a, k), Rep::Bool);
-                return Ok(Flow::Branch(eq, d.target, !matches!(d.bytecode, Bc::JumpIfNotUndefined | Bc::JumpIfNotUndefinedConstant | Bc::JumpIfNotNull | Bc::JumpIfNotNullConstant)));
+            Bc::InstanceOf => {
+                let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
+                let v = self.helper_call(act, st, Helper::InstanceOf, &[l, r], pc);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::GetKeyed => {
+                let (o, k) = (Self::reg(st, a)?, Self::reg(st, b)?);
+                let v = self.helper_call(act, st, Helper::GetKeyed, &[o, k], pc);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::SetKeyed | Bc::SetKeyedSloppy => {
+                let (o, k, v) = (Self::reg(st, a)?, Self::reg(st, b)?, Self::reg(st, d)?);
+                self.helper_call(act, st, Helper::SetKeyed(op == Bc::SetKeyed), &[o, k, v], pc);
             }
             Bc::Return => {
-                let v = if act.construct.is_some() && self.const_word(acc) == Some(ValueBits::UNDEFINED) { st.r.params[0] } else { acc };
+                let v = Self::reg(st, a)?;
                 if act.caller.is_some() {
+                    let v = match act.construct {
+                        Some((_, this)) if self.const_word(v) == Some(ValueBits::UNDEFINED) => this,
+                        Some(_) if !(Self::is_virtual(st, v) || self.g.rep(v) == Rep::Ptr) => return Err(Reject::Unsupported),
+                        _ => v,
+                    };
                     let b = self.cur.expect("a live block");
                     self.g.push(b, Op::Jump(u32::MAX), Rep::None);
                     self.cur = None;
@@ -2280,10 +2311,11 @@ impl<'e, 'p> Builder<'e, 'p> {
                 self.cur = None;
                 return Ok(Flow::End);
             }
-            Bc::ThrowReferenceErrorIfHole => {
-                let fs = self.state(act, st, pc);
-                if self.g.rep(acc) == Rep::Word && !Self::is_virtual(st, acc) {
-                    match self.const_word(acc) {
+            Bc::CheckHole => {
+                let v = Self::reg(st, d)?;
+                if self.g.rep(v) == Rep::Word && !Self::is_virtual(st, v) {
+                    let fs = self.state(act, st, pc);
+                    match self.const_word(v) {
                         Some(ValueBits::UNINIT) => {
                             self.emit(Op::Deopt(fs), Rep::None);
                             self.cur = None;
@@ -2291,143 +2323,133 @@ impl<'e, 'p> Builder<'e, 'p> {
                         }
                         Some(_) => {}
                         None => {
-                            self.emit(Op::CheckNotHole(acc, fs), Rep::None);
+                            self.emit(Op::CheckNotHole(v, fs), Rep::None);
                         }
                     }
                 }
             }
-            Bc::LdaCurrentContextSlot | Bc::LdaCurrentContextSlotNoCell | Bc::LdaImmutableCurrentContextSlot => {
-                let c = self.ctx_ptr(st.r.ctx);
-                Self::replace_ctx(st, c);
-                let v = self.load_slot(act, st, c, Self::env_index(o[0]), pc);
-                set_acc!(v);
-            }
-            Bc::StaCurrentContextSlot | Bc::StaCurrentContextSlotNoCell => {
-                let c = self.ctx_ptr(st.r.ctx);
-                Self::replace_ctx(st, c);
-                self.store_slot(act, st, c, Self::env_index(o[0]), acc, pc);
-            }
-            Bc::LdaContextSlot | Bc::LdaContextSlotNoCell | Bc::LdaImmutableContextSlot => {
-                let r = Self::reg(act, st, o[0])?;
+            Bc::LoadContext => {
+                let r = Self::reg(st, a)?;
                 let c = self.ctx_ptr(r);
-                let c = self.context_up(c, o[2]);
-                let v = self.load_slot(act, st, c, Self::env_index(o[1]), pc);
-                set_acc!(v);
+                Self::replace(st, r, c);
+                let v = self.load_slot(act, st, c, Self::env_index(b), pc);
+                Self::set_reg(st, d, v)?;
             }
-            Bc::StaContextSlot | Bc::StaContextSlotNoCell => {
-                let r = Self::reg(act, st, o[0])?;
+            Bc::StoreContext => {
+                let r = Self::reg(st, a)?;
                 let c = self.ctx_ptr(r);
-                let c = self.context_up(c, o[2]);
-                self.store_slot(act, st, c, Self::env_index(o[1]), acc, pc);
+                Self::replace(st, r, c);
+                let v = Self::reg(st, d)?;
+                self.store_slot(act, st, c, Self::env_index(b), v, pc);
             }
-            Bc::PushContext => {
-                let cur = st.r.ctx;
-                Self::set_reg(act, st, o[0], cur)?;
-                st.r.ctx = acc;
+            Bc::ContextUp => {
+                let r = Self::reg(st, a)?;
+                let c = self.ctx_ptr(r);
+                let up = self.context_up(c, b);
+                Self::set_reg(st, d, up)?;
             }
-            Bc::PopContext => {
-                let v = Self::reg(act, st, o[0])?;
-                st.r.ctx = v;
+            Bc::ContextOf => {
+                let f = Self::reg(st, a)?;
+                let p = self.object(act, st, f, pc);
+                let c = self.closure_env_on(st, p);
+                Self::set_reg(st, d, c)?;
             }
-            Bc::CreateFunctionContext if act.f.extension() => return Err(Reject::Unsupported),
-            Bc::CreateFunctionContext | Bc::CreateBlockContext => {
-                let (shape, n) = match d.bytecode {
-                    Bc::CreateFunctionContext => (act.f.scope(o[0]).map(|s| s.shape).or(act.f.function_scope()), u32::try_from(o[1]).unwrap_or(0)),
+            Bc::NewFunctionContext | Bc::NewBlockContext => {
+                if op == Bc::NewFunctionContext && act.f.extension() {
+                    return Err(Reject::Unsupported);
+                }
+                let k = usize::from(b);
+                let (shape, n) = match act.f.scope(k) {
+                    Some(s) => (s.shape, u32::try_from(s.slots).unwrap_or(0)),
+                    None if op == Bc::NewFunctionContext => (act.f.function_scope().ok_or(Reject::Unsupported)?, 0),
+                    None => return Err(Reject::Unsupported),
+                };
+                let parent = Self::reg(st, a)?;
+                let parent = self.to_word(parent);
+                let v = self.emit(Op::Call(Helper::CreateContext(shape, n), vec![parent], None), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::NewClosure => {
+                let r = Self::reg(st, a)?;
+                let c = self.ctx_ptr(r);
+                Self::replace(st, r, c);
+                let parent = self.to_word(c);
+                let f = self.emit(Op::Call(Helper::CreateClosure(act.id, u32::from(b)), vec![parent], None), Rep::Word);
+                st.heap.known.push(Fact::Env(f, c));
+                Self::set_reg(st, d, f)?;
+            }
+            Bc::NewObject => {
+                let v = self.object_literal(act, st, w.imm32() as usize)?;
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::NewObjectEmpty => {
+                let proto = self.emit(Op::CtxField(Ctx::OBJECT_PROTO), Rep::Ptr);
+                let id = self.emit(Op::Word(0), Rep::Ptr);
+                st.heap.objs.push((id, VObj { proto, shape: None, fields: Vec::new() }));
+                Self::set_reg(st, d, id)?;
+            }
+            Bc::NewRegExp => {
+                let fs = self.state(act, st, pc);
+                let v = self.emit(Op::Call(Helper::RegExpLiteral(act.id, u32::from(b), u32::from(a)), vec![], Some(fs)), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::LoadNewTarget => {
+                let v = act.construct.map_or(self.undef, |(nt, _)| nt);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::LoadGlobal | Bc::LoadGlobalTypeof => {
+                let v = self.global(act, st, w.imm32() as usize, pc, op == Bc::LoadGlobalTypeof)?;
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::GetNamed => {
+                let obj = Self::reg(st, a)?;
+                let v = self.get_named(act, st, obj, usize::from(b), pc)?;
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::SetNamed | Bc::SetNamedSloppy | Bc::DefineNamed => {
+                let (obj, v) = (Self::reg(st, a)?, Self::reg(st, d)?);
+                let store = match op {
+                    Bc::SetNamed => Store::Strict,
+                    Bc::SetNamedSloppy => Store::Sloppy,
+                    _ => Store::Define,
+                };
+                self.set_named(act, st, obj, usize::from(b), v, store, pc)?;
+            }
+            Bc::Call | Bc::CallNamed | Bc::CallGlobal | Bc::Construct => {
+                let (argc, base) = (usize::from(a), b);
+                let args = (0..argc).map(|i| Self::reg(st, base + 2 + u16::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
+                let dest = if matches!(op, Bc::Call | Bc::Construct) { d } else { base };
+                let v = match op {
+                    Bc::Call => {
+                        let (callee, this) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
+                        self.call(act, st, callee, this, args, pc, dest)?
+                    }
+                    Bc::CallNamed => {
+                        let this = Self::reg(st, base + 1)?;
+                        let callee = self.get_named(act, st, this, usize::from(d), pc)?;
+                        let callee = self.real(st, callee);
+                        Self::set_reg(st, base, callee)?;
+                        self.call(act, st, callee, this, args, pc, dest)?
+                    }
+                    Bc::CallGlobal => {
+                        let callee = self.global(act, st, usize::from(d), pc, false)?;
+                        Self::set_reg(st, base, callee)?;
+                        Self::set_reg(st, base + 1, self.undef)?;
+                        self.call(act, st, callee, self.undef, args, pc, dest)?
+                    }
                     _ => {
-                        let s = act.f.scope(o[0]).ok_or(Reject::Unsupported)?;
-                        (Some(s.shape), u32::try_from(s.slots).unwrap_or(0))
+                        let (callee, nt) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
+                        self.construct(act, st, callee, nt, args, pc, dest)?
                     }
                 };
-                let Some(shape) = shape else { return Err(Reject::Unsupported) };
-                let parent = self.to_word(st.r.ctx);
-                set_acc!(self.emit(Op::Call(Helper::CreateContext(shape, n), vec![parent], None), Rep::Word));
-            }
-            Bc::CreateClosure => {
-                let c = self.ctx_ptr(st.r.ctx);
-                Self::replace_ctx(st, c);
-                let parent = self.to_word(c);
-                let f = self.emit(Op::Call(Helper::CreateClosure(act.id, u32::try_from(o[0]).unwrap_or(0)), vec![parent], None), Rep::Word);
-                st.heap.known.push(Fact::Env(f, c));
-                set_acc!(f);
-            }
-            Bc::LdaGlobal => {
-                let v = self.global(act, st, o[0], o[1], pc, false)?;
-                set_acc!(v);
-            }
-            Bc::LdaGlobalInsideTypeof => {
-                let v = self.global(act, st, o[0], o[1], pc, true)?;
-                set_acc!(v);
-            }
-            Bc::GetNamedProperty => {
-                let obj = Self::reg(act, st, o[0])?;
-                let v = self.get_named(act, st, obj, o[1], o[2], pc)?;
-                set_acc!(v);
-            }
-            Bc::SetNamedProperty | Bc::DefineNamedOwnProperty => {
-                let obj = Self::reg(act, st, o[0])?;
-                self.set_named(act, st, obj, o[1], o[2], acc, d.bytecode == Bc::SetNamedProperty, pc)?;
-            }
-            Bc::CreateObjectLiteral => {
-                let v = self.object_literal(act, st, o[0], pc)?;
-                set_acc!(v);
-            }
-            Bc::CreateRegExpLiteral => {
-                let fs = self.state(act, st, pc);
-                let v = self.emit(Op::Call(Helper::RegExpLiteral(act.id, u32::try_from(o[0]).unwrap_or(0), u32::try_from(o[2]).unwrap_or(0)), vec![], Some(fs)), Rep::Word);
-                set_acc!(v);
-            }
-            Bc::CallUndefinedReceiver0 | Bc::CallUndefinedReceiver1 | Bc::CallUndefinedReceiver2 => {
-                let callee = Self::reg(act, st, o[0])?;
-                let n = (d.bytecode as u8 - Bc::CallUndefinedReceiver0 as u8) as usize;
-                let args = (0..n).map(|i| Self::reg(act, st, o[1 + i])).collect::<R<Vec<V>>>()?;
-                let v = self.call(act, st, callee, self.undef, args, o[1 + n], pc)?;
                 if self.cur.is_none() {
                     return Ok(Flow::End);
                 }
-                set_acc!(v);
-            }
-            Bc::CallProperty0 | Bc::CallProperty1 | Bc::CallProperty2 => {
-                let callee = Self::reg(act, st, o[0])?;
-                let this = Self::reg(act, st, o[1])?;
-                let n = (d.bytecode as u8 - Bc::CallProperty0 as u8) as usize;
-                let args = (0..n).map(|i| Self::reg(act, st, o[2 + i])).collect::<R<Vec<V>>>()?;
-                let v = self.call(act, st, callee, this, args, o[2 + n], pc)?;
-                if self.cur.is_none() {
-                    return Ok(Flow::End);
-                }
-                set_acc!(v);
-            }
-            Bc::CallUndefinedReceiver | Bc::CallProperty | Bc::CallAnyReceiver => {
-                let callee = Self::reg(act, st, o[0])?;
-                let n = usize::try_from(o[2]).unwrap_or(0);
-                let list = (0..n).map(|i| Self::reg(act, st, o[1] + i64::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
-                let (this, args) = if d.bytecode == Bc::CallUndefinedReceiver { (self.undef, list) } else {
-                    let mut l = list.into_iter();
-                    (l.next().unwrap_or(self.undef), l.collect())
-                };
-                let v = self.call(act, st, callee, this, args, o[3], pc)?;
-                if self.cur.is_none() {
-                    return Ok(Flow::End);
-                }
-                set_acc!(v);
-            }
-            Bc::Construct => {
-                let callee = Self::reg(act, st, o[0])?;
-                let n = usize::try_from(o[2]).unwrap_or(0);
-                let args = (0..n).map(|i| Self::reg(act, st, o[1] + i64::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
-                let v = self.construct(act, st, callee, acc, args, o[3], pc)?;
-                if self.cur.is_none() {
-                    return Ok(Flow::End);
-                }
-                set_acc!(v);
+                Self::set_reg(st, dest, v)?;
             }
             _ => return Err(Reject::Unsupported),
         }
         Ok(Flow::Next)
-    }
-
-    fn replace_ctx(st: &mut St, c: V) {
-        st.r.ctx = c;
     }
 
     fn not(&mut self, flag: V) -> V {
@@ -2435,28 +2457,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.emit(Op::CmpInt(Cond::Eq, flag, z), Rep::Bool)
     }
 
-    fn env_index(slot: OperandValue) -> u32 {
-        u32::try_from(slot).unwrap_or(0).saturating_sub(j8bytecode::Context::MIN_SLOTS)
+    fn env_index(slot: u16) -> u32 {
+        u32::from(slot).saturating_sub(j8bytecode::Context::MIN_SLOTS)
     }
 
-    fn binary_op(b: Bytecode) -> BinaryOp {
-        use Bytecode as Bc;
-        match b {
-            Bc::Add | Bc::AddSmi => BinaryOp::Add,
-            Bc::Sub | Bc::SubSmi => BinaryOp::Sub,
-            Bc::Mul | Bc::MulSmi => BinaryOp::Mul,
-            Bc::Div | Bc::DivSmi => BinaryOp::Div,
-            Bc::Mod | Bc::ModSmi => BinaryOp::Rem,
-            Bc::BitwiseOr | Bc::BitwiseOrSmi => BinaryOp::BitOr,
-            Bc::BitwiseXor | Bc::BitwiseXorSmi => BinaryOp::BitXor,
-            Bc::BitwiseAnd | Bc::BitwiseAndSmi => BinaryOp::BitAnd,
-            Bc::ShiftLeft | Bc::ShiftLeftSmi => BinaryOp::Shl,
-            Bc::ShiftRight | Bc::ShiftRightSmi => BinaryOp::Shr,
-            _ => BinaryOp::UShr,
-        }
-    }
-
-    fn global(&mut self, act: &Act<'e>, st: &mut St, name: OperandValue, slot: OperandValue, pc: usize, typeof_: bool) -> R<V> {
+    /// Global `#name`, read by the instruction at `pc` through its global feedback.
+    fn global(&mut self, act: &Act<'e>, st: &mut St, name: usize, pc: usize, typeof_: bool) -> R<V> {
         if self.hint(act.id, pc) & HINT_GENERIC == 0 {
             let nk = u32::try_from(name).unwrap_or(0);
             if let Some(v) = st.heap.known.iter().find_map(|f| match f {
@@ -2467,14 +2473,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             if !typeof_ {
                 let k = u32::try_from(self.g.globals.len()).unwrap_or(0);
-                self.g.globals.push((act.id, nk, u32::try_from(slot).unwrap_or(0)));
+                self.g.globals.push((act.id, nk, u32::try_from(pc).unwrap_or(0)));
                 let fs = self.state(act, st, pc);
                 let v = self.emit(Op::Global(k, None, fs), Rep::Word);
                 st.heap.known.push(Fact::Global(act.id.0, nk, v));
                 return Ok(v);
             }
         }
-        let fb = act.f.global(slot);
+        let fb = act.f.global(pc);
         if !typeof_
             && let Some(fb) = fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
@@ -2519,16 +2525,16 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
         }
         if self.log {
-            std::eprintln!("global {} slow (feedback {})", act.f.name(name), act.f.global(slot).is_some());
+            std::eprintln!("global {} slow (feedback {})", act.f.name(name), act.f.global(pc).is_some());
         }
         self.flush(st);
         let fs = self.state(act, st, pc);
-        let v = self.emit(Op::Call(Helper::LoadGlobal(act.id, u32::try_from(name).unwrap_or(0), u32::try_from(slot).unwrap_or(0), typeof_), vec![], Some(fs)), Rep::Word);
+        let v = self.emit(Op::Call(Helper::LoadGlobal(act.id, u32::try_from(pc).unwrap_or(0), typeof_), vec![], Some(fs)), Rep::Word);
         Self::forget(st);
         Ok(v)
     }
 
-    fn object_literal(&mut self, act: &Act<'e>, st: &mut St, k: OperandValue, pc: usize) -> R<V> {
+    fn object_literal(&mut self, act: &Act<'e>, st: &mut St, k: usize) -> R<V> {
         let Some(Constant::Object(b)) = act.f.constant(k) else { return Err(Reject::Unsupported) };
         let shape = act.f.literal_shape(k);
         let consts: Option<Vec<u64>> = b.properties.iter().map(|(_, v)| match v {
@@ -2539,7 +2545,6 @@ impl<'e, 'p> Builder<'e, 'p> {
             Some(LiteralValue::Undefined) => Some(ValueBits::UNDEFINED),
             _ => None,
         }).collect();
-        let _ = pc;
         if let Some(consts) = consts
             && (b.properties.is_empty() || shape.is_some())
         {
@@ -2559,5 +2564,7 @@ enum Flow {
     Jump(usize),
     Branch(V, usize, bool),
     Loop(usize),
+    /// A loop's back edge taken when the flag is set (`LoopInc`).
+    LoopIf(V, usize),
     End,
 }

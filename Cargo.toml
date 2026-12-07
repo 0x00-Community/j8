@@ -20,6 +20,7 @@ j8binding.workspace = true
 j8macros.workspace = true
 j8bytecode = { workspace = true, optional = true }
 j8executor = { workspace = true, optional = true }
+j8jit = { workspace = true, optional = true }
 j8builtins = { workspace = true, optional = true }
 j8platform = { workspace = true, optional = true }
 j8taskqueue = { workspace = true, optional = true }
@@ -50,7 +51,7 @@ taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
 # j8::jit: the speculative JIT, bytecode ⇒ machine code (x86-64 Unix and Windows, AArch64 Linux)
-jit = ["executor"]
+jit = ["executor", "dep:j8jit"]
 # j8::Json<T>: Rust values crossing as JSON-shaped data through serde
 json = ["j8binding/json"]
 # j8::napi: Node-API (the C interface native addons link against)

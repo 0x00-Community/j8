@@ -22,6 +22,8 @@ pub use j8builtins as builtins;
 pub use j8compiler as compiler;
 #[cfg(feature = "executor")]
 pub use j8executor as executor;
+#[cfg(feature = "jit")]
+pub use j8jit as jit;
 #[cfg(feature = "lockfree")]
 pub use j8lockfree as lockfree;
 #[cfg(feature = "napi")]
