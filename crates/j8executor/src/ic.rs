@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use j8framework::{JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value};
+use j8framework::{FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -415,5 +415,86 @@ impl Ic {
 impl GlobalIc {
     pub fn trace_keys(&self, t: &mut Tracer<'_>) {
         self.keep.borrow().iter().for_each(|k| k.trace(t));
+    }
+}
+
+/// The types an arithmetic or compare instruction has seen (Discussion #153, 6a): its operands and, for an
+/// arithmetic one, its result.
+#[derive(Default)]
+pub struct TypeHistory(Cell<u8>);
+
+impl TypeHistory {
+    /// A number that is an int32 (not `-0`).
+    pub const INT32: u8 = 1;
+    /// Any other number.
+    pub const F64: u8 = 2;
+    pub const STRING: u8 = 4;
+    pub const BIGINT: u8 = 8;
+    /// Anything else: undefined, null, booleans, symbols, objects.
+    pub const OTHER: u8 = 16;
+    /// An int32 operation whose result was not an int32.
+    pub const OVERFLOW: u8 = 32;
+
+    pub fn of(v: Value<'_>) -> u8 {
+        match v.kind() {
+            ValueKind::Number(n) => {
+                #[expect(clippy::cast_possible_truncation, reason = "checked to round-trip")]
+                let int = n == f64::from(n as i32) && !(n == 0.0 && n.is_sign_negative());
+                if int { Self::INT32 } else { Self::F64 }
+            }
+            ValueKind::String(_) => Self::STRING,
+            ValueKind::BigInt(_) => Self::BIGINT,
+            _ => Self::OTHER,
+        }
+    }
+
+    #[inline]
+    pub fn record(&self, seen: u8) {
+        let old = self.0.get();
+        if old | seen != old {
+            self.0.set(old | seen);
+        }
+    }
+
+    pub fn seen(&self) -> u8 {
+        self.0.get()
+    }
+}
+
+/// What a call has seen (6d): nothing yet, one target, or several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallSeen {
+    #[default]
+    None,
+    /// A closure of this function.
+    Function(FuncId),
+    /// A native function, by address.
+    Native(usize),
+    Many,
+}
+
+/// The call feedback of one instruction.
+#[derive(Default)]
+pub struct CallIc(Cell<CallSeen>);
+
+impl CallIc {
+    #[inline]
+    pub fn record(&self, callee: Value<'_>) {
+        let now = match callee.kind() {
+            ValueKind::Object(o) => match (o.closure(), o.native()) {
+                (Some(c), _) => CallSeen::Function(c.func),
+                (None, Some(n)) => CallSeen::Native(n.f as usize),
+                _ => CallSeen::Many,
+            },
+            _ => CallSeen::Many,
+        };
+        let old = self.0.get();
+        if old != now && old != CallSeen::Many {
+            self.0.set(if old == CallSeen::None { now } else { CallSeen::Many });
+        }
+    }
+
+    pub fn seen(&self) -> CallSeen {
+        self.0.get()
     }
 }

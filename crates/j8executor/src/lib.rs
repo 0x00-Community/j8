@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{Constant, Context, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
+use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{Scope, Closure, Code, ShapeKey, SmallStr, Collect, ContextKind, ContextName, ContextShape, ShapeId, Env, Error, ErrorKind, FuncId, FunctionInfo, ScopeLocal, Lazy, Invoke, JsEnv, JsObject, ObjectData, ObjectKind, Property, Resume, Slot, Step, Value, ValueKind};
 use j8lockfree::SegVec;
@@ -61,11 +61,16 @@ const NO_RESULT: usize = usize::MAX;
 
 /// Interpreter data and feedback, built the first time a function runs or is inspected.
 struct ExecutionData {
-    /// The inline cache of each instruction, by instruction index: an index into `ics` for property feedback, into
-    /// `globals` for global feedback, `NO_IC` for none.
+    /// The feedback of each instruction, by instruction index: an index into `ics` for property feedback, into
+    /// `globals` for global feedback, into `types` for a type history, into `loops` for a back-edge counter, `NO_IC`
+    /// for none.
     feedback: Box<[u32]>,
     ics: Box<[ic::Ic]>,
     globals: Box<[ic::GlobalIc]>,
+    types: Box<[ic::TypeHistory]>,
+    loops: Box<[Cell<u32>]>,
+    /// Call feedback, sorted by instruction index (Discussion #153, 6b).
+    calls: Box<[(u32, ic::CallIc)]>,
     /// The shape an object literal built from each constant had, by constant index.
     literals: Box<[Cell<Option<ShapeKey>>]>,
     /// The function reads its arguments after the prologue: `arguments`, a rest parameter or `new.fwd`.
@@ -79,7 +84,7 @@ struct ExecutionData {
 impl ExecutionData {
     #[cold]
     fn new(code: &j8bytecode::Code) -> Self {
-        let (mut properties, mut globals) = (0u32, 0u32);
+        let (mut properties, mut globals, mut types, mut loops) = (0u32, 0u32, 0u32, 0u32);
         let next = |count: &mut u32| {
             let i = *count;
             *count += 1;
@@ -88,14 +93,23 @@ impl ExecutionData {
         let feedback = code.insns.iter().map(|w| match w.op() {
             Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed) => next(&mut properties),
             Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
-            _ => NO_IC,
+            Some(op) => match op.spec().feedback() {
+                FeedbackKind::TypeHistory => next(&mut types),
+                FeedbackKind::LoopCounter => next(&mut loops),
+                _ => NO_IC,
+            },
+            None => NO_IC,
         }).collect();
+        let calls = code.insns.iter().enumerate().filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct))).map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default())).collect();
         let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
             feedback,
             ics: (0..properties).map(|_| ic::Ic::default()).collect(),
             globals: (0..globals).map(|_| ic::GlobalIc::default()).collect(),
+            types: (0..types).map(|_| ic::TypeHistory::default()).collect(),
+            loops: (0..loops).map(|_| Cell::new(0)).collect(),
+            calls,
             literals: code.constants.iter().map(|_| Cell::new(None)).collect(),
             keeps_args,
             generator,
@@ -111,6 +125,24 @@ impl ExecutionData {
     #[inline]
     fn global_ic(&self, pc: usize) -> &ic::GlobalIc {
         &self.globals[self.feedback[pc] as usize]
+    }
+
+    /// The type history of the arithmetic or compare instruction `pc`.
+    #[inline]
+    fn type_history(&self, pc: usize) -> &ic::TypeHistory {
+        &self.types[self.feedback[pc] as usize]
+    }
+
+    /// The back-edge counter of the loop instruction `pc`.
+    #[inline]
+    fn loop_counter(&self, pc: usize) -> &Cell<u32> {
+        &self.loops[self.feedback[pc] as usize]
+    }
+
+    /// The call feedback of the call instruction `pc`.
+    fn call_ic(&self, pc: usize) -> Option<&ic::CallIc> {
+        let pc = u32::try_from(pc).ok()?;
+        self.calls.binary_search_by_key(&pc, |(at, _)| *at).ok().map(|i| &self.calls[i].1)
     }
 }
 

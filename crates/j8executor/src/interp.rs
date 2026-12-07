@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use j8bytecode::{Constant, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
+use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime, Tier};
 use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
 use crate::{ic, Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State};
@@ -26,6 +26,17 @@ impl Executor<'_> {
             let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + off;
             st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
         };
+        // The type history (Discussion #153, 6a): the operand types now, the result type after the instruction.
+        let history = op.spec().feedback() == FeedbackKind::TypeHistory && w.tier() != Tier::Raw;
+        let mut operands = 0;
+        if history {
+            // `B` names `a, b, off`; the others `d, a, b`.
+            let [p, q, r] = op.spec().args();
+            let (first, second) = if op.spec().fmt() == Fmt::B { (p, q) } else { (q, r) };
+            let reg = |arg: Arg, i: usize| if arg == Arg::Reg { ic::TypeHistory::of(st.regs[i]) } else { 0 };
+            operands = reg(first, x) | reg(second, y);
+            prepared.type_history(f.insn).record(operands);
+        }
         let branch = |st: &mut State<'scope>, take: bool| {
             if take {
                 let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + i64::from(w.off());
@@ -89,6 +100,7 @@ impl Executor<'_> {
             Op::Jump => jump(st, i64::from(w.off())),
             Op::JumpLong => jump(st, i64::from(w.imm32().cast_signed())),
             Op::JumpLoop => {
+                Self::count_loop(prepared, f.insn);
                 jump(st, i64::from(w.off()));
                 return Ok(self.back_edge(a, budget));
             }
@@ -96,6 +108,7 @@ impl Executor<'_> {
                 let v = Self::binary(a, BinaryOp::Add, st.regs[x], Value::Number(1.0))?;
                 st.regs[x] = v;
                 if Self::compare(a, CompareOp::Lt, v, st.regs[y])? {
+                    Self::count_loop(prepared, f.insn);
                     jump(st, i64::from(w.off()));
                     return Ok(self.back_edge(a, budget));
                 }
@@ -374,6 +387,7 @@ impl Executor<'_> {
             Op::Call => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                Self::record_call(prepared, f.insn, callee);
                 return self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d);
             }
             Op::CallNamed => {
@@ -382,6 +396,7 @@ impl Executor<'_> {
                 let name = Self::name_at(loaded, usize::from(w.d()));
                 let callee = a.get_named(receiver, name)?;
                 st.regs[win] = callee;
+                Self::record_call(prepared, f.insn, callee);
                 return self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win);
             }
             Op::CallGlobal => {
@@ -390,6 +405,7 @@ impl Executor<'_> {
                 let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
                 st.regs[win] = callee;
                 st.regs[win + 1] = Value::Undefined;
+                Self::record_call(prepared, f.insn, callee);
                 return self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win);
             }
             Op::CallSpread => {
@@ -401,6 +417,9 @@ impl Executor<'_> {
             Op::Construct | Op::ConstructSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
+                if op == Op::Construct {
+                    Self::record_call(prepared, f.insn, callee);
+                }
                 let args = if op == Op::ConstructSpread { Self::spread_args(a, st, win + 2, argc)? } else { st.regs[win + 2..win + 2 + argc].to_vec() };
                 return self.construct_from(a, st, callee, args, new_target, win, d);
             }
@@ -515,10 +534,30 @@ impl Executor<'_> {
             }
             op => return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic()))),
         }
+        if history && op.spec().fmt() != Fmt::B {
+            let result = ic::TypeHistory::of(st.regs[d]);
+            let overflow = operands == ic::TypeHistory::INT32 && result == ic::TypeHistory::F64;
+            prepared.type_history(f.insn).record(result | if overflow { ic::TypeHistory::OVERFLOW } else { 0 });
+        }
         Ok(Flow::Next)
     }
 
     /// A loop back-edge: the interrupt and budget check.
+    /// Call feedback (Discussion #153, 6d).
+    #[inline]
+    fn record_call(prepared: &ExecutionData, pc: usize, callee: Value<'_>) {
+        if let Some(ic) = prepared.call_ic(pc) {
+            ic.record(callee);
+        }
+    }
+
+    /// A loop instruction took its back edge: the counter tier-up reads.
+    #[inline]
+    fn count_loop(prepared: &ExecutionData, pc: usize) {
+        let c = prepared.loop_counter(pc);
+        c.set(c.get().saturating_add(1));
+    }
+
     fn back_edge<'scope>(&self, a: &mut Scope<'scope, '_>, budget: &mut Budget<'_>) -> Flow<'scope> {
         match self.halts(a, budget) {
             Halt::Pause => Flow::Pause,
