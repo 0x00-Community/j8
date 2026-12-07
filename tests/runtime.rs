@@ -840,6 +840,85 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
 }
 
 #[test]
+fn direct_eval_inherits_constructor_and_method_context() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(r#"
+            function Ordinary(value = (eval)("new.target")) { return (() => eval("eval('new.target') === value && value"))() || undefined; }
+            const home = {
+                __proto__: { get value() { return this.n; }, set value(n) { this.n = n; }, add(n) { return this.n + n; } },
+                read(source) { return eval(source); },
+            };
+            class Base {
+                constructor(value) { this.value = value; this.nt = new.target; }
+                static get nameFromBase() { return this.name; }
+            }
+            class Derived extends Base {
+                #secret() { return 7; }
+                valueFromField = eval("new.target === undefined");
+                static label = eval("super.nameFromBase");
+                constructor() {
+                    let early;
+                    try { eval("super.value"); } catch (e) { early = e.name; }
+                    if (early !== "ReferenceError") throw new Error("uninitialized this");
+                    const result = (() => eval("eval('super(35)')"))();
+                    if (result !== this || this.nt !== Derived) throw new Error("wrong constructor context");
+                    try { eval("super(0)"); } catch (e) { this.duplicate = e.name; }
+                }
+                get total() { return this.#secret() + this.value; }
+            }
+            class InDefault extends Base {
+                constructor(instance = eval("super(5)")) {
+                    if (instance !== this) throw new Error("wrong default parameter context");
+                }
+            }
+            function* generator() { yield eval("new.target"); }
+        "#, "eval-context.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        let result = rt.eval(r#"
+            const d = new Derived();
+            const receiver = {n: 0};
+            home.read.call(receiver, "super.value = 40");
+            [
+                Ordinary() === undefined, new Ordinary() === Ordinary,
+                home.read("(() => super['value'])()") === undefined,
+                home.read.call(receiver, "super.add(2)"),
+                home.read.call(receiver, "class Inner { [super.value]() {} }; new Inner()[40] !== undefined"),
+                d.total, d.valueFromField, d.duplicate, Derived.label,
+                new InDefault().value, generator().next().value === undefined,
+            ].join("|")
+        "#, "eval-context-check.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        assert_eq!(rt.text(&result), "true|true|true|42|true|42|true|ReferenceError|Derived|5|true");
+    });
+}
+
+#[test]
+fn direct_eval_context_stops_at_ordinary_and_indirect_calls() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let r = rt.eval(r#"
+            const fails = fn => { try { fn(); return false; } catch (e) { return e instanceof SyntaxError; } };
+            const top = () => eval("new.target");
+            const obj = {
+                method() {
+                    return [
+                        fails(() => eval?.("new.target")),
+                        fails(() => (0, eval)("super.x")),
+                        fails(() => eval("super()")),
+                        fails(() => eval("function inner() { return super.x; }")),
+                        fails(function () { return eval("super.x"); }),
+                        function () { return eval("new.target"); }() === undefined,
+                    ];
+                },
+            };
+            [fails(top), ...obj.method()].every(Boolean)
+        "#, "eval-context-errors.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "true");
+    });
+}
+
+#[test]
 fn direct_eval_cannot_redeclare_parameters_during_initialization() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
