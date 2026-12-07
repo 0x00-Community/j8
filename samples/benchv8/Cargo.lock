@@ -431,6 +431,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
+name = "indexmap"
+version = "2.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+dependencies = [
+ "equivalent",
+ "hashbrown",
+]
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,7 +472,7 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "j8"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8binding",
  "j8builtins",
@@ -478,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "j8binding"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8framework",
  "j8lockfree",
@@ -486,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "j8builtins"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8framework",
  "libm",
@@ -500,14 +510,14 @@ dependencies = [
 
 [[package]]
 name = "j8bytecode"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8macros",
 ]
 
 [[package]]
 name = "j8compiler"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8bytecode",
  "j8framework",
@@ -519,23 +529,26 @@ dependencies = [
  "oxc_str",
  "oxc_syntax",
  "ryu-js",
+ "wasmparser",
 ]
 
 [[package]]
 name = "j8executor"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8bytecode",
  "j8compiler",
  "j8framework",
  "j8lockfree",
  "j8taskqueue",
+ "num-bigint 0.4.8",
+ "num-traits",
  "ryu-js",
 ]
 
 [[package]]
 name = "j8framework"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "hashbrown",
  "j8lockfree",
@@ -551,12 +564,13 @@ dependencies = [
 
 [[package]]
 name = "j8jit"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "clear-cache",
  "j8bytecode",
  "j8executor",
  "j8framework",
+ "j8lockfree",
  "libc",
  "mlirpass",
  "moremath",
@@ -565,11 +579,11 @@ dependencies = [
 
 [[package]]
 name = "j8lockfree"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "j8macros"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -580,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "j8platform"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dunce",
  "j8framework",
@@ -589,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "j8taskqueue"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "j8lockfree",
 ]
@@ -1013,9 +1027,9 @@ dependencies = [
 
 [[package]]
 name = "paragc"
-version = "0.7.2"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83cdbc306f93e391300ac3c861cf21d8b1528a75b816fd37a2d0d9a5a9570264"
+checksum = "3a29a0985670f7ebeb541b4e76dc23b22731818b36330a0bd0ccc7d89e26c0b9"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
@@ -1025,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "paragc-macros"
-version = "0.7.2"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a13fcc8e39ee59fff7904ffc8c279a1dde7ca5b889b1d6466089c9bbcfaba5e"
+checksum = "0a234d757a42e8b32475943ef6b9fdb1322d8ce6748bf0f8f0c2465e0080bdd2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1513,6 +1527,17 @@ dependencies = [
  "paste",
  "temporal_capi",
  "which",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.263.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
+dependencies = [
+ "bitflags 2.13.2",
+ "hashbrown",
+ "indexmap",
 ]
 
 [[package]]

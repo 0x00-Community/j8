@@ -111,7 +111,8 @@ mod jsc {
     pub type JsString = *mut c_void;
     pub type Value = *const c_void;
 
-    #[link(name = "libjavascriptcoregtk-6.0.so.1", kind = "dylib", modifiers = "+verbatim")]
+    #[cfg_attr(target_os = "macos", link(name = "JavaScriptCore", kind = "framework"))]
+    #[cfg_attr(not(target_os = "macos"), link(name = "libjavascriptcoregtk-6.0.so.1", kind = "dylib", modifiers = "+verbatim"))]
     unsafe extern "C" {
         pub fn JSContextGroupCreate() -> ContextGroup;
         pub fn JSContextGroupRelease(group: ContextGroup);

@@ -7,12 +7,12 @@ license = "MIT"
 publish = false
 readme = "README.md"
 
-# A sample is a package of its own, built against the published j8 (not part of the j8 workspace)
+# This independent package measures j8 from the current source checkout.
 [workspace]
 
 [dependencies]
 v8 = "=152.2.0"
-j8 = { version = "0.5.1", features = ["jit"] }
+j8 = { path = "../..", features = ["jit"] }
 
 [profile.release]
 debug = false
