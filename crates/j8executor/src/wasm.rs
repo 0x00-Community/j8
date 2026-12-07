@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 mod entity;
 mod gc;
+mod jit;
 mod js;
 mod simd;
 mod types;
@@ -12,6 +13,8 @@ pub use entity::{CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand,
 use entity::{Code, Ptr};
 use gc::{Objects, WasmObject, Word};
 pub use js::WebAssembly;
+pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
+use jit::WasmJit;
 use j8bytecode::{Constant, Insn, Op, WasmCatchKind, WasmMemArg, WasmRefType, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType, WasmTableType, WasmValType};
 use j8framework::{GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
@@ -218,11 +221,14 @@ pub struct WasmStore<'a, 'scope> {
     /// The registers of every frame: a `v128` takes two.
     stack: Vec<u64>,
     thrown: u64,
+    /// The JIT hot functions go to, if any.
+    tier: Option<&'a dyn WasmTier>,
+    ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0 }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, ctx: Self::new_ctx() }
     }
 
     fn registry(&self) -> j8lockfree::AtomicRef<'_, Types> {
@@ -523,6 +529,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             Some(inst) => {
                 let instance = inst.get();
                 let code = instance.module.code(func.index);
+                if let Some(m) = WasmJit::jitted(self, &code) {
+                    return WasmJit::machine(self, m.call, instance, &code, fp);
+                }
                 let frame = self.frame(instance, code, fp);
                 self.call(frame)
             }
@@ -705,10 +714,22 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         false
     }
 
+    /// Runs the one instruction `act` is at, for machine code.
+    fn step(&mut self, act: Activation<'scope>) -> Result<(), WasmTrap> {
+        let start = act.pc;
+        let mut frames: Vec<Activation<'scope>> = vec![act];
+        loop {
+            match self.run(&mut frames, Some(start)) {
+                Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
+                r => return r,
+            }
+        }
+    }
+
     fn call(&mut self, frame: Activation<'scope>) -> Result<(), WasmTrap> {
         let mut frames: Vec<Activation<'scope>> = vec![frame];
         loop {
-            match self.run(&mut frames) {
+            match self.run(&mut frames, None) {
                 Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
                 r => return r,
             }
@@ -830,9 +851,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "the interpreter loop: one arm per instruction")]
-    fn run(&mut self, frames: &mut Vec<Activation<'scope>>) -> Result<(), WasmTrap> {
+    /// Runs `frames` until they have all returned; with `single`, only the instruction `single` of the one frame
+    /// (and whatever it calls), for machine code's `step`.
+    fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
         let mc = self.mc;
-        while let Some(f) = frames.last_mut() {
+        loop {
+            let depth = frames.len();
+            let Some(f) = frames.last_mut() else { break };
+            if single.is_some_and(|s| depth == 1 && f.pc != s) {
+                return Ok(());
+            }
             let Some(&w) = f.code.code.insns.get(f.pc) else { return Err(WasmTrap::Unsupported) };
             let Some(op) = w.op() else { return Err(WasmTrap::Unsupported) };
             let at = f.pc;
@@ -908,6 +936,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                         self.copy(base, caller, argc);
                         fp = caller;
                         frames.pop();
+                        if frames.is_empty() {
+                            single = None;
+                        }
                     }
                     match callee.instance.get() {
                         None => self.host(callee, fp)?,
@@ -917,8 +948,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                             }
                             let i = i.get();
                             let code = i.module.code(callee.index);
-                            let next = self.frame(i, code, fp);
-                            frames.push(next);
+                            if let Some(m) = WasmJit::jitted(self, &code) {
+                                WasmJit::machine(self, m.call, i, &code, fp)?;
+                            } else {
+                                let next = self.frame(i, code, fp);
+                                frames.push(next);
+                            }
                         }
                     }
                 }
@@ -1094,6 +1129,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     Some(v) => self.stack[d] = v,
                     None => return Err(WasmTrap::Unsupported),
                 },
+            }
+            // A back edge: continue a hot loop in machine code.
+            if matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero)
+                && single.is_none()
+                && self.tier.is_some()
+                && frames.last().is_some_and(|f| f.pc <= at)
+            {
+                WasmJit::osr(self, frames)?;
             }
         }
         Ok(())

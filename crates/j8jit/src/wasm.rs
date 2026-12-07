@@ -4,14 +4,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use j8bytecode::{Decoded, OperandValue, WasmBytecode};
+use j8bytecode::{Constant, Ext, Fmt, Insn, Op};
 use j8executor::{WasmCtx, WasmJitFunction, WasmMachine, WasmScalar, WasmTier};
 use j8lockfree::{AtomicRefCell, OnceBox};
 use crate::stencil::{HoleKind, Stencil, Stencils};
 
 use crate::asm::{Alu, Asm, Cc, Label, RAX, RCX, RBP, RDI, RSI, R15};
 use crate::live::Template;
-use crate::runtime::Arena;
+use crate::arena::Arena;
 use crate::Compiler;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,11 +479,10 @@ impl Tpl {
             }
             St::Global { set } => {
                 let index = self.hole(0);
-                let (v, flag) = if set { (self.read(0, "i64"), self.c64(1)) } else { (self.c64(0), self.c64(0)) };
-                let r = self.line(&Template::call(GLOBAL, &["%ctx", &index, &v, &flag], &["i64"; 4], Some("i64")));
-                if !set {
-                    self.write(&r);
-                }
+                let disp = self.hole(1);
+                let regs = self.bin("add", "%fp", &disp, "i64");
+                let flag = self.c64(u64::from(set));
+                self.line(&Template::call(GLOBAL, &["%ctx", &index, &regs, &flag], &["i64"; 4], Some("i64")));
             }
             St::Indirect | St::CallRef => {
                 let packed = self.hole(0);
@@ -621,7 +620,7 @@ struct Use<'p> {
 impl<'t, 'f> Stitch<'t, 'f> {
     const FIRST_SLOT: i32 = Template::SPILL_TOP - 8 * Template::SPILL_WORDS - 8;
 
-    fn reg(&self, r: OperandValue) -> i32 {
+    fn reg(&self, r: u32) -> i32 {
         self.base + 8 * i32::try_from(r).unwrap_or(0)
     }
 
@@ -629,32 +628,27 @@ impl<'t, 'f> Stitch<'t, 'f> {
         self.base - 8
     }
 
-    fn index(&self, d: &Decoded<WasmBytecode>, rel: OperandValue) -> Option<usize> {
-        let byte = usize::try_from(OperandValue::try_from(d.offset).ok()? + rel).ok()?;
-        Some(*self.f.at.get(byte)? as usize)
+    /// The instruction `off` away from instruction `pc`.
+    fn index(pc: usize, off: i64) -> Option<usize> {
+        usize::try_from(i64::try_from(pc).ok()? + off).ok()
     }
 
-    fn target(&self, d: &Decoded<WasmBytecode>, rel: OperandValue) -> Option<Label> {
-        let i = self.index(d, rel)?;
-        self.labels.get(i).copied()
+    fn target(&self, pc: usize, off: i64) -> Option<Label> {
+        self.labels.get(Self::index(pc, off)?).copied()
     }
 
+    /// The offset a branch at `w` takes, if it is one the interpreter enters machine code at.
+    fn back_edge(w: Insn) -> Option<i64> {
+        match w.op()? {
+            Op::Jump | Op::JumpIfZero | Op::JumpIfNonZero => Some(i64::from(w.off())),
+            Op::JumpLong => Some(i64::from(w.imm32().cast_signed())),
+            _ => None,
+        }
+    }
+
+    /// Loop headers: where OSR may enter.
     fn headers(&self) -> Vec<usize> {
-        use WasmBytecode as B;
-        let mut out: Vec<usize> = self
-            .f
-            .ops
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, d)| {
-                let rel = match d.bytecode {
-                    B::Jump => d.operands[0],
-                    B::JumpIfZero | B::JumpIfNonZero => d.operands[1],
-                    _ => return None,
-                };
-                self.index(d, rel).filter(|&t| t <= pc)
-            })
-            .collect();
+        let mut out: Vec<usize> = self.f.code.insns.iter().enumerate().filter_map(|(pc, &w)| Self::index(pc, Self::back_edge(w)?).filter(|&t| t <= pc)).collect();
         out.sort_unstable();
         out.dedup();
         out
@@ -666,11 +660,11 @@ impl<'t, 'f> Stitch<'t, 'f> {
         self.a.store(RBP, self.io(), RSI);
         for i in 0..from {
             self.a.load(RAX, RSI, 8 * i32::try_from(i).ok()?);
-            self.a.store(RBP, self.reg(OperandValue::from(i)), RAX);
+            self.a.store(RBP, self.reg(i), RAX);
         }
         self.a.mov_ri(RAX, 0);
         for r in from..self.f.registers {
-            self.a.store(RBP, self.reg(OperandValue::from(r)), RAX);
+            self.a.store(RBP, self.reg(r), RAX);
         }
         Some(())
     }
@@ -695,7 +689,7 @@ impl<'t, 'f> Stitch<'t, 'f> {
         }
     }
 
-    fn emit(&mut self, st: St, operands: &[OperandValue], dest: Option<OperandValue>, consts: Vec<u64>, jump: Option<Label>) -> Option<()> {
+    fn emit(&mut self, st: St, operands: &[u32], dest: Option<u32>, consts: Vec<u64>, jump: Option<Label>) -> Option<()> {
         let piece = self.table.get(st)?;
         let operands = operands.iter().map(|&r| self.reg(r)).collect();
         let dest = dest.map(|r| self.reg(r));
@@ -703,27 +697,28 @@ impl<'t, 'f> Stitch<'t, 'f> {
         Some(())
     }
 
-    fn mov(&mut self, dst: OperandValue, src: OperandValue) {
+    fn mov(&mut self, dst: u32, src: u32) {
         if dst != src {
             self.a.load(RAX, RBP, self.reg(src));
             self.a.store(RBP, self.reg(dst), RAX);
         }
     }
 
-    fn ret(&mut self, first: OperandValue, n: u32) {
+    fn ret(&mut self, first: u32, n: u32) {
         self.a.load(RCX, RBP, self.io());
         for i in 0..n {
-            self.a.load(RAX, RBP, self.reg(first + OperandValue::from(i)));
+            self.a.load(RAX, RBP, self.reg(first + i));
             self.a.store(RCX, 8 * i32::try_from(i).unwrap_or(0), RAX);
         }
         self.a.mov_ri(RAX, WasmCtx::RETURNED);
         self.a.jmp(self.epilogue);
     }
 
+    /// Hands instruction `pc` to the interpreter.
     fn step(&mut self, pc: usize) -> Option<()> {
         let exit = self.exit;
         let disp = i64::from(self.base).cast_unsigned();
-        self.emit(St::Step, &[], None, vec![u64::try_from(pc).ok()?, disp, self.f.code], Some(exit))
+        self.emit(St::Step, &[], None, vec![u64::try_from(pc).ok()?, disp, self.f.this], Some(exit))
     }
 
     fn direct(&mut self, cell: u64, disp: u64, index: u64) -> Option<()> {
@@ -754,178 +749,188 @@ impl<'t, 'f> Stitch<'t, 'f> {
         self.a.store(R15, WasmCtx::DEPTH, RCX);
     }
 
-    fn memory(&self, d: &Decoded<WasmBytecode>, at: usize) -> Option<bool> {
-        if d.operands[at] != 0 {
-            return None;
-        }
-        self.f.memory64
-    }
-
-    #[expect(clippy::too_many_lines, reason = "one arm per bytecode with a stencil")]
-    fn op(&mut self, pc: usize, d: &Decoded<WasmBytecode>) -> Option<()> {
-        use WasmBytecode as B;
-        let o = d.operands;
-        let oob = self.oob;
+    fn simple(op: Op) -> Option<(St, usize)> {
+        use Op as O;
         let bin32 = |op| Some((St::Bin32(op), 2));
         let bin64 = |op| Some((St::Bin64(op), 2));
-        let simple = match d.bytecode {
-            B::I32Add => bin32(Ib::Add),
-            B::I32Sub => bin32(Ib::Sub),
-            B::I32Mul => bin32(Ib::Mul),
-            B::I32And => bin32(Ib::And),
-            B::I32Ior => bin32(Ib::Or),
-            B::I32Xor => bin32(Ib::Xor),
-            B::I32Shl => bin32(Ib::Shl),
-            B::I32ShrS => bin32(Ib::ShrS),
-            B::I32ShrU => bin32(Ib::ShrU),
-            B::I64Add => bin64(Ib::Add),
-            B::I64Sub => bin64(Ib::Sub),
-            B::I64Mul => bin64(Ib::Mul),
-            B::I64And => bin64(Ib::And),
-            B::I64Ior => bin64(Ib::Or),
-            B::I64Xor => bin64(Ib::Xor),
-            B::I64Shl => bin64(Ib::Shl),
-            B::I64ShrS => bin64(Ib::ShrS),
-            B::I64ShrU => bin64(Ib::ShrU),
-            B::I32Eq => Some((St::Cmp32(Ic::Eq), 2)),
-            B::I32Ne => Some((St::Cmp32(Ic::Ne), 2)),
-            B::I32LtS => Some((St::Cmp32(Ic::LtS), 2)),
-            B::I32LtU => Some((St::Cmp32(Ic::LtU), 2)),
-            B::I32GtS => Some((St::Cmp32(Ic::GtS), 2)),
-            B::I32GtU => Some((St::Cmp32(Ic::GtU), 2)),
-            B::I32LeS => Some((St::Cmp32(Ic::LeS), 2)),
-            B::I32LeU => Some((St::Cmp32(Ic::LeU), 2)),
-            B::I32GeS => Some((St::Cmp32(Ic::GeS), 2)),
-            B::I32GeU => Some((St::Cmp32(Ic::GeU), 2)),
-            B::I64Eq | B::RefEq => Some((St::Cmp64(Ic::Eq), 2)),
-            B::I64Ne => Some((St::Cmp64(Ic::Ne), 2)),
-            B::I64LtS => Some((St::Cmp64(Ic::LtS), 2)),
-            B::I64LtU => Some((St::Cmp64(Ic::LtU), 2)),
-            B::I64GtS => Some((St::Cmp64(Ic::GtS), 2)),
-            B::I64GtU => Some((St::Cmp64(Ic::GtU), 2)),
-            B::I64LeS => Some((St::Cmp64(Ic::LeS), 2)),
-            B::I64LeU => Some((St::Cmp64(Ic::LeU), 2)),
-            B::I64GeS => Some((St::Cmp64(Ic::GeS), 2)),
-            B::I64GeU => Some((St::Cmp64(Ic::GeU), 2)),
-            B::I32Eqz => Some((St::Eqz32, 1)),
-            B::I64Eqz | B::RefIsNull => Some((St::Eqz64, 1)),
-            B::F64Add => Some((St::FBin(Fb::Add), 2)),
-            B::F64Sub => Some((St::FBin(Fb::Sub), 2)),
-            B::F64Mul => Some((St::FBin(Fb::Mul), 2)),
-            B::F64Div => Some((St::FBin(Fb::Div), 2)),
-            B::F64Eq => Some((St::FCmp(Fc::Eq), 2)),
-            B::F64Ne => Some((St::FCmp(Fc::Ne), 2)),
-            B::F64Lt => Some((St::FCmp(Fc::Lt), 2)),
-            B::F64Gt => Some((St::FCmp(Fc::Gt), 2)),
-            B::F64Le => Some((St::FCmp(Fc::Le), 2)),
-            B::F64Ge => Some((St::FCmp(Fc::Ge), 2)),
+        match op {
+            O::Add => bin32(Ib::Add),
+            O::Sub => bin32(Ib::Sub),
+            O::Mul => bin32(Ib::Mul),
+            O::And => bin32(Ib::And),
+            O::Or => bin32(Ib::Or),
+            O::Xor => bin32(Ib::Xor),
+            O::Shl => bin32(Ib::Shl),
+            O::Sar => bin32(Ib::ShrS),
+            O::Shr => bin32(Ib::ShrU),
+            O::Add64 => bin64(Ib::Add),
+            O::Sub64 => bin64(Ib::Sub),
+            O::Mul64 => bin64(Ib::Mul),
+            O::And64 => bin64(Ib::And),
+            O::Or64 => bin64(Ib::Or),
+            O::Xor64 => bin64(Ib::Xor),
+            O::Shl64 => bin64(Ib::Shl),
+            O::Sar64 => bin64(Ib::ShrS),
+            O::Shr64 => bin64(Ib::ShrU),
+            O::Seq => Some((St::Cmp32(Ic::Eq), 2)),
+            O::Sne => Some((St::Cmp32(Ic::Ne), 2)),
+            O::Slt => Some((St::Cmp32(Ic::LtS), 2)),
+            O::SltU => Some((St::Cmp32(Ic::LtU), 2)),
+            O::Sgt => Some((St::Cmp32(Ic::GtS), 2)),
+            O::SgtU => Some((St::Cmp32(Ic::GtU), 2)),
+            O::Sle => Some((St::Cmp32(Ic::LeS), 2)),
+            O::SleU => Some((St::Cmp32(Ic::LeU), 2)),
+            O::Sge => Some((St::Cmp32(Ic::GeS), 2)),
+            O::SgeU => Some((St::Cmp32(Ic::GeU), 2)),
+            O::Seq64 | O::RefEq => Some((St::Cmp64(Ic::Eq), 2)),
+            O::Sne64 => Some((St::Cmp64(Ic::Ne), 2)),
+            O::Slt64 => Some((St::Cmp64(Ic::LtS), 2)),
+            O::SltU64 => Some((St::Cmp64(Ic::LtU), 2)),
+            O::Sgt64 => Some((St::Cmp64(Ic::GtS), 2)),
+            O::SgtU64 => Some((St::Cmp64(Ic::GtU), 2)),
+            O::Sle64 => Some((St::Cmp64(Ic::LeS), 2)),
+            O::SleU64 => Some((St::Cmp64(Ic::LeU), 2)),
+            O::Sge64 => Some((St::Cmp64(Ic::GeS), 2)),
+            O::SgeU64 => Some((St::Cmp64(Ic::GeU), 2)),
+            O::Eqz => Some((St::Eqz32, 1)),
+            O::Eqz64 | O::RefIsNull => Some((St::Eqz64, 1)),
+            O::FAdd => Some((St::FBin(Fb::Add), 2)),
+            O::FSub => Some((St::FBin(Fb::Sub), 2)),
+            O::FMul => Some((St::FBin(Fb::Mul), 2)),
+            O::FDiv => Some((St::FBin(Fb::Div), 2)),
+            O::FEq => Some((St::FCmp(Fc::Eq), 2)),
+            O::FNe => Some((St::FCmp(Fc::Ne), 2)),
+            O::FLt => Some((St::FCmp(Fc::Lt), 2)),
+            O::FGt => Some((St::FCmp(Fc::Gt), 2)),
+            O::FLe => Some((St::FCmp(Fc::Le), 2)),
+            O::FGe => Some((St::FCmp(Fc::Ge), 2)),
             _ => None,
-        };
-        if let Some((st, n)) = simple {
-            return self.emit(st, &o[1..=n], Some(o[0]), Vec::new(), None);
         }
-        let load = |ld| Some(St::Load(ld, false));
-        let loaded = match d.bytecode {
-            B::I32LoadMem | B::F32LoadMem => load(Ld::I32),
-            B::I64LoadMem | B::F64LoadMem => load(Ld::I64),
-            B::I32LoadMem8S => load(Ld::S8To32),
-            B::I32LoadMem8U => load(Ld::U8To32),
-            B::I32LoadMem16S => load(Ld::S16To32),
-            B::I32LoadMem16U => load(Ld::U16To32),
-            B::I64LoadMem8S => load(Ld::S8To64),
-            B::I64LoadMem8U => load(Ld::U8To64),
-            B::I64LoadMem16S => load(Ld::S16To64),
-            B::I64LoadMem16U => load(Ld::U16To64),
-            B::I64LoadMem32S => load(Ld::S32To64),
-            B::I64LoadMem32U => load(Ld::U32To64),
+    }
+
+    fn load(op: Op) -> Option<Ld> {
+        use Op as O;
+        Some(match op {
+            O::I32Load | O::F32Load => Ld::I32,
+            O::I64Load | O::F64Load => Ld::I64,
+            O::I32Load8S => Ld::S8To32,
+            O::I32Load8U => Ld::U8To32,
+            O::I32Load16S => Ld::S16To32,
+            O::I32Load16U => Ld::U16To32,
+            O::I64Load8S => Ld::S8To64,
+            O::I64Load8U => Ld::U8To64,
+            O::I64Load16S => Ld::S16To64,
+            O::I64Load16U => Ld::U16To64,
+            O::I64Load32S => Ld::S32To64,
+            O::I64Load32U => Ld::U32To64,
+            _ => return None,
+        })
+    }
+
+    fn store_width(op: Op) -> Option<u8> {
+        use Op as O;
+        match op {
+            O::I32Store8 | O::I64Store8 => Some(1),
+            O::I32Store16 | O::I64Store16 => Some(2),
+            O::I32Store | O::F32Store | O::I64Store32 => Some(4),
+            O::I64Store | O::F64Store => Some(8),
             _ => None,
-        };
-        if let Some(St::Load(ld, _)) = loaded {
-            let Some(wide) = self.memory(d, 2) else { return self.step(pc) };
-            let off = u64::try_from(o[3]).ok()?;
-            return self.emit(St::Load(ld, wide), &[o[1]], Some(o[0]), vec![off], Some(oob));
         }
-        let width = match d.bytecode {
-            B::I32StoreMem8 | B::I64StoreMem8 => Some(1),
-            B::I32StoreMem16 | B::I64StoreMem16 => Some(2),
-            B::I32StoreMem | B::F32StoreMem | B::I64StoreMem32 => Some(4),
-            B::I64StoreMem | B::F64StoreMem => Some(8),
-            _ => None,
-        };
-        if let Some(w) = width {
-            let Some(wide) = self.memory(d, 2) else { return self.step(pc) };
-            let off = u64::try_from(o[3]).ok()?;
-            return self.emit(St::Store(w, wide), &[o[0], o[1]], None, vec![off], Some(oob));
+    }
+
+    /// Whether the interpreter computes `op` as `d = scalar(a, b)`, which machine code can call instead.
+    fn scalar(op: Op) -> bool {
+        op.spec().fmt() == Fmt::R && !matches!(op.spec().ext(), Ext::V | Ext::G | Ext::E) && WasmScalar::handles(op)
+    }
+
+    fn op(&mut self, pc: usize, w: Insn) -> Option<()> {
+        use Op as O;
+        let op = w.op()?;
+        let (d, a, b) = (u32::from(w.d()), u32::from(w.a()), u32::from(w.b()));
+        let oob = self.oob;
+        if let Some((st, n)) = Self::simple(op) {
+            return self.emit(st, &[a, b][..n], Some(d), Vec::new(), None);
         }
-        match d.bytecode {
-            B::Mov => self.mov(o[0], o[1]),
-            B::I32Const | B::F32Const => {
-                let v = u64::from(u32::try_from(o[1] & OperandValue::from(u32::MAX)).ok()?);
-                self.emit(St::Const, &[], Some(o[0]), vec![v], None)?;
+        if let Some(ld) = Self::load(op) {
+            let Some(wide) = self.f.memory64 else { return self.step(pc) };
+            return self.emit(St::Load(ld, wide), &[a], Some(d), vec![u64::from(b)], Some(oob));
+        }
+        if let Some(width) = Self::store_width(op) {
+            let Some(wide) = self.f.memory64 else { return self.step(pc) };
+            return self.emit(St::Store(width, wide), &[a, d], None, vec![u64::from(b)], Some(oob));
+        }
+        match op {
+            O::Mov => self.mov(d, a),
+            O::LoadInt => self.emit(St::Const, &[], Some(d), vec![u64::from(w.imm32())], None)?,
+            O::LoadInt64 => self.emit(St::Const, &[], Some(d), vec![i64::from(w.imm32().cast_signed()).cast_unsigned()], None)?,
+            O::LoadConst => {
+                let Some(&Constant::Bits(v)) = self.f.code.constants.get(usize::try_from(w.imm32()).ok()?) else { return self.step(pc) };
+                self.emit(St::Const, &[], Some(d), vec![v], None)?;
             }
-            B::I64Const => self.emit(St::Const, &[], Some(o[0]), vec![o[1].cast_unsigned()], None)?,
-            B::I64ConstPool | B::F64Const => {
-                let v = *self.f.bits.get(usize::try_from(o[1]).ok()?)?;
-                self.emit(St::Const, &[], Some(o[0]), vec![v], None)?;
-            }
-            B::RefNull => self.emit(St::Const, &[], Some(o[0]), vec![0], None)?,
-            B::Select => self.emit(St::Select, &[o[1], o[2], o[3]], Some(o[0]), Vec::new(), None)?,
-            B::Jump => {
-                let l = self.target(d, o[0])?;
+            O::RefNull => self.emit(St::Const, &[], Some(d), vec![0], None)?,
+            O::Select => self.emit(St::Select, &[a, b, d], Some(d), Vec::new(), None)?,
+            O::Jump => {
+                let l = self.target(pc, i64::from(w.off()))?;
                 self.a.jmp(l);
             }
-            B::JumpIfZero | B::JumpIfNonZero => {
-                let l = self.target(d, o[1])?;
-                self.emit(St::BrIf { nonzero: d.bytecode == B::JumpIfNonZero, wide: false }, &[o[0]], None, Vec::new(), Some(l))?;
+            O::JumpLong => {
+                let l = self.target(pc, i64::from(w.imm32().cast_signed()))?;
+                self.a.jmp(l);
             }
-            B::BrOnNull | B::BrOnNonNull => {
-                let l = self.target(d, o[1])?;
-                self.emit(St::BrIf { nonzero: d.bytecode == B::BrOnNonNull, wide: true }, &[o[0]], None, Vec::new(), Some(l))?;
+            O::JumpIfZero | O::JumpIfNonZero => {
+                let l = self.target(pc, i64::from(w.off()))?;
+                self.emit(St::BrIf { nonzero: op == O::JumpIfNonZero, wide: false }, &[a], None, Vec::new(), Some(l))?;
             }
-            B::BrTable => {
-                let table = self.f.tables.get(usize::try_from(o[1]).ok()?)?;
-                let (last, entries) = table.split_last()?;
-                for (k, &byte) in entries.iter().enumerate() {
-                    let l = *self.labels.get(*self.f.at.get(byte as usize)? as usize)?;
-                    self.emit(St::BrEq, &[o[0]], None, vec![u64::try_from(k).ok()?], Some(l))?;
+            O::BrOnNull | O::BrOnNonNull => {
+                let l = self.target(pc, i64::from(w.off()))?;
+                self.emit(St::BrIf { nonzero: op == O::BrOnNonNull, wide: true }, &[a], None, Vec::new(), Some(l))?;
+            }
+            O::JumpTable => {
+                let Some(Constant::JumpTable(cases)) = self.f.code.constants.get(usize::from(w.b())) else { return None };
+                let first = i64::from(w.d().cast_signed());
+                for (k, &o) in cases.iter().enumerate() {
+                    if o != u32::MAX {
+                        let l = self.target(pc, i64::from(o))?;
+                        let case = i64::try_from(k).ok()? + first;
+                        self.emit(St::BrEq, &[a], None, vec![case.cast_unsigned()], Some(l))?;
+                    }
                 }
-                let l = *self.labels.get(*self.f.at.get(*last as usize)? as usize)?;
-                self.a.jmp(l);
             }
-            B::Return => self.ret(o[0], u32::try_from(o[1]).ok()?),
-            B::ReturnCall | B::ReturnCallIndirect | B::ReturnCallRef => {
+            O::ReturnN => self.ret(a, b),
+            O::ReturnCall | O::ReturnCallIndirect | O::ReturnCallRef => {
                 self.step(pc)?;
                 self.ret(0, self.f.results);
             }
-            B::CallFunction => {
+            O::CallFunction => {
                 let exit = self.exit;
-                let disp = i64::from(self.reg(o[1])).cast_unsigned();
-                let index = u64::try_from(o[0]).ok()?;
+                let disp = i64::from(self.reg(b)).cast_unsigned();
+                let index = u64::from(d);
                 match index.checked_sub(u64::from(self.f.imports)) {
                     Some(local) => self.direct(self.f.entries + local * u64::from(u64::BITS / u8::BITS), disp, index)?,
                     None => self.emit(St::Call, &[], None, vec![index, disp], Some(exit))?,
                 }
             }
-            B::GlobalGet => self.emit(St::Global { set: false }, &[], Some(o[0]), vec![o[1].cast_unsigned()], None)?,
-            B::GlobalSet => self.emit(St::Global { set: true }, &[o[1]], None, vec![o[0].cast_unsigned()], None)?,
-            B::CallIndirect => {
+            O::CallIndirect => {
                 let exit = self.exit;
-                let packed = (o[1].cast_unsigned() << u32::BITS) | o[0].cast_unsigned();
-                let disp = i64::from(self.reg(o[3])).cast_unsigned();
-                self.emit(St::Indirect, &[o[2]], None, vec![packed, disp], Some(exit))?;
+                let Some(&Constant::Indirect { table, ty }) = self.f.code.constants.get(usize::from(w.d())) else { return None };
+                let packed = (u64::from(table) << u32::BITS) | u64::from(ty);
+                let disp = i64::from(self.reg(b)).cast_unsigned();
+                self.emit(St::Indirect, &[b + a], None, vec![packed, disp], Some(exit))?;
             }
-            B::CallRef => {
+            O::CallRef => {
                 let exit = self.exit;
-                let disp = i64::from(self.reg(o[2])).cast_unsigned();
-                self.emit(St::CallRef, &[o[1]], None, vec![0, disp], Some(exit))?;
+                let disp = i64::from(self.reg(b)).cast_unsigned();
+                self.emit(St::CallRef, &[b + a], None, vec![0, disp], Some(exit))?;
             }
-            B::BrOnCast | B::BrOnCastFail => return None,
-            op if (op as u16) >> 8 != 0 => return None,
-            op if WasmScalar::handles(op) => {
-                let n = op.operand_types().len();
-                let b = if n > 2 { o[2] } else { o[1] };
-                self.emit(St::Scalar, &[o[1], b], Some(o[0]), vec![u64::from(op as u16)], Some(self.exit))?;
+            O::GlobalGet | O::GlobalSet => {
+                let disp = i64::from(self.reg(d)).cast_unsigned();
+                self.emit(St::Global { set: op == O::GlobalSet }, &[], None, vec![u64::from(w.imm32()), disp], None)?;
             }
+            O::BrOnCast | O::BrOnCastFail => return None,
+            op if Self::scalar(op) => {
+                self.emit(St::Scalar, &[a, b], Some(d), vec![u64::from(op.code())], Some(self.exit))?;
+            }
+            op if op.spec().fmt() == Fmt::B => return None,
             _ => self.step(pc)?,
         }
         Some(())
@@ -937,10 +942,10 @@ impl<'t, 'f> Stitch<'t, 'f> {
         let n = Template::SPILL_WORDS + 2 + regs;
         let frame = (n * 8 + 15) / 16 * 16 + 8;
         self.prologue(frame, f.params)?;
-        for (pc, d) in f.ops.iter().enumerate() {
+        for (pc, &w) in f.code.insns.iter().enumerate() {
             let l = self.labels[pc];
             self.a.bind(l);
-            self.op(pc, d)?;
+            self.op(pc, w)?;
         }
         self.a.bind(self.oob);
         self.a.mov_ri(RAX, WasmCtx::OUT_OF_BOUNDS);
@@ -968,7 +973,7 @@ impl<'t, 'f> Stitch<'t, 'f> {
     fn stitch(table: &'t Table, f: &'f WasmJitFunction<'f>) -> Option<Stitched> {
         let regs = i32::try_from(f.registers).ok()?;
         let mut a = Asm::default();
-        let labels = (0..f.ops.len()).map(|_| a.label()).collect();
+        let labels = (0..f.code.insns.len()).map(|_| a.label()).collect();
         let (oob, exit, epilogue, osr) = (a.label(), a.label(), a.label(), a.label());
         let base = Self::FIRST_SLOT - 8 * (regs - 1).max(0);
         let mut me = Stitch { table, f, a, base, labels, jumps: Vec::new(), relocs: Vec::new(), oob, exit, epilogue, osr };

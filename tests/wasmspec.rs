@@ -21,6 +21,8 @@ const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmspec.pass
 const UPDATE_ENV: &str = "J8_WASMSPEC_UPDATE";
 const VERBOSE_ENV: &str = "J8_WASMSPEC_VERBOSE";
 const COLLECT_ENV: &str = "J8_WASMSPEC_COLLECT";
+/// Set to run every function in machine code from its first call (`j8jit::WasmJit` with threshold 0).
+const JIT_ENV: &str = "J8_WASM_JIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -109,6 +111,7 @@ impl<'s> WasmHost<'s> for SpecHost {
 struct Spec<'p> {
     isolate: Isolate<'p>,
     st: State<'p>,
+    jit: Option<j8jit::WasmJit>,
 }
 
 struct State<'p> {
@@ -152,6 +155,7 @@ impl<'p> Spec<'p> {
             current: None,
             collect: std::env::var_os(COLLECT_ENV).is_some(),
             },
+            jit: std::env::var_os(JIT_ENV).map(|_| j8jit::WasmJit::from(0)),
         };
         s.reset();
         s
@@ -192,11 +196,14 @@ impl<'p> Spec<'p> {
     }
 
     fn with<R>(&mut self, f: impl for<'s> FnOnce(&Mutation<'s>, &mut WasmStore<'_, 's>, &State<'p>) -> R) -> R {
-        let this = &self.st;
+        let (this, jit) = (&self.st, self.jit.as_ref());
         self.isolate.scope(|mc| {
             let Some(types) = &this.types else { unreachable!("reset stashes the type registry") };
             let mut host = SpecHost;
             let mut store = WasmStore::new(mc, mc.fetch(types), &mut host);
+            if let Some(j) = jit {
+                store = store.with_tier(j);
+            }
             f(mc, &mut store, this)
         })
     }

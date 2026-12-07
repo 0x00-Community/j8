@@ -2,13 +2,14 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
 use j8framework::{Collect, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
-use super::WasmTrap;
+use super::{WasmMachine, WasmTrap};
 use super::types::Types;
 
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
@@ -22,12 +23,45 @@ pub struct Code {
     pub params: u32,
     pub results: u32,
     pub registers: u32,
+    /// Result words: the most a `retn` returns.
+    pub outputs: u32,
     pub memory64: Option<bool>,
+    /// Imported functions of the module.
+    pub imports: u32,
+    /// The module's machine entries (`WasmCompiled::entries`), by defined function.
+    pub entries: u64,
+    /// This function's machine entry in `entries`, if it is a defined function.
+    entry: Option<usize>,
+    /// The machine code, once compiled (zero entries if it could not be).
+    pub machine: OnceBox<WasmMachine>,
+    pub calls: AtomicU32,
+    pub loops: AtomicU32,
 }
 
 impl Code {
-    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>) -> Self {
-        Self { code: f.code.clone(), handlers: f.handlers.clone(), params: f.params, results: f.results, registers: u32::from(f.code.registers), memory64 }
+    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], index: Option<usize>) -> Self {
+        let outputs = f.code.insns.iter().filter(|w| w.op() == Some(j8bytecode::Op::ReturnN)).map(|w| u32::from(w.b())).max().unwrap_or(0);
+        Self {
+            code: f.code.clone(),
+            handlers: f.handlers.clone(),
+            params: f.params,
+            results: f.results,
+            registers: u32::from(f.code.registers),
+            outputs,
+            memory64,
+            imports,
+            entries: entries.as_ptr() as usize as u64,
+            entry: index.filter(|&i| i < entries.len()).map(|i| core::ptr::from_ref(&entries[i]) as usize),
+            machine: OnceBox::default(),
+            calls: AtomicU32::new(0),
+            loops: AtomicU32::new(0),
+        }
+    }
+
+    /// The word holding this function's machine entry, which calls from machine code read.
+    pub fn entry(&self) -> Option<&AtomicU64> {
+        // SAFETY: the cell is in the module's `entries`, which outlive every `Code` the module made.
+        self.entry.map(|a| unsafe { &*(a as *const AtomicU64) })
     }
 }
 
@@ -35,13 +69,18 @@ pub struct WasmCompiled {
     pub module: WasmModule,
     code: Box<[OnceBox<Arc<Code>>]>,
     inits: Box<[OnceBox<Arc<Code>>]>,
+    /// The machine entry of each defined function, zero until it has one.
+    entries: Box<[AtomicU64]>,
+    imports: u32,
 }
 
 impl From<WasmModule> for WasmCompiled {
     fn from(module: WasmModule) -> Self {
         let code = module.functions.iter().map(|_| OnceBox::default()).collect();
         let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
-        Self { module, code, inits }
+        let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
+        let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
+        Self { module, code, inits, entries, imports }
     }
 }
 
@@ -52,11 +91,11 @@ impl WasmCompiled {
     }
 
     pub fn code(&self, index: u32) -> Arc<Code> {
-        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64()))).clone()
+        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, Some(index as usize)))).clone()
     }
 
     pub fn init(&self, index: u32) -> Arc<Code> {
-        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64()))).clone()
+        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &self.entries, None))).clone()
     }
 }
 

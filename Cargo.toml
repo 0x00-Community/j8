@@ -66,6 +66,7 @@ j8builtins = { workspace = true, features = ["intl"] }
 j8platform.workspace = true
 j8bytecode.workspace = true
 j8compiler.workspace = true
+j8jit.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 wast = "263"
@@ -212,7 +213,7 @@ workspace = true
 resolver = "3"
 members = ["crates/*"]
 # The JIT reads the old bytecode: out of the build until it is ported to the new instruction set (branch 0.7)
-exclude = ["crates/j8jit"]
+
 
 [workspace.package]
 version = "0.6.3"
