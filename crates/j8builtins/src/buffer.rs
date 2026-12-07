@@ -591,15 +591,21 @@ impl Buffers {
             j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?))
         };
         let timeout = a.to_number(args.at(3))?;
-        let timeout = if timeout.is_nan() { None } else { Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok() };
+        let delay = if timeout.is_nan() {
+            None
+        } else {
+            Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok().map(|delay| {
+                if timeout > 0.0 { delay.max(Duration::from_nanos(1)) } else { delay }
+            })
+        };
         let expected = Self::raw(&kind.encode(&v));
         if ASYNC {
-            return a.wait_async(memory, at, kind.size(), expected, timeout);
+            return a.wait_async(memory, at, kind.size(), expected, delay);
         }
         if !a.can_block() {
             return Err(a.throw(ErrorKind::Type, "This agent is not allowed to block"));
         }
-        let result = memory.wait(at, kind.size(), expected, timeout, a.stop)?;
+        let result = memory.wait(at, kind.size(), expected, delay, a.stop)?;
         Ok(a.string(result.text()).into())
     }
 
@@ -612,12 +618,7 @@ impl Buffers {
             let limit = a.to_integer_or_infinity(args.at(2))?.max(0.0) as usize;
             limit
         };
-        let memory = match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).cloned(),
-            _ => None,
-        };
-        let count = if let Some(memory) = memory { a.notify_waiters(&memory, at, limit)? } else { 0 };
-        Ok(Self::number(count))
+        Ok(Self::number(a.notify_waiters(buffer, at, limit)?))
     }
 
     fn pause<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
