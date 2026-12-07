@@ -56,6 +56,64 @@ fn typed_slice_preserves_offsets_bits_and_species_effects() {
 }
 
 #[test]
+fn immutable_arraybuffer_preserves_reads_and_rejects_writes() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let result = rt.eval(r#"
+            const fail = (fn, kind = TypeError) => {
+                try { fn(); } catch (e) { if (e instanceof kind) return; throw e; }
+                throw new Error("missing exception");
+            };
+            const source = new Int32Array([1234, -56]);
+            const old = source.buffer;
+            const fixed = old.transferToImmutable(12);
+            const values = new Int32Array(fixed);
+            const view = new DataView(fixed);
+            if (!old.detached || source.length !== 0 || !fixed.immutable || fixed.resizable ||
+                fixed.maxByteLength !== 12 || values[2] !== 0) throw new Error("transfer state");
+            if (Atomics.load(values, 0) !== 1234 || Atomics.load(values, 1) !== -56 ||
+                view.getInt32(0, true) !== 1234 || Atomics.notify(values, 0, 1) !== 0)
+                throw new Error("read or notify");
+            const argument = { valueOf() { throw new Error("unexpected coercion"); } };
+            for (const name of ["add", "and", "compareExchange", "exchange", "or", "store", "sub", "xor"])
+                fail(() => Atomics[name](values, argument, argument, argument));
+            fail(() => view.setInt32(argument, argument));
+            fail(() => { "use strict"; values[0] = argument; });
+            if (Reflect.set(values, "0", argument) || Reflect.set(values, 99, argument))
+                throw new Error("wrote an immutable index");
+            const d = Object.getOwnPropertyDescriptor(values, "0");
+            if (d.writable || d.configurable || !d.enumerable || d.value !== 1234 ||
+                Reflect.defineProperty(values, "0", {value: 1}) ||
+                !Reflect.defineProperty(values, "0", {value: 1234}) ||
+                !Object.isFrozen(Object.freeze(values))) throw new Error("index descriptor");
+            const plain = fixed.slice();
+            new Int32Array(plain)[0] = 99;
+            if (plain.immutable || values[0] !== 1234 || !values.subarray(1).buffer.immutable)
+                throw new Error("view and copy aliasing");
+            const bytes = new Uint8Array([1, 2, 3]);
+            const snapshot = new Uint8Array(bytes.buffer.sliceToImmutable());
+            bytes[0] = 9;
+            if (snapshot.toBase64() !== "AQID") throw new Error("immutable read or copy");
+            fail(() => snapshot.setFromBase64("", { get alphabet() { throw new Error("options read"); } }));
+            fail(() => snapshot.setFromHex(""));
+            const decoded = new Uint8Array(2);
+            fail(() => decoded.setFromHex("aBxx"), SyntaxError);
+            if (decoded[0] !== 171 || decoded[1] !== 0 ||
+                decoded.setFromHex("8901xx").read !== 4 || decoded[1] !== 1)
+                throw new Error("hex partial writes");
+            const memory = new WebAssembly.Memory({initial: 1});
+            const wasm = memory.buffer;
+            fail(() => wasm.transferToImmutable());
+            if (wasm.detached || memory.grow(1) !== 1 || !wasm.detached)
+                throw new Error("Wasm detach key");
+            values.join(",")
+        "#, "immutable-buffer.js").unwrap_or_else(|error| panic!("{error:?}: {}", rt.exception_text()));
+        assert_eq!(rt.text(&result), "1234,-56,0");
+    });
+}
+
+#[test]
 fn typed_set_preserves_snapshot_and_conversion_order() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
