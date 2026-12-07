@@ -1233,6 +1233,9 @@ impl Executor<'_> {
     }
 
     fn lookup<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str) -> Result<Found<'scope>, Error> {
+        if matches!(name, "this" | "new.target" | ".eval_home" | ".this_function" | ".eval_brand" | ".eval_fields") {
+            return Ok(self.lexical_slot(env, name));
+        }
         let mut e = env;
         while let Some(c) = e {
             if let Some(ext) = c.extension {
@@ -1263,6 +1266,16 @@ impl Executor<'_> {
             return Ok(Found::Object(a.context.global));
         }
         Ok(Found::Nothing)
+    }
+
+    fn lexical_slot<'scope>(&self, mut env: Option<JsEnv<'scope>>, name: &str) -> Found<'scope> {
+        while let Some(c) = env {
+            if let Some((i, n)) = c.shape.and_then(|s| self.context_shape(s).slot(name)) {
+                return Found::Slot(c, i, Mutability::from(n));
+            }
+            env = c.parent;
+        }
+        Found::Nothing
     }
 
     fn unscopable<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, name: &str) -> Result<bool, Error> {
@@ -1900,10 +1913,20 @@ impl Executor<'_> {
                 let flags = u8::try_from(o[1]).unwrap_or(0);
                 let s = flags & j8bytecode::StoreLookupSlotFlags::STRICT != 0;
                 let mut env = f.env(regs);
-                if flags & j8bytecode::StoreLookupSlotFlags::LOOKUP_HOISTING != 0 {
-                    env = self.declaration_context(env);
+                if flags & j8bytecode::StoreLookupSlotFlags::INITIALIZE_THIS != 0 {
+                    let Found::Slot(c, i, _) = self.lexical_slot(env, "this") else {
+                        return Err(a.throw(ErrorKind::Reference, "Missing derived constructor this binding"));
+                    };
+                    if !matches!(c.load(i).kind(), ValueKind::Uninit) {
+                        return Err(a.throw(ErrorKind::Reference, "Super constructor may only be called once"));
+                    }
+                    Env::set(c, a.mc, i, *acc);
+                } else {
+                    if flags & j8bytecode::StoreLookupSlotFlags::LOOKUP_HOISTING != 0 {
+                        env = self.declaration_context(env);
+                    }
+                    self.lookup_store(a, env, name, *acc, s)?;
                 }
-                self.lookup_store(a, env, name, *acc, s)?;
             }
             B::GetNamedProperty => {
                 let obj = r!(0);
@@ -2652,7 +2675,7 @@ impl Executor<'_> {
                 if !real {
                     return Ok(callee);
                 }
-                let strict = arg(3).as_number().is_some_and(|x| x != 0.0);
+                let (caller, strict) = j8compiler::EvalCaller::decode(arg(3).as_number());
                 let src = s.source_text();
                 let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
@@ -2662,7 +2685,7 @@ impl Executor<'_> {
                     },
                     None => &[],
                 };
-                let module = match j8compiler::compile_direct_with_parameters(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters) {
+                let module = match j8compiler::compile_direct_with_caller(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
                     Ok(m) => m,
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),
