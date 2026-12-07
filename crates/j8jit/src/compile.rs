@@ -1,61 +1,83 @@
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use mliruno::format::MlirOpt;
-use mliruno::llvm::{StencilEmit, Stencils};
-use mliruno::pass::{Body, Ctx, Interfaces, PassManager, Passes};
+use mliruno::context::Context;
+use mliruno::format::{dialect, Dialects, ParseError, SsaCfg};
+use mliruno::pass::{Canonicalize, CommonSubexpressionElimination, PassCx, PassError, PassManager};
+
+use crate::stencil::{StencilEmit, Stencils};
+
+/// A backend's complaint about the IR it was given.
+#[derive(Clone, Debug)]
+pub struct Error(pub String);
 
 pub struct MachineCode {
-    pub name: alloc::string::String,
+    pub name: String,
     pub bytes: Vec<u8>,
-    pub relocs: Vec<(usize, alloc::string::String)>,
+    pub relocs: Vec<(usize, String)>,
 }
 
 pub trait Backend: Sync {
-    fn emit(&self, body: &Body<'_>, root: mliruno::format::OpId) -> Result<Vec<MachineCode>, mliruno::format::Error>;
+    fn emit(&self, ssa: &SsaCfg<'_>) -> Result<Vec<MachineCode>, Error>;
 }
 
 #[derive(Clone, Debug)]
 pub enum CompileError {
-    Backend(alloc::string::String),
+    Backend(String),
 }
 
-impl From<mliruno::format::Error> for CompileError {
-    fn from(e: mliruno::format::Error) -> Self {
+impl From<Error> for CompileError {
+    fn from(e: Error) -> Self {
         CompileError::Backend(e.0)
     }
 }
 
+impl From<ParseError> for CompileError {
+    fn from(e: ParseError) -> Self {
+        CompileError::Backend(alloc::format!("parse: {e}"))
+    }
+}
+
+impl From<PassError> for CompileError {
+    fn from(e: PassError) -> Self {
+        CompileError::Backend(alloc::format!("pass: {e}"))
+    }
+}
+
 pub struct Compiler {
-    opt: MlirOpt,
-    interfaces: Interfaces<'static>,
+    dialects: Dialects,
+    ctx: Context,
     pipeline: PassManager,
 }
 
 impl Default for Compiler {
     fn default() -> Self {
-        let mut opt = MlirOpt::new();
-        opt.load(mliruno::format::builtin::BuiltinDialect).load(mliruno::format::llvm::LlvmDialect);
-        for t in mliruno::format::llvm_hand::LlvmHand::templates() {
-            opt.inject(t);
-        }
-        let passes = Passes::upstream();
-        let mut pipeline = PassManager::parse(&passes, Self::PIPELINE).expect("the pipeline names passes mlirpass always has");
-        pipeline.verify_each = false;
-        Self { opt, interfaces: Interfaces::upstream(), pipeline }
+        let mut dialects = Dialects::new();
+        dialects.add(dialect!(Builtin));
+        dialects.add(dialect!(Llvm));
+        let mut ctx = Context::new();
+        dialects.declare_traits(&mut ctx);
+        let per_func = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new());
+        let pipeline = PassManager::on("builtin.module").nest("llvm.func", per_func);
+        Self { dialects, ctx, pipeline }
     }
 }
 
 impl Compiler {
-    const PIPELINE: &str = "builtin.module(llvm.func(canonicalize, cse))";
-
-    pub fn emit(&self, mlir: &str, backend: &dyn Backend) -> Result<Vec<MachineCode>, CompileError> {
-        let mut body = Body::parse(Ctx::new(&self.opt, &self.interfaces), mlir, &moremath::ThreadSingle)?;
-        let root = body.root;
-        self.pipeline.run(&mut body, root, &moremath::ThreadSingle)?;
-        Ok(backend.emit(&body, body.root)?)
+    /// Parses `mlir` (a `module` of `llvm.func`s) and runs `builtin.module(llvm.func(canonicalize, cse))`.
+    fn prepare<'s>(&'s self, mlir: &'s str) -> Result<SsaCfg<'s>, CompileError> {
+        let mut ssa = self.dialects.parse(&self.ctx, mlir, &moremath::ThreadSingle)?;
+        self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &moremath::ThreadSingle)?;
+        Ok(ssa)
     }
 
-    pub fn stencils(&self, templates: &str, emit: &dyn StencilEmit) -> Result<Stencils, CompileError> {
-        Ok(Stencils::compile(Ctx::new(&self.opt, &self.interfaces), templates, &self.pipeline, emit, &moremath::ThreadSingle)?)
+    pub fn emit(&self, mlir: &str, backend: &dyn Backend) -> Result<Vec<MachineCode>, CompileError> {
+        let ssa = self.prepare(mlir)?;
+        Ok(backend.emit(&ssa)?)
+    }
+
+    pub(crate) fn stencils(&self, templates: &str, emit: &dyn StencilEmit) -> Result<Stencils, CompileError> {
+        let ssa = self.prepare(templates)?;
+        Ok(Stencils::new(emit.stencils(&ssa)?))
     }
 }
