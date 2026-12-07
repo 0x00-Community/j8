@@ -191,19 +191,19 @@ const CASES: &[Case] = &[
         expect: "repeat",
     },
     Case {
-        script: "(() => { const a = []; for (let i = 0; i < 100; i++) a.push(i); return JSON.stringify(a) === '[' + a.map(x => JSON.stringify(x)).join(',') + ']' ? 'small-numbers' : 'bad'; })()",
+        script: "(() => { const a = []; for (let i = 0; i < 100; i++) a.push(i); return JSON.stringify(a) === '[' + a.join(',') + ']' ? 'small-numbers' : 'bad'; })()",
         expect: "small-numbers",
     },
     Case {
-        script: "(() => { const a = []; for (let i = 0; i < 100; i++) a.push('s' + i); return JSON.stringify(a) === '[' + a.map(x => JSON.stringify(x)).join(',') + ']' ? 'small-strings' : 'bad'; })()",
+        script: "(() => { const a = []; for (let i = 0; i < 100; i++) a.push('s' + i); return JSON.stringify(a) === '[' + a.map(x => '\"' + x + '\"').join(',') + ']' ? 'small-strings' : 'bad'; })()",
         expect: "small-strings",
     },
     Case {
-        script: "(() => { const a = []; for (let i = 0; i < 100000; i++) a.push(i); return JSON.stringify(a) === '[' + a.map(x => JSON.stringify(x)).join(',') + ']' ? 'numbers' : 'bad-numbers'; })()",
+        script: "(() => { const a = []; for (let i = 0; i < 100000; i++) a.push(i); return JSON.stringify(a) === '[' + a.join(',') + ']' ? 'numbers' : 'bad-numbers'; })()",
         expect: "numbers",
     },
     Case {
-        script: "(() => { const a = []; for (let i = 0; i < 100000; i++) a.push('s' + i); return JSON.stringify(a) === '[' + a.map(x => JSON.stringify(x)).join(',') + ']' ? 'strings' : 'bad-strings'; })()",
+        script: "(() => { const a = []; for (let i = 0; i < 100000; i++) a.push('s' + i); return JSON.stringify(a) === '[' + a.map(x => '\"' + x + '\"').join(',') + ']' ? 'strings' : 'bad-strings'; })()",
         expect: "strings",
     },
     Case { script: "(() => { const a = [1]; a[3] = 4; return JSON.stringify(a); })()", expect: "[1,null,null,4]" },

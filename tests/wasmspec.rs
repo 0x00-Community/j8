@@ -285,8 +285,7 @@ impl<'p> Spec<'p> {
                 Ok(v) if v.len() == ty.results.len() => {
                     Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect())
                 }
-                Ok(_) => Run::Broken,
-                Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
+                Ok(_) | Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
                 Err(t) => Run::Trap(t),
             }
         })
