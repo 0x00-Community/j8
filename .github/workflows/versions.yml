@@ -1,0 +1,23 @@
+name: versions
+
+# Every workspace crate carries one version: tools/check-versions.sh on every pull request that touches a manifest.
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "tools/check-versions.sh"
+      - ".github/workflows/versions.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: one version for all crates
+        run: tools/check-versions.sh

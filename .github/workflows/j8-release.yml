@@ -2,7 +2,7 @@ name: j8 release
 
 # Every new vX.Y.Z tag publishes the j8 workspace crates to crates.io, nothing else. dune (j8dune, its GitHub
 # release and npm packages) is released from its own repository, 0x00-Community/dune. The tag must match the
-# workspace version.
+# workspace version, and every workspace crate must be at that version (tools/check-versions.sh).
 # crates.io publishing uses the repository secret CRATE_TOKEN. Versions already on crates.io are skipped.
 on:
   push:
@@ -41,11 +41,7 @@ jobs:
             exit 1
           fi
           version=${TAG#v}
-          workspace=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "j8") | .version')
-          if [[ $version != "$workspace" ]]; then
-            echo "::error::tag $TAG is version $version but the workspace says $workspace"
-            exit 1
-          fi
+          tools/check-versions.sh "$version"
           echo "version=$version" >>"$GITHUB_OUTPUT"
       - name: crates not yet on crates.io
         id: pending
