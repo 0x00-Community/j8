@@ -830,6 +830,9 @@ impl<'scope> Scope<'scope, '_> {
                 return Ok(false);
             }
             if let Some(i) = Self::typed_numeric(cur, key) {
+                if Self::typed_is_immutable(cur) {
+                    return Ok(false);
+                }
                 if matches!(receiver.kind(), ValueKind::Object(r) if ScopeLocal::ptr_eq(r, cur)) {
                     self.typed_set(cur, i, value)?;
                     return Ok(true);
@@ -1027,6 +1030,9 @@ impl<'scope> Scope<'scope, '_> {
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && matches!(o.borrow().kind, ObjectKind::TypedArray(..))
         {
+            if Self::typed_is_immutable(o) {
+                return Ok(false);
+            }
             self.typed_set(o, x + 0.0, value)?;
             return Ok(true);
         }
