@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use j8binding::{FromJs, IntoJs, Shared};
 use j8builtins::Builtins;
-use j8executor::Executor;
-use j8framework::{CreateParams, Error, ErrorKind, Isolate, NativeFn, Scope, Source, Value, ValueKind};
+use j8executor::{EventLoop, EventLoopSet, Executor};
+use j8framework::{CreateParams, Error, ErrorKind, Isolate, NativeFn, Scope, ScriptKind, Source, Value, ValueKind};
 
 use super::{Capture, HOST_262, TIMEOUT};
 
@@ -17,6 +17,7 @@ thread_local! {
 struct Host {
     origin: Instant,
     reports: Sender<String>,
+    asynchronous: bool,
     role: Role,
 }
 
@@ -43,7 +44,7 @@ struct Broadcast {
 }
 
 pub(super) fn params(allow_atomics_wait: bool) -> CreateParams {
-    CreateParams { allow_atomics_wait, ..CreateParams::default() }
+    CreateParams { allow_atomics_wait, collector_threads: Some(std::num::NonZeroUsize::MIN), ..CreateParams::default() }
 }
 
 fn error(a: &mut Scope<'_, '_>, message: &str) -> Error {
@@ -68,10 +69,38 @@ fn attach<'scope>(a: &mut Scope<'scope, '_>, worker: bool) -> Result<Value<'scop
     Ok(agent.into())
 }
 
-pub(super) fn install_main(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+pub(super) fn install_main(a: &mut Scope<'_, '_>, asynchronous: bool) -> Result<(), Error> {
     let (reports, incoming) = mpsc::channel();
-    HOST.set(Some(Host { origin: Instant::now(), reports, role: Role::Main { incoming, workers: Vec::new() } }));
+    HOST.set(Some(Host { origin: Instant::now(), reports, asynchronous, role: Role::Main { incoming, workers: Vec::new() } }));
     let agent = attach(a, false)?;
+    a.set_named(a.context.global.into(), "__j8Test262Agent", agent)?;
+    if asynchronous {
+        let timer = a.context.native(a.mc, timer);
+        a.set_named(a.context.global.into(), "__j8Test262Timer", timer.into())?;
+    }
+    Ok(())
+}
+
+pub(super) const TIMERS: &str = "((timer) => { globalThis.setTimeout = (callback, ms, ...args) => timer(ms).then(() => callback(...args)); })(globalThis.__j8Test262Timer); delete globalThis.__j8Test262Timer;\n";
+
+fn thrown(a: &mut Scope<'_, '_>, code: Error) -> String {
+    if matches!(code, Error::Exception) {
+        let value = a.take_exception();
+        return a.to_string(value).map_or_else(|_| String::from("unknown JS exception"), |s| String::from(&**s));
+    }
+    format!("{code:?}")
+}
+
+pub(super) fn eval(loop_: &EventLoop<'_>, src: &Source<'_>, kind: ScriptKind) -> Result<(), String> {
+    loop_.eval(src, kind).map(|_| ()).map_err(|e| loop_.enter(move |a| thrown(a, e)))
+}
+
+pub(super) fn run(loop_: &EventLoop<'_>) -> Result<(), String> {
+    loop_.run().map_err(|e| loop_.enter(move |a| thrown(a, e)))
+}
+
+fn install_worker(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+    let agent = attach(a, true)?;
     a.set_named(a.context.global.into(), "__j8Test262Agent", agent)
 }
 
@@ -93,35 +122,41 @@ pub(super) fn finish_main(join: bool) -> Result<(), String> {
 
 fn start<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let src = String::from(&**a.to_string(arg(args, 0))?);
-    let (origin, reports) = HOST.with_borrow(|host| {
+    let (origin, reports, asynchronous) = HOST.with_borrow(|host| {
         let host = host.as_ref().expect("Test262 agent host is installed");
-        (host.origin, host.reports.clone())
+        (host.origin, host.reports.clone(), host.asynchronous)
     });
     let (mailbox, inbox) = mpsc::channel();
     let (ready, entered) = mpsc::sync_channel(0);
     let thread = thread::Builder::new().name("test262-agent".into()).spawn(move || {
-        HOST.set(Some(Host { origin, reports, role: Role::Worker(inbox) }));
         let platform = Capture { start: origin, lines: std::sync::Mutex::default() };
+        let host = Host { origin, reports, asynchronous, role: Role::Worker(inbox) };
+        let bootstrap = Source { text: HOST_262, file: "[agent host]" };
+        let script = Source { text: &src, file: "[agent]" };
+        if asynchronous {
+            return EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+                let worker = set.spawn_with_params(Executor::default(), &Builtins, params(true));
+                worker.enter(move |a| {
+                    HOST.set(Some(host));
+                    install_worker(a)
+                }).map_err(|e| format!("install worker agent: {e:?}"))?;
+                eval(&worker, &bootstrap, ScriptKind::Classic)?;
+                ready.send(()).map_err(|e| e.to_string())?;
+                eval(&worker, &script, ScriptKind::Classic)?;
+                run(&worker)?;
+                platform.failure().map_or(Ok(()), Err)
+            });
+        }
+        HOST.set(Some(host));
         let mut isolate = Isolate::new(&platform, params(true));
         let engine = Executor::default();
         let context = isolate.create_context(&Builtins);
-        isolate.enter(&context, &engine, |a| {
-            let agent = attach(a, true)?;
-            a.set_named(a.context.global.into(), "__j8Test262Agent", agent)
-        }).map_err(|e| format!("install worker agent: {e:?}"))?;
-        engine.eval(&mut isolate, &context, &Source { text: HOST_262, file: "[agent host]" }).map_err(|e| format!("compile worker host: {e:?}"))?;
+        isolate.enter(&context, &engine, install_worker).map_err(|e| format!("install worker agent: {e:?}"))?;
+        engine.eval(&mut isolate, &context, &bootstrap).map_err(|e| format!("compile worker host: {e:?}"))?;
         ready.send(()).map_err(|e| e.to_string())?;
-        match engine.eval(&mut isolate, &context, &Source { text: &src, file: "[agent]" }) {
+        match engine.eval(&mut isolate, &context, &script) {
             Ok(_) => Ok(()),
-            Err(e) => isolate.enter(&context, &engine, |a| {
-                let detail = if matches!(e, Error::Exception) {
-                    let value = a.take_exception();
-                    a.to_string(value).map_or_else(|_| String::from("unknown JS exception"), |s| String::from(&**s))
-                } else {
-                    format!("{e:?}")
-                };
-                Err(format!("worker: {detail}"))
-            }),
+            Err(e) => Err(format!("worker: {}", isolate.enter(&context, &engine, |a| thrown(a, e)))),
         }
     }).map_err(|e| error(a, &e.to_string()))?;
     entered.recv_timeout(TIMEOUT).map_err(|e| error(a, &format!("starting agent: {e}")))?;
@@ -193,6 +228,13 @@ fn sleep<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'sco
     let duration = Duration::try_from_secs_f64(millis / 1_000.0).map_err(|e| error(a, &format!("sleep: {e}")))?;
     thread::sleep(duration);
     Ok(Value::Undefined)
+}
+
+fn timer<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let millis = a.to_number(arg(args, 0))?.max(0.0);
+    let duration = Duration::try_from_secs_f64(millis / 1_000.0).map_err(|e| error(a, &format!("setTimeout: {e}")))?;
+    let (promise, _) = a.after(duration, true)?;
+    Ok(promise.into())
 }
 
 fn now<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
