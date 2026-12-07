@@ -195,3 +195,71 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         assert_eq!(text(&lp, &log), "long done | settled 7 after long done");
     });
 }
+
+#[test]
+fn thenable_assimilation_orders_jobs_and_settles_once() {
+    let platform = Host::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Host::runtime(set, Executor::default()).expect("runtime");
+        let script = r"
+            const log = [];
+            const lateError = {};
+            const thenable = {
+                get then() {
+                    log.push('get');
+                    return function (resolve, reject) {
+                        log.push('call');
+                        resolve(7);
+                        reject(lateError);
+                        throw lateError;
+                    };
+                },
+            };
+            Promise.resolve(thenable)
+                .then(value => {
+                    log.push('value ' + value);
+                    throw lateError;
+                })
+                .catch(reason => log.push('caught ' + (reason === lateError)));
+            Promise.resolve().then(() => log.push('peer'));
+            log.push('sync');
+        ";
+        rt.eval(script, "microtasks.js").expect("script runs");
+        rt.run_until_idle().expect("loop settles");
+        let result = rt.eval("log.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&result), "get|sync|call|peer|value 7|caught true");
+    });
+}
+
+#[test]
+fn wasm_jsapi_harness_reports_falsy_failures() {
+    let platform = Host::platform(DefaultPlatform::default());
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let rt = Host::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(include_str!("wasmjsapi.harness.js"), "wpt-harness.js").expect("harness runs");
+        rt.eval(
+            r"
+            const log = [];
+            console.log = line => log.push(line);
+            test(() => { throw undefined; }, 'sync');
+            promise_test(() => Promise.reject(undefined), 'promise');
+            test(() => {}, 'control');
+            test(t => {
+                t.add_cleanup(() => { throw null; });
+                t.add_cleanup(() => console.log('second cleanup'));
+            }, 'cleanup');
+            __run();
+            ",
+            "wpt-cases.js",
+        ).expect("cases run");
+        rt.run_until_idle().expect("promise tests settle");
+        let got = rt.eval(
+            "setup(() => { throw null; }); test(() => {}, 'setup'); log.join('|')",
+            "wpt-check.js",
+        ).expect("check runs");
+        assert_eq!(
+            rt.text(&got),
+            "FAIL\tsync\tundefined|PASS\tcontrol|second cleanup|FAIL\tcleanup\tnull|FAIL\tpromise\tundefined|DONE|FAIL\tsetup\tnull",
+        );
+    });
+}
