@@ -1,0 +1,45 @@
+name: Bug report
+description: j8 does something the spec or V8 does not
+labels: [bug]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest JS (or Rust embedding) that shows the problem.
+      render: js
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What j8 does
+      description: Output, error, panic or crash.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What it should do
+      description: What the spec or V8 / Node does. Link the spec section or test262 test if there is one.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: j8 version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      multiple: true
+      options:
+        - interpreter
+        - JIT
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: aarch64 macOS / x86-64 Linux / x86-64 Windows

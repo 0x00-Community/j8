@@ -1,0 +1,17 @@
+name: Feature request
+description: A new feature, API or performance improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+      description: What is missing, and who needs it (spec feature, embedder API, Node-API, performance).
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: How we know it is done (test262 directories, a benchmark, an API shape).
+      placeholder: "- [ ] ..."
