@@ -335,35 +335,43 @@ impl Suite {
         Path::new(ROOT).join("test")
     }
 
-    fn baseline() -> BTreeSet<String> {
-        std::fs::read_to_string(BASELINE).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(String::from).collect()
+    fn baseline() -> Result<BTreeSet<String>, String> {
+        let text = std::fs::read_to_string(BASELINE).map_err(|e| format!("{BASELINE}: {e}"))?;
+        Ok(text.lines().filter(|l| !l.is_empty()).map(String::from).collect())
     }
 
-    fn walk(dir: &Path, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                Self::walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "js") && !p.to_string_lossy().contains("_FIXTURE") {
+    fn walk(dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let p = entry.path();
+            let kind = entry.file_type().map_err(|e| format!("{}: {e}", p.display()))?;
+            if kind.is_dir() {
+                Self::walk(&p, out)?;
+            } else if kind.is_file() && p.extension().is_some_and(|x| x == "js") && !p.to_string_lossy().contains("_FIXTURE") {
                 let rel = p.strip_prefix(Self::test_dir()).unwrap_or(&p);
                 out.push(rel.to_string_lossy().into_owned());
             }
         }
+        Ok(())
     }
 
     fn new(filters: &[String]) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cases = Vec::new();
         if filters.is_empty() {
-            cases.extend(Self::baseline());
+            cases.extend(Self::baseline()?);
         }
         for f in filters {
             let p = Self::test_dir().join(f);
             if p.is_file() {
                 cases.push(f.clone());
             } else if p.is_dir() {
-                Self::walk(&p, &mut cases);
+                let before = cases.len();
+                Self::walk(&p, &mut cases)?;
+                if cases.len() == before {
+                    return Err(format!("{}: no test cases found", p.display()));
+                }
             } else {
                 return Err(format!("{}: no such test file or directory", p.display()));
             }
@@ -467,7 +475,7 @@ impl Report<'_> {
     }
 
     fn against_baseline(&self, update: bool) -> Result<Vec<&str>, String> {
-        let base = Suite::baseline();
+        let base = Suite::baseline()?;
         let passing: BTreeSet<&str> = self.ran.iter().filter(|r| r.outcome == Outcome::Pass).map(|r| r.rel.as_str()).collect();
         let lost: Vec<&str> = self.ran.iter().map(|r| r.rel.as_str()).filter(|r| base.contains(*r) && !passing.contains(r)).collect();
         let gained = passing.iter().filter(|r| !base.contains(**r)).count();
@@ -504,8 +512,8 @@ fn main() -> ExitCode {
         }
     };
     if suite.cases.is_empty() {
-        println!("test262: nothing to run (empty baseline; pass directories, e.g. `-- language/expressions`)");
-        return ExitCode::SUCCESS;
+        eprintln!("test262: no tests selected (check the baseline or pass a test directory)");
+        return ExitCode::FAILURE;
     }
     let ran = suite.run();
     let report = Report { ran: &ran };
