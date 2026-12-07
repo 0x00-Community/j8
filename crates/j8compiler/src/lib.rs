@@ -10,6 +10,8 @@ mod eval;
 mod expr;
 mod flavor;
 mod layout;
+#[allow(dead_code, reason = "the new-ISA compiler replaces `compiler` on branch 0.7; nothing calls it yet")]
+mod next;
 mod scope;
 mod wasm;
 

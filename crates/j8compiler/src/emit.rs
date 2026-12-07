@@ -70,6 +70,8 @@ pub struct Emitter {
     max: u32,
     unbound: usize,
     dead: bool,
+    /// The last pc a label, loop header, case or handler was bound at: no instruction before it can be rewritten.
+    joined: u32,
     long: bool,
     overflow: Option<Overflow>,
 }
@@ -78,7 +80,7 @@ impl Emitter {
     /// `params` declared parameters followed by `locals` local registers.
     pub fn new(params: u16, locals: u16, long: bool) -> Self {
         let first = 2 + u32::from(params) + u32::from(locals);
-        Self { insns: Vec::new(), constants: Vec::new(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), params, locals: first, next: first, max: first, unbound: 0, dead: false, long, overflow: None }
+        Self { insns: Vec::new(), constants: Vec::new(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), params, locals: first, next: first, max: first, unbound: 0, dead: false, joined: 0, long, overflow: None }
     }
 
     /// The finished code, or why it has to be compiled again.
@@ -206,6 +208,39 @@ impl Emitter {
         }
     }
 
+    /// Makes the last instruction write `to` instead of `from`, when it only writes its `d` and nothing can jump
+    /// between it and here; the caller guarantees `from` is dead. `false` when it cannot, and nothing changed.
+    pub fn retarget(&mut self, from: Reg, to: Reg) -> bool {
+        let pc = self.pc();
+        if self.dead || pc == 0 || self.joined == pc {
+            return false;
+        }
+        let w = self.insns[pc as usize - 1];
+        let Some(op) = w.op() else { return false };
+        if w.d() != from.0 || !Self::pure_output(op) {
+            return false;
+        }
+        self.insns[pc as usize - 1] = Insn::dab(op, w.tier(), to.0, w.a(), w.b());
+        true
+    }
+
+    /// Whether `d` is only the result of the operation: not one of its inputs, not a value it stores.
+    fn pure_output(op: Op) -> bool {
+        matches!(
+            op,
+            Op::Mov | Op::LoadInt | Op::LoadConst | Op::LoadUndefined | Op::LoadNull | Op::LoadTrue | Op::LoadFalse | Op::LoadHole
+                | Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Sar | Op::Shr
+                | Op::AddImm | Op::AndImm | Op::OrImm | Op::XorImm | Op::ShlImm | Op::SarImm | Op::ShrImm | Op::Neg | Op::Not
+                | Op::Seq | Op::Sne | Op::Slt | Op::Sle | Op::Sgt | Op::Sge | Op::Div | Op::Mod | Op::Exp | Op::LooseEq
+                | Op::TypeOf | Op::TestTypeOf | Op::TestNull | Op::TestUndefined | Op::TestUndetectable
+                | Op::ToBoolean | Op::LogicalNot | Op::ToNumber | Op::ToNumeric | Op::ToString | Op::ToName | Op::ToObject
+                | Op::GetNamed | Op::GetKeyed | Op::LoadGlobal | Op::LoadGlobalTypeof | Op::LoadLookup | Op::LoadLookupTypeof | Op::LoadModule | Op::LoadContext
+                | Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewRegExp | Op::GetTemplateObject
+                | Op::In | Op::InstanceOf | Op::Call | Op::Construct | Op::CallSpread | Op::ConstructSpread
+                | Op::DeleteStrict | Op::DeleteSloppy | Op::DeleteLookup
+        )
+    }
+
     // ---- branches ----
 
     /// `B`: `op a, b, label` in the generic tier.
@@ -240,6 +275,7 @@ impl Emitter {
 
     pub fn bind(&mut self, label: &mut Label) {
         let target = self.pc();
+        self.joined = target;
         label.bound = Some(target);
         if !label.refs.is_empty() {
             self.dead = false;
@@ -267,6 +303,7 @@ impl Emitter {
 
     pub fn loop_header(&mut self) -> LoopHeader {
         self.dead = false;
+        self.joined = self.pc();
         LoopHeader(self.pc())
     }
 
@@ -301,6 +338,7 @@ impl Emitter {
 
     pub fn bind_case(&mut self, table: &JumpTable, case: i32) {
         self.dead = false;
+        self.joined = self.pc();
         let i = usize::try_from(case - table.case_base).expect("case in range");
         debug_assert!(i < table.size as usize);
         self.constants[table.first + i] = Constant::Offset(self.pc() - table.from);
@@ -323,6 +361,7 @@ impl Emitter {
 
     pub fn handler_target(&mut self, handler: usize) {
         self.dead = false;
+        self.joined = self.pc();
         self.handlers[handler].handler = self.pc();
     }
 

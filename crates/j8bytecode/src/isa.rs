@@ -69,7 +69,7 @@ pub enum Op {
     /// `d = a >>> b` (logical; wasm `shr_u`).
     #[op(code = 0x011, fmt = R, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "shr")]
     Shr,
-    /// `d = a + imm16`.
+    /// `d = a + imm16`; generic: `ToNumeric(a) + imm16` in `a`'s numeric type (`++` / `--`, also for BigInt).
     #[op(code = 0x012, fmt = I, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "addi")]
     AddImm,
     /// `d = a & imm16`.
@@ -337,8 +337,9 @@ pub enum Op {
     /// `a += 1`; branch back by `off` when `a < b`; interrupt check.
     #[op(code = 0x068, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = LoopCounter, safepoint, asm = "loopinc")]
     LoopInc,
-    /// Jump through table `#k` (offsets from this instruction) indexed by `a`; out of range falls through (generic: non-integers too).
-    #[op(code = 0x069, fmt = I, ext = Base, tiers = [generic, raw], asm = "jtab", args = [none, reg, pool])]
+    /// Jump through table `#k` (offsets from this instruction) indexed by `a - d`, `d` the first case; out of range falls
+    /// through (generic: non-integers too).
+    #[op(code = 0x069, fmt = I, ext = Base, tiers = [generic, raw], asm = "jtab", args = [imm, reg, pool])]
     JumpTable,
     /// `d = d != 0 ? a : b` (the condition comes in `d`).
     #[op(code = 0x06a, fmt = R, ext = Base, tiers = [raw], asm = "select")]
@@ -396,8 +397,8 @@ pub enum Op {
     /// `d = []`.
     #[op(code = 0x204, fmt = U, ext = J, tiers = [generic], feedback = Allocation, safepoint, asm = "new.arr0", args = [reg, none])]
     NewArrayEmpty,
-    /// `d = ` the regular expression literal `#k`.
-    #[op(code = 0x205, fmt = U, ext = J, tiers = [generic], safepoint, asm = "new.regexp", args = [reg, pool])]
+    /// `d = ` the regular expression literal with pattern `#k` and flags `n`.
+    #[op(code = 0x205, fmt = I, ext = J, tiers = [generic], safepoint, asm = "new.regexp", args = [reg, count, pool])]
     NewRegExp,
     /// `d = ` the template object `#k`.
     #[op(code = 0x206, fmt = U, ext = J, tiers = [generic], safepoint, asm = "get.template", args = [reg, pool])]
@@ -415,19 +416,19 @@ pub enum Op {
     /// `d = a.name`.
     #[op(code = 0x20a, fmt = I, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "get.named", args = [reg, reg, pool])]
     GetNamed,
-    /// `a.name = d`.
+    /// `a.name = d` in strict code.
     #[op(code = 0x20b, fmt = I, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "set.named", args = [reg, reg, pool])]
     SetNamed,
     /// Define own property `a.name = d`.
     #[op(code = 0x20c, fmt = I, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "def.named", args = [reg, reg, pool])]
     DefineNamed,
-    /// `d = super.name` with home object `a`.
+    /// `d = super.name` with receiver `d` and home object `a`.
     #[op(code = 0x20d, fmt = I, ext = J, tiers = [generic], safepoint, asm = "get.super", args = [reg, reg, pool])]
     GetNamedSuper,
     /// `d = a[b]`.
     #[op(code = 0x20e, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "get.keyed")]
     GetKeyed,
-    /// `a[b] = d`.
+    /// `a[b] = d` in strict code.
     #[op(code = 0x20f, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "set.keyed")]
     SetKeyed,
     /// Define own property `a[b] = d`.
@@ -461,7 +462,7 @@ pub enum Op {
     /// `d = ` global `#name`, `undefined` when missing (inside `typeof`).
     #[op(code = 0x219, fmt = U, ext = J, tiers = [generic, guarded], feedback = Global, safepoint, asm = "ld.global.typeof", args = [reg, pool])]
     LoadGlobalTypeof,
-    /// global `#name = d`.
+    /// Global `#name = d` in strict code: an undeclared name throws.
     #[op(code = 0x21a, fmt = U, ext = J, tiers = [generic, guarded], feedback = Global, safepoint, asm = "st.global", args = [reg, pool])]
     StoreGlobal,
     /// `d = ` the dynamically scoped `#name`.
@@ -619,7 +620,8 @@ pub enum Op {
     /// `d = new base(…the current arguments)`, new.target in `base + 1`.
     #[op(code = 0x24c, fmt = R, ext = J, tiers = [generic], safepoint, asm = "new.fwd", args = [reg, none, reg])]
     ConstructForward,
-    /// `d, d + 1 = ` the first non-default base constructor of `a` and whether it constructed, for new.target `b`.
+    /// `d + 1 = ` the first non-default base constructor of `a`, or the instance it constructed for new.target `b`;
+    /// `d = ` whether it constructed.
     #[op(code = 0x24d, fmt = R, ext = J, tiers = [generic], safepoint, asm = "ctor.find")]
     FindConstructor,
     /// Runtime function `id` with `argc` arguments from `base`; results into `base…`.
@@ -672,6 +674,21 @@ pub enum Op {
     /// Define own property `a[b] = d` and name the function `d` after `b` (a class field).
     #[op(code = 0x25d, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "def.keyed.name")]
     DefineKeyedNamed,
+    /// Global `#name = d` in sloppy code: an undeclared name becomes a property of the global object.
+    #[op(code = 0x25e, fmt = U, ext = J, tiers = [generic, guarded], feedback = Global, safepoint, asm = "st.global.sloppy", args = [reg, pool])]
+    StoreGlobalSloppy,
+    /// `a.name = d` in sloppy code: a failed assignment is ignored.
+    #[op(code = 0x25f, fmt = I, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "set.named.sloppy", args = [reg, reg, pool])]
+    SetNamedSloppy,
+    /// `a[b] = d` in sloppy code: a failed assignment is ignored.
+    #[op(code = 0x260, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "set.keyed.sloppy")]
+    SetKeyedSloppy,
+    /// Annex B.3.3: the function `d` is copied to the `var` named `#name` of the nearest function or eval scope.
+    #[op(code = 0x261, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup.hoist", args = [reg, pool])]
+    StoreLookupHoisting,
+    /// Initializes the dynamically scoped `this` with `d` (`super()` in a direct eval).
+    #[op(code = 0x262, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup.this", args = [reg, none])]
+    InitializeLookupThis,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.
     #[op(code = 0x600, fmt = R, ext = F, tiers = [guarded, raw], feedback = TypeHistory, safepoint, asm = "fadd")]
@@ -1129,7 +1146,7 @@ pub enum Op {
     /// `d = a[b]`, packed, zero-extended.
     #[op(code = 0xa1f, fmt = R, ext = G, tiers = [raw], asm = "array.get.u")]
     ArrayGetU,
-    /// `a[b] = d`.
+    /// `a[b] = d` in strict code.
     #[op(code = 0xa20, fmt = R, ext = G, tiers = [raw], asm = "array.set")]
     ArraySet,
     /// `d = ` the length of array `a`.
