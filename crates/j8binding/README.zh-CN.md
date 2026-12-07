@@ -28,7 +28,7 @@ impl Counter {
 let handle = Counter::install(&mut scope, global);   // 全局 `Counter`
 ```
 
-宿主类型必须是 `Send + Sync`（堆的规矩）。全部属性见 `crates/macros/USAGE.md`。
+宿主类型必须是 `Send + Sync`（堆的规矩）。全部属性见 `crates/j8macros/USAGE.md`。
 
 ## 许可
 

@@ -1,6 +1,6 @@
 # Binding macros
 
-The macros are in `crates/macros` (j8macros), written `#[j8::class]` and so on through the facade crate; their runtime
+The macros are in `crates/j8macros` (j8macros), written `#[j8::class]` and so on through the facade crate; their runtime
 side is `crates/j8binding`, V8's `FunctionTemplate` / `ObjectTemplate`. Each macro has its own file (`class.rs` /
 `object.rs` / `function.rs`); reading `#[js(…)]`, analyzing signatures and generating the conversion wrapper is shared in
 `method.rs`.

@@ -30,7 +30,7 @@ impl Counter {
 let handle = Counter::install(&mut scope, global);   // global `Counter`
 ```
 
-Host types must be `Send + Sync` (the heap's rule). See `crates/macros/USAGE.md` for every attribute.
+Host types must be `Send + Sync` (the heap's rule). See `crates/j8macros/USAGE.md` for every attribute.
 
 ## License
 

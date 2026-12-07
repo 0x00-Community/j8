@@ -225,7 +225,7 @@ libc = "0.2"
 region = "3"
 clear-cache = "0.1"
 dunce = "1"
-j8macros = { version = "0.6.3", path = "crates/macros" }
+j8macros = { version = "0.6.3", path = "crates/j8macros" }
 j8binding = { version = "0.6.3", path = "crates/j8binding" }
 j8napi = { version = "0.6.3", path = "crates/j8napi" }
 j8 = { version = "0.6.3", path = "." }

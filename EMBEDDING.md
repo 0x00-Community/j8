@@ -3,7 +3,7 @@
 This guide shows how to build your own JavaScript runtime on the `j8` crate, the way
 [`dune`](https://github.com/0x00-Community/dune) and [`samples/workerd`](https://github.com/0x00-Community/j8/blob/main/samples/workerd) are built. It covers how the pieces fit
 together. The attribute-by-attribute reference for the binding macros is
-[`crates/macros/USAGE.md`](https://github.com/0x00-Community/j8/blob/main/crates/macros/USAGE.md).
+[`crates/j8macros/USAGE.md`](https://github.com/0x00-Community/j8/blob/main/crates/j8macros/USAGE.md).
 
 ## 1. Setup
 
