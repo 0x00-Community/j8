@@ -144,6 +144,7 @@ pub struct Scope<'scope, 'x> {
     pub timers: Option<&'x crate::Timers<'x>>,
     pub stop: &'x crate::Termination,
     pub parked: &'x core::cell::RefCell<crate::Parked<'x>>,
+    pub(crate) async_waits: &'x crate::backing::wait_async::AsyncWaits<'x>,
     pub spare_regs: Vec<Vec<Value<'scope>>>,
     pub(crate) heap_limit: Option<&'x crate::HeapLimit<'x>>,
     pub(crate) stack_limit: usize,

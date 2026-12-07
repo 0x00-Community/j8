@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
+use super::wait_async::{AsyncEntry, AsyncRegistration, Inbox, Notification, WaitKey};
 use crate::{Error, Termination};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,8 +21,19 @@ struct Waiter {
     ready: Condvar,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct WaitQueues(Mutex<BTreeMap<usize, VecDeque<Arc<Waiter>>>>);
+enum Entry {
+    Blocking(Arc<Waiter>),
+    Async(AsyncEntry),
+}
+
+#[derive(Default)]
+pub(super) struct WaitQueues(Mutex<BTreeMap<usize, VecDeque<Entry>>>);
+
+impl core::fmt::Debug for WaitQueues {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("WaitQueues")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct BlockedWait {
@@ -60,7 +72,7 @@ impl WaitQueues {
             queues: Arc::downgrade(self),
             waiter: Arc::downgrade(&waiter),
         });
-        queues.entry(at).or_default().push_back(Arc::clone(&waiter));
+        queues.entry(at).or_default().push_back(Entry::Blocking(Arc::clone(&waiter)));
         let start = Instant::now();
         let result = loop {
             if stop.observe() {
@@ -88,7 +100,7 @@ impl WaitQueues {
         };
 
         if let alloc::collections::btree_map::Entry::Occupied(mut entry) = queues.entry(at) {
-            entry.get_mut().retain(|w| !Arc::ptr_eq(w, &waiter));
+            entry.get_mut().retain(|w| !matches!(w, Entry::Blocking(w) if Arc::ptr_eq(w, &waiter)));
             if entry.get().is_empty() {
                 entry.remove();
             }
@@ -96,20 +108,64 @@ impl WaitQueues {
         result
     }
 
-    pub(super) fn notify(&self, at: usize, limit: usize) -> usize {
+    pub(super) fn register_async(
+        self: &Arc<Self>,
+        at: usize,
+        matches: impl FnOnce() -> bool,
+        timeout: Option<Duration>,
+        key: WaitKey,
+    ) -> Result<AsyncRegistration, WaitResult> {
+        let mut queues = self.0.lock().expect("waiter queues are unpoisoned");
+        if !matches() {
+            return Err(WaitResult::NotEqual);
+        }
+        if timeout == Some(Duration::ZERO) {
+            return Err(WaitResult::TimedOut);
+        }
+        let (entry, registration) = AsyncRegistration::new(self, at, key);
+        queues.entry(at).or_default().push_back(Entry::Async(entry));
+        Ok(registration)
+    }
+
+    pub(super) fn remove_async(&self, at: usize, key: &WaitKey) -> Option<AsyncEntry> {
+        let mut queues = self.0.lock().expect("waiter queues are unpoisoned");
+        let alloc::collections::btree_map::Entry::Occupied(mut entry) = queues.entry(at) else { return None };
+        let position = entry.get().iter().position(|waiter| matches!(waiter, Entry::Async(waiter) if waiter.key.same(key)))?;
+        let Some(Entry::Async(waiter)) = entry.get_mut().remove(position) else { unreachable!("matched an async waiter") };
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        Some(waiter)
+    }
+
+    pub(super) fn notify(&self, at: usize, limit: usize, local: Option<&Arc<Inbox>>) -> Notification {
+        let mut notification = Notification::default();
         let mut queues = self.0.lock().expect("waiter queues are unpoisoned");
         let alloc::collections::btree_map::Entry::Occupied(mut entry) = queues.entry(at) else {
-            return 0;
+            return notification;
         };
-        let count = entry.get().len().min(limit);
-        for waiter in entry.get_mut().drain(..count) {
-            waiter.notified.store(true, Ordering::Relaxed);
-            waiter.ready.notify_one();
+        notification.count = entry.get().len().min(limit);
+        for waiter in entry.get_mut().drain(..notification.count) {
+            match waiter {
+                Entry::Blocking(waiter) => {
+                    waiter.notified.store(true, Ordering::Relaxed);
+                    waiter.ready.notify_one();
+                }
+                Entry::Async(waiter) => {
+                    if local.is_some_and(|local| Arc::ptr_eq(local, &waiter.key.inbox)) {
+                        notification.local.push(waiter.key.id);
+                    } else {
+                        // Publish in dequeue order; wake the destination after releasing the queue.
+                        waiter.key.post(WaitResult::Ok);
+                    }
+                    notification.wakes.push(waiter.ready);
+                }
+            }
         }
         if entry.get().is_empty() {
             entry.remove();
         }
-        count
+        notification
     }
 }
 
