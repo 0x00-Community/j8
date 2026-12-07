@@ -1,8 +1,8 @@
 #![cfg(target_arch = "x86_64")]
 
-use mlirpass::mlirformat::MlirOpt;
 use j8jit::{sysv, X86_64Code, X86_64Emit};
-use mlirpass::{Body, Ctx, Emit, Interfaces};
+use mliruno::context::Context;
+use mliruno::format::{dialect, Dialects};
 
 struct Mapped {
     at: *mut u8,
@@ -99,10 +99,13 @@ sysv! {
 }
 
 fn compiled() -> Vec<X86_64Code> {
-    let opt = MlirOpt::upstream();
-    let interfaces = Interfaces::upstream();
-    let body = Body::parse(Ctx::new(&opt, &interfaces), include_str!("x86_64/run.mlir")).unwrap();
-    X86_64Emit.emit(&body, body.root).unwrap()
+    let mut dialects = Dialects::new();
+    dialects.add(dialect!(Builtin));
+    dialects.add(dialect!(Llvm));
+    let mut ctx = Context::new();
+    dialects.declare_traits(&mut ctx);
+    let ssa = dialects.parse(&ctx, include_str!("x86_64/run.mlir"), &moremath::ThreadSingle).unwrap();
+    X86_64Emit.emit(&ssa).unwrap()
 }
 
 #[test]

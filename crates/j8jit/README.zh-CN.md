@@ -3,16 +3,16 @@
 [English](README.md) · **简体中文**
 
 [j8](https://github.com/0x00-Community/j8) 的 JIT（x86-64 Unix 和 Windows、AArch64 Linux）。负责字节码 ⇒ 机器码与 JIT 调度本身：实现执行器的 `Tier`，
-热函数与热循环先建成推测式 SSA 图（`build.rs`），再经下面两条路之一变成机器码，装进可执行内存，代替解释执行。
+热函数与热循环先建成推测式 SSA 图（`build.rs`），再由 mliruno 编好的片段拼成机器码，装进可执行内存，代替解释执行。
 
 ```text
-j8bytecode::Function ─ build ─▶ 图 ─┬─ codegen.rs ─────────────────────▶ 机器码（缺省；x86-64、AArch64）
-                                    └─ stitch.rs：拷贝片段、填空位 ─▶ 机器码（J8_JIT_MLIR=1；x86-64、AArch64）
-模板（图里每种指令一个）─ mlirpass 管线 + x86_64.rs / aarch64.rs，每个进程一次 ─▶ 片段
+j8bytecode::Function ─ build ─▶ 图 ─ stitch.rs：拷贝片段、填空位 ─▶ 机器码（x86-64、AArch64）
+模板（图里每种指令一个）─ mliruno 管线 + x86_64.rs / aarch64.rs，每个进程一次 ─▶ 片段
 ```
 
-拼接这条路就是 [mlirpass](https://crates.io/crates/mlirpass) 的快路径（`Stencils`）：每个模板在进程第一次用 JIT 时走一遍管线
-和 x86-64 或 AArch64 后端；之后编一个函数只是拷贝片段、填空位（帧槽、常量、跳到 deopt 出口），不再为每个函数构造 MLIR。
+这就是 [mliruno](https://crates.io/crates/mliruno) 的快路径（`Stencils`）：每个模板在进程第一次用 JIT 时由 mliruno 解析，走一遍
+`builtin.module(llvm.func(canonicalize, cse))` 管线和 x86-64 或 AArch64 后端；之后编一个函数只是拷贝片段、填空位（帧槽、常量、
+跳到 deopt 出口），不再为每个函数构造 MLIR。没有别的代码生成器：片段覆盖不了的图留给解释器。
 
 ```text
 调用 / 迭代没到阈值      ⇒ 计数，照常解释
@@ -36,7 +36,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 
 `WasmJit` 是 WebAssembly 的层（`WasmStore::with_tier`；JS API 用 `WebAssembly::from(builtins).with_tier(Arc::new(WasmJit::default()))`；
 `Jit` 经 `Tier::wasm` 带出一份，所以开了 JS JIT 的 `j8::Runtime` 跑 wasm 也走它）。走同一条模板快路径：每类 wasm 字节码一个模板，
-进程里经 mlirpass 编一次（`WasmJit::ready` 报告是否编成）；函数按模板拼成机器码，寄存器放在原生栈帧里。函数被调 16 次或循环回跳
+进程里经 mliruno 编一次（`WasmJit::ready` 报告是否编成）；函数按模板拼成机器码，寄存器放在原生栈帧里。函数被调 16 次或循环回跳
 16 次（`WasmJit::THRESHOLD`）后编译；热循环带着解释器的寄存器从循环头切进机器码（OSR）。整数和 f64 运算、比较、常量、分支、
 `br_table`、`select`、线性内存读写直接是机器码；其他标量运算调一个数值辅助函数；全局、`call_indirect`、`call_ref` 各有辅助函数。
 调用本模块定义的函数时从模块的入口表取被调函数的入口，在机器码里直接调用（原生嵌套上限 `WasmCtx::NEST`，更深的交给解释器）。

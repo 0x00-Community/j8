@@ -7,7 +7,7 @@ use core::fmt::Write;
 use j8bytecode::{Decoded, OperandValue, WasmBytecode};
 use j8executor::{WasmCtx, WasmJitFunction, WasmMachine, WasmScalar, WasmTier};
 use j8lockfree::{AtomicRefCell, OnceBox};
-use mlirpass::{HoleKind, Stencil, Stencils};
+use crate::stencil::{HoleKind, Stencil, Stencils};
 
 use crate::asm::{Alu, Asm, Cc, Label, RAX, RCX, RBP, RDI, RSI, R15};
 use crate::live::Template;
@@ -200,7 +200,7 @@ impl St {
     fn template(self) -> String {
         let mut t = Tpl::default();
         t.build(self);
-        format!("  llvm.func @{}(%ctx: i64, %fp: i64) attributes {{stencil}} {{\n{}    llvm.return\n  }}\n", self.name(), t.out)
+        Template::func(&self.name(), &t.out)
     }
 }
 
@@ -232,11 +232,11 @@ impl Tpl {
     }
 
     fn hole(&mut self, k: u8) -> String {
-        self.line(&format!("llvm.call @hole.{k}() : () -> i64"))
+        self.line(&Template::call(&format!("hole.{k}"), &[], &[], Some("i64")))
     }
 
     fn slot_addr(&mut self, k: &str) -> String {
-        let o = self.line(&format!("llvm.call @slot.{k}() : () -> i64"));
+        let o = self.line(&Template::call(&format!("slot.{k}"), &[], &[], Some("i64")));
         self.line(&format!("llvm.add %fp, {o} : i64"))
     }
 
@@ -292,11 +292,11 @@ impl Tpl {
     fn jump_if(&mut self, c: &str, jump: u8) {
         let (take, stay) = (self.label(), self.label());
         self.stmt(&format!("llvm.cond_br {c}, {take}, {stay}"));
-        let _ = writeln!(self.out, "  {take}:\n    llvm.call @jump.{jump}() : () -> ()\n    llvm.unreachable\n  {stay}:");
+        let _ = writeln!(self.out, "  {take}:\n    {}\n    llvm.unreachable\n  {stay}:", Template::call(&format!("jump.{jump}"), &[], &[], None));
     }
 
     fn icmp(&mut self, p: &str, a: &str, b: &str, ty: &str) -> String {
-        self.line(&format!("llvm.icmp \"{p}\" {a}, {b} : {ty}"))
+        self.line(&Template::icmp(p, a, b, ty))
     }
 
     fn bin(&mut self, op: &str, a: &str, b: &str, ty: &str) -> String {
@@ -403,7 +403,7 @@ impl Tpl {
                     Fc::Le => "ole",
                     Fc::Ge => "oge",
                 };
-                let r = self.line(&format!("llvm.fcmp \"{p}\" {a}, {b} : f64"));
+                let r = self.line(&Template::fcmp(p, &a, &b));
                 let w = self.widen(&r, "i1", false);
                 self.write(&w);
             }
@@ -455,7 +455,7 @@ impl Tpl {
             St::Scalar => {
                 let op = self.hole(0);
                 let (a, b) = (self.read(0, "i64"), self.read(1, "i64"));
-                let r = self.line(&format!("llvm.call @{SCALAR}(%ctx, {op}, {a}, {b}) : (i64, i64, i64, i64) -> i64"));
+                let r = self.line(&Template::call(SCALAR, &["%ctx", &op, &a, &b], &["i64"; 4], Some("i64")));
                 let s = self.ctx(WasmCtx::STATUS);
                 let z = self.c64(0);
                 let bad = self.icmp("ne", &s, &z, "i64");
@@ -467,20 +467,20 @@ impl Tpl {
                 let disp = self.hole(1);
                 let code = self.hole(2);
                 let regs = self.bin("add", "%fp", &disp, "i64");
-                let r = self.line(&format!("llvm.call @{STEP}(%ctx, {pc}, {regs}, {code}) : (i64, i64, i64, i64) -> i64"));
+                let r = self.line(&Template::call(STEP, &["%ctx", &pc, &regs, &code], &["i64"; 4], Some("i64")));
                 self.check(&r);
             }
             St::Call => {
                 let index = self.hole(0);
                 let disp = self.hole(1);
                 let regs = self.bin("add", "%fp", &disp, "i64");
-                let r = self.line(&format!("llvm.call @{CALL}(%ctx, {index}, {regs}) : (i64, i64, i64) -> i64"));
+                let r = self.line(&Template::call(CALL, &["%ctx", &index, &regs], &["i64"; 3], Some("i64")));
                 self.check(&r);
             }
             St::Global { set } => {
                 let index = self.hole(0);
                 let (v, flag) = if set { (self.read(0, "i64"), self.c64(1)) } else { (self.c64(0), self.c64(0)) };
-                let r = self.line(&format!("llvm.call @{GLOBAL}(%ctx, {index}, {v}, {flag}) : (i64, i64, i64, i64) -> i64"));
+                let r = self.line(&Template::call(GLOBAL, &["%ctx", &index, &v, &flag], &["i64"; 4], Some("i64")));
                 if !set {
                     self.write(&r);
                 }
@@ -491,7 +491,7 @@ impl Tpl {
                 let regs = self.bin("add", "%fp", &disp, "i64");
                 let x = self.read(0, "i64");
                 let callee = if st == St::Indirect { INDIRECT } else { CALL_REF };
-                let r = self.line(&format!("llvm.call @{callee}(%ctx, {packed}, {x}, {regs}) : (i64, i64, i64, i64) -> i64"));
+                let r = self.line(&Template::call(callee, &["%ctx", &packed, &x, &regs], &["i64"; 4], Some("i64")));
                 let z = self.c64(0);
                 let bad = self.icmp("ne", &r, &z, "i64");
                 self.jump_if(&bad, 0);
@@ -1054,5 +1054,15 @@ impl WasmTier for WasmJit {
         })?;
         let call = u64::try_from(addr).ok()?;
         Some(WasmMachine { call, osr: call + u64::try_from(osr).ok()? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stencils_compile() {
+        if let Err(e) = super::Table::compile() {
+            panic!("{e}");
+        }
     }
 }

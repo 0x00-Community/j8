@@ -30,6 +30,7 @@ mod live;
 mod stitch;
 mod opt;
 mod runtime;
+mod stencil;
 mod wasm;
 mod x86_64;
 
@@ -153,13 +154,12 @@ impl From<u32> for Jit {
 struct Debug {
     log: bool,
     ir: bool,
-    mlir: bool,
     bin: Option<std::ffi::OsString>,
 }
 
 impl Debug {
     fn from_env() -> Self {
-        Debug { log: std::env::var_os("J8_JIT_LOG").is_some(), ir: std::env::var_os("J8_JIT_IR").is_some(), mlir: std::env::var_os("J8_JIT_MLIR").is_some(), bin: std::env::var_os("J8_JIT_BIN") }
+        Debug { log: std::env::var_os("J8_JIT_LOG").is_some(), ir: std::env::var_os("J8_JIT_IR").is_some(), bin: std::env::var_os("J8_JIT_BIN") }
     }
 }
 
@@ -456,7 +456,7 @@ impl Jit {
         let mut all_addrs = alloc::vec![0u64; site_base as usize];
         all_addrs.extend(addrs);
         let mut built = build::Built { graph, ..built };
-        let generated = self.through_mlir(&built.graph, kind, deopt_base, helper_base, &all_addrs).unwrap_or_else(|| codegen::Gen::generate(&built.graph, kind, deopt_base, helper_base, &all_addrs));
+        let generated = self.stitched(&built.graph, kind, deopt_base, helper_base, &all_addrs)?;
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} insts, {} bytes, build {t_build:?} total {:?}", built.graph.insts.len(), generated.bytes.len(), t0.elapsed());
         }
@@ -475,10 +475,6 @@ impl Jit {
                 codegen::Sym::Deopt => runtime::j8_deopt as *const () as usize,
                 codegen::Sym::Poll => runtime::j8_poll as *const () as usize,
                 codegen::Sym::Helper => runtime::j8_helper as *const () as usize,
-                codegen::Sym::Concat => runtime::j8_concat as *const () as usize,
-                codegen::Sym::Direct(0) => runtime::j8_direct0 as *const () as usize,
-                codegen::Sym::Direct(1) => runtime::j8_direct1 as *const () as usize,
-                codegen::Sym::Direct(_) => runtime::j8_direct2 as *const () as usize,
                 codegen::Sym::Target(k) => targets[k as usize],
             }
         };
@@ -523,10 +519,7 @@ impl Jit {
         Some(addr)
     }
 
-    fn through_mlir(&self, g: &ir::Graph, kind: Kind, deopt_base: u32, helper_base: u32, globals: &[u64]) -> Option<codegen::Generated> {
-        if !self.debug.mlir {
-            return None;
-        }
+    fn stitched(&self, g: &ir::Graph, kind: Kind, deopt_base: u32, helper_base: u32, globals: &[u64]) -> Option<codegen::Generated> {
         let table = self.stencils.get_or_init(|| match stitch::Table::compile(&Compiler::default()) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -538,7 +531,7 @@ impl Jit {
             Ok(g) => Some(g),
             Err(e) => {
                 if self.debug.log {
-                    std::eprintln!("j8jit: stitching failed, direct code instead: {}", e.0);
+                    std::eprintln!("j8jit: stitching failed, left to the interpreter: {}", e.0);
                 }
                 None
             }
