@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use j8framework::{Scope, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -679,6 +679,35 @@ impl Typed {
         Ok(out.into())
     }
 
+    fn copy_owned_slice<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, target: ViewData<'scope>, start: usize, len: usize) -> bool {
+        let from = start..start + len;
+        let to = target.offset..target.offset + len;
+        if ScopeLocal::ptr_eq(source, target.buffer) {
+            let ObjectKind::ArrayBuffer(buffer) = &mut source.borrow_mut(a.mc).kind else { return false };
+            let Some(Backing::Owned(bytes)) = &mut buffer.bytes else { return false };
+            if from.end > bytes.len() || to.end > bytes.len() {
+                return false;
+            }
+            if to.start > from.start && to.start < from.end {
+                for i in 0..len {
+                    bytes[to.start + i] = bytes[from.start + i];
+                }
+            } else {
+                bytes.copy_within(from, to.start);
+            }
+            return true;
+        }
+        let source = source.borrow();
+        let ObjectKind::ArrayBuffer(source) = &source.kind else { return false };
+        let Some(Backing::Owned(bytes)) = &source.bytes else { return false };
+        let Some(bytes) = bytes.get(from) else { return false };
+        let ObjectKind::ArrayBuffer(buffer) = &mut target.buffer.borrow_mut(a.mc).kind else { return false };
+        let Some(Backing::Owned(target)) = &mut buffer.bytes else { return false };
+        let Some(target) = target.get_mut(to) else { return false };
+        target.copy_from_slice(bytes);
+        true
+    }
+
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, kind, _, len) = Self::validate(a, this)?;
         let lenf = Self::f(len);
@@ -689,6 +718,15 @@ impl Typed {
         if count > 0.0 {
             let (_, _, view, len) = Self::validate(a, o.into())?;
             let end = end.min(Self::f(len));
+            let (out_kind, out_view) = Scope::typed_array(out).expect("validated species result");
+            if kind == out_kind && start < end {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to the current view length")]
+                let (first, last) = (start as usize, end as usize);
+                let size = kind.size();
+                if Self::copy_owned_slice(a, view.buffer, out_view, view.offset + first * size, (last - first) * size) {
+                    return Ok(out.into());
+                }
+            }
             let mut k = start;
             let mut n = 0.0;
             while k < end {
