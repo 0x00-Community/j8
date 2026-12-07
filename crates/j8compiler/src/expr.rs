@@ -6,7 +6,9 @@ use oxc_span::{GetSpan, Span};
 use j8framework::{BinaryOp, CompareOp, Error};
 
 use crate::builder::{Label, RegisterList};
-use crate::compiler::{Body, Compiler, Flavor, Kind, Place, Private};
+use crate::class_info::Private;
+use crate::compiler::{Compiler, Place};
+use crate::flavor::{Body, Flavor, Kind};
 use crate::scope::{Hidden, THIS};
 use j8bytecode::{ArrayBoilerplate, Bytecode, Constant, CreateArrayLiteralFlags, CreateObjectLiteralFlags, LiteralFlags, LiteralValue, NativeContextIndex, ObjectBoilerplate, Register, Runtime, TemplateObject, TypeOfLiteral};
 

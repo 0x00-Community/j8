@@ -647,11 +647,11 @@ pub enum Op {
     /// Branch when the index `a` reached the length `b`.
     #[op(code = 0x255, fmt = B, ext = J, tiers = [generic], asm = "jforin.done")]
     JumpIfForInDone,
-    /// Suspend generator `a`, saving `n` registers from `b`; resumes after this instruction.
-    #[op(code = 0x256, fmt = R, ext = J, tiers = [generic], safepoint, asm = "gen.suspend", args = [none, reg, count])]
+    /// Suspend generator `a`, saving `r0…r(n-1)`, and return `d` to its caller; resumes after this instruction.
+    #[op(code = 0x256, fmt = R, ext = J, tiers = [generic], safepoint, asm = "gen.suspend", args = [reg, reg, count])]
     SuspendGenerator,
-    /// Restore `n` registers from `b` out of generator `a`.
-    #[op(code = 0x257, fmt = R, ext = J, tiers = [generic], asm = "gen.resume", args = [none, reg, count])]
+    /// Restore `r0…r(n-1)` out of generator `a`, then `d = ` the value it was resumed with.
+    #[op(code = 0x257, fmt = R, ext = J, tiers = [generic], asm = "gen.resume", args = [reg, reg, count])]
     ResumeGenerator,
     /// Jump through table `#k` by the state of generator `a`; a new generator falls through.
     #[op(code = 0x258, fmt = I, ext = J, tiers = [generic], asm = "gen.switch", args = [none, reg, pool])]
@@ -666,6 +666,12 @@ pub enum Op {
     /// `d = ` the pending message; the pending message becomes `a`.
     #[op(code = 0x25b, fmt = R, ext = J, tiers = [generic], asm = "msg.swap", args = [reg, reg, none])]
     SwapPendingMessage,
+    /// `d = ` the context closure `a` was created in.
+    #[op(code = 0x25c, fmt = R, ext = J, tiers = [generic], asm = "ctx.of", args = [reg, reg, none])]
+    ContextOf,
+    /// Define own property `a[b] = d` and name the function `d` after `b` (a class field).
+    #[op(code = 0x25d, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "def.keyed.name")]
+    DefineKeyedNamed,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.
     #[op(code = 0x600, fmt = R, ext = F, tiers = [guarded, raw], feedback = TypeHistory, safepoint, asm = "fadd")]

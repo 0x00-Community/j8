@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Directive, BindingIdentifier, BindingPattern, CatchClause, BlockStatement, Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey, ForStatementInit, FormalParameters, Function as AstFunction, ForInStatement, ForOfStatement, ForStatementLeft, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
+use oxc_ast::ast::{BindingIdentifier, BindingPattern, CatchClause, BlockStatement, Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey, ForStatementInit, FormalParameters, Function as AstFunction, ForInStatement, ForOfStatement, ForStatementLeft, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
-use j8framework::{CodeKind, CompareOp, Error, ImportEntry, ImportName, ModuleInfo, Source};
+use j8framework::{CodeKind, CompareOp, Error, ModuleInfo, Source};
 
+use crate::class_info::{ClassInfo, Private};
+use crate::completion::Rewriter;
 use crate::eval::EvalCaller;
+use crate::flavor::{Body, Flavor, Kind};
+use crate::layout::{DEFAULT_BINDING, Layout, ModuleName};
 use crate::builder::{Builder, JumpTable, Label, RegisterList};
 use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, Resolver, NEW_TARGET, THIS};
 use j8bytecode::{Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, MemberKind, CreateClosureFlags, FunctionKind, GlobalDeclaration, Module, Register, Runtime, ScopeInfo, ScopeType, SharedFunction, VariableMode, VariableRole, EvalDeclaration};
@@ -35,7 +39,6 @@ struct Bound<'a> {
     self_name: bool,
 }
 
-const DEFAULT_BINDING: &str = "*default*";
 
 struct Level<'a> {
     func: usize,
@@ -105,79 +108,6 @@ enum Control<'a> {
     Iterator(Register),
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Kind {
-    #[default]
-    Normal,
-    Arrow,
-    Method,
-    Getter,
-    Setter,
-    Constructor { derived: bool },
-    Initializer { statik: bool },
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct Flavor {
-    pub kind: Kind,
-    pub generator: bool,
-    pub asynchronous: bool,
-    pub strict: bool,
-    pub statik: bool,
-}
-
-impl From<(&AstFunction<'_>, Kind)> for Flavor {
-    fn from((f, kind): (&AstFunction<'_>, Kind)) -> Self {
-        let strict = f.body.as_ref().is_some_and(|b| Self::use_strict(&b.directives));
-        Self { kind, generator: f.generator, asynchronous: f.r#async, strict, statik: false }
-    }
-}
-
-impl From<Kind> for Flavor {
-    fn from(kind: Kind) -> Self {
-        Self { kind, ..Self::default() }
-    }
-}
-
-impl Flavor {
-    pub fn use_strict(directives: &[Directive<'_>]) -> bool {
-        directives.iter().any(|d| d.directive.as_str() == "use strict")
-    }
-
-    pub fn v8_kind(self, default: bool) -> FunctionKind {
-        let (g, a, s) = (self.generator, self.asynchronous, self.statik);
-        match self.kind {
-            Kind::Arrow if a => FunctionKind::AsyncArrowFunction,
-            Kind::Arrow => FunctionKind::ArrowFunction,
-            Kind::Getter if s => FunctionKind::StaticGetterFunction,
-            Kind::Getter => FunctionKind::GetterFunction,
-            Kind::Setter if s => FunctionKind::StaticSetterFunction,
-            Kind::Setter => FunctionKind::SetterFunction,
-            Kind::Constructor { derived: false } if default => FunctionKind::DefaultBaseConstructor,
-            Kind::Constructor { derived: true } if default => FunctionKind::DefaultDerivedConstructor,
-            Kind::Constructor { derived: false } => FunctionKind::BaseConstructor,
-            Kind::Constructor { derived: true } => FunctionKind::DerivedConstructor,
-            Kind::Initializer { statik: false } => FunctionKind::ClassMembersInitializerFunction,
-            Kind::Initializer { statik: true } => FunctionKind::ClassStaticInitializerFunction,
-            Kind::Method => match (g, a, s) {
-                (true, true, false) => FunctionKind::AsyncConciseGeneratorMethod,
-                (true, true, true) => FunctionKind::StaticAsyncConciseGeneratorMethod,
-                (true, false, false) => FunctionKind::ConciseGeneratorMethod,
-                (true, false, true) => FunctionKind::StaticConciseGeneratorMethod,
-                (false, true, false) => FunctionKind::AsyncConciseMethod,
-                (false, true, true) => FunctionKind::StaticAsyncConciseMethod,
-                (false, false, false) => FunctionKind::ConciseMethod,
-                (false, false, true) => FunctionKind::StaticConciseMethod,
-            },
-            Kind::Normal => match (g, a) {
-                (true, true) => FunctionKind::AsyncGeneratorFunction,
-                (true, false) => FunctionKind::GeneratorFunction,
-                (false, true) => FunctionKind::AsyncFunction,
-                (false, false) => FunctionKind::NormalFunction,
-            },
-        }
-    }
-}
 
 enum Exit {
     Jump(usize),
@@ -232,13 +162,6 @@ impl Frame<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Body<'a> {
-    Statements(&'a [Statement<'a>]),
-    Expression(&'a Expression<'a>),
-    Fields { class: &'a Class<'a>, statik: bool },
-    DefaultConstructor { derived: bool },
-}
 
 const RESUME_NEXT: i32 = 0;
 const RESUME_RETURN: i32 = 1;
@@ -267,115 +190,7 @@ pub struct Compiler<'a, 's> {
     debug: DebugInfo,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Private {
-    Field,
-    Method { statik: bool },
-    Accessor { statik: bool, get: bool, set: bool },
-}
 
-pub struct ClassInfo<'a> {
-    pub privates: Vec<(&'a str, Private)>,
-    pub brands: [&'a str; 2],
-    pub brand: bool,
-    pub fields: bool,
-}
-
-#[derive(Default)]
-struct Rewriter {
-    is_set: bool,
-    breakable: bool,
-    assign: HashSet<u32>,
-    reset: HashSet<u32>,
-}
-
-impl Rewriter {
-    fn process<'a>(&mut self, stmts: impl DoubleEndedIterator<Item = &'a Statement<'a>>) {
-        for s in stmts.rev() {
-            if !(self.breakable || !self.is_set) {
-                break;
-            }
-            self.visit(s);
-        }
-    }
-
-    fn breakable(&mut self, f: impl FnOnce(&mut Self)) {
-        let saved = core::mem::replace(&mut self.breakable, true);
-        f(self);
-        self.breakable = saved;
-    }
-
-    fn visit(&mut self, s: &Statement<'_>) {
-        let start = s.span().start;
-        match s {
-            Statement::ExpressionStatement(_) => {
-                if !self.is_set {
-                    self.assign.insert(start);
-                    self.is_set = true;
-                }
-            }
-            Statement::BlockStatement(b) => self.process(b.body.iter()),
-            Statement::IfStatement(i) => {
-                let after = self.is_set;
-                self.visit(&i.consequent);
-                let in_then = self.is_set;
-                self.is_set = after;
-                if let Some(a) = &i.alternate {
-                    self.visit(a);
-                }
-                if !(in_then && self.is_set) {
-                    self.reset.insert(start);
-                }
-                self.is_set = true;
-            }
-            Statement::WhileStatement(_) | Statement::DoWhileStatement(_) | Statement::ForStatement(_) | Statement::ForInStatement(_) | Statement::ForOfStatement(_) => {
-                let body = match s {
-                    Statement::WhileStatement(w) => &w.body,
-                    Statement::DoWhileStatement(w) => &w.body,
-                    Statement::ForStatement(f) => &f.body,
-                    Statement::ForInStatement(f) => &f.body,
-                    Statement::ForOfStatement(f) => &f.body,
-                    _ => unreachable!("a loop"),
-                };
-                self.breakable(|r| r.visit(body));
-                self.reset.insert(start);
-                self.is_set = true;
-            }
-            Statement::SwitchStatement(sw) => {
-                self.breakable(|r| {
-                    for c in sw.cases.iter().rev() {
-                        r.process(c.consequent.iter());
-                    }
-                });
-                self.reset.insert(start);
-                self.is_set = true;
-            }
-            Statement::TryStatement(t) => {
-                let after = self.is_set;
-                self.process(t.block.body.iter());
-                let in_try = self.is_set;
-                if let Some(h) = &t.handler {
-                    self.is_set = after;
-                    self.process(h.body.body.iter());
-                }
-                if !(in_try && self.is_set) {
-                    self.reset.insert(start);
-                }
-                self.is_set = true;
-            }
-            Statement::WithStatement(w) => {
-                self.visit(&w.body);
-                if !self.is_set {
-                    self.reset.insert(start);
-                }
-                self.is_set = true;
-            }
-            Statement::LabeledStatement(l) => self.breakable(|r| r.visit(&l.body)),
-            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => self.is_set = false,
-            _ => {}
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DebugInfo {
@@ -442,91 +257,6 @@ impl Compiler<'_, '_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ModuleName {
-    Slot { slot: u16, lexical: bool, constant: bool },
-    Import(u16),
-}
-
-struct Layout<'a> {
-    names: Vec<(&'a str, ModuleName)>,
-    info: ModuleInfo,
-    slots: u16,
-    local_exports: Vec<(&'a str, &'a str)>,
-    imports: Vec<(&'a str, usize)>,
-}
-
-impl<'a> Layout<'a> {
-    fn export_name(n: &oxc_ast::ast::ModuleExportName<'a>) -> &'a str {
-        use oxc_ast::ast::ModuleExportName;
-        match n {
-            ModuleExportName::IdentifierName(i) => i.name.as_str(),
-            ModuleExportName::IdentifierReference(i) => i.name.as_str(),
-            ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default(),
-        }
-    }
-
-    fn request(&mut self, spec: &str) -> usize {
-        match self.info.requests.iter().position(|r| **r == *spec) {
-            Some(i) => i,
-            None => {
-                self.info.requests.push(spec.into());
-                self.info.requests.len() - 1
-            }
-        }
-    }
-
-    fn declare(&mut self, name: &'a str, lexical: bool, constant: bool) {
-        if self.names.iter().any(|(n, _)| *n == name) {
-            return;
-        }
-        self.names.push((name, ModuleName::Slot { slot: self.slots, lexical, constant }));
-        if lexical {
-            self.info.lexical.push(self.slots);
-        }
-        self.slots += 1;
-    }
-
-    fn variables(&mut self, v: &'a VariableDeclaration<'a>) -> Vec<&'a str> {
-        let mut ds = Decls::default();
-        ds.declarators(v, DeclKind::Var);
-        let lexical = v.kind != VariableDeclarationKind::Var;
-        let names: Vec<&'a str> = ds.0.iter().map(|x| x.name).collect();
-        for &n in &names {
-            self.declare(n, lexical, v.kind == VariableDeclarationKind::Const);
-        }
-        names
-    }
-
-    fn declaration(&mut self, d: &'a oxc_ast::ast::Declaration<'a>) -> Vec<&'a str> {
-        use oxc_ast::ast::Declaration;
-        match d {
-            Declaration::VariableDeclaration(v) => self.variables(v),
-            Declaration::FunctionDeclaration(f) => f.id.iter().map(|id| {
-                self.declare(id.name.as_str(), false, false);
-                id.name.as_str()
-            }).collect(),
-            Declaration::ClassDeclaration(c) => c.id.iter().map(|id| {
-                self.declare(id.name.as_str(), true, false);
-                id.name.as_str()
-            }).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn finish(mut self) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
-        for (exported, local) in core::mem::take(&mut self.local_exports) {
-            if let Some(&(_, idx)) = self.imports.iter().find(|(n, _)| *n == local) {
-                let e = self.info.imports[idx].clone();
-                self.info.indirect_exports.push((exported.into(), e.request, e.name));
-            } else if let Some(&(_, ModuleName::Slot { slot, .. })) = self.names.iter().find(|(n, _)| *n == local) {
-                self.info.local_exports.push((exported.into(), slot));
-            }
-        }
-        self.info.slots = self.slots;
-        (self.names, self.info)
-    }
-}
 
 impl Compiler<'_, '_> {
     fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Module, ModuleInfo), Error> {
@@ -543,7 +273,7 @@ impl Compiler<'_, '_> {
         }
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
-        let (names, info) = Compiler::module_layout(program);
+        let (names, info) = Layout::of(program);
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
         let Resolver { captured, used, eval_fns, eval_this, suspends, suspend_count, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
         let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, eval_this, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden: false, debug };
@@ -568,88 +298,6 @@ impl Compiler<'_, '_> {
         Ok((Module { functions: c.module }, ModuleInfo { top_level_await: suspend_count > 0, ..info }))
     }
 
-    fn module_layout<'a>(program: &'a Program<'a>) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
-        use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
-        let mut l = Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
-        for s in &program.body {
-            match s {
-                Statement::ImportDeclaration(i) => {
-                    let req = l.request(i.source.value.as_str().unwrap_or_default());
-                    for sp in i.specifiers.iter().flatten() {
-                        let (local, name) = match sp {
-                            ImportDeclarationSpecifier::ImportSpecifier(x) => (x.local.name.as_str(), ImportName::Named(Layout::export_name(&x.imported).into())),
-                            ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => (x.local.name.as_str(), ImportName::Named("default".into())),
-                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => (x.local.name.as_str(), ImportName::Namespace),
-                        };
-                        let idx = u16::try_from(l.info.imports.len()).unwrap_or(u16::MAX);
-                        l.info.imports.push(ImportEntry { request: req, name, local: local.into() });
-                        l.names.push((local, ModuleName::Import(idx)));
-                        l.imports.push((local, usize::from(idx)));
-                    }
-                }
-                Statement::ExportDeclaration(e) => {
-                    for n in l.declaration(&e.declaration) {
-                        l.local_exports.push((n, n));
-                    }
-                }
-                Statement::ExportFromDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default());
-                    for sp in &e.specifiers {
-                        l.info.indirect_exports.push((Layout::export_name(&sp.exported).into(), req, ImportName::Named(Layout::export_name(&sp.local).into())));
-                    }
-                }
-                Statement::ExportNamedDeclaration(e) => {
-                    for sp in &e.specifiers {
-                        l.local_exports.push((Layout::export_name(&sp.exported), Layout::export_name(&sp.local)));
-                    }
-                }
-                Statement::ExportDefaultDeclaration(e) => {
-                    let local = match &e.declaration {
-                        ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                            let n = f.id.as_ref().map_or(DEFAULT_BINDING, |id| id.name.as_str());
-                            l.declare(n, false, false);
-                            n
-                        }
-                        ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                            let n = c.id.as_ref().map_or(DEFAULT_BINDING, |id| id.name.as_str());
-                            l.declare(n, true, false);
-                            n
-                        }
-                        _ => {
-                            l.declare(DEFAULT_BINDING, true, false);
-                            DEFAULT_BINDING
-                        }
-                    };
-                    l.local_exports.push(("default", local));
-                }
-                Statement::ExportAllDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default());
-                    match &e.exported {
-                        Some(n) => l.info.indirect_exports.push((Layout::export_name(n).into(), req, ImportName::Namespace)),
-                        None => l.info.star_exports.push(req),
-                    }
-                }
-                Statement::VariableDeclaration(v) => _ = l.variables(v),
-                Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
-                        l.declare(id.name.as_str(), false, false);
-                    }
-                }
-                Statement::ClassDeclaration(c) => {
-                    if let Some(id) = &c.id {
-                        l.declare(id.name.as_str(), true, false);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut vars = Decls::default();
-        vars.vars(&program.body);
-        for d in &vars.0 {
-            l.declare(d.name, false, false);
-        }
-        l.finish()
-    }
 }
 
 impl<'a> Compiler<'a, '_> {
