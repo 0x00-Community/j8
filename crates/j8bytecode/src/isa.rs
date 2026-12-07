@@ -348,22 +348,25 @@ pub enum Op {
     /// `d = base(base + 1, args…)`, `argc` arguments.
     #[op(code = 0x06b, fmt = R, ext = Base, tiers = [generic, guarded], feedback = Call, safepoint, asm = "call", args = [reg, count, reg])]
     Call,
-    /// Call WebAssembly function `f` with `argc` arguments from `base`; results into `base…`.
+    /// Call WebAssembly function `f` with the `argc` argument words from `base` (a `v128` takes two); results into
+    /// `base…`.
     #[op(code = 0x06c, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x10, asm = "call.fn", args = [count, count, reg])]
     CallFunction,
-    /// Call through table and signature `#k` with the index in `base`, arguments after it; results into `base…`.
+    /// Call through table and signature `#k`: the `argc` argument words from `base`, then the index at `base + argc`;
+    /// results into `base…`.
     #[op(code = 0x06d, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x11, asm = "call.ind", args = [pool, count, reg])]
     CallIndirect,
-    /// Call the function reference in `base`, arguments after it; results into `base…`.
+    /// Call a function reference: the `argc` argument words from `base`, then the reference at `base + argc`; results
+    /// into `base…`.
     #[op(code = 0x06e, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x14, asm = "call.ref", args = [none, count, reg])]
     CallRef,
-    /// Tail-call WebAssembly function `f`.
+    /// Tail-call WebAssembly function `f`, operands as `call.fn`.
     #[op(code = 0x06f, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x12, asm = "tcall.fn", args = [count, count, reg])]
     ReturnCall,
-    /// Tail-call through table and signature `#k`.
+    /// Tail-call through table and signature `#k`, operands as `call.ind`.
     #[op(code = 0x070, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x13, asm = "tcall.ind", args = [pool, count, reg])]
     ReturnCallIndirect,
-    /// Tail-call the function reference in `base`.
+    /// Tail-call a function reference, operands as `call.ref`.
     #[op(code = 0x071, fmt = R, ext = Base, tiers = [raw], safepoint, wasm = 0x15, asm = "tcall.ref", args = [none, count, reg])]
     ReturnCallRef,
     /// Return `a`.
