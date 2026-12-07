@@ -157,7 +157,7 @@ struct Loaded {
     unit: Cell<Option<Code>>,
     jit_shapes: RefCell<Vec<ShapeKey>>,
     jit_codes: RefCell<Vec<Code>>,
-    shapes: Box<[Option<(ShapeId, u32)>]>,
+    shapes: Box<[(usize, ShapeId, u32)]>,
     scope: Option<ShapeId>,
     extension: bool,
     constructs: bool,
@@ -186,9 +186,12 @@ impl Loaded {
 
     fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
         let bc = &func.bytecode;
-        let shapes = bc.constants.iter().map(|c| match c {
-            Constant::Scope(s) => Some((Self::add_shape(table, s), u32::try_from(Self::shape(s).names.len()).expect("fewer than 2^32 slots"))),
-            _ => None,
+        let shapes = bc.constants.iter().enumerate().filter_map(|(index, c)| {
+            let Constant::Scope(info) = c else { return None };
+            let shape = Self::shape(info);
+            let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
+            let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
+            Some((index, id, slots))
         }).collect();
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
@@ -301,7 +304,10 @@ impl Loaded {
 
     #[inline]
     fn scope_shape(&self, k: OperandValue) -> Option<(ShapeId, u32)> {
-        self.shapes.get(usize::try_from(k).ok()?).copied().flatten()
+        let index = usize::try_from(k).ok()?;
+        let found = self.shapes.binary_search_by_key(&index, |&(key, _, _)| key).ok()?;
+        let (_, shape, slots) = self.shapes[found];
+        Some((shape, slots))
     }
 
     #[inline]
@@ -3202,6 +3208,40 @@ impl<'p> Executor<'p> {
 mod tests {
     use super::*;
     use j8compiler::Compile;
+
+    #[test]
+    fn scope_shape_keeps_the_original_constant_index() {
+        use j8bytecode::{ContextVariable, VariableMode, VariableRole};
+
+        let mut compiled = <Module as Compile>::compile_direct(&j8framework::Source { text: "", file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
+        let mut function = compiled.functions.remove(0);
+        let variable = ContextVariable {
+            name: "captured".into(),
+            mode: VariableMode::Let,
+            role: VariableRole::Local,
+        };
+        function.bytecode.constants = alloc::vec![
+            Constant::Number(7.0),
+            Constant::Scope(ScopeInfo::default()),
+            Constant::Reserved,
+            Constant::Scope(ScopeInfo {
+                variables: alloc::vec![variable],
+                ..ScopeInfo::default()
+            }),
+        ];
+
+        let shapes = SegVec::default();
+        let loaded = Loaded::new(0, FuncId(0), function, &shapes);
+
+        for index in [-1, 0, 2, 4] {
+            assert!(loaded.scope_shape(index).is_none());
+        }
+        let (first, first_slots) = loaded.scope_shape(1).expect("first block shape");
+        let (last, last_slots) = loaded.scope_shape(3).expect("last block shape");
+        assert_ne!(first.0, last.0);
+        assert_eq!(first_slots, 0);
+        assert_eq!(last_slots, 1);
+    }
 
     #[test]
     fn execution_data_is_lazy_and_partitions_feedback_slots() {
