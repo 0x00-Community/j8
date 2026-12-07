@@ -171,7 +171,7 @@ pub fn canonical_numeric(key: &str) -> Option<f64> {
 impl<'scope> Scope<'scope, '_> {
     pub fn buffer_len(buffer: JsObject<'scope>) -> Option<usize> {
         match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_deref().map(<[u8]>::len),
+            ObjectKind::ArrayBuffer(b) => b.bytes.as_ref().map(crate::Backing::len),
             _ => None,
         }
     }
