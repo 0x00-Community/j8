@@ -2,6 +2,7 @@ use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::ops::Range;
 
 use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
 
@@ -21,6 +22,12 @@ enum Visit {
     FindIndex,
     FindLast,
     FindLastIndex,
+}
+
+#[derive(PartialEq, Eq)]
+enum Overlap {
+    Forward,
+    Snapshot,
 }
 
 impl Typed {
@@ -679,16 +686,16 @@ impl Typed {
         Ok(out.into())
     }
 
-    fn copy_owned_slice<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, target: ViewData<'scope>, start: usize, len: usize) -> bool {
-        let from = start..start + len;
-        let to = target.offset..target.offset + len;
-        if ScopeLocal::ptr_eq(source, target.buffer) {
+    fn copy_owned_bytes<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, from: Range<usize>, target: JsObject<'scope>, start: usize, overlap: Overlap) -> bool {
+        let len = from.len();
+        let to = start..start + len;
+        if ScopeLocal::ptr_eq(source, target) {
             let ObjectKind::ArrayBuffer(buffer) = &mut source.borrow_mut(a.mc).kind else { return false };
             let Some(Backing::Owned(bytes)) = &mut buffer.bytes else { return false };
             if from.end > bytes.len() || to.end > bytes.len() {
                 return false;
             }
-            if to.start > from.start && to.start < from.end {
+            if overlap == Overlap::Forward && to.start > from.start && to.start < from.end {
                 for i in 0..len {
                     bytes[to.start + i] = bytes[from.start + i];
                 }
@@ -701,7 +708,7 @@ impl Typed {
         let ObjectKind::ArrayBuffer(source) = &source.kind else { return false };
         let Some(Backing::Owned(bytes)) = &source.bytes else { return false };
         let Some(bytes) = bytes.get(from) else { return false };
-        let ObjectKind::ArrayBuffer(buffer) = &mut target.buffer.borrow_mut(a.mc).kind else { return false };
+        let ObjectKind::ArrayBuffer(buffer) = &mut target.borrow_mut(a.mc).kind else { return false };
         let Some(Backing::Owned(target)) = &mut buffer.bytes else { return false };
         let Some(target) = target.get_mut(to) else { return false };
         target.copy_from_slice(bytes);
@@ -723,7 +730,8 @@ impl Typed {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to the current view length")]
                 let (first, last) = (start as usize, end as usize);
                 let size = kind.size();
-                if Self::copy_owned_slice(a, view.buffer, out_view, view.offset + first * size, (last - first) * size) {
+                let from = view.offset + first * size..view.offset + last * size;
+                if Self::copy_owned_bytes(a, view.buffer, from, out_view.buffer, out_view.offset, Overlap::Forward) {
                     return Ok(out.into());
                 }
             }
@@ -781,6 +789,13 @@ impl Typed {
             }
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in bounds")]
             let off = offset as usize;
+            if sk == kind {
+                let size = kind.size();
+                let from = sview.offset..sview.offset + slen * size;
+                if Self::copy_owned_bytes(a, sview.buffer, from, tview.buffer, tview.offset + off * size, Overlap::Snapshot) {
+                    return Ok(Value::Undefined);
+                }
+            }
             let items: Vec<Element> = (0..slen).filter_map(|i| Scope::read_raw(sview.buffer, sview.offset + i * sk.size(), sk)).collect();
             for (i, e) in items.iter().enumerate() {
                 a.write_raw(tview.buffer, tview.offset + (off + i) * kind.size(), kind, e);
