@@ -577,6 +577,11 @@ impl<'scope> Props<'scope> {
             let d = mc.alloc(GcCell::new(mc, self.to_dict()));
             self.dict.set(mc.gc_scope(), Some(d));
             self.shape.set(None);
+            // Once in dictionary mode, only the dictionary should root property values.
+            self.store.set(mc.gc_scope(), None);
+            for cell in &self.inline {
+                cell.set(mc, Value::Undefined);
+            }
         }
         f(&mut self.dict_cell().expect("just converted").borrow_mut(mc));
     }
