@@ -65,23 +65,28 @@ fn a_module_body_is_collected_while_it_runs() {
     }
 }
 
-fn run_script(jit: bool) -> String {
+fn run_script(jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
     let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
     let cx = isolate.create_context(&Builtins);
+    let before = isolate.gc_cycles();
     executor.eval(&mut isolate, &cx, &Source { text: SCRIPT, file: "gc_safepoint.js" }).expect("the script runs");
+    let collections = isolate.gc_cycles() - before;
     let result = executor.eval(&mut isolate, &cx, &Source { text: "result", file: "result.js" }).expect("the result");
-    isolate.enter(&cx, &executor, |a| {
+    let text = isolate.enter(&cx, &executor, |a| {
         let v = a.local(&result);
         String::from(&**a.to_string(v).expect("ToString"))
-    })
+    });
+    (text, collections)
 }
 
 #[test]
 fn a_script_survives_collections_while_it_runs() {
     for jit in [false, true] {
-        assert_eq!(run_script(jit), SCRIPT_EXPECTED, "jit {jit}");
+        let (result, collections) = run_script(jit);
+        assert_eq!(result, SCRIPT_EXPECTED, "jit {jit}");
+        assert!(collections >= MIN_COLLECTIONS, "jit {jit}: only {collections} collections during script evaluation");
     }
 }
 
