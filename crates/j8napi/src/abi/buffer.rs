@@ -13,14 +13,18 @@ pub struct Deferred<'e> {
 
 impl Env<'_> {
     fn array_buffer<'scope>(a: &j8framework::Scope<'scope, '_>, bytes: Backing) -> JsObject<'scope> {
-        let data = BufferData { bytes: Some(bytes), max: None, shared: false };
+        let data = BufferData::new(bytes, None, false);
         ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc)
     }
 
-    fn buffer_bytes<'scope>(a: &j8framework::Scope<'scope, '_>, buffer: JsObject<'scope>) -> (*mut c_void, usize) {
+    pub(super) fn buffer_ptr<'scope>(a: &j8framework::Scope<'scope, '_>, buffer: JsObject<'scope>, requested: bool) -> Result<*mut c_void, Status> {
+        if !requested {
+            return Ok(core::ptr::null_mut());
+        }
         match &mut buffer.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_deref_mut().map_or((core::ptr::null_mut(), 0), |s| (s.as_mut_ptr().cast(), s.len())),
-            _ => (core::ptr::null_mut(), 0),
+            ObjectKind::ArrayBuffer(b) if b.is_immutable() => Err(Status::InvalidArg),
+            ObjectKind::ArrayBuffer(b) => Ok(b.bytes_mut().map_or(core::ptr::null_mut(), |bytes| bytes.as_mut_ptr().cast())),
+            _ => Ok(core::ptr::null_mut()),
         }
     }
 
@@ -31,7 +35,7 @@ impl Env<'_> {
     }
 
     fn check_view<'scope>(&self, a: &j8framework::Scope<'scope, '_>, buffer: JsObject<'scope>, offset: usize, bytes: usize, size: usize, what: &str) -> Result<(), Status> {
-        let len = Self::buffer_bytes(a, buffer).1;
+        let len = j8framework::Scope::buffer_len(buffer).unwrap_or(0);
         let msg = if !offset.is_multiple_of(size) {
             alloc::format!("start offset of {what} should be a multiple of {size}")
         } else if offset.checked_add(bytes).is_none_or(|end| end > len) {
@@ -70,9 +74,10 @@ napi! {
 
     fn napi_get_arraybuffer_info(env, arraybuffer: Handle, data: *mut *mut c_void, byte_length: *mut usize) {
         let a = env.scope()?;
-        let (p, n) = Env::buffer_bytes(a, env.array_buffer_of(arraybuffer)?);
+        let buffer = env.array_buffer_of(arraybuffer)?;
+        let p = Env::buffer_ptr(a, buffer, !data.is_null())?;
         Ffi::put_opt(data, p);
-        Ffi::put_opt(byte_length, n);
+        Ffi::put_opt(byte_length, j8framework::Scope::buffer_len(buffer).unwrap_or(0));
         Ok(())
     }
 
@@ -80,13 +85,16 @@ napi! {
         let a = env.scope()?;
         let o = env.array_buffer_of(arraybuffer).map_err(|_| Status::DetachableArraybufferExpected)?;
         if let ObjectKind::ArrayBuffer(b) = &mut o.borrow_mut(a.mc).kind {
-            b.bytes = None;
+            if !b.is_detachable() {
+                return Err(Status::DetachableArraybufferExpected);
+            }
+            b.detach();
         }
         Ok(())
     }
 
     fn napi_is_detached_arraybuffer(env, value: Handle, result: *mut bool) {
-        let detached = env.value(value)?.as_object().is_some_and(|o| matches!(&o.borrow().kind, ObjectKind::ArrayBuffer(b) if b.bytes.is_none()));
+        let detached = env.value(value)?.as_object().is_some_and(|o| matches!(&o.borrow().kind, ObjectKind::ArrayBuffer(b) if b.bytes().is_none()));
         Ffi::put(result, detached)
     }
 
@@ -106,7 +114,7 @@ napi! {
     fn napi_get_typedarray_info(env, typedarray: Handle, r#type: *mut TypedArrayType, length: *mut usize, data: *mut *mut c_void, arraybuffer: *mut Handle, byte_offset: *mut usize) {
         let a = env.scope()?;
         let (Some(kind), view) = env.view_of(typedarray)? else { return Err(Status::InvalidArg) };
-        let (p, _) = Env::buffer_bytes(a, view.buffer);
+        let p = Env::buffer_ptr(a, view.buffer, !data.is_null())?;
         Ffi::put_opt(r#type, kind.into());
         Ffi::put_opt(length, j8framework::Scope::view_length(&view, kind.size()).unwrap_or(0));
         Ffi::put_opt(data, if p.is_null() { p } else { p.wrapping_byte_add(view.offset) });
@@ -130,7 +138,7 @@ napi! {
     fn napi_get_dataview_info(env, dataview: Handle, bytelength: *mut usize, data: *mut *mut c_void, arraybuffer: *mut Handle, byte_offset: *mut usize) {
         let a = env.scope()?;
         let (None, view) = env.view_of(dataview)? else { return Err(Status::InvalidArg) };
-        let (p, _) = Env::buffer_bytes(a, view.buffer);
+        let p = Env::buffer_ptr(a, view.buffer, !data.is_null())?;
         Ffi::put_opt(bytelength, j8framework::Scope::view_length(&view, 1).unwrap_or(0));
         Ffi::put_opt(data, if p.is_null() { p } else { p.wrapping_byte_add(view.offset) });
         Ffi::put_opt(byte_offset, view.offset);

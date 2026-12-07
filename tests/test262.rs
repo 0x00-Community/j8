@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
-use j8executor::Executor;
-use j8framework::{CreateParams, Error, Isolate, Platform, Scope, Source, Task};
+use j8executor::{EventLoopSet, Executor};
+use j8framework::{Error, Isolate, Platform, Scope, ScriptKind, Source, Task, Value};
 use serde::Deserialize;
+
+#[path = "test262_agent.rs"]
+mod agent;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test262");
 
@@ -28,6 +31,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(2);
 
 const ASYNC_DONE: &str = "Test262:AsyncTestComplete";
+const UNHANDLED: &str = "unhandled rejection: ";
+const ASYNC_FAILURE: &str = "Test262:AsyncTestFailure:";
 
 const GROUP_DEPTH: usize = 2;
 
@@ -52,6 +57,8 @@ enum Flag {
     Raw,
     #[serde(rename = "async")]
     Async,
+    CanBlockIsFalse,
+    CanBlockIsTrue,
     #[serde(other)]
     Other,
 }
@@ -154,6 +161,12 @@ struct Capture {
     lines: Mutex<Vec<String>>,
 }
 
+impl Capture {
+    fn failure(&self) -> Option<String> {
+        self.lines.lock().expect("an unpoisoned log").iter().find(|line| line.starts_with(ASYNC_FAILURE) || line.starts_with(UNHANDLED)).cloned()
+    }
+}
+
 impl j8framework::Pool for Capture {
     fn threads(&self) -> usize {
         1
@@ -185,6 +198,10 @@ impl Platform for Capture {
     fn print(&self, line: &str) {
         self.lines.lock().expect("an unpoisoned log").push(line.into());
     }
+
+    fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: j8framework::JsObject<'scope>, reason: Value<'scope>) {
+        self.print(&format!("{UNHANDLED}{}", scope.describe(reason)));
+    }
 }
 
 struct Case {
@@ -207,24 +224,8 @@ impl Case {
         self.meta.flags.contains(&flag)
     }
 
-    fn source(&self) -> Result<String, String> {
-        let (mut src, text) = self.parts()?;
-        if !self.has(Flag::Module) {
-            src.push_str(text);
-        }
-        Ok(src)
-    }
-
-    fn strict(&self) -> &'static str {
-        if self.has(Flag::OnlyStrict) { "\"use strict\";\n" } else { "" }
-    }
-
-    fn parts(&self) -> Result<(String, &str), String> {
-        if self.has(Flag::Raw) {
-            return Ok((String::new(), &self.text));
-        }
-        let mut src = String::from(self.strict());
-        src.push_str(HOST_262);
+    fn harness(&self) -> Result<String, String> {
+        let mut src = String::from(HOST_262);
         let mut harness = vec!["assert.js", "sta.js"];
         if self.has(Flag::Async) {
             src.push_str("function print(m) { console.log(m); }\n");
@@ -235,16 +236,31 @@ impl Case {
             src.push_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?);
             src.push('\n');
         }
-        Ok((src, &self.text))
+        Ok(src)
     }
 
     fn run(&self) -> (Outcome, String) {
-        let src = match self.source() {
-            Ok(s) => s,
-            Err(e) => return (Outcome::Fail, e),
-        };
+        if self.has(Flag::Module) || self.has(Flag::Raw) || self.has(Flag::NoStrict) {
+            return self.run_mode(false);
+        }
+        if !self.has(Flag::OnlyStrict) {
+            let (outcome, why) = self.run_mode(false);
+            if outcome != Outcome::Pass {
+                return (outcome, format!("sloppy: {why}"));
+            }
+        }
+        let (outcome, why) = self.run_mode(true);
+        (outcome, if outcome == Outcome::Pass { why } else { format!("strict: {why}") })
+    }
+
+    fn run_mode(&self, strict: bool) -> (Outcome, String) {
         let platform = Capture { start: Instant::now(), lines: Mutex::default() };
-        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let uses_agents = self.text.contains("$262.agent.") || self.meta.includes.iter().any(|file| file == "atomicsHelper.js");
+        let allow_atomics_wait = !self.has(Flag::CanBlockIsFalse) && (self.has(Flag::CanBlockIsTrue) || uses_agents);
+        if self.has(Flag::Async) && self.path.components().any(|part| part.as_os_str() == "Atomics") {
+            return self.run_async_atomics(&platform, strict, allow_atomics_wait);
+        }
+        let mut isolate = Isolate::new(&platform, agent::params(allow_atomics_wait));
         let crossheap = std::env::var_os(CROSSHEAP_ENV).is_some();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let space = crossheap.then(|| paragc::CrossHeapSpace::reserve_fixed().expect("the fixed-address region is free"));
@@ -258,26 +274,27 @@ impl Case {
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
+        if uses_agents && let Err(e) = isolate.enter(&cx, &executor, |a| agent::install_main(a, false)) {
+            return (Outcome::Fail, format!("install main agent: {e:?}"));
+        }
+        if !self.has(Flag::Raw) {
+            let harness = match self.harness() {
+                Ok(source) => source,
+                Err(error) => return (Outcome::Fail, error),
+            };
+            if let Err(error) = executor.eval(&mut isolate, &cx, &Source { text: &harness, file: "[harness]" }) {
+                return (Outcome::Fail, format!("could not initialize harness: {error}"));
+            }
+            if crossheap {
+                isolate.collect();
+            }
+        }
         let r = if self.has(Flag::Module) {
             let module = std::fs::canonicalize(&self.path).map_or(file, |p| p.display().to_string());
-            match executor.eval(&mut isolate, &cx, &Source { text: &src, file: "[harness]" }) {
-                Ok(_) => executor.eval_module(&mut isolate, &cx, &Source { text: &self.text, file: &module }),
-                e => e,
-            }
-        } else if crossheap && !self.has(Flag::Raw) {
-            let (harness, text) = match self.parts() {
-                Ok(p) => p,
-                Err(e) => return (Outcome::Fail, e),
-            };
-            match executor.eval(&mut isolate, &cx, &Source { text: &harness, file: "[harness]" }) {
-                Ok(_) => {
-                    isolate.collect();
-                    executor.eval(&mut isolate, &cx, &Source { text: &format!("{}{text}", self.strict()), file: &file })
-                }
-                e => e,
-            }
+            executor.eval_module(&mut isolate, &cx, &Source { text: &self.text, file: &module })
         } else {
-            executor.eval(&mut isolate, &cx, &Source { text: &src, file: &file })
+            let text = if strict { std::borrow::Cow::Owned(format!("\"use strict\";\n{}", self.text)) } else { std::borrow::Cow::Borrowed(self.text.as_str()) };
+            executor.eval(&mut isolate, &cx, &Source { text: &text, file: &file })
         };
         let (outcome, why) = isolate.enter(&cx, &executor, |agent| {
             match (r, expected) {
@@ -305,19 +322,59 @@ impl Case {
         if crossheap {
             isolate.collect();
         }
+        if uses_agents && let Err(why) = agent::finish_main(outcome == Outcome::Pass) {
+            return (Outcome::Fail, why);
+        }
         if outcome == Outcome::Pass && self.has(Flag::Async) {
             let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
-            if !lines.iter().any(|l| l == ASYNC_DONE) {
+            if !lines.iter().any(|line| line == ASYNC_DONE) || lines.iter().any(|line| line.starts_with(ASYNC_FAILURE)) {
                 return (Outcome::Fail, format!("async: {}", lines.join(" | ")));
             }
         }
         (outcome, why)
     }
+
+    fn run_async_atomics(&self, platform: &Capture, strict: bool, allow_atomics_wait: bool) -> (Outcome, String) {
+        let result = EventLoopSet::scope(platform, std::num::NonZeroUsize::MIN, |set| {
+            let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
+            loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
+            let execute = || {
+                agent::eval(&loop_, &Source { text: agent::TIMERS, file: "[agent timers]" }, ScriptKind::Classic)?;
+                let file = self.path.display().to_string();
+                if !self.has(Flag::Raw) {
+                    let harness = self.harness()?;
+                    agent::eval(&loop_, &Source { text: &harness, file: "[harness]" }, ScriptKind::Classic)?;
+                }
+                if self.has(Flag::Module) {
+                    agent::eval(&loop_, &Source { text: &self.text, file: &file }, ScriptKind::Module)?;
+                } else {
+                    let text = if strict { std::borrow::Cow::Owned(format!("\"use strict\";\n{}", self.text)) } else { std::borrow::Cow::Borrowed(self.text.as_str()) };
+                    agent::eval(&loop_, &Source { text: &text, file: &file }, ScriptKind::Classic)?;
+                }
+                agent::run(&loop_)?;
+                if let Some(failure) = platform.failure() {
+                    return Err(failure);
+                }
+                let lines = platform.lines.lock().expect("an unpoisoned log");
+                if lines.iter().filter(|line| line.as_str() == ASYNC_DONE).count() != 1 {
+                    return Err(format!("expected exactly one successful $DONE: {}", lines.join(" | ")));
+                }
+                Ok(())
+            };
+            let status = execute();
+            let passed = status.is_ok();
+            let cleaned = loop_.enter(move |_| agent::finish_main(passed));
+            status.and(cleaned)
+        });
+        result.map_or_else(|why| (Outcome::Fail, why), |()| (Outcome::Pass, String::new()))
+    }
 }
 
-const HOST_262: &str = "var $262 = (function (transfer) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
+const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
 createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
-detachArrayBuffer: function (b) { transfer.call(b); return null; }, agent: {} }; })(ArrayBuffer.prototype.transfer);\n";
+detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply);\n\
+delete globalThis.__j8Test262Agent;\n";
 
 struct Ran {
     rel: String,
@@ -335,35 +392,43 @@ impl Suite {
         Path::new(ROOT).join("test")
     }
 
-    fn baseline() -> BTreeSet<String> {
-        std::fs::read_to_string(BASELINE).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(String::from).collect()
+    fn baseline() -> Result<BTreeSet<String>, String> {
+        let text = std::fs::read_to_string(BASELINE).map_err(|e| format!("{BASELINE}: {e}"))?;
+        Ok(text.lines().filter(|l| !l.is_empty()).map(String::from).collect())
     }
 
-    fn walk(dir: &Path, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                Self::walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "js") && !p.to_string_lossy().contains("_FIXTURE") {
+    fn walk(dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let p = entry.path();
+            let kind = entry.file_type().map_err(|e| format!("{}: {e}", p.display()))?;
+            if kind.is_dir() {
+                Self::walk(&p, out)?;
+            } else if kind.is_file() && p.extension().is_some_and(|x| x == "js") && !p.to_string_lossy().contains("_FIXTURE") {
                 let rel = p.strip_prefix(Self::test_dir()).unwrap_or(&p);
                 out.push(rel.to_string_lossy().into_owned());
             }
         }
+        Ok(())
     }
 
     fn new(filters: &[String]) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cases = Vec::new();
         if filters.is_empty() {
-            cases.extend(Self::baseline());
+            cases.extend(Self::baseline()?);
         }
         for f in filters {
             let p = Self::test_dir().join(f);
             if p.is_file() {
                 cases.push(f.clone());
             } else if p.is_dir() {
-                Self::walk(&p, &mut cases);
+                let before = cases.len();
+                Self::walk(&p, &mut cases)?;
+                if cases.len() == before {
+                    return Err(format!("{}: no test cases found", p.display()));
+                }
             } else {
                 return Err(format!("{}: no such test file or directory", p.display()));
             }
@@ -384,6 +449,12 @@ impl Suite {
             Ok(c) => c,
             Err(e) => return Ran { rel: rel.into(), outcome: Outcome::Crash, why: e.to_string() },
         };
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let diagnostics = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -396,10 +467,7 @@ impl Suite {
                 }
             }
         };
-        let mut why = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut why);
-        }
+        let why = diagnostics.join().expect("reading stderr does not panic");
         let outcome = match status.map(|s| s.code()) {
             None => Outcome::Timeout,
             Some(code) => code.and_then(|c| Outcome::try_from(c).ok()).unwrap_or(Outcome::Crash),
@@ -467,7 +535,7 @@ impl Report<'_> {
     }
 
     fn against_baseline(&self, update: bool) -> Result<Vec<&str>, String> {
-        let base = Suite::baseline();
+        let base = Suite::baseline()?;
         let passing: BTreeSet<&str> = self.ran.iter().filter(|r| r.outcome == Outcome::Pass).map(|r| r.rel.as_str()).collect();
         let lost: Vec<&str> = self.ran.iter().map(|r| r.rel.as_str()).filter(|r| base.contains(*r) && !passing.contains(r)).collect();
         let gained = passing.iter().filter(|r| !base.contains(**r)).count();
@@ -504,8 +572,8 @@ fn main() -> ExitCode {
         }
     };
     if suite.cases.is_empty() {
-        println!("test262: nothing to run (empty baseline; pass directories, e.g. `-- language/expressions`)");
-        return ExitCode::SUCCESS;
+        eprintln!("test262: no tests selected (check the baseline or pass a test directory)");
+        return ExitCode::FAILURE;
     }
     let ran = suite.run();
     let report = Report { ran: &ran };

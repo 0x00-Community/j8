@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use crate::{Scope, ElementKind, Error, JsObject, Key, ObjectKind, Value, ViewData};
+use crate::{Scope, ElementKind, Error, ErrorKind, JsObject, Key, ObjectKind, Value, ViewData};
 
 const TWO_32: f64 = 4_294_967_296.0;
 
@@ -169,9 +169,20 @@ pub fn canonical_numeric(key: &str) -> Option<f64> {
 }
 
 impl<'scope> Scope<'scope, '_> {
+    pub fn buffer_is_immutable(buffer: JsObject<'scope>) -> bool {
+        matches!(&buffer.borrow().kind, ObjectKind::ArrayBuffer(b) if b.is_immutable())
+    }
+
+    pub fn require_mutable_buffer(&self, buffer: JsObject<'scope>) -> Result<(), Error> {
+        if Self::buffer_is_immutable(buffer) {
+            return Err(self.throw(ErrorKind::Type, "Cannot write to an immutable ArrayBuffer"));
+        }
+        Ok(())
+    }
+
     pub fn buffer_len(buffer: JsObject<'scope>) -> Option<usize> {
         match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_deref().map(<[u8]>::len),
+            ObjectKind::ArrayBuffer(b) => b.bytes().map(crate::Backing::len),
             _ => None,
         }
     }
@@ -221,7 +232,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn read_raw(buffer: JsObject<'scope>, at: usize, k: ElementKind) -> Option<Element> {
         match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_ref().and_then(|bytes| bytes.get(at..at + k.size())).map(|s| k.decode(s)),
+            ObjectKind::ArrayBuffer(b) => b.bytes().and_then(|bytes| bytes.get(at..at + k.size())).map(|s| k.decode(s)),
             _ => None,
         }
     }
@@ -229,7 +240,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn write_raw(&self, buffer: JsObject<'scope>, at: usize, k: ElementKind, e: &Element) {
         let bytes = k.encode(e);
         if let ObjectKind::ArrayBuffer(b) = &mut buffer.borrow_mut(self.mc).kind
-            && let Some(dst) = b.bytes.as_mut().and_then(|x| x.get_mut(at..at + bytes.len()))
+            && let Some(dst) = b.bytes_mut().and_then(|x| x.get_mut(at..at + bytes.len()))
         {
             dst.copy_from_slice(&bytes);
         }
@@ -240,7 +251,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn typed_set(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
-        let Some((k, _)) = Self::typed_array(o) else { return Ok(()) };
+        let Some((k, view)) = Self::typed_array(o) else { return Ok(()) };
+        self.require_mutable_buffer(view.buffer)?;
         let e = self.to_element(k, v)?;
         if let Some(n) = Self::valid_index(o, i)
             && let Some((k, view)) = Self::typed_array(o)
@@ -248,6 +260,10 @@ impl<'scope> Scope<'scope, '_> {
             self.write_raw(view.buffer, view.offset + n * k.size(), k, &e);
         }
         Ok(())
+    }
+
+    pub(crate) fn typed_is_immutable(o: JsObject<'scope>) -> bool {
+        Self::typed_array(o).is_some_and(|(_, view)| Self::buffer_is_immutable(view.buffer))
     }
 
     pub(crate) fn typed_numeric(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<f64> {

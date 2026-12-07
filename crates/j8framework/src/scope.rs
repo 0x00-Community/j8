@@ -144,9 +144,11 @@ pub struct Scope<'scope, 'x> {
     pub timers: Option<&'x crate::Timers<'x>>,
     pub stop: &'x crate::Termination,
     pub parked: &'x core::cell::RefCell<crate::Parked<'x>>,
+    pub(crate) async_waits: &'x crate::backing::wait_async::AsyncWaits<'x>,
     pub spare_regs: Vec<Vec<Value<'scope>>>,
     pub(crate) heap_limit: Option<&'x crate::HeapLimit<'x>>,
     pub(crate) stack_limit: usize,
+    pub(crate) allow_atomics_wait: bool,
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
     pub handles: Vec<Value<'scope>>,
@@ -173,6 +175,10 @@ impl<'scope> Visiting<'scope> {
 }
 
 impl<'scope> Scope<'scope, '_> {
+    pub fn can_block(&self) -> bool {
+        self.allow_atomics_wait
+    }
+
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();

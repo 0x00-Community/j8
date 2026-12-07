@@ -1,5 +1,7 @@
 use j8framework::ValueKind;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::time::Duration;
 
 use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData};
 
@@ -8,6 +10,20 @@ use crate::{Args, Installer};
 pub(crate) struct Buffers;
 
 const MAX_BYTES: usize = 1 << 31;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    PreserveResizability,
+    Fixed,
+    Immutable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicAccess {
+    Read,
+    Write,
+    Waitable,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rmw {
@@ -42,8 +58,12 @@ impl Buffers {
         } else {
             Backing::from(alloc::vec![0; len])
         };
-        let data = BufferData { bytes: Some(bytes), max, shared };
-        Ok(j8framework::ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(proto), ..j8framework::ObjectData::default() }.alloc(a.mc))
+        let data = BufferData::new(bytes, max, shared);
+        Ok(Self::buffer_object(a, proto, data))
+    }
+
+    fn buffer_object<'scope>(a: &Scope<'scope, '_>, proto: JsObject<'scope>, data: BufferData) -> JsObject<'scope> {
+        j8framework::ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(proto), ..j8framework::ObjectData::default() }.alloc(a.mc)
     }
 
     fn this_buffer<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, shared: bool) -> Result<JsObject<'scope>, Error> {
@@ -55,7 +75,7 @@ impl Buffers {
 
     fn info(o: JsObject<'_>) -> (Option<usize>, Option<usize>) {
         match &o.borrow().kind {
-            ObjectKind::ArrayBuffer(b) => (b.bytes.as_deref().map(<[u8]>::len), b.max),
+            ObjectKind::ArrayBuffer(b) => (b.bytes().map(Backing::len), b.max),
             _ => (None, None),
         }
     }
@@ -126,15 +146,14 @@ impl Buffers {
         Ok(Self::info(o).0.is_none().into())
     }
 
-    fn set_bytes<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, bytes: Option<Backing>) {
-        if let ObjectKind::ArrayBuffer(b) = &mut o.borrow_mut(a.mc).kind {
-            b.bytes = bytes;
-        }
+    fn immutable<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let o = Self::this_buffer(a, this, false)?;
+        Ok(Scope::buffer_is_immutable(o).into())
     }
 
     fn take_bytes<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> Option<Backing> {
         match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.take(),
+            ObjectKind::ArrayBuffer(b) => b.detach(),
             _ => None,
         }
     }
@@ -142,7 +161,7 @@ impl Buffers {
     fn read(o: JsObject<'_>, at: usize, size: usize) -> [u8; 8] {
         let mut x = [0u8; 8];
         if let ObjectKind::ArrayBuffer(b) = &o.borrow().kind
-            && let Some(src) = b.bytes.as_deref().and_then(|bytes| bytes.get(at..at + size))
+            && let Some(src) = b.bytes().map(core::ops::Deref::deref).and_then(|bytes| bytes.get(at..at + size))
         {
             x[..size].copy_from_slice(src);
         }
@@ -151,7 +170,7 @@ impl Buffers {
 
     fn update<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_mut().map_or(0, |bytes| bytes.update(at, size, f)),
+            ObjectKind::ArrayBuffer(b) => b.bytes_mut().map_or(0, |bytes| bytes.update(at, size, f)),
             _ => 0,
         }
     }
@@ -163,7 +182,7 @@ impl Buffers {
         };
         let n = a.to_index(args.at(0))?;
         let resized = match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_mut().map(|bytes| n <= max && !(shared && n < bytes.len()) && bytes.resize(n)),
+            ObjectKind::ArrayBuffer(b) => b.bytes_mut().map(|bytes| n <= max && !(shared && n < bytes.len()) && bytes.resize(n)),
             _ => None,
         };
         match resized {
@@ -208,31 +227,19 @@ impl Buffers {
         let Some(len) = Self::info(o).0 else {
             return Err(a.throw(ErrorKind::Type, "Cannot slice a detached ArrayBuffer"));
         };
-        #[expect(clippy::cast_precision_loss, reason = "byte count is at most 2^31")]
-        let lenf = len as f64;
-        let rel = |a: &mut Scope<'scope, '_>, v: Value<'scope>, default: f64| -> Result<f64, Error> {
-            if v == Value::Undefined {
-                return Ok(default);
-            }
-            let x = a.to_integer_or_infinity(v)?;
-            Ok(if x < 0.0 { (lenf + x).max(0.0) } else { x.min(lenf) })
-        };
-        let first = rel(a, args.at(0), 0.0)?;
-        let last = rel(a, args.at(1), lenf)?;
-        let new_len = (last - first).max(0.0);
+        let (first, last) = Self::slice_bounds(a, args, len)?;
+        let new_len = last.saturating_sub(first);
         let fallback = Self::global_ctor(a, if shared { "SharedArrayBuffer" } else { "ArrayBuffer" });
         let ctor = Self::species_constructor(a, o.into(), fallback)?;
-        let made = a.construct(ctor, &[new_len.into()], ctor)?;
+        let made = a.construct(ctor, &[Self::number(new_len)], ctor)?;
         let Some(n) = made.as_object() else { return Err(a.throw(ErrorKind::Type, "species constructor returned a non-object")) };
-        let ok = matches!(&n.borrow().kind, ObjectKind::ArrayBuffer(b) if b.shared == shared && b.bytes.is_some());
+        let ok = matches!(&n.borrow().kind, ObjectKind::ArrayBuffer(b) if b.shared == shared && b.bytes().is_some() && !b.is_immutable());
         if !ok {
             return Err(a.throw(ErrorKind::Type, "species constructor did not return a usable buffer"));
         }
         if j8framework::ScopeLocal::ptr_eq(n, o) {
             return Err(a.throw(ErrorKind::Type, "species constructor returned the same buffer"));
         }
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
-        let (first, new_len) = (first as usize, new_len as usize);
         if Self::info(n).0.unwrap_or(0) < new_len {
             return Err(a.throw(ErrorKind::Type, "species constructor returned a too small buffer"));
         }
@@ -242,9 +249,9 @@ impl Buffers {
         let end = (first + new_len).min(len);
         if first < end
             && let ObjectKind::ArrayBuffer(sb) = &o.borrow().kind
-            && let Some(src) = sb.bytes.as_deref()
+            && let Some(src) = sb.bytes().map(core::ops::Deref::deref)
             && let ObjectKind::ArrayBuffer(b) = &mut n.borrow_mut(a.mc).kind
-            && let Some(dst) = b.bytes.as_mut()
+            && let Some(dst) = b.bytes_mut()
         {
             dst[..end - first].copy_from_slice(&src[first..end]);
         }
@@ -259,37 +266,85 @@ impl Buffers {
         Self::slice_with(a, this, args, true)
     }
 
-    fn transfer_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], keep_resizable: bool) -> Result<Value<'scope>, Error> {
+    fn slice_bounds<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], len: usize) -> Result<(usize, usize), Error> {
+        #[expect(clippy::cast_precision_loss, reason = "byte count is at most 2^31")]
+        let lenf = len as f64;
+        let rel = |a: &mut Scope<'scope, '_>, v: Value<'scope>, default: usize| -> Result<usize, Error> {
+            if v == Value::Undefined {
+                return Ok(default);
+            }
+            let x = a.to_integer_or_infinity(v)?;
+            let clamped = if x < 0.0 { (lenf + x).max(0.0) } else { x.min(lenf) };
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
+            Ok(clamped as usize)
+        };
+        Ok((rel(a, args.at(0), 0)?, rel(a, args.at(1), len)?))
+    }
+
+    fn slice_immutable<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let o = Self::this_buffer(a, this, false)?;
+        let len = Scope::buffer_len(o).ok_or_else(|| a.throw(ErrorKind::Type, "Cannot slice a detached ArrayBuffer"))?;
+        let (first, last) = Self::slice_bounds(a, args, len)?;
+        let data = o.borrow();
+        let ObjectKind::ArrayBuffer(b) = &data.kind else { unreachable!("checked ArrayBuffer") };
+        let src = b.bytes().ok_or_else(|| a.throw(ErrorKind::Type, "ArrayBuffer was detached"))?;
+        if last > src.len() {
+            return Err(a.throw(ErrorKind::Range, "ArrayBuffer shrank below the end of the slice"));
+        }
+        let bytes = src.get(first..last).unwrap_or_default().to_vec();
+        Ok(Self::buffer_object(a, a.context.array_buffer_proto, BufferData::new_immutable(bytes)).into())
+    }
+
+    fn transfer_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], mode: Transfer) -> Result<Value<'scope>, Error> {
         let o = Self::this_buffer(a, this, false)?;
         let new_len = match args.at(0).kind() {
             ValueKind::Undefined => Self::info(o).0.unwrap_or(0),
             v => a.to_index(Value::from(v))?,
         };
         let (len, max) = Self::info(o);
-        let Some(_) = len else {
+        let Some(len) = len else {
             return Err(a.throw(ErrorKind::Type, "Cannot transfer a detached ArrayBuffer"));
         };
-        let max = if keep_resizable { max } else { None };
-        if max.is_some_and(|m| new_len > m) {
-            return Err(a.throw(ErrorKind::Range, "new length exceeds maxByteLength"));
+        if !matches!(&o.borrow().kind, ObjectKind::ArrayBuffer(b) if b.is_detachable()) {
+            return Err(a.throw(ErrorKind::Type, "Cannot transfer a non-detachable ArrayBuffer"));
         }
-        let n = Self::allocate(a, a.context.array_buffer_proto, 0, max, false)?;
-        let mut bytes = Self::take_bytes(a, o).unwrap_or_else(|| Backing::from(alloc::vec::Vec::new()));
-        if !bytes.resize(new_len) {
-            let mut v = bytes.into_vec();
-            v.resize(new_len, 0);
-            bytes = v.into();
+        let max = if mode == Transfer::PreserveResizability { max } else { None };
+        if new_len > MAX_BYTES || max.is_some_and(|m| new_len > m) {
+            return Err(a.throw(ErrorKind::Range, "Invalid ArrayBuffer transfer length"));
         }
-        Self::set_bytes(a, n, Some(bytes));
-        Ok(n.into())
+        let data = if mode == Transfer::Immutable {
+            let mut bytes = alloc::vec::Vec::new();
+            bytes.try_reserve_exact(new_len).map_err(|_| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
+            bytes.resize(new_len, 0);
+            let copy = len.min(new_len);
+            if let ObjectKind::ArrayBuffer(b) = &o.borrow().kind {
+                let src = b.bytes().expect("checked attached");
+                bytes[..copy].copy_from_slice(&src[..copy]);
+            }
+            Self::take_bytes(a, o);
+            BufferData::new_immutable(bytes)
+        } else {
+            let mut bytes = Self::take_bytes(a, o).expect("checked attached mutable buffer");
+            if !bytes.resize(new_len) {
+                let mut v = bytes.into_vec();
+                v.resize(new_len, 0);
+                bytes = v.into();
+            }
+            BufferData::new(bytes, max, false)
+        };
+        Ok(Self::buffer_object(a, a.context.array_buffer_proto, data).into())
     }
 
     fn transfer<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::transfer_with(a, this, args, true)
+        Self::transfer_with(a, this, args, Transfer::PreserveResizability)
     }
 
     fn transfer_fixed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::transfer_with(a, this, args, false)
+        Self::transfer_with(a, this, args, Transfer::Fixed)
+    }
+
+    fn transfer_immutable<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::transfer_with(a, this, args, Transfer::Immutable)
     }
 
     fn data_view<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -381,6 +436,7 @@ impl Buffers {
     fn set_value<'scope, const K: usize>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let kind = ElementKind::ALL[K];
         let v = Self::this_view(a, this)?;
+        a.require_mutable_buffer(v.buffer)?;
         let index = a.to_index(args.at(0))?;
         let e = a.to_element(kind, args.at(1))?;
         let little = a.to_boolean(args.at(2));
@@ -390,20 +446,28 @@ impl Buffers {
             bytes.reverse();
         }
         if let ObjectKind::ArrayBuffer(b) = &mut v.buffer.borrow_mut(a.mc).kind
-            && let Some(dst) = b.bytes.as_mut()
+            && let Some(dst) = b.bytes_mut()
         {
             dst[at..at + bytes.len()].copy_from_slice(&bytes);
         }
         Ok(Value::Undefined)
     }
 
-    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, waitable: bool) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
-        let (kind, view, len) = Self::integer_array(a, ta, waitable)?;
+    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, access: AtomicAccess) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
+        let (kind, view, len) = Self::integer_array(a, ta, access == AtomicAccess::Waitable)?;
+        if access == AtomicAccess::Write {
+            a.require_mutable_buffer(view.buffer)?;
+        }
+        let at = Self::atomic_offset(a, kind, &view, len, index)?;
+        Ok((kind, view.buffer, at))
+    }
+
+    fn atomic_offset<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize, index: Value<'scope>) -> Result<usize, Error> {
         let i = a.to_index(index)?;
         if i >= len {
             return Err(a.throw(ErrorKind::Range, "Atomics access index out of range"));
         }
-        Ok((kind, view.buffer, view.offset + i * kind.size()))
+        Ok(view.offset + i * kind.size())
     }
 
     fn integer_array<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, waitable: bool) -> Result<(ElementKind, ViewData<'scope>, usize), Error> {
@@ -444,7 +508,7 @@ impl Buffers {
     }
 
     fn rmw<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], op: Rmw) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
         Self::revalidate(a, buffer, at, kind)?;
         let y = Self::raw(&kind.encode(&v));
@@ -477,7 +541,7 @@ impl Buffers {
     }
 
     fn compare_exchange<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let expected = Self::atomic_value(a, kind, args.at(2))?;
         let replacement = Self::atomic_value(a, kind, args.at(3))?;
         Self::revalidate(a, buffer, at, kind)?;
@@ -487,14 +551,18 @@ impl Buffers {
     }
 
     fn load<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Read)?;
         Self::revalidate(a, buffer, at, kind)?;
-        let x = Self::update(a, buffer, at, kind.size(), |_| None);
+        let x = if Scope::buffer_is_immutable(buffer) {
+            u64::from_le_bytes(Self::read(buffer, at, kind.size()))
+        } else {
+            Self::update(a, buffer, at, kind.size(), |_| None)
+        };
         Ok(a.element_value(kind.decode(&x.to_le_bytes()[..kind.size()])))
     }
 
     fn store<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
         Self::revalidate(a, buffer, at, kind)?;
         let y = Self::raw(&kind.encode(&v));
@@ -510,30 +578,47 @@ impl Buffers {
         Ok((n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0).into())
     }
 
-    fn shared(buffer: JsObject<'_>) -> bool {
-        matches!(&buffer.borrow().kind, ObjectKind::ArrayBuffer(b) if b.shared)
-    }
-
-    fn wait<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, view, _) = Self::integer_array(a, args.at(0), true)?;
-        if !Self::shared(view.buffer) {
-            return Err(a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"));
+    fn wait<'scope, const ASYNC: bool>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let (kind, view, len) = Self::integer_array(a, args.at(0), true)?;
+        let memory = match &view.buffer.borrow().kind {
+            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).map(Arc::clone),
+            _ => None,
+        }.ok_or_else(|| a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"))?;
+        let at = Self::atomic_offset(a, kind, &view, len, args.at(1))?;
+        let v = if kind.is_bigint() {
+            j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true))
+        } else {
+            j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?))
+        };
+        let timeout = a.to_number(args.at(3))?;
+        let delay = if timeout.is_nan() {
+            None
+        } else {
+            Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok().map(|delay| {
+                if timeout > 0.0 { delay.max(Duration::from_nanos(1)) } else { delay }
+            })
+        };
+        let expected = Self::raw(&kind.encode(&v));
+        if ASYNC {
+            return a.wait_async(memory, at, kind.size(), expected, delay);
         }
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
-        let v = if kind.is_bigint() { j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true)) } else { j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?)) };
-        let t = a.to_number(args.at(3))?;
-        let _ = if t.is_nan() { f64::INFINITY } else { t.max(0.0) };
-        let cur = Self::update(a, buffer, at, kind.size(), |_| None);
-        let result = if cur == Self::raw(&kind.encode(&v)) { "timed-out" } else { "not-equal" };
-        Ok(a.string(result).into())
+        if !a.can_block() {
+            return Err(a.throw(ErrorKind::Type, "This agent is not allowed to block"));
+        }
+        let result = memory.wait(at, kind.size(), expected, delay, a.stop)?;
+        Ok(a.string(result.text()).into())
     }
 
     fn notify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, _, _) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
-        if args.at(2) != Value::Undefined {
-            a.to_integer_or_infinity(args.at(2))?;
-        }
-        Ok(0.0.into())
+        let (_, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Waitable)?;
+        let limit = if args.at(2) == Value::Undefined {
+            usize::MAX
+        } else {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "positive integer counts saturate at usize::MAX")]
+            let limit = a.to_integer_or_infinity(args.at(2))?.max(0.0) as usize;
+            limit
+        };
+        Ok(Self::number(a.notify_waiters(buffer, at, limit)?))
     }
 
     fn pause<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -564,10 +649,13 @@ impl<'scope> Installer<'_, 'scope> {
         self.getter(ab, "maxByteLength", Buffers::max_byte_length::<false>);
         self.getter(ab, "resizable", Buffers::resizable::<false>);
         self.getter(ab, "detached", Buffers::detached);
+        self.getter(ab, "immutable", Buffers::immutable);
         self.method(ab, "slice", Buffers::slice, 2);
+        self.method(ab, "sliceToImmutable", Buffers::slice_immutable, 2);
         self.method(ab, "resize", Buffers::resize, 1);
         self.method(ab, "transfer", Buffers::transfer, 0);
         self.method(ab, "transferToFixedLength", Buffers::transfer_fixed, 0);
+        self.method(ab, "transferToImmutable", Buffers::transfer_immutable, 0);
         tag(ab, "ArrayBuffer");
         let sab = r.shared_array_buffer_proto;
         let ctor = self.constructor("SharedArrayBuffer", Buffers::shared_array_buffer, sab, 1);
@@ -620,7 +708,7 @@ impl<'scope> Installer<'_, 'scope> {
         }
         tag(dv, "DataView");
         let atomics = self.plain();
-        let methods: [(&str, j8framework::NativeFn, u32); 13] = [
+        let methods: [(&str, j8framework::NativeFn, u32); 14] = [
             ("add", Buffers::add, 3),
             ("and", Buffers::and, 3),
             ("compareExchange", Buffers::compare_exchange, 4),
@@ -632,7 +720,8 @@ impl<'scope> Installer<'_, 'scope> {
             ("pause", Buffers::pause, 0),
             ("store", Buffers::store, 3),
             ("sub", Buffers::sub, 3),
-            ("wait", Buffers::wait, 4),
+            ("wait", Buffers::wait::<false>, 4),
+            ("waitAsync", Buffers::wait::<true>, 4),
             ("xor", Buffers::xor, 3),
         ];
         for (name, f, n) in methods {

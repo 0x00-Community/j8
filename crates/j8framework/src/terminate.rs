@@ -1,9 +1,22 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+
+use crate::backing::waiters::BlockedWait;
 
 #[derive(Debug, Default)]
-#[repr(transparent)]
-pub struct Termination(AtomicU8);
+pub struct Termination {
+    state: AtomicU8,
+    blocked: Mutex<Option<BlockedWait>>,
+}
+
+pub(crate) struct Blocked<'a>(&'a Termination);
+
+impl Drop for Blocked<'_> {
+    fn drop(&mut self) {
+        self.0.blocked.lock().expect("blocked waiter is unpoisoned").take();
+    }
+}
 
 const REQUESTED: u8 = 1;
 const UNWINDING: u8 = 2;
@@ -12,56 +25,67 @@ const INTERRUPT: u8 = 4;
 const COLLECT: u8 = 8;
 
 impl Termination {
+    pub(crate) fn blocked_wait(&self, wait: BlockedWait) -> Blocked<'_> {
+        let old = self.blocked.lock().expect("blocked waiter is unpoisoned").replace(wait);
+        debug_assert!(old.is_none(), "an agent can only block once");
+        Blocked(self)
+    }
+
     pub fn request(&self) {
-        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED));
+        if self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
+            let blocked = self.blocked.lock().expect("blocked waiter is unpoisoned").clone();
+            if let Some(wait) = blocked {
+                wait.wake();
+            }
+        }
     }
 
     pub fn cancel(&self) {
-        self.0.fetch_and(!TERMINATE, Ordering::SeqCst);
+        self.state.fetch_and(!TERMINATE, Ordering::SeqCst);
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != 0
+        self.state.load(Ordering::Relaxed) != 0
     }
 
     pub fn is_terminating(&self) -> bool {
-        self.0.load(Ordering::Relaxed) & TERMINATE != 0
+        self.state.load(Ordering::Relaxed) & TERMINATE != 0
     }
 
     pub fn observe(&self) -> bool {
         if !self.is_set() {
             return false;
         }
-        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
         self.is_terminating()
     }
 
     pub fn finish(&self) {
-        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
     }
 
     pub fn interrupt(&self) {
-        self.0.fetch_or(INTERRUPT, Ordering::SeqCst);
+        self.state.fetch_or(INTERRUPT, Ordering::SeqCst);
     }
 
     pub fn has_interrupt(&self) -> bool {
-        self.0.load(Ordering::Relaxed) & INTERRUPT != 0
+        self.state.load(Ordering::Relaxed) & INTERRUPT != 0
     }
 
     pub fn take_interrupt(&self) -> bool {
-        self.0.fetch_and(!INTERRUPT, Ordering::SeqCst) & INTERRUPT != 0
+        self.state.fetch_and(!INTERRUPT, Ordering::SeqCst) & INTERRUPT != 0
     }
 
     pub fn request_collect(&self) {
-        self.0.fetch_or(COLLECT, Ordering::SeqCst);
+        self.state.fetch_or(COLLECT, Ordering::SeqCst);
     }
 
     pub fn take_collect(&self) -> bool {
-        self.0.fetch_and(!COLLECT, Ordering::SeqCst) & COLLECT != 0
+        self.state.fetch_and(!COLLECT, Ordering::SeqCst) & COLLECT != 0
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr().cast_const()
+        self.state.as_ptr().cast_const()
     }
 }
 

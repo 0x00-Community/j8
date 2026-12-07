@@ -35,6 +35,41 @@ const ESCAPE: [u8; 256] = {
     t
 };
 
+#[inline]
+fn has_zero_byte(word: u64) -> bool {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 != 0
+}
+
+#[inline]
+fn unescaped_prefix(bytes: &[u8]) -> usize {
+    let special = |&b: &u8| ESCAPE[usize::from(b)] != 0;
+    let initial = bytes.len().min(8);
+    if let Some(at) = bytes[..initial].iter().position(special) {
+        return at;
+    }
+    if bytes.len() == initial {
+        return initial;
+    }
+    initial + unescaped_words(&bytes[initial..])
+}
+
+#[inline(never)]
+fn unescaped_words(bytes: &[u8]) -> usize {
+    let special = |&b: &u8| ESCAPE[usize::from(b)] != 0;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_ne_bytes(*word);
+        if has_zero_byte(word & u64::from_ne_bytes([0xe0; 8]))
+            || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8]))
+            || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8]))
+        {
+            let start = i * 8;
+            return start + bytes[start..start + 8].iter().position(special).expect("a special byte in this word");
+        }
+    }
+    bytes.len() - tail.len() + tail.iter().position(special).unwrap_or(tail.len())
+}
+
 struct Parser<'s, 'a, 'scope, 'x> {
     a: &'a mut Scope<'scope, 'x>,
     text: &'s str,
@@ -189,19 +224,16 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     fn string(&mut self) -> Result<Cow<'s, str>, Error> {
         let start = self.pos + 1;
         let text: &'s str = self.text;
-        let end = text.as_bytes()[start..].iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20).map(|i| start + i);
-        if let Some(end) = end
-            && text.as_bytes()[end] == b'"'
-        {
+        let end = start + unescaped_prefix(&text.as_bytes()[start..]);
+        if text.as_bytes().get(end) == Some(&b'"') {
             self.pos = end + 1;
             return Ok(Cow::Borrowed(&text[start..end]));
         }
-        self.escaped().map(Cow::Owned)
+        self.pos = end;
+        self.escaped(String::from(&text[start..end])).map(Cow::Owned)
     }
 
-    fn escaped(&mut self) -> Result<String, Error> {
-        self.pos += 1;
-        let mut out = String::new();
+    fn escaped(&mut self, mut out: String) -> Result<String, Error> {
         let mut units: Vec<u16> = Vec::new();
         loop {
             let c = self.text[self.pos..].chars().next().ok_or_else(|| self.error("unterminated string"))?;
@@ -345,11 +377,8 @@ impl<'scope> Writer<'scope> {
             out.push('"');
             return;
         }
-        let mut i = 0;
         let n = bytes.len();
-        while i < n && ESCAPE[usize::from(bytes[i])] == 0 {
-            i += 1;
-        }
+        let i = unescaped_prefix(bytes);
         if i == n {
             out.reserve(n + 2);
             out.push('"');
@@ -1022,4 +1051,25 @@ fn push_u00(out: &mut String, b: u8) {
     out.push_str("\\u00");
     out.push(char::from(HEX[usize::from(b >> 4)]));
     out.push(char::from(HEX[usize::from(b & 0x0f)]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ESCAPE, unescaped_prefix};
+
+    #[test]
+    fn word_scan_matches_byte_scan_across_boundaries() {
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 64] {
+            let mut bytes = vec![b'a'; len];
+            assert_eq!(unescaped_prefix(&bytes), len);
+            for at in 0..len {
+                for byte in 0..=u8::MAX {
+                    bytes[at] = byte;
+                    let expected = if ESCAPE[usize::from(byte)] == 0 { len } else { at };
+                    assert_eq!(unescaped_prefix(&bytes), expected);
+                }
+                bytes[at] = b'a';
+            }
+        }
+    }
 }

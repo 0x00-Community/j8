@@ -255,22 +255,59 @@ impl<'scope> Shape<'scope> {
 
     pub fn child(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs) -> ShapeRef<'scope> {
         let mut ts = self.side_or_new(mc).transitions.borrow_mut();
-        let mut found = None;
-        ts.retain(|(k, a, w)| match mc.upgrade(w) {
-            Some(c) => {
-                if found.is_none() && **k == *key && *a == attrs {
-                    found = Some(c);
-                }
-                true
+        if let Some(i) = ts.iter().position(|(k, a, _)| *a == attrs && **k == *key) {
+            if let Some(child) = mc.upgrade(&ts[i].2) {
+                return child.get().handle(mc);
             }
-            None => false,
-        });
-        if let Some(c) = found {
-            return c.get().handle(mc);
+            ts.swap_remove(i);
+        }
+        // Only grow when every slot is live. Churn can then reuse the existing capacity.
+        if ts.len() == ts.capacity() {
+            ts.retain(|(_, _, weak)| !weak.is_cleared());
         }
         let child = Self::build(mc, self.keys().chain(core::iter::once((key, attrs))));
         ts.push((SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get())));
         child
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attrs, Shape, ShapeBrand};
+    use crate::{Heap, Mutation};
+    use core::num::NonZeroUsize;
+
+    #[test]
+    fn transitions_reuse_live_shapes_and_reclaim_dead_branches() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            let (parent, held, capacity) = heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let parent = Shape::empty(&mc);
+                let shape = parent.get().get();
+                let held = shape.child(&mc, "key", Attrs(0));
+                assert_ne!(held.id(), shape.child(&mc, "key", Attrs(1)).id());
+                for i in 0..32 {
+                    shape.child(&mc, &alloc::format!("branch{i}"), Attrs(0));
+                }
+                let capacity = shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity();
+                (mc.stash::<ShapeBrand>(parent.get()), mc.stash::<ShapeBrand>(held.get()), capacity)
+            });
+            for generation in 1..=4 {
+                heap.collect();
+                heap.scope(|m| {
+                    let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), generation) };
+                    let shape = mc.fetch(&parent).get();
+                    assert_eq!(shape.child(&mc, "key", Attrs(0)).id(), mc.fetch(&held).get().id());
+                    let replaced = shape.child(&mc, "key", Attrs(1));
+                    assert_eq!(shape.child(&mc, "key", Attrs(1)).id(), replaced.id());
+                    assert_eq!(replaced.get().get().attrs(0), Attrs(1));
+                    for i in 0..32 {
+                        shape.child(&mc, &alloc::format!("branch{generation}-{i}"), Attrs(0));
+                    }
+                    assert!(shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity() <= capacity);
+                });
+            }
+        });
     }
 }
 
@@ -540,6 +577,11 @@ impl<'scope> Props<'scope> {
             let d = mc.alloc(GcCell::new(mc, self.to_dict()));
             self.dict.set(mc.gc_scope(), Some(d));
             self.shape.set(None);
+            // Once in dictionary mode, only the dictionary should root property values.
+            self.store.set(mc.gc_scope(), None);
+            for cell in &self.inline {
+                cell.set(mc, Value::Undefined);
+            }
         }
         f(&mut self.dict_cell().expect("just converted").borrow_mut(mc));
     }

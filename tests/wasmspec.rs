@@ -282,8 +282,10 @@ impl<'p> Spec<'p> {
             let Some(WasmExtern::Func(f)) = WasmStore::export(mc.fetch(&this.instances[inst]).get(), inv.name) else { return Run::Broken };
             let ty = store.func_type(f.get());
             match store.invoke(f, &args) {
-                Ok(v) => Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect()),
-                Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
+                Ok(v) if v.len() == ty.results.len() => {
+                    Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect())
+                }
+                Ok(_) | Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
                 Err(t) => Run::Trap(t),
             }
         })
@@ -359,6 +361,19 @@ impl<'p> Spec<'p> {
         }
     }
 
+    fn matches_trap(trap: WasmTrap, message: &str) -> bool {
+        if trap.message() == message {
+            return true;
+        }
+        match trap {
+            WasmTrap::NullReference => message == "null function reference",
+            // The reference runner may append the element index to this trap.
+            WasmTrap::UninitializedElement => message.strip_prefix("uninitialized element ")
+                .is_some_and(|index| index.parse::<u32>().is_ok()),
+            _ => false,
+        }
+    }
+
     fn run(&mut self, d: &mut WastDirective<'_>) -> Outcome {
         match d {
             WastDirective::Module(m) => self.module(m, false),
@@ -396,9 +411,9 @@ impl<'p> Spec<'p> {
                 Run::Trap(_) => Outcome::Fail,
                 Run::Broken => Outcome::Unsupported,
             },
-            WastDirective::AssertTrap { exec, .. } => match self.execute(exec) {
-                Run::Trap(_) => Outcome::Pass,
-                Run::Values(_) => Outcome::Fail,
+            WastDirective::AssertTrap { exec, message, .. } => match self.execute(exec) {
+                Run::Trap(WasmThrow::Trap(trap)) if Self::matches_trap(trap, message) => Outcome::Pass,
+                Run::Trap(_) | Run::Values(_) => Outcome::Fail,
                 Run::Broken => Outcome::Unsupported,
             },
             WastDirective::AssertException { exec, .. } => match self.execute(exec) {
@@ -515,10 +530,20 @@ fn main() -> ExitCode {
     }
     let passing: BTreeSet<&str> = cases.iter().filter(|c| c.outcome == Outcome::Pass).map(|c| c.id.as_str()).collect();
     println!("{} files ({broken} unparsable), {} directives, {} passing", files.len(), cases.len(), passing.len());
-    let base_text = std::fs::read_to_string(BASELINE).unwrap_or_default();
+    let base_text = match std::fs::read_to_string(BASELINE) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("wasmspec: {BASELINE}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let base: BTreeSet<&str> = base_text.lines().filter(|l| !l.is_empty()).collect();
     let ran: BTreeSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
-    let lost: Vec<&&str> = base.iter().filter(|b| ran.contains(**b) && !passing.contains(**b)).collect();
+    let selected = |id: &str| {
+        let file = id.rsplit_once(':').map_or(id, |(file, _)| file);
+        filters.is_empty() || filters.iter().any(|filter| file.starts_with(filter.as_str()))
+    };
+    let lost: Vec<&str> = base.iter().copied().filter(|id| selected(id) && !passing.contains(id)).collect();
     if std::env::var_os(UPDATE_ENV).is_some() {
         let merged: BTreeSet<&str> = base.iter().copied().filter(|b| !ran.contains(b)).chain(passing.iter().copied()).collect();
         let body: String = merged.iter().flat_map(|l| [*l, "\n"]).collect();
