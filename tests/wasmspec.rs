@@ -282,7 +282,10 @@ impl<'p> Spec<'p> {
             let Some(WasmExtern::Func(f)) = WasmStore::export(mc.fetch(&this.instances[inst]).get(), inv.name) else { return Run::Broken };
             let ty = store.func_type(f.get());
             match store.invoke(f, &args) {
-                Ok(v) => Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect()),
+                Ok(v) if v.len() == ty.results.len() => {
+                    Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect())
+                }
+                Ok(_) => Run::Broken,
                 Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
                 Err(t) => Run::Trap(t),
             }
@@ -359,6 +362,19 @@ impl<'p> Spec<'p> {
         }
     }
 
+    fn matches_trap(trap: WasmTrap, message: &str) -> bool {
+        if trap.message() == message {
+            return true;
+        }
+        match trap {
+            WasmTrap::NullReference => message == "null function reference",
+            // The reference runner may append the element index to this trap.
+            WasmTrap::UninitializedElement => message.strip_prefix("uninitialized element ")
+                .is_some_and(|index| index.parse::<u32>().is_ok()),
+            _ => false,
+        }
+    }
+
     fn run(&mut self, d: &mut WastDirective<'_>) -> Outcome {
         match d {
             WastDirective::Module(m) => self.module(m, false),
@@ -396,9 +412,9 @@ impl<'p> Spec<'p> {
                 Run::Trap(_) => Outcome::Fail,
                 Run::Broken => Outcome::Unsupported,
             },
-            WastDirective::AssertTrap { exec, .. } => match self.execute(exec) {
-                Run::Trap(_) => Outcome::Pass,
-                Run::Values(_) => Outcome::Fail,
+            WastDirective::AssertTrap { exec, message, .. } => match self.execute(exec) {
+                Run::Trap(WasmThrow::Trap(trap)) if Self::matches_trap(trap, message) => Outcome::Pass,
+                Run::Trap(_) | Run::Values(_) => Outcome::Fail,
                 Run::Broken => Outcome::Unsupported,
             },
             WastDirective::AssertException { exec, .. } => match self.execute(exec) {
