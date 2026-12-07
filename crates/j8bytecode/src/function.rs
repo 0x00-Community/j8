@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::{FeedbackSlotKind, FunctionKind, ScopeType, VariableMode};
+use crate::{FeedbackSlotKind, FunctionKind, Op, ScopeType, VariableMode, WasmRefType};
 
 #[derive(Clone, Debug)]
 pub enum Constant {
@@ -19,6 +19,20 @@ pub enum Constant {
     Offset(u32),
     /// A `jtab` table: one offset from the `jtab` instruction per case, `u32::MAX` for a case that falls through.
     JumpTable(Box<[u32]>),
+    /// Raw 64-bit bits: a WebAssembly `i64` / `f64` constant.
+    Bits(u64),
+    /// A WebAssembly `v128`: a constant, or the lane indices of `i8x16.shuffle`.
+    V128(u128),
+    /// The memory argument of `mem.ld` / `mem.st` and the lane loads and stores.
+    MemArg(WasmMemArg),
+    /// `call.ind`: the table and the signature's type index.
+    Indirect { table: u32, ty: u32 },
+    /// A WebAssembly reference type: of `ref.null`, `ref.test`, `ref.cast`.
+    RefType(WasmRefType),
+    /// The source and target types of `br.cast` / `br.castfail`.
+    Cast { from: WasmRefType, to: WasmRefType },
+    /// A WebAssembly type index: of `struct.new`, `array.new`, ….
+    Type(u32),
     AsyncIteratorSymbol,
     Reserved,
 }
@@ -33,6 +47,16 @@ impl PartialEq for Constant {
             _ => false,
         }
     }
+}
+
+/// A WebAssembly memory access: which access (`I32Load`, `S128Load8Lane`, …), the memory, the static offset and,
+/// for the lane accesses, the lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WasmMemArg {
+    pub op: Op,
+    pub memory: u32,
+    pub offset: u64,
+    pub lane: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

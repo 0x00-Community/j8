@@ -2,7 +2,8 @@
 //!
 //! Every variant carries one `#[op(...)]`:
 //! `code = 0x010, fmt = R, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "add"`,
-//! and optionally `args = [reg, reg, imm]` (the text operands in print order, see `j8bytecode::Arg`).
+//! and optionally `args = [reg, reg, imm]` (the text operands in print order, see `j8bytecode::Arg`) and
+//! `wasm = 0xfd_000e` (the WebAssembly operator it implements: its opcode, a prefixed one as `prefix << 16 | index`).
 
 use std::collections::BTreeMap;
 
@@ -26,6 +27,7 @@ struct Spec {
     safepoint: bool,
     asm: LitStr,
     args: Vec<Ident>,
+    wasm: Option<u32>,
 }
 
 fn idents(e: &ExprArray) -> syn::Result<Vec<Ident>> {
@@ -59,6 +61,7 @@ impl Spec {
         let (mut code, mut fmt, mut ext, mut tiers, mut asm, mut args) = (None, None, None, None, None, None);
         let mut feedback = Ident::new("None", Span::call_site());
         let mut safepoint = false;
+        let mut wasm = None;
         attr.parse_nested_meta(|m| {
             let key = m.path.require_ident()?.to_string();
             match key.as_str() {
@@ -68,6 +71,7 @@ impl Spec {
                 "feedback" => feedback = m.value()?.parse::<Ident>()?,
                 "asm" => asm = Some(m.value()?.parse::<LitStr>()?),
                 "safepoint" => safepoint = true,
+                "wasm" => wasm = Some(m.value()?.parse::<LitInt>()?.base10_parse::<u32>()?),
                 "tiers" => tiers = Some(idents(&m.value()?.parse::<ExprArray>()?)?),
                 "args" => args = Some(idents(&m.value()?.parse::<ExprArray>()?)?),
                 _ => return Err(m.error(format!("unknown key `{key}`"))),
@@ -121,7 +125,7 @@ impl Spec {
         for a in &args {
             one_of(a, &ARGS, "operand kind")?;
         }
-        Ok(Self { variant: variant.ident.clone(), code, fmt, ext, tiers: tier_set, feedback, safepoint, asm, args })
+        Ok(Self { variant: variant.ident.clone(), code, fmt, ext, tiers: tier_set, feedback, safepoint, asm, args, wasm })
     }
 
     fn spec(&self) -> TokenStream {
@@ -155,7 +159,13 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
     let specs = item.variants.iter().map(Spec::parse).collect::<syn::Result<Vec<_>>>()?;
     let mut codes = BTreeMap::new();
     let mut names = BTreeMap::new();
+    let mut wasm = BTreeMap::new();
     for s in &specs {
+        if let Some(w) = s.wasm
+            && let Some(other) = wasm.insert(w, &s.variant)
+        {
+            return Err(syn::Error::new_spanned(&s.variant, format!("WebAssembly operator {w:#x} is already implemented by `{other}`")));
+        }
         if let Some(other) = codes.insert(s.code, &s.variant) {
             return Err(syn::Error::new_spanned(&s.variant, format!("code {:#05x} is already used by `{other}`", s.code)));
         }
@@ -187,6 +197,10 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
     let from_mnemonic = specs.iter().map(|s| {
         let (v, asm) = (&s.variant, &s.asm);
         quote!(#asm => ::core::option::Option::Some(Self::#v))
+    });
+    let from_wasm = specs.iter().filter_map(|s| {
+        let (v, w) = (&s.variant, LitInt::new(&format!("{:#x}", s.wasm?), Span::call_site()));
+        Some(quote!(#w => ::core::option::Option::Some(Self::#v)))
     });
     let blocks = specs.iter().map(|s| {
         let (ext, code) = (&s.ext, LitInt::new(&format!("{:#05x}", s.code), Span::call_site()));
@@ -222,6 +236,15 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
             pub const fn spec(self) -> ::j8bytecode::OpSpec {
                 match self {
                     #(#spec,)*
+                }
+            }
+
+            /// The instruction implementing the WebAssembly operator `code` (a prefixed one as `prefix << 16 | index`),
+            /// when one instruction does.
+            pub const fn from_wasm(code: u32) -> ::core::option::Option<Self> {
+                match code {
+                    #(#from_wasm,)*
+                    _ => ::core::option::Option::None,
                 }
             }
 

@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use j8bytecode::{Decoded, OperandValue, WasmBytecode, WasmStorageType, WasmValType};
+use j8bytecode::{Constant, Insn, Op, WasmRefType, WasmStorageType, WasmValType};
 use j8framework::paragc::WORD_POINTER_MIN;
 use j8framework::{Collect, IsoCell, Mutation, ScopeLocal, WordSlot};
 
@@ -152,30 +152,58 @@ pub struct Objects<'a, 'b, 'scope> {
     pub store: &'a mut WasmStore<'b, 'scope>,
     pub fp: usize,
     pub instance: &'scope WasmInstance<'scope>,
+    pub code: &'a j8bytecode::Code,
 }
 
 impl Objects<'_, '_, '_> {
-    fn reg(&self, r: OperandValue) -> (u64, u128) {
-        let at = self.fp + usize::try_from(r).unwrap_or(0);
-        (self.store.stack[at], self.store.vstack[at])
+    fn word(&self, r: usize) -> u64 {
+        self.store.stack[self.fp + r]
     }
 
-    fn set(&mut self, r: OperandValue, (s, v): (u64, u128)) {
-        let at = self.fp + usize::try_from(r).unwrap_or(0);
-        self.store.stack[at] = s;
-        self.store.vstack[at] = v;
+    /// The value in register `r`, of field `f`'s width.
+    fn get(&self, r: usize, f: Field) -> (u64, u128) {
+        let lo = self.word(r);
+        if f.is_vector() { (lo, u128::from(lo) | (u128::from(self.word(r + 1)) << u64::BITS)) } else { (lo, 0) }
     }
 
-    fn ty(&self, t: OperandValue) -> u32 {
-        self.instance.ty(usize::try_from(t).unwrap_or(0))
+    fn set_word(&mut self, r: usize, w: u64) {
+        self.store.stack[self.fp + r] = w;
+    }
+
+    fn set(&mut self, r: usize, f: Field, (s, v): (u64, u128)) {
+        if f.is_vector() {
+            self.set_word(r, u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0));
+            self.set_word(r + 1, u64::try_from(v >> u64::BITS).unwrap_or(0));
+        } else {
+            self.set_word(r, s);
+        }
+    }
+
+    fn width(f: Field) -> usize {
+        if f.is_vector() { 2 } else { 1 }
+    }
+
+    /// The instance's canonical id of the type index in constant `k`.
+    fn ty(&self, k: u16) -> u32 {
+        match self.code.constants.get(usize::from(k)) {
+            Some(Constant::Type(t)) => self.instance.ty(*t as usize),
+            _ => 0,
+        }
+    }
+
+    fn ref_type(&self, k: u16) -> Option<WasmRefType> {
+        match self.code.constants.get(usize::from(k)) {
+            Some(Constant::RefType(r)) => Some(*r),
+            _ => None,
+        }
     }
 
     fn layout(&self, id: u32) -> Arc<Layout> {
         self.store.registry().get(id).layout.clone()
     }
 
-    fn array(&self, t: OperandValue) -> (u32, Field) {
-        let id = self.ty(t);
+    fn array(&self, k: u16) -> (u32, Field) {
+        let id = self.ty(k);
         (id, self.layout(id).fields[0])
     }
 
@@ -208,124 +236,140 @@ impl Objects<'_, '_, '_> {
         (u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0), if f.is_vector() { v } else { 0 })
     }
 
-    fn elems(&self, seg: OperandValue) -> Vec<u64> {
-        self.instance.elem(usize::try_from(seg).unwrap_or(0)).iter().map(WordSlot::get).collect()
+    fn elems(&self, seg: u16) -> Vec<u64> {
+        self.instance.elem(usize::from(seg)).iter().map(WordSlot::get).collect()
     }
 
-    #[expect(clippy::too_many_lines, reason = "one arm per GC bytecode")]
-    pub fn run(mut self, d: &Decoded<WasmBytecode>) -> Result<(), WasmTrap> {
-        let o = d.operands;
+    /// Runs one GC instruction (see `j8bytecode::Op` for its fields).
+    #[expect(clippy::too_many_lines, reason = "one arm per GC instruction")]
+    pub fn run(mut self, op: Op, w: Insn) -> Result<(), WasmTrap> {
         let mc = self.store.mc;
-        match d.bytecode {
-            WasmBytecode::StructNew | WasmBytecode::StructNewDefault => {
-                let id = self.ty(o[1]);
+        let (d, a, b) = (usize::from(w.d()), usize::from(w.a()), usize::from(w.b()));
+        match op {
+            Op::StructNew => {
+                let id = self.ty(w.d());
                 let layout = self.layout(id);
-                let w = WasmObject::alloc(mc, id, 1, &layout);
-                if let (WasmBytecode::StructNew, Some(obj)) = (d.bytecode, WasmObject::get(w)) {
-                    for (i, &f) in layout.fields.iter().enumerate() {
-                        obj.write(mc, f, 0, &layout, self.reg(o[2] + OperandValue::try_from(i).unwrap_or(0)));
+                let obj = WasmObject::alloc(mc, id, 1, &layout);
+                if let Some(o) = WasmObject::get(obj) {
+                    let mut r = b;
+                    for &f in &layout.fields {
+                        o.write(mc, f, 0, &layout, self.get(r, f));
+                        r += Self::width(f);
                     }
                 }
-                self.set(o[0], (w, 0));
+                self.set_word(b, obj);
             }
-            WasmBytecode::StructGet | WasmBytecode::StructGetS | WasmBytecode::StructGetU => {
-                let obj = Self::object(self.reg(o[1]).0, WasmTrap::NullStructure)?;
-                let layout = &*self.layout(obj.head);
-                let f = layout.fields[usize::try_from(o[3]).unwrap_or(0)];
-                let (s, v) = obj.read(f, 0, layout);
-                self.set(o[0], (Self::unpack(f, s, d.bytecode == WasmBytecode::StructGetS), v));
-            }
-            WasmBytecode::StructSet => {
-                let obj = Self::object(self.reg(o[0]).0, WasmTrap::NullStructure)?;
-                let layout = &*self.layout(obj.head);
-                let f = layout.fields[usize::try_from(o[3]).unwrap_or(0)];
-                obj.write(mc, f, 0, layout, self.reg(o[1]));
-            }
-            WasmBytecode::ArrayNew | WasmBytecode::ArrayNewDefault => {
-                let (len_reg, ty) = if d.bytecode == WasmBytecode::ArrayNew { (o[2], o[3]) } else { (o[1], o[2]) };
-                let (id, f) = self.array(ty);
-                let n = Slot(self.reg(len_reg).0).u32();
+            Op::StructNewDefault => {
+                let id = self.ty(u16::try_from(w.imm32()).unwrap_or(u16::MAX));
                 let layout = self.layout(id);
-                let w = WasmObject::alloc(mc, id, n, &layout);
-                if d.bytecode == WasmBytecode::ArrayNew
-                    && let Some(obj) = WasmObject::get(w)
-                {
-                    let v = self.reg(o[1]);
+                let obj = WasmObject::alloc(mc, id, 1, &layout);
+                self.set_word(d, obj);
+            }
+            Op::StructGet | Op::StructGetS | Op::StructGetU => {
+                let o = Self::object(self.word(a), WasmTrap::NullStructure)?;
+                let layout = &*self.layout(o.head);
+                let f = layout.fields[b];
+                let (s, v) = o.read(f, 0, layout);
+                self.set(d, f, (Self::unpack(f, s, op == Op::StructGetS), v));
+            }
+            Op::StructSet => {
+                let o = Self::object(self.word(a), WasmTrap::NullStructure)?;
+                let layout = &*self.layout(o.head);
+                let f = layout.fields[b];
+                o.write(mc, f, 0, layout, self.get(d, f));
+            }
+            Op::ArrayNew => {
+                let (id, f) = self.array(w.d());
+                let v = self.get(b, f);
+                let n = Slot(self.word(b + Self::width(f))).u32();
+                let layout = self.layout(id);
+                let obj = WasmObject::alloc(mc, id, n, &layout);
+                if let Some(o) = WasmObject::get(obj) {
                     for i in 0..n {
-                        obj.write(mc, f, i, &layout, v);
+                        o.write(mc, f, i, &layout, v);
                     }
                 }
-                self.set(o[0], (w, 0));
+                self.set_word(b, obj);
             }
-            WasmBytecode::ArrayNewFixed => {
-                let (id, f) = self.array(o[2]);
-                let n = u32::try_from(o[3]).unwrap_or(0);
+            Op::ArrayNewDefault => {
+                let (id, _) = self.array(w.b());
+                let n = Slot(self.word(a)).u32();
                 let layout = self.layout(id);
-                let w = WasmObject::alloc(mc, id, n, &layout);
-                if let Some(obj) = WasmObject::get(w) {
+                let obj = WasmObject::alloc(mc, id, n, &layout);
+                self.set_word(d, obj);
+            }
+            Op::ArrayNewFixed => {
+                let (id, f) = self.array(w.d());
+                let n = u32::from(w.a());
+                let layout = self.layout(id);
+                let obj = WasmObject::alloc(mc, id, n, &layout);
+                if let Some(o) = WasmObject::get(obj) {
+                    let mut r = b;
                     for i in 0..n {
-                        obj.write(mc, f, i, &layout, self.reg(o[1] + OperandValue::from(i)));
+                        o.write(mc, f, i, &layout, self.get(r, f));
+                        r += Self::width(f);
                     }
                 }
-                self.set(o[0], (w, 0));
+                self.set_word(b, obj);
             }
-            WasmBytecode::ArrayNewData | WasmBytecode::ArrayNewElem => {
-                let (id, f) = self.array(o[2]);
-                let (s, n) = (self.reg(o[1]).0, self.reg(o[1] + 1).0);
-                let (s, n) = (Slot(s).u32(), Slot(n).u32());
+            Op::ArrayNewData | Op::ArrayNewElem => {
+                let (id, f) = self.array(w.d());
+                let (s, n) = (Slot(self.word(b)).u32(), Slot(self.word(b + 1)).u32());
                 let layout = self.layout(id);
-                let items: Vec<(u64, u128)> = if d.bytecode == WasmBytecode::ArrayNewData {
-                    let bytes = self.instance.data(usize::try_from(o[3]).unwrap_or(0));
+                let items: Vec<(u64, u128)> = if op == Op::ArrayNewData {
+                    let bytes = self.instance.data(usize::from(w.a()));
                     let size = f.bytes();
                     let (start, end) = (s as usize, (s as usize).checked_add((n as usize).checked_mul(size).ok_or(WasmTrap::OutOfBoundsMemory)?).ok_or(WasmTrap::OutOfBoundsMemory)?);
                     let chunk = bytes.get(start..end).ok_or(WasmTrap::OutOfBoundsMemory)?;
                     chunk.chunks(size).map(|c| Self::element(f, c)).collect()
                 } else {
-                    let items = self.elems(o[3]);
+                    let items = self.elems(w.a());
                     let end = s.checked_add(n).ok_or(WasmTrap::OutOfBoundsTable)?;
                     items.get(s as usize..end as usize).ok_or(WasmTrap::OutOfBoundsTable)?.iter().map(|&w| (w, 0)).collect()
                 };
-                let w = WasmObject::alloc(mc, id, n, &layout);
-                if let Some(obj) = WasmObject::get(w) {
+                let obj = WasmObject::alloc(mc, id, n, &layout);
+                if let Some(o) = WasmObject::get(obj) {
                     for (i, &v) in (0..n).zip(&items) {
-                        obj.write(mc, f, i, &layout, v);
+                        o.write(mc, f, i, &layout, v);
                     }
                 }
-                self.set(o[0], (w, 0));
+                self.set_word(b, obj);
             }
-            WasmBytecode::ArrayGet | WasmBytecode::ArrayGetS | WasmBytecode::ArrayGetU => {
-                let obj = Self::object(self.reg(o[1]).0, WasmTrap::NullArray)?;
-                let i = Self::range(obj.len, self.reg(o[2]).0, 1)?.0;
-                let layout = &*self.layout(obj.head);
+            Op::ArrayGet | Op::ArrayGetS | Op::ArrayGetU => {
+                let o = Self::object(self.word(a), WasmTrap::NullArray)?;
+                let i = Self::range(o.len, self.word(b), 1)?.0;
+                let layout = &*self.layout(o.head);
                 let f = layout.fields[0];
-                let (s, v) = obj.read(f, i, layout);
-                self.set(o[0], (Self::unpack(f, s, d.bytecode == WasmBytecode::ArrayGetS), v));
+                let (s, v) = o.read(f, i, layout);
+                self.set(d, f, (Self::unpack(f, s, op == Op::ArrayGetS), v));
             }
-            WasmBytecode::ArraySet => {
-                let obj = Self::object(self.reg(o[0]).0, WasmTrap::NullArray)?;
-                let i = Self::range(obj.len, self.reg(o[1]).0, 1)?.0;
-                let layout = &*self.layout(obj.head);
-                obj.write(mc, layout.fields[0], i, layout, self.reg(o[2]));
+            Op::ArraySet => {
+                let o = Self::object(self.word(a), WasmTrap::NullArray)?;
+                let i = Self::range(o.len, self.word(b), 1)?.0;
+                let layout = &*self.layout(o.head);
+                let f = layout.fields[0];
+                o.write(mc, f, i, layout, self.get(d, f));
             }
-            WasmBytecode::ArrayLen => {
-                let obj = Self::object(self.reg(o[1]).0, WasmTrap::NullArray)?;
-                self.set(o[0], (u64::from(obj.len), 0));
+            Op::ArrayLen => {
+                let o = Self::object(self.word(a), WasmTrap::NullArray)?;
+                self.set_word(d, u64::from(o.len));
             }
-            WasmBytecode::ArrayFill => {
-                let obj = Self::object(self.reg(o[0]).0, WasmTrap::NullArray)?;
-                let (at, n) = Self::range(obj.len, self.reg(o[0] + 1).0, self.reg(o[0] + 3).0)?;
-                let v = self.reg(o[0] + 2);
-                let layout = &*self.layout(obj.head);
+            Op::ArrayFill => {
+                let o = Self::object(self.word(b), WasmTrap::NullArray)?;
+                let layout = &*self.layout(o.head);
+                let f = layout.fields[0];
+                let v = self.get(b + 2, f);
+                let (at, n) = Self::range(o.len, self.word(b + 1), self.word(b + 2 + Self::width(f)))?;
                 for i in at..at + n {
-                    obj.write(mc, layout.fields[0], i, layout, v);
+                    o.write(mc, f, i, layout, v);
                 }
             }
-            WasmBytecode::ArrayCopy => {
-                let dst = Self::object(self.reg(o[0]).0, WasmTrap::NullArray)?;
-                let src = Self::object(self.reg(o[0] + 2).0, WasmTrap::NullArray)?;
-                let n = self.reg(o[0] + 4).0;
-                let (da, n) = Self::range(dst.len, self.reg(o[0] + 1).0, n)?;
-                let (sa, _) = Self::range(src.len, self.reg(o[0] + 3).0, u64::from(n))?;
+            Op::ArrayCopy => {
+                let dst = Self::object(self.word(b), WasmTrap::NullArray)?;
+                let src = Self::object(self.word(b + 2), WasmTrap::NullArray)?;
+                let n = self.word(b + 4);
+                let (da, n) = Self::range(dst.len, self.word(b + 1), n)?;
+                let (sa, _) = Self::range(src.len, self.word(b + 3), u64::from(n))?;
                 let layout = &*self.layout(src.head);
                 let f = layout.fields[0];
                 let items: Vec<(u64, u128)> = (sa..sa + n).map(|i| src.read(f, i, layout)).collect();
@@ -334,49 +378,50 @@ impl Objects<'_, '_, '_> {
                     dst.write(mc, layout.fields[0], i, layout, v);
                 }
             }
-            WasmBytecode::ArrayInitData | WasmBytecode::ArrayInitElem => {
-                let obj = Self::object(self.reg(o[0]).0, WasmTrap::NullArray)?;
-                let (da, s, n) = (self.reg(o[0] + 1).0, Slot(self.reg(o[0] + 2).0).u32(), self.reg(o[0] + 3).0);
-                let (da, n) = Self::range(obj.len, da, n)?;
-                let layout = self.layout(obj.head);
+            Op::ArrayInitData | Op::ArrayInitElem => {
+                let o = Self::object(self.word(b), WasmTrap::NullArray)?;
+                let (da, s, n) = (self.word(b + 1), Slot(self.word(b + 2)).u32(), self.word(b + 3));
+                let (da, n) = Self::range(o.len, da, n)?;
+                let layout = self.layout(o.head);
                 let f = layout.fields[0];
-                let items: Vec<(u64, u128)> = if d.bytecode == WasmBytecode::ArrayInitData {
-                    let bytes = self.instance.data(usize::try_from(o[2]).unwrap_or(0));
+                let items: Vec<(u64, u128)> = if op == Op::ArrayInitData {
+                    let bytes = self.instance.data(usize::from(w.d()));
                     let size = f.bytes();
                     let end = (s as usize).checked_add(n as usize * size).ok_or(WasmTrap::OutOfBoundsMemory)?;
                     bytes.get(s as usize..end).ok_or(WasmTrap::OutOfBoundsMemory)?.chunks(size).map(|c| Self::element(f, c)).collect()
                 } else {
-                    let items = self.elems(o[2]);
+                    let items = self.elems(w.d());
                     let end = s.checked_add(n).ok_or(WasmTrap::OutOfBoundsTable)?;
                     items.get(s as usize..end as usize).ok_or(WasmTrap::OutOfBoundsTable)?.iter().map(|&w| (w, 0)).collect()
                 };
                 for (i, v) in (da..da + n).zip(items) {
-                    obj.write(mc, f, i, &layout, v);
+                    o.write(mc, f, i, &layout, v);
                 }
             }
-            WasmBytecode::RefTest | WasmBytecode::RefTestNull => {
-                let ok = self.store.test(self.instance, self.reg(o[1]).0, o[2], d.bytecode == WasmBytecode::RefTestNull);
-                self.set(o[0], (u64::from(ok), 0));
-            }
-            WasmBytecode::RefCast | WasmBytecode::RefCastNull => {
-                let w = self.reg(o[1]).0;
-                if !self.store.test(self.instance, w, o[2], d.bytecode == WasmBytecode::RefCastNull) {
+            Op::RefTest | Op::RefTestNull | Op::RefCast | Op::RefCastNull => {
+                let r = self.ref_type(w.b()).ok_or(WasmTrap::Unsupported)?;
+                let v = self.word(a);
+                let ok = self.store.test(self.instance, v, r);
+                if matches!(op, Op::RefTest | Op::RefTestNull) {
+                    self.set_word(d, u64::from(ok));
+                } else if ok {
+                    self.set_word(d, v);
+                } else {
                     return Err(WasmTrap::CastFailure);
                 }
-                self.set(o[0], (w, 0));
             }
-            WasmBytecode::AnyConvertExtern | WasmBytecode::ExternConvertAny => {
-                let w = self.reg(o[1]);
-                self.set(o[0], w);
+            Op::AnyConvertExtern | Op::ExternConvertAny => {
+                let v = self.word(a);
+                self.set_word(d, v);
             }
-            WasmBytecode::RefI31 => {
-                let v = Slot(self.reg(o[1]).0).u32().cast_signed();
-                self.set(o[0], (u64::from(Word::I31(v)), 0));
+            Op::RefI31 => {
+                let v = Slot(self.word(a)).u32().cast_signed();
+                self.set_word(d, u64::from(Word::I31(v)));
             }
-            WasmBytecode::I31GetS | WasmBytecode::I31GetU => {
-                let Word::I31(v) = Word::decode(self.reg(o[1]).0, Hierarchy::Any) else { return Err(WasmTrap::NullI31) };
-                let v = if d.bytecode == WasmBytecode::I31GetS { u64::from(v.cast_unsigned()) } else { u64::from(v.cast_unsigned()) & I31_MASK };
-                self.set(o[0], (v, 0));
+            Op::I31GetS | Op::I31GetU => {
+                let Word::I31(v) = Word::decode(self.word(a), Hierarchy::Any) else { return Err(WasmTrap::NullI31) };
+                let v = if op == Op::I31GetS { u64::from(v.cast_unsigned()) } else { u64::from(v.cast_unsigned()) & I31_MASK };
+                self.set_word(d, v);
             }
             _ => return Err(WasmTrap::Unsupported),
         }
