@@ -8,10 +8,10 @@ use std::sync::Mutex;
 
 use j8lockfree::{Oneshot, Receiver, Sender};
 
-use crate::{AsyncJob, ContextBrand, Error, ErrorKind, HostReaction, Property, Scope, ScopeGlobal, Settle, Value, ValueBrand};
+use crate::{AsyncJob, ContextBrand, Error, ErrorKind, HostReaction, JsObject, ObjectKind, Property, Scope, ScopeGlobal, Settle, Value, ValueBrand};
 
 use super::waiters::{WaitQueues, WaitResult};
-use super::SharedMemory;
+use super::{Backing, SharedMemory};
 
 impl WaitResult {
     pub fn text(self) -> &'static str {
@@ -135,9 +135,16 @@ impl<'scope> Scope<'scope, '_> {
         Ok(())
     }
 
-    pub fn notify_waiters(&mut self, memory: &SharedMemory, at: usize, limit: usize) -> Result<usize, Error> {
-        let Some(queues) = memory.waiters.get() else { return Ok(0) };
-        let mut notification = queues.notify(at, limit, Some(&self.async_waits.inbox));
+    pub fn notify_waiters(&mut self, buffer: JsObject<'scope>, at: usize, limit: usize) -> Result<usize, Error> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut notification = {
+            let object = buffer.borrow();
+            let ObjectKind::ArrayBuffer(buffer) = &object.kind else { return Ok(0) };
+            let Some(queues) = buffer.bytes().and_then(Backing::shared).and_then(|memory| memory.waiters.get()) else { return Ok(0) };
+            queues.notify(at, limit, Some(&self.async_waits.inbox))
+        };
         let result = notification.local.drain(..).try_for_each(|id| self.settle_wait(id, WaitResult::Ok));
         let count = notification.count;
         notification.wake();

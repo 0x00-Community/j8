@@ -321,10 +321,11 @@ fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
             Atomics.waitAsync(words, 1, 0n).value.then(x => outcomes.push(x));
             Atomics.notify(words, 1);
             Promise.resolve().then(() => outcomes.push('microtask'));
-            [miss.async, miss.value, zero.async, zero.value].join(',')
+            const tiny = Atomics.waitAsync(words, 0, 0n, Number.MIN_VALUE);
+                [miss.async, miss.value, zero.async, zero.value, tiny.async].join(',')
         "#
             ),
-            "false,not-equal,false,timed-out"
+            "false,not-equal,false,timed-out,true"
         );
         assert!(until(
             || eval("outcomes.join(',')") == "ok,microtask,timed-out"
@@ -332,4 +333,17 @@ fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
         assert!(start.elapsed() >= Duration::from_millis(25));
         assert_eq!(eval("Atomics.notify(words, 0)"), "0");
     });
+}
+
+#[test]
+fn atomics_wait_async_drops_waiters_with_their_agent() {
+    let platform = DefaultPlatform::default();
+    let memory = j8::SharedMemory::new(16, None).unwrap();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let waiter = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        waiter.set("shared", j8::Shared(memory.clone())).unwrap();
+        let result = waiter.eval("Atomics.waitAsync(new Int32Array(shared), 0, 0).async", "wait.js").unwrap();
+        assert_eq!(waiter.text(&result), "true");
+    });
+    assert_eq!(memory.notify(0, usize::MAX), 0);
 }
