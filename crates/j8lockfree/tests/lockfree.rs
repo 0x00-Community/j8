@@ -82,10 +82,12 @@ fn segvec_concurrent_push() {
         }
     });
     assert_eq!(v.len(), THREADS * N);
-    let seen = counters(THREADS * N);
-    v.iter_mut().for_each(|x| *x += 0);
+    let len = THREADS * N;
+    let seen = counters(len);
+    v.iter_mut().for_each(|x| *x += len);
     for x in v.take() {
-        seen[x].fetch_add(1, Ordering::Relaxed);
+        let original = x.checked_sub(len).expect("iter_mut reached this element");
+        seen[original].fetch_add(1, Ordering::Relaxed);
     }
     exactly_once(&seen);
     assert!(v.is_empty());

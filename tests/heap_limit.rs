@@ -71,6 +71,9 @@ fn garbage_inside_one_module_is_collected_before_the_limit_stops_it() {
             let r = run(js, GARBAGE_IN_ONE_MODULE, ScriptKind::Module);
             assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
             assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+            let made = js.eval(&Source { text: "globalThis.made", file: "check.js" }, ScriptKind::Classic)
+                .expect("the allocation loop stored its result");
+            assert_eq!(js.enter(|a| a.local(&made).as_number()), Some(20_000_000.0), "jit {jit}");
         });
     }
 }

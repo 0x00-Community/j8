@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use j8::frame::{JsObject, Platform, Pool, Scope, ScopeGlobal, Settled, Task, Value, ValueBrand};
@@ -22,7 +22,7 @@ j8::runtime! {
 }
 
 #[derive(Default)]
-struct Sources(DefaultPlatform, AtomicUsize);
+struct Sources(DefaultPlatform, Mutex<Vec<String>>);
 
 impl Sources {
     const DEPENDENCY: &str = "globalThis.order = ['dependency starts']; export const value = await later.echo(20); order.push('dependency done');";
@@ -56,8 +56,9 @@ impl Platform for Sources {
         self.0.print(line);
     }
 
-    fn unhandled_rejection<'scope>(&self, _: &mut Scope<'scope, '_>, _: JsObject<'scope>, _: Value<'scope>) {
-        self.1.fetch_add(1, Ordering::SeqCst);
+    fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: JsObject<'scope>, reason: Value<'scope>) {
+        let reason = text(scope, reason);
+        self.1.lock().expect("rejection log").push(reason);
     }
 }
 
@@ -109,8 +110,13 @@ fn a_module_that_throws_is_reported_once_as_the_evaluation_error() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Waiting::runtime(set, Executor::default()).expect("runtime");
         assert!(rt.eval_module("throw new Error('at the top');", "main.mjs").is_err(), "evaluation fails");
+        assert!(rt.exception_text().starts_with("Error: at the top"), "{}", rt.exception_text());
         assert!(rt.eval_module("import './failing.mjs';", "sync-wait.mjs").is_ok(), "an awaiting module starts");
         rt.run_until_idle().expect("loop runs");
     });
-    assert_eq!(platform.inner().1.load(Ordering::SeqCst), 1, "only the rejection after await reaches the platform, once");
+    assert_eq!(
+        *platform.inner().1.lock().expect("rejection log"),
+        ["Error: dependency failed"],
+        "only the rejection after await reaches the platform, once",
+    );
 }
