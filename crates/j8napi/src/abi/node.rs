@@ -26,7 +26,7 @@ impl<T> Raw<T> {
 impl Env<'_> {
     fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing) -> j8framework::JsObject<'scope> {
         let len = bytes.len();
-        let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData { bytes: Some(bytes), max: None, shared: false })), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
         let view = ViewData { buffer, offset: 0, length: Some(len) };
         ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc)
@@ -268,7 +268,7 @@ napi! {
         let a = env.scope()?;
         let buffer = env.value(arraybuffer)?.as_object().ok_or(Status::ArraybufferExpected)?;
         let len = match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) if !b.shared => b.bytes.as_deref().map_or(0, <[u8]>::len),
+            ObjectKind::ArrayBuffer(b) if !b.shared => b.bytes().map(core::ops::Deref::deref).map_or(0, <[u8]>::len),
             _ => return Err(Status::ArraybufferExpected),
         };
         if byte_offset.checked_add(byte_length).is_none_or(|end| end > len) {
@@ -290,11 +290,8 @@ napi! {
             _ => return Err(Status::InvalidArg),
         };
         let n = Scope::view_length(&view, size).unwrap_or(0) * size;
-        let p = match &mut view.buffer.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes.as_deref_mut().map_or(core::ptr::null_mut(), |s| s.as_mut_ptr().wrapping_add(view.offset)),
-            _ => core::ptr::null_mut(),
-        };
-        Ffi::put_opt(data, p.cast());
+        let p = Env::buffer_ptr(a, view.buffer, !data.is_null())?;
+        Ffi::put_opt(data, if p.is_null() { p } else { p.wrapping_byte_add(view.offset) });
         Ffi::put_opt(length, n);
         Ok(())
     }

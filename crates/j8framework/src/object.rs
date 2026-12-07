@@ -710,9 +710,51 @@ impl ElementKind {
 #[derive(Debug, Collect)]
 #[collect(require_static)]
 pub struct BufferData {
-    pub bytes: Option<Backing>,
+    bytes: Option<Backing>,
     pub max: Option<usize>,
     pub shared: bool,
+    immutable: bool,
+    wasm_memory: bool,
+}
+
+impl BufferData {
+    pub fn new(bytes: Backing, max: Option<usize>, shared: bool) -> Self {
+        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false }
+    }
+
+    pub fn new_immutable(bytes: Vec<u8>) -> Self {
+        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false }
+    }
+
+    pub fn for_wasm_memory(bytes: Backing) -> Self {
+        Self { wasm_memory: true, ..Self::new(bytes, None, false) }
+    }
+
+    pub fn is_detachable(&self) -> bool {
+        !self.shared && !self.immutable && !self.wasm_memory
+    }
+
+    pub fn is_immutable(&self) -> bool {
+        self.immutable
+    }
+
+    pub fn bytes(&self) -> Option<&Backing> {
+        self.bytes.as_ref()
+    }
+
+    pub fn bytes_mut(&mut self) -> Option<&mut Backing> {
+        if self.immutable { None } else { self.bytes.as_mut() }
+    }
+
+    pub fn detach(&mut self) -> Option<Backing> {
+        if self.is_detachable() { self.bytes.take() } else { None }
+    }
+
+    pub fn detach_wasm_memory(&mut self) {
+        if self.wasm_memory {
+            self.bytes = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Collect)]
