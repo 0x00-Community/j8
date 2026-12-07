@@ -433,19 +433,30 @@ napi! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_call_threadsafe_function(func: *const Tsfn, data: *mut c_void, is_blocking: i32) -> Status {
     let (Ok(t), Ok(is_blocking)) = (Tsfn::of(func), CallMode::try_from(is_blocking)) else { return Status::InvalidArg };
-    loop {
-        if t.closing.load(Ordering::Acquire) {
-            return Status::Closing;
-        }
-        if t.max == 0 || t.queued.load(Ordering::Acquire) < t.max {
-            break;
-        }
-        if is_blocking == CallMode::NonBlocking {
-            return Status::QueueFull;
-        }
-        std::thread::yield_now();
+    if t.closing.load(Ordering::Acquire) {
+        return Status::Closing;
     }
-    t.queued.fetch_add(1, Ordering::AcqRel);
+    if t.max == 0 {
+        t.queued.fetch_add(1, Ordering::AcqRel);
+    } else {
+        let mut queued = t.queued.load(Ordering::Acquire);
+        loop {
+            if queued < t.max {
+                match t.queued.compare_exchange_weak(queued, queued + 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => queued = actual,
+                }
+            } else if is_blocking == CallMode::NonBlocking {
+                return Status::QueueFull;
+            } else {
+                std::thread::yield_now();
+                queued = t.queued.load(Ordering::Acquire);
+            }
+            if t.closing.load(Ordering::Acquire) {
+                return Status::Closing;
+            }
+        }
+    }
     t.queue.push(Raw(data));
     t.trigger();
     Status::Ok
