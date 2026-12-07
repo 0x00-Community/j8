@@ -167,7 +167,7 @@ struct Loaded {
     no_prototype: bool,
     wraps_this: bool,
     instance_size: Cell<u8>,
-    prototype: ic::Ic,
+    prototype: OnceCell<Box<ic::Ic>>,
 }
 
 impl Loaded {
@@ -185,10 +185,13 @@ impl Loaded {
 
     fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
         let bc = &func.bytecode;
-        let shapes = bc.constants.iter().map(|c| match c {
-            Constant::Scope(s) => Some((Self::add_shape(table, s), u32::try_from(Self::shape(s).names.len()).expect("fewer than 2^32 slots"))),
-            _ => None,
-        }).collect();
+        let mut shapes = Vec::new();
+        for (i, c) in bc.constants.iter().enumerate() {
+            if let Constant::Scope(s) = c {
+                shapes.resize(i, None);
+                shapes.push(Some((Self::add_shape(table, s), u32::try_from(Self::shape(s).names.len()).expect("fewer than 2^32 slots"))));
+            }
+        }
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
@@ -211,7 +214,7 @@ impl Loaded {
             unit: Cell::new(None),
             jit_shapes: RefCell::new(Vec::new()),
             jit_codes: RefCell::new(Vec::new()),
-            shapes,
+            shapes: shapes.into_boxed_slice(),
             scope,
             extension,
             constructs: !generator && !asynchronous && (normal || matches!(k, F::BaseConstructor | F::DefaultBaseConstructor)),
@@ -222,7 +225,7 @@ impl Loaded {
             no_prototype: !normal && !generator,
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
-            prototype: ic::Ic::default(),
+            prototype: OnceCell::new(),
             func,
         }
     }
@@ -371,7 +374,9 @@ unsafe impl j8framework::Trace for Loaded {
             prepared.globals.iter().for_each(|ic| ic.trace_keys(t));
             prepared.literals.iter().filter_map(Cell::get).for_each(|k| k.trace(t));
         }
-        self.prototype.trace_keys(t);
+        if let Some(prototype) = self.prototype.get() {
+            prototype.trace_keys(t);
+        }
         let cells = [&self.function_shape, &self.prototype_shape].into_iter();
         cells.filter_map(Cell::get).for_each(|k| k.trace(t));
         if let Some(u) = self.unit.get() {
@@ -794,9 +799,10 @@ impl Executor<'_> {
             codes.push(Code::new(h));
             self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
         }
-        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), script: source::Script::new(text) }));
-        for c in &codes {
-            unsafe { c.get::<Loaded>() }.unit.set(Some(unit));
+        let unit = m.alloc_handle(Unit { codes: codes.into_boxed_slice(), script: source::Script::new(text) });
+        let unit_code = Code::new(unit);
+        for c in &unit.codes {
+            unsafe { c.get::<Loaded>() }.unit.set(Some(unit_code));
         }
         FuncId(base + Module::MAIN)
     }
@@ -1018,14 +1024,17 @@ impl Executor<'_> {
 
     fn create_this<'scope>(a: &mut Scope<'scope, '_>, ctor: &Loaded, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let proto = match new_target.kind() {
-            ValueKind::Object(o) => match ctor.prototype.get(o) {
-                Some(v) => v,
-                None => {
-                    let v = a.get_named(new_target, "prototype")?;
-                    ctor.prototype.fill_get(a.mc, o, "prototype");
-                    v
+            ValueKind::Object(o) => {
+                let prototype = ctor.prototype.get_or_init(Box::default);
+                match prototype.get(o) {
+                    Some(v) => v,
+                    None => {
+                        let v = a.get_named(new_target, "prototype")?;
+                        prototype.fill_get(a.mc, o, "prototype");
+                        v
+                    }
                 }
-            },
+            }
             _ => a.get_named(new_target, "prototype")?,
         };
         let proto = proto.as_object().unwrap_or(a.context.object_proto);
@@ -3177,6 +3186,25 @@ mod tests {
     use j8compiler::Compile;
 
     #[test]
+    fn constructor_prototype_cache_survives_collection_and_reassignment() {
+        let platform = j8platform::DefaultPlatform::default();
+        let mut isolate = j8framework::Isolate::new(&platform, j8framework::CreateParams::default());
+        let cx = isolate.create_context(&j8builtins::Builtins);
+        let executor = Executor::default();
+        for (collect, text) in [
+            (false, "function Point() {} Point.prototype = { x: 1 }; new Point().x === 1"),
+            (true, "new Point().x === 1"),
+            (false, "Point.prototype = { x: 2 }; new Point().x === 2"),
+        ] {
+            if collect {
+                isolate.collect();
+            }
+            let result = executor.eval(&mut isolate, &cx, &j8framework::Source { text, file: "test.js" }).unwrap();
+            isolate.enter(&cx, &executor, |scope| assert_eq!(scope.local(&result), Value::Bool(true)));
+        }
+    }
+
+    #[test]
     fn execution_data_is_lazy_and_partitions_feedback_slots() {
         use j8bytecode::FeedbackSlotKind as Kind;
         let text = "function cold(o) { return globalVar + o.prop + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
@@ -3187,6 +3215,10 @@ mod tests {
         let shapes = SegVec::default();
         let cold = Loaded::new(0, FuncId(0), cold_func.clone(), &shapes);
         assert!(cold.prepared.get().is_none());
+        assert!(cold.prototype.get().is_none());
+        for (i, constant) in cold_func.bytecode.constants.iter().enumerate() {
+            assert_eq!(cold.scope_shape(OperandValue::try_from(i).unwrap()).is_some(), matches!(constant, Constant::Scope(_)));
+        }
 
         let prepared = cold.prepared();
         assert!(prepared.keeps_args);

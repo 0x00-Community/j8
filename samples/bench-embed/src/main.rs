@@ -5,7 +5,7 @@ use j8::{
     frame::{CreateParams, Isolate, Source},
     platform::DefaultPlatform,
 };
-use std::{fmt::Write as _, hint::black_box, time::Instant};
+use std::{fmt::Write as _, hint::black_box, sync::Arc, time::Instant};
 
 const CASES: [(&str, &str); 12] = [
     ("fib", include_str!("../../benchv8/bench/fib.js")),
@@ -25,38 +25,62 @@ const CASES: [(&str, &str); 12] = [
     ("regexp", include_str!("../../benchv8/bench/regexp.js")),
 ];
 
+fn compile_bundle(text: &str) -> j8::bytecode::Module {
+    <j8::bytecode::Module as Compile>::compile_direct(
+        &Source {
+            text: black_box(text),
+            file: "bundle.js",
+        },
+        false,
+        false,
+        DebugInfo::default(),
+    )
+    .unwrap()
+}
+
+fn compiler_or_loader(case: &str, warmups: usize, samples: usize) {
+    let mut bundle = String::new();
+    for i in 0..900 {
+        writeln!(
+            bundle,
+            "function handler{i}(o) {{ const tag = 'component-{i}'; return x => tag + (o.value + x + {i}); }}"
+        ).unwrap();
+    }
+    let bundle: Arc<str> = bundle.into();
+    let compiled = (case == "load").then(|| compile_bundle(&bundle));
+    for r in 0..warmups + samples {
+        let (elapsed, result, heap) = if let Some(compiled) = &compiled {
+            let platform = DefaultPlatform::default();
+            let exec = Executor::default();
+            let mut isolate = Isolate::new(&platform, CreateParams::default());
+            let unit = compiled.clone();
+            let text = bundle.clone();
+            let at = Instant::now();
+            isolate.scope(|mc| black_box(exec.load(mc, unit, text)));
+            (
+                at.elapsed().as_nanos(),
+                exec.live_functions(),
+                isolate.heap_used(),
+            )
+        } else {
+            let at = Instant::now();
+            let unit = compile_bundle(&bundle);
+            (at.elapsed().as_nanos(), unit.functions.len(), 0)
+        };
+        if r >= warmups {
+            println!("{elapsed}\t{result}\t{heap}");
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let case = args.next().expect("pass a benchmark name");
     let samples: usize = args.next().map_or(5, |s| s.parse().unwrap());
     let warmups: usize = args.next().map_or(2, |s| s.parse().unwrap());
     assert_ne!(samples, 0);
-    if case == "compile" {
-        let mut bundle = String::new();
-        for i in 0..900 {
-            writeln!(
-                bundle,
-                "function handler{i}(o) {{ const tag = 'component-{i}'; return x => tag + (o.value + x + {i}); }}"
-            )
-            .unwrap();
-        }
-        for r in 0..warmups + samples {
-            let at = Instant::now();
-            let unit = <j8::bytecode::Module as Compile>::compile_direct(
-                &Source {
-                    text: black_box(&bundle),
-                    file: "bundle.js",
-                },
-                false,
-                false,
-                DebugInfo::default(),
-            )
-            .unwrap();
-            let elapsed = at.elapsed().as_nanos();
-            if r >= warmups {
-                println!("{elapsed}\t{}\t0", unit.functions.len());
-            }
-        }
+    if matches!(case.as_str(), "compile" | "load") {
+        compiler_or_loader(&case, warmups, samples);
         return;
     }
     if case == "cold" {

@@ -4,7 +4,7 @@ import statistics as stats
 import subprocess
 from pathlib import Path
 
-CASES = ("cold", "compile", "loop", "objects", "classes", "closures",
+CASES = ("cold", "compile", "load", "loop", "objects", "classes", "closures",
          "fib", "array", "sort", "collections", "json", "json-text", "string", "regexp", "objects-gc")
 
 def main():
@@ -26,6 +26,7 @@ def main():
     results["objects-gc"] = results["objects"]
     results["cold"] = "3"
     results["compile"] = "1801"
+    results["load"] = "1801"
     with opts.csv_path.open("w", newline="") as out:
         writer = csv.writer(out)
         writer.writerow(["case", "round", "build", "ns", "result", "heap_bytes", "gc_ns"])

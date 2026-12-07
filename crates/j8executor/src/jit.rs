@@ -183,7 +183,7 @@ impl<'e> Function<'e> {
     }
 
     pub fn prototype(self) -> Option<PropertyFeedback> {
-        self.0.prototype.feedback()
+        self.0.prototype.get()?.feedback()
     }
 
     pub fn instance_size(self) -> usize {
