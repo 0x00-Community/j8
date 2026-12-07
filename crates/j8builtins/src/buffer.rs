@@ -19,6 +19,13 @@ enum Transfer {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicAccess {
+    Read,
+    Write,
+    Waitable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Rmw {
     Add,
     Sub,
@@ -446,8 +453,11 @@ impl Buffers {
         Ok(Value::Undefined)
     }
 
-    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, waitable: bool) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
-        let (kind, view, len) = Self::integer_array(a, ta, waitable)?;
+    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, access: AtomicAccess) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
+        let (kind, view, len) = Self::integer_array(a, ta, access == AtomicAccess::Waitable)?;
+        if access == AtomicAccess::Write {
+            a.require_mutable_buffer(view.buffer)?;
+        }
         let at = Self::atomic_offset(a, kind, &view, len, index)?;
         Ok((kind, view.buffer, at))
     }
@@ -498,7 +508,7 @@ impl Buffers {
     }
 
     fn rmw<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], op: Rmw) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
         Self::revalidate(a, buffer, at, kind)?;
         let y = Self::raw(&kind.encode(&v));
@@ -531,7 +541,7 @@ impl Buffers {
     }
 
     fn compare_exchange<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let expected = Self::atomic_value(a, kind, args.at(2))?;
         let replacement = Self::atomic_value(a, kind, args.at(3))?;
         Self::revalidate(a, buffer, at, kind)?;
@@ -541,14 +551,18 @@ impl Buffers {
     }
 
     fn load<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Read)?;
         Self::revalidate(a, buffer, at, kind)?;
-        let x = Self::update(a, buffer, at, kind.size(), |_| None);
+        let x = if Scope::buffer_is_immutable(buffer) {
+            u64::from_le_bytes(Self::read(buffer, at, kind.size()))
+        } else {
+            Self::update(a, buffer, at, kind.size(), |_| None)
+        };
         Ok(a.element_value(kind.decode(&x.to_le_bytes()[..kind.size()])))
     }
 
     fn store<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), false)?;
+        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
         Self::revalidate(a, buffer, at, kind)?;
         let y = Self::raw(&kind.encode(&v));
@@ -590,7 +604,7 @@ impl Buffers {
     }
 
     fn notify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
+        let (_, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Waitable)?;
         let limit = if args.at(2) == Value::Undefined {
             usize::MAX
         } else {
