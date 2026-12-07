@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 
-use super::{Alu, Cc, Label, Shift, R, RBP, RSP, SAVED, SAVED_END, X};
-use crate::ir::FloatOp;
+use super::{Alu, Cc, Label, R, RBP, RSP, SAVED, SAVED_END};
 #[cfg(windows)]
 use super::{R11, RAX};
 
@@ -94,10 +93,6 @@ impl Asm {
         }
     }
 
-    pub fn mov_rr32(&mut self, dst: R, src: R) {
-        self.op_rr(None, false, &[0x89], src, dst);
-    }
-
     pub fn mov_ri(&mut self, dst: R, imm: u64) {
         if imm == 0 {
             self.op_rr(None, false, &[0x31], dst, dst);
@@ -129,10 +124,6 @@ impl Asm {
         self.op_rm(None, true, &[0x89], src, base, disp, false);
     }
 
-    pub fn store32(&mut self, base: R, disp: i32, src: R) {
-        self.op_rm(None, false, &[0x89], src, base, disp, false);
-    }
-
     pub fn lea(&mut self, dst: R, base: R, disp: i32) {
         self.op_rm(None, true, &[0x8d], dst, base, disp, false);
     }
@@ -151,69 +142,13 @@ impl Asm {
         }
     }
 
-    pub fn alu_rm(&mut self, op: Alu, w: bool, dst: R, base: R, disp: i32) {
-        self.op_rm(None, w, &[(op as u8) << 3 | 3], dst, base, disp, false);
-    }
-
     pub fn cmp_mi(&mut self, w: bool, base: R, disp: i32, imm: i32) {
         self.op_rm(None, w, &[0x81], 7, base, disp, false);
         self.bytes.extend_from_slice(&imm.to_le_bytes());
     }
 
-    pub fn cmp_m8i(&mut self, base: R, disp: i32, imm: u8) {
-        self.op_rm(None, false, &[0x80], 7, base, disp, false);
-        self.b(imm);
-    }
-
-    pub fn test_m8i(&mut self, base: R, disp: i32, imm: u8) {
-        self.op_rm(None, false, &[0xf6], 0, base, disp, false);
-        self.b(imm);
-    }
-
     pub fn test_rr(&mut self, w: bool, a: R, b: R) {
         self.op_rr(None, w, &[0x85], b, a);
-    }
-
-    pub fn imul_rr(&mut self, w: bool, dst: R, src: R) {
-        self.op_rr(None, w, &[0x0f, 0xaf], dst, src);
-    }
-
-    pub fn imul_rri(&mut self, w: bool, dst: R, src: R, imm: i32) {
-        self.op_rr(None, w, &[0x69], dst, src);
-        self.bytes.extend_from_slice(&imm.to_le_bytes());
-    }
-
-    pub fn cdq_idiv(&mut self, src: R) {
-        self.b(0x99);
-        self.op_rr(None, false, &[0xf7], 7, src);
-    }
-
-    pub fn shift_cl(&mut self, kind: Shift, w: bool, dst: R) {
-        self.op_rr(None, w, &[0xd3], kind as u8, dst);
-    }
-
-    pub fn shift_ri(&mut self, kind: Shift, w: bool, dst: R, n: u8) {
-        self.op_rr(None, w, &[0xc1], kind as u8, dst);
-        self.b(n);
-    }
-
-    pub fn movsxd(&mut self, dst: R, src: R) {
-        self.op_rr(None, true, &[0x63], dst, src);
-    }
-
-    pub fn setcc(&mut self, cc: Cc, dst: R) {
-        self.rex(false, 0, 0, dst, dst >= 4);
-        self.b(0x0f);
-        self.b(0x90 | cc as u8);
-        self.b(0xc0 | (dst & 7));
-        self.rex(false, dst, 0, dst, dst >= 4);
-        self.b(0x0f);
-        self.b(0xb6);
-        self.b(0xc0 | ((dst & 7) << 3) | (dst & 7));
-    }
-
-    pub fn cmov(&mut self, cc: Cc, dst: R, src: R) {
-        self.op_rr(None, true, &[0x0f, 0x40 | cc as u8], dst, src);
     }
 
     pub fn jcc(&mut self, cc: Cc, l: Label) {
@@ -290,24 +225,6 @@ impl Asm {
         self.ret();
     }
 
-    pub fn save(&mut self, regs: &[R]) {
-        for &r in regs {
-            self.push(r);
-        }
-        if regs.len() % 2 == 1 {
-            self.alu_ri(Alu::Sub, true, RSP, 8);
-        }
-    }
-
-    pub fn restore(&mut self, regs: &[R]) {
-        if regs.len() % 2 == 1 {
-            self.alu_ri(Alu::Add, true, RSP, 8);
-        }
-        for &r in regs.iter().rev() {
-            self.pop(r);
-        }
-    }
-
     fn push(&mut self, r: R) {
         self.rex(false, 0, 0, r, false);
         self.b(0x50 + (r & 7));
@@ -322,65 +239,4 @@ impl Asm {
         self.b(0xc3);
     }
 
-    pub fn movq_xr(&mut self, x: X, r: R) {
-        self.op_rr(Some(0x66), true, &[0x0f, 0x6e], x, r);
-    }
-
-    pub fn movq_rx(&mut self, r: R, x: X) {
-        self.op_rr(Some(0x66), true, &[0x0f, 0x7e], x, r);
-    }
-
-    pub fn movsd_xx(&mut self, dst: X, src: X) {
-        if dst != src {
-            self.op_rr(Some(0xf2), false, &[0x0f, 0x10], dst, src);
-        }
-    }
-
-    pub fn movsd_load(&mut self, x: X, base: R, disp: i32) {
-        self.op_rm(Some(0xf2), false, &[0x0f, 0x10], x, base, disp, false);
-    }
-
-    pub fn movsd_store(&mut self, base: R, disp: i32, x: X) {
-        self.op_rm(Some(0xf2), false, &[0x0f, 0x11], x, base, disp, false);
-    }
-
-    pub fn float(&mut self, op: FloatOp, dst: X, src: X) {
-        let code = match op {
-            FloatOp::Add => 0x58,
-            FloatOp::Mul => 0x59,
-            FloatOp::Sub => 0x5c,
-            FloatOp::Div => 0x5e,
-        };
-        self.op_rr(Some(0xf2), false, &[0x0f, code], dst, src);
-    }
-
-    pub fn ucomisd(&mut self, a: X, b: X) {
-        self.op_rr(Some(0x66), false, &[0x0f, 0x2e], a, b);
-    }
-
-    pub fn cvtsi2sd(&mut self, x: X, r: R) {
-        self.op_rr(Some(0xf2), false, &[0x0f, 0x2a], x, r);
-    }
-
-    pub fn cvttsd2si(&mut self, r: R, x: X) {
-        self.op_rr(Some(0xf2), false, &[0x0f, 0x2c], r, x);
-    }
-
-    pub fn cvtsi2sd64(&mut self, x: X, r: R) {
-        self.op_rr(Some(0xf2), true, &[0x0f, 0x2a], x, r);
-    }
-
-    pub fn cvttsd2si64(&mut self, r: R, x: X) {
-        self.op_rr(Some(0xf2), true, &[0x0f, 0x2c], r, x);
-    }
-
-    pub fn cqo_idiv(&mut self, src: R) {
-        self.b(0x48);
-        self.b(0x99);
-        self.op_rr(None, true, &[0xf7], 7, src);
-    }
-
-    pub fn zero_x(&mut self, x: X) {
-        self.op_rr(Some(0x66), false, &[0x0f, 0x57], x, x);
-    }
 }

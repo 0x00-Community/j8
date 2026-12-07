@@ -5,7 +5,7 @@ into a **speculative SSA graph** from the inline caches' feedback, optimized, an
 runs directly on the interpreter's frames; when a speculation fails, it **deoptimizes** back to the interpreter.
 
 ```text
-hot function / loop ─ build (bytecode + inline caches ⇒ speculative graph) ─ opt ─ codegen ─▶ machine code, on the interpreter's frame
+hot function / loop ─ build (bytecode + inline caches ⇒ speculative graph) ─ opt ─ stitch (mliruno stencils) ─▶ machine code, on the interpreter's frame
 a guard fails ─▶ j8_deopt rebuilds the interpreter frames; the hint it leaves shapes the next compilation
 ```
 
@@ -82,23 +82,19 @@ Typical `Op`s:
 
 Every guard carries a `FrameState`: which instruction, and which register contents, the interpreter resumes with.
 
-## opt and codegen
+## opt and stitching
 
 - `opt.rs`: phis that pick one value go away, and so does whatever nothing needs;
 - loop-invariant code motion, path facts across loops, constant modulus as multiplication and so on happen while
   building and optimizing;
-- `codegen.rs`: **graph ⇒ machine code directly**: linear-scan register allocation over the blocks in reverse postorder,
-  then one pass of instruction selection. It is written against x86-64 register roles (RAX … R15) and flag conditions;
-  `asm.rs` picks the encoder for the target: `asm/x64.rs` (x86-64) or `asm/a64.rs` (AArch64, which maps each role to
-  an AAPCS64 register, emulates x86 flag conditions on NZCV, and moves `x0`/`x1` into the RAX/RDX roles after every
-  call). Frame setup and caller-saved spills are the encoder's `enter` / `leave` / `save` / `restore`.
-
-```text
-rbp frame   saved rbx r12 r13 r14 r15 at −8 … −40, entry pointers at −48 … −88, spill slots below
-r15         the JIT context (Ctx) the whole time
-scratch     rax rcx rdx r11 xmm14 xmm15 (never allocated)
-allocated   rsi rdi r8 r9 r10 (caller-saved), rbx r12 r13 r14 (callee-saved), xmm0 … xmm13
-```
+- `stitch.rs`: **graph ⇒ machine code by stitching stencils**. Every kind of graph instruction has a template: an
+  `llvm.func @…(%ctx, %fp) attributes {stencil}` in the `llvm` dialect whose unknowns are calls to `@hole.k` (a constant),
+  `@slot.k` (a frame slot's offset) and `@jump.k` (a deoptimization exit). Once per process the templates are parsed by
+  [mliruno](https://crates.io/crates/mliruno), go through `builtin.module(llvm.func(canonicalize, cse))` and j8jit's
+  x86-64 (`x86_64.rs`) or AArch64 (`aarch64.rs`) back end, which allocates registers inside each template (`live.rs`) and
+  records where its holes are (`stencil.rs`). Compiling a function then copies one stencil per instruction and patches its
+  holes; `asm.rs` (`asm/x64.rs` or `asm/a64.rs`) emits the glue around them (prologue, epilogue, deoptimization stubs).
+  There is no second code generator: a graph the stencils don't cover stays in the interpreter.
 
 Guards jump to cold stubs that store the frame state's values into `Ctx::BUF` and call `j8_deopt`.
 
@@ -134,7 +130,5 @@ the JIT gives up on it, and it is interpreted from then on.
 
 ## The MLIR path
 
-j8jit also exports `Compiler` / `Backend` / `MachineCode` (`compile.rs`, `x86_64.rs`): MLIR (`llvm` dialect) through
-[mliruno](https://crates.io/crates/mliruno) (`mem2reg`, `canonicalize`, `cse`), then j8jit's own x86-64 back end,
-without LLVM. That was the road of the earlier first-tier JIT; the hot path today is the graph ⇒ machine code above,
-and lowering V8 bytecode to MLIR is being rewritten.
+`Compiler` (`compile.rs`) is that front end on its own: `Compiler::emit` parses an `llvm`-dialect module with mliruno,
+runs the same pipeline and hands it to a `Backend` (`X86_64Emit` compiles whole functions, not only stencils), without LLVM.
