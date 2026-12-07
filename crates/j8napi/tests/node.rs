@@ -21,6 +21,11 @@ unsafe extern "C" {
     fn napi_get_cb_info(env: *mut Env, info: *mut CallbackInfo, argc: *mut usize, argv: *mut Handle, this: *mut Handle, data: *mut *mut c_void) -> Status;
     fn napi_create_double(env: *mut Env, x: f64, result: *mut Handle) -> Status;
     fn napi_get_undefined(env: *mut Env, result: *mut Handle) -> Status;
+    fn napi_open_handle_scope(env: *mut Env, result: *mut *mut c_void) -> Status;
+    fn napi_close_handle_scope(env: *mut Env, scope: *mut c_void) -> Status;
+    fn napi_open_escapable_handle_scope(env: *mut Env, result: *mut *mut c_void) -> Status;
+    fn napi_close_escapable_handle_scope(env: *mut Env, scope: *mut c_void) -> Status;
+    fn napi_escape_handle(env: *mut Env, scope: *mut c_void, escapee: Handle, result: *mut Handle) -> Status;
     fn napi_call_function(env: *mut Env, recv: Handle, f: Handle, argc: usize, argv: *const Handle, result: *mut Handle) -> Status;
     fn napi_create_reference(env: *mut Env, v: Handle, count: u32, result: *mut *mut c_void) -> Status;
     fn napi_get_reference_value(env: *mut Env, r: *mut c_void, result: *mut Handle) -> Status;
@@ -162,6 +167,38 @@ fn text(l: &j8executor::EventLoop<'_>, script: &str) -> String {
         let v = a.local(&g);
         String::from(&**a.to_string(v).expect("ToString"))
     })
+}
+
+unsafe extern "C" fn register_escaped_handle(env: *mut Env, exports: Handle) -> Handle {
+    let (mut outer, mut inner) = (null_mut(), null_mut());
+    let (mut local, mut escaped) = (Handle::default(), Handle::default());
+    unsafe {
+        assert_eq!(napi_open_handle_scope(env, &raw mut outer), Status::Ok);
+        assert_eq!(napi_open_escapable_handle_scope(env, &raw mut inner), Status::Ok);
+        assert_eq!(napi_create_double(env, 42.0, &raw mut local), Status::Ok);
+        assert_eq!(napi_escape_handle(env, outer, local, &raw mut escaped), Status::InvalidArg);
+        assert_eq!(napi_close_handle_scope(env, outer), Status::HandleScopeMismatch);
+        assert_eq!(napi_escape_handle(env, inner, local, &raw mut escaped), Status::Ok);
+        assert_eq!(napi_escape_handle(env, inner, local, &raw mut local), Status::EscapeCalledTwice);
+        assert_eq!(napi_close_escapable_handle_scope(env, inner), Status::Ok);
+        assert_eq!(napi_set_named_property(env, exports, c"escaped".as_ptr(), local), Status::InvalidArg);
+        assert_eq!(napi_set_named_property(env, exports, c"escaped".as_ptr(), escaped), Status::Ok);
+        assert_eq!(napi_close_handle_scope(env, outer), Status::Ok);
+    }
+    exports
+}
+
+#[test]
+fn handle_scope_escape_preserves_only_the_escaped_value() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_escaped_handle).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        assert_eq!(text(&l, "addon.escaped"), "42");
+    });
 }
 
 #[test]

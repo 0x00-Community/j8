@@ -1,7 +1,6 @@
 var self = globalThis;
 var __tests = [];
-var __setupError = null;
-var __cleanups = [];
+var __setupFailure;
 
 function AssertionError(message) {
   this.message = message;
@@ -92,8 +91,8 @@ __Test.prototype.unreached_func = function (description) {
 __Test.prototype.add_cleanup = function (f) { this.cleanups.push(f); };
 __Test.prototype.done = function () {};
 
-function __report(name, error) {
-  if (error === undefined) {
+function __report(name, passed, error) {
+  if (passed) {
     console.log("PASS\t" + name);
   } else {
     var m;
@@ -102,22 +101,30 @@ function __report(name, error) {
   }
 }
 
-function __cleanup(t) {
+function __finish(t, passed, error) {
   for (var i = 0; i < t.cleanups.length; i++) {
-    try { t.cleanups[i](); } catch (e) {}
+    try {
+      t.cleanups[i]();
+    } catch (cleanupError) {
+      if (passed) {
+        passed = false;
+        error = cleanupError;
+      }
+    }
   }
+  __report(t.name, passed, error);
 }
 
 function test(fn, name) {
   var t = new __Test(name);
-  if (__setupError !== null) { __report(name, __setupError); return; }
+  if (__setupFailure) { __report(name, false, __setupFailure.error); return; }
   try {
     fn.call(t, t);
-    __report(name);
   } catch (e) {
-    __report(name, e);
+    __finish(t, false, e);
+    return;
   }
-  __cleanup(t);
+  __finish(t, true);
 }
 
 function promise_test(fn, name) {
@@ -142,13 +149,13 @@ function promise_rejects_exactly(t, value, promise, description) {
 
 function setup(f) {
   if (typeof f !== "function") return;
-  try { f(); } catch (e) { __setupError = e; }
+  try { f(); } catch (e) { __setupFailure = { error: e }; }
 }
 
 function done() {}
 
 function async_test(fn, name) {
-  __report(typeof fn === "string" ? fn : name, "async_test is not supported");
+  __report(typeof fn === "string" ? fn : name, false, "async_test is not supported");
 }
 
 function __run() {
@@ -156,10 +163,10 @@ function __run() {
   __tests.forEach(function (entry) {
     p = p.then(function () {
       var t = new __Test(entry.name);
-      if (__setupError !== null) { __report(entry.name, __setupError); return; }
+      if (__setupFailure) { __report(entry.name, false, __setupFailure.error); return; }
       var r;
       try { r = Promise.resolve(entry.fn.call(t, t)); } catch (e) { r = Promise.reject(e); }
-      return r.then(function () { __report(entry.name); }, function (e) { __report(entry.name, e); }).then(function () { __cleanup(t); });
+      return r.then(function () { __finish(t, true); }, function (e) { __finish(t, false, e); });
     });
   });
   p.then(function () { console.log("DONE"); });

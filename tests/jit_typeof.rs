@@ -8,18 +8,18 @@ use j8platform::DefaultPlatform;
 struct Case {
     what: &'static str,
     text: &'static str,
-    want: Option<&'static str>,
+    want: &'static str,
 }
 
 const CASES: &[Case] = &[
-    Case { what: "an undeclared name inside a function", text: "function f() { return typeof notDeclared; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: Some("undefined") },
-    Case { what: "an undeclared name in a top-level loop", text: "let r; for (let i = 0; i < 5000; i++) r = typeof notDeclared; r", want: Some("undefined") },
-    Case { what: "a global that exists", text: "function f() { return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: Some("object") },
-    Case { what: "a name missing on the first call and defined before the loop gets hot", text: "function f() { return typeof later; } const a = f(); globalThis.later = 1; let b; for (let i = 0; i < 3000; i++) b = f(); [a, b].join()", want: Some("undefined,number") },
-    Case { what: "a plain read of an undeclared name still throws", text: "function g() { return notDeclared; } for (let i = 0; i < 3000; i++) g();", want: Some("Uncaught ReferenceError: notDeclared is not defined") },
-    Case { what: "typeof does not make a later plain read of the same name succeed", text: "function h() { const t = typeof notDeclared; return notDeclared; } for (let i = 0; i < 3000; i++) h();", want: Some("Uncaught ReferenceError: notDeclared is not defined") },
-    Case { what: "a plain read, then typeof of the same global", text: "function p() { const m = Math; return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = p(); r", want: Some("object") },
-    Case { what: "typeof of a name in its temporal dead zone throws", text: "function k() { return typeof lateLet; } for (let i = 0; i < 3000; i++) k(); let lateLet = 1;", want: None },
+    Case { what: "an undeclared name inside a function", text: "function f() { return typeof notDeclared; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: "undefined" },
+    Case { what: "an undeclared name in a top-level loop", text: "let r; for (let i = 0; i < 5000; i++) r = typeof notDeclared; r", want: "undefined" },
+    Case { what: "a global that exists", text: "function f() { return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: "object" },
+    Case { what: "a name missing on the first call and defined before the loop gets hot", text: "function f() { return typeof later; } const a = f(); globalThis.later = 1; let b; for (let i = 0; i < 3000; i++) b = f(); [a, b].join()", want: "undefined,number" },
+    Case { what: "a plain read of an undeclared name still throws", text: "function g() { return notDeclared; } for (let i = 0; i < 3000; i++) g();", want: "Uncaught ReferenceError: notDeclared is not defined" },
+    Case { what: "typeof does not make a later plain read of the same name succeed", text: "function h() { const t = typeof notDeclared; return notDeclared; } for (let i = 0; i < 3000; i++) h();", want: "Uncaught ReferenceError: notDeclared is not defined" },
+    Case { what: "a plain read, then typeof of the same global", text: "function p() { const m = Math; return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = p(); r", want: "object" },
+    Case { what: "typeof of a name in its temporal dead zone throws", text: "function k() { return typeof lateLet; } for (let i = 0; i < 3000; i++) k(); let lateLet = 1;", want: "Uncaught ReferenceError: Cannot access 'lateLet' before initialization" },
 ];
 
 fn outcome(jit: bool, text: &str) -> String {
@@ -53,10 +53,8 @@ fn typeof_global_agrees() {
         if interp != compiled {
             bad.push(format!("{}: the tiers differ\n  interpreter: {interp}\n  jit: {compiled}\n  script: {}", case.what, case.text));
         }
-        if let Some(want) = case.want
-            && interp != want
-        {
-            bad.push(format!("{}: the interpreter gives `{interp}`, want `{want}`\n  script: {}", case.what, case.text));
+        if interp != case.want {
+            bad.push(format!("{}: the interpreter gives `{interp}`, want `{}`\n  script: {}", case.what, case.want, case.text));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

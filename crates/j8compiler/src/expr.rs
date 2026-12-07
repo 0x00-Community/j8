@@ -933,7 +933,7 @@ impl<'a> Compiler<'a, '_> {
             r => r,
         };
         let (args, spread) = self.argument_list(&c.arguments, receiver)?;
-        let eval = receiver.is_none() && matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") && spread == Spread::None;
+        let eval = !c.optional && receiver.is_none() && matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") && spread == Spread::None;
         if eval {
             self.resolve_possibly_direct_eval(callee, args, c.span);
         }
@@ -999,7 +999,8 @@ impl<'a> Compiler<'a, '_> {
         let strict = self.strict_here();
         self.b().load_smi(i32::from(strict));
         self.b().star(list.at(3));
-        self.b().load_smi(0);
+        let parameter_scope = self.eval_parameter_scope().map_or(0, |index| i32::try_from(index + 1).expect("fewer than 2^31 constants"));
+        self.b().load_smi(parameter_scope);
         self.b().star(list.at(4));
         self.b().load_smi(i32::try_from(span.start).unwrap_or(i32::MAX));
         self.b().star(list.at(5));
@@ -1234,7 +1235,7 @@ impl<'a> Compiler<'a, '_> {
 
     fn assign_array(&mut self, a: &'a ArrayAssignmentTarget<'a>, value: Register) -> Result<(), Error> {
         let iter = self.iterate(value);
-        self.closing_on_throw(iter, |c| {
+        self.close_iterator_on_abrupt(iter, |c| {
             for e in &a.elements {
                 let Some(e) = e else {
                     c.iterator_next(iter);

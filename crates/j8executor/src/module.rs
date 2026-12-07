@@ -2,7 +2,7 @@ use alloc::string::String;
 use j8compiler::Compile;
 use alloc::vec::Vec;
 
-use j8framework::{Closure, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
+use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
 use crate::Executor;
 
@@ -35,11 +35,10 @@ impl Executor<'_> {
             None => <j8bytecode::Module as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
         let main = self.load(a.mc, module, alloc::sync::Arc::from(text));
-        let mut slots = alloc::vec![Value::Undefined; usize::from(info.slots)];
+        let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
         for &s in &info.lexical {
-            slots[usize::from(s)] = Value::Uninit;
+            Env::set(env, a.mc, usize::from(s), Value::Uninit);
         }
-        let env = j8framework::Env::new(slots, None).alloc(a.mc);
         let function = self.function_object(a, Closure::new(main, Some(env)));
         let record = j8framework::ModuleRecord {
             path: a.string(path),
