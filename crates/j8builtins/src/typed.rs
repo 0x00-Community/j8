@@ -16,7 +16,6 @@ struct Typed;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visit {
     ForEach,
-    Map,
     Filter,
     Some,
     Every,
@@ -46,6 +45,12 @@ impl Typed {
             Some(len) => Ok((o, k, view, len)),
             None => Err(a.throw(ErrorKind::Type, "Cannot perform this operation on a detached or out-of-bounds TypedArray")),
         }
+    }
+
+    fn validate_write<'scope>(a: &Scope<'scope, '_>, value: Value<'scope>) -> Result<(JsObject<'scope>, ElementKind, ViewData<'scope>, usize), Error> {
+        let target = Self::validate(a, value)?;
+        a.require_mutable_buffer(target.2.buffer)?;
+        Ok(target)
     }
 
     fn create<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, proto: JsObject<'scope>, len: usize) -> Result<JsObject<'scope>, Error> {
@@ -83,7 +88,7 @@ impl Typed {
                 v => Some(a.to_index(Value::from(v))?),
             };
             let (len, max) = match &src.borrow().kind {
-                ObjectKind::ArrayBuffer(b) => (b.bytes.as_deref().map(<[u8]>::len), b.max),
+                ObjectKind::ArrayBuffer(b) => (b.bytes().map(core::ops::Deref::deref).map(<[u8]>::len), b.max),
                 _ => (None, None),
             };
             let Some(buf_len) = len else { return Err(a.throw(ErrorKind::Type, "Cannot construct a TypedArray on a detached ArrayBuffer")) };
@@ -178,9 +183,12 @@ impl Typed {
         Err(a.throw(ErrorKind::Type, "Abstract class TypedArray not directly constructable"))
     }
 
-    fn create_from_ctor<'scope>(a: &mut Scope<'scope, '_>, ctor: Value<'scope>, args: &[Value<'scope>]) -> Result<(JsObject<'scope>, ElementKind, usize), Error> {
+    fn create_from_ctor<'scope>(a: &mut Scope<'scope, '_>, ctor: Value<'scope>, args: &[Value<'scope>], write: bool) -> Result<(JsObject<'scope>, ElementKind, usize), Error> {
         let made = a.construct(ctor, args, ctor)?;
-        let (o, k, _, len) = Self::validate(a, made)?;
+        let (o, k, view, len) = Self::validate(a, made)?;
+        if write {
+            a.require_mutable_buffer(view.buffer)?;
+        }
         if let [v] = *args
             && let ValueKind::Number(n) = v.kind()
             && Self::f(len) < n
@@ -190,10 +198,10 @@ impl Typed {
         Ok((o, k, len))
     }
 
-    fn species_create<'scope>(a: &mut Scope<'scope, '_>, exemplar: JsObject<'scope>, kind: ElementKind, args: &[Value<'scope>]) -> Result<JsObject<'scope>, Error> {
+    fn species_create<'scope>(a: &mut Scope<'scope, '_>, exemplar: JsObject<'scope>, kind: ElementKind, args: &[Value<'scope>], write: bool) -> Result<JsObject<'scope>, Error> {
         let default = a.context.typed_ctors[Self::index_of_kind(kind)].into();
         let ctor = Buffers::species_constructor(a, exemplar.into(), default)?;
-        let (o, k, _) = Self::create_from_ctor(a, ctor, args)?;
+        let (o, k, _) = Self::create_from_ctor(a, ctor, args, write)?;
         if k.is_bigint() != kind.is_bigint() {
             return Err(a.throw(ErrorKind::Type, "TypedArray species constructor returned an array with a different content type"));
         }
@@ -218,7 +226,7 @@ impl Typed {
             let like = a.to_object(source)?;
             let len = a.length_of_array_like(like.into())?;
             let mut k = 0.0;
-            let (target, _, _) = Self::create_from_ctor(a, this, &[len.into()])?;
+            let (target, _, _) = Self::create_from_ctor(a, this, &[len.into()], true)?;
             while k < len {
                 let v = a.get_index(like.into(), k)?;
                 let v = if mapping { a.call(mapper, this_arg, &[v, k.into()])? } else { v };
@@ -243,7 +251,7 @@ impl Typed {
             out
         };
         let len = values.len();
-        let (target, _, _) = Self::create_from_ctor(a, this, &[Self::usize_value(len)])?;
+        let (target, _, _) = Self::create_from_ctor(a, this, &[Self::usize_value(len)], true)?;
         for (k, v) in (0..).zip(values) {
             let v = if mapping { a.call(mapper, this_arg, &[v, f64::from(k).into()])? } else { v };
             a.set_index(target.into(), f64::from(k), v)?;
@@ -255,7 +263,7 @@ impl Typed {
         if !a.is_constructor(this) {
             return Err(a.throw(ErrorKind::Type, "TypedArray.of: this is not a constructor"));
         }
-        let (target, _, _) = Self::create_from_ctor(a, this, &[Self::usize_value(args.len())])?;
+        let (target, _, _) = Self::create_from_ctor(a, this, &[Self::usize_value(args.len())], true)?;
         for (k, &v) in (0..).zip(args) {
             a.set_index(target.into(), f64::from(k), v)?;
         }
@@ -315,6 +323,23 @@ impl Typed {
         a.get_index(o.into(), k)
     }
 
+    fn map<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let (o, kind, _, len) = Self::validate(a, this)?;
+        let (f, this_arg) = (args.at(0), args.at(1));
+        if !a.is_callable(f) {
+            let t = a.describe(f);
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+        }
+        let out = Self::species_create(a, o, kind, &[Self::usize_value(len)], true)?;
+        for k in 0..len {
+            let index = Self::f(k);
+            let value = a.get_index(o.into(), index)?;
+            let mapped = a.call(f, this_arg, &[value, index.into(), o.into()])?;
+            a.set_index(out.into(), index, mapped)?;
+        }
+        Ok(out.into())
+    }
+
     fn visit<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Visit) -> Result<Value<'scope>, Error> {
         let (o, kind, _, len) = Self::validate(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
@@ -323,7 +348,6 @@ impl Typed {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
         }
         let mut kept = Vec::new();
-        let mut mapped = Vec::new();
         let backward = matches!(how, Visit::FindLast | Visit::FindLastIndex);
         for i in 0..len {
             let k = if backward { len - 1 - i } else { i };
@@ -332,7 +356,6 @@ impl Typed {
             let v = a.get_index(o.into(), kf)?;
             let r = a.call(f, this_arg, &[v, kf.into(), o.into()])?;
             match how {
-                Visit::Map => mapped.push(r),
                 Visit::Filter if a.to_boolean(r) => kept.push(v),
                 Visit::Some if a.to_boolean(r) => return Ok(true.into()),
                 Visit::Every if !a.to_boolean(r) => return Ok(false.into()),
@@ -346,15 +369,8 @@ impl Typed {
             Visit::FindIndex | Visit::FindLastIndex => (-1.0).into(),
             Visit::Some => false.into(),
             Visit::Every => true.into(),
-            Visit::Map => {
-                let out = Self::species_create(a, o, kind, &[Self::usize_value(len)])?;
-                for (k, v) in (0..).zip(mapped) {
-                    a.set_index(out.into(), f64::from(k), v)?;
-                }
-                out.into()
-            }
             Visit::Filter => {
-                let out = Self::species_create(a, o, kind, &[Self::usize_value(kept.len())])?;
+                let out = Self::species_create(a, o, kind, &[Self::usize_value(kept.len())], true)?;
                 for (k, v) in (0..).zip(kept) {
                     a.set_index(out.into(), f64::from(k), v)?;
                 }
@@ -376,7 +392,6 @@ macro_rules! visits {
 
 visits! {
     for_each => ForEach,
-    map => Map,
     filter => Filter,
     some => Some,
     every => Every,
@@ -429,7 +444,7 @@ impl Typed {
     }
 
     fn fill<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (o, kind, _, len) = Self::validate(a, this)?;
+        let (o, kind, _, len) = Self::validate_write(a, this)?;
         let lenf = Self::f(len);
         let e = a.to_element(kind, args.at(0))?;
         let start = Self::relative(a, args.at(1), lenf, 0.0)?;
@@ -442,7 +457,7 @@ impl Typed {
         let (from, to) = (view.offset + start as usize * size, view.offset + end.max(start) as usize * size);
         let par = a.par();
         if let ObjectKind::ArrayBuffer(b) = &mut view.buffer.borrow_mut(a.mc).kind
-            && let Some(dst) = b.bytes.as_mut().and_then(|x| x.get_mut(from..to))
+            && let Some(dst) = b.bytes_mut().and_then(|x| x.get_mut(from..to))
         {
             par.each_mut(dst, size, &|c: &mut [u8]| c.chunks_exact_mut(size).for_each(|e| e.copy_from_slice(&pattern)));
         }
@@ -487,7 +502,7 @@ impl Typed {
             let end = Scope::view_length(&view, kind.size()).unwrap_or(0).min(len);
             let buffer = view.buffer.borrow();
             let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return Ok(not_found) };
-            let bytes = b.bytes.as_deref().unwrap_or(&[]);
+            let bytes = b.bytes().map_or(&[][..], |bytes| bytes);
             let size = kind.size();
             let hit = |x: f64| x == w || (zero && x.is_nan() && w.is_nan());
             let found = a.par().find_first(end.saturating_sub(from), &|r: core::ops::Range<usize>| {
@@ -570,7 +585,7 @@ impl Typed {
     }
 
     fn reverse<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (o, kind, view, len) = Self::validate(a, this)?;
+        let (o, kind, view, len) = Self::validate_write(a, this)?;
         let mut values = Self::elements(a, kind, &view, len);
         values.reverse();
         Self::write_all(a, kind, &view, &values);
@@ -651,7 +666,7 @@ impl Typed {
 
     fn sort<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::comparator(a, args.at(0))?;
-        let (o, kind, view, len) = Self::validate(a, this)?;
+        let (o, kind, view, len) = Self::validate_write(a, this)?;
         let values = Self::elements(a, kind, &view, len);
         let sorted = Self::sorted(a, args.at(0), values)?;
         let len = Scope::view_length(&view, kind.size()).unwrap_or(0);
@@ -693,7 +708,7 @@ impl Typed {
         let to = start..start + len;
         if ScopeLocal::ptr_eq(source, target) {
             let ObjectKind::ArrayBuffer(buffer) = &mut source.borrow_mut(a.mc).kind else { return false };
-            let Some(Backing::Owned(bytes)) = &mut buffer.bytes else { return false };
+            let Some(Backing::Owned(bytes)) = buffer.bytes_mut() else { return false };
             if from.end > bytes.len() || to.end > bytes.len() {
                 return false;
             }
@@ -708,10 +723,10 @@ impl Typed {
         }
         let source = source.borrow();
         let ObjectKind::ArrayBuffer(source) = &source.kind else { return false };
-        let Some(Backing::Owned(bytes)) = &source.bytes else { return false };
+        let Some(Backing::Owned(bytes)) = source.bytes() else { return false };
         let Some(bytes) = bytes.get(from) else { return false };
         let ObjectKind::ArrayBuffer(buffer) = &mut target.borrow_mut(a.mc).kind else { return false };
-        let Some(Backing::Owned(target)) = &mut buffer.bytes else { return false };
+        let Some(Backing::Owned(target)) = buffer.bytes_mut() else { return false };
         let Some(target) = target.get_mut(to) else { return false };
         target.copy_from_slice(bytes);
         true
@@ -723,7 +738,7 @@ impl Typed {
         let start = Self::relative(a, args.at(0), lenf, 0.0)?;
         let end = Self::relative(a, args.at(1), lenf, lenf)?;
         let count = (end - start).max(0.0);
-        let out = Self::species_create(a, o, kind, &[count.into()])?;
+        let out = Self::species_create(a, o, kind, &[count.into()], true)?;
         if count > 0.0 {
             let (_, _, view, len) = Self::validate(a, o.into())?;
             let end = end.min(Self::f(len));
@@ -765,11 +780,12 @@ impl Typed {
         if !tracking {
             ctor_args.push((end - start).max(0.0).into());
         }
-        Ok(Self::species_create(a, o, kind, &ctor_args)?.into())
+        Ok(Self::species_create(a, o, kind, &ctor_args, false)?.into())
     }
 
     fn set<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, _) = Self::this_typed(a, this)?;
+        let (kind, view) = Self::this_typed(a, this)?;
+        a.require_mutable_buffer(view.buffer)?;
         let Some(target) = this.as_object() else { unreachable!("checked above") };
         let offset = a.to_integer_or_infinity(args.at(1))?;
         if offset < 0.0 {
@@ -819,7 +835,7 @@ impl Typed {
     }
 
     fn copy_within<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (o, kind, _, len) = Self::validate(a, this)?;
+        let (o, kind, _, len) = Self::validate_write(a, this)?;
         let lenf = Self::f(len);
         let to = Self::relative(a, args.at(0), lenf, 0.0)?;
         let from = Self::relative(a, args.at(1), lenf, 0.0)?;
@@ -834,7 +850,7 @@ impl Typed {
             let (src, dst) = (from * size, to * size);
             let n = (count * size).min(byte_len.saturating_sub(src)).min(byte_len.saturating_sub(dst));
             if let ObjectKind::ArrayBuffer(b) = &mut view.buffer.borrow_mut(a.mc).kind
-                && let Some(bytes) = b.bytes.as_mut()
+                && let Some(bytes) = b.bytes_mut()
             {
                 let base = view.offset;
                 bytes.copy_within(base + src..base + src + n, base + dst);
@@ -949,6 +965,7 @@ impl<'scope> Installer<'_, 'scope> {
             if kind == ElementKind::Uint8 {
                 self.method(c, "fromBase64", base64::from_base64, 1);
                 self.method(p, "setFromBase64", base64::set_from_base64, 1);
+                self.method(p, "setFromHex", base64::set_from_hex, 1);
                 self.method(p, "toBase64", base64::to_base64, 0);
             }
         }

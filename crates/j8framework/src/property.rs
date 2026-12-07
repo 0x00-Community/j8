@@ -174,7 +174,10 @@ impl<'scope> Scope<'scope, '_> {
             return self.namespace_own(b, k);
         }
         if let Some(i) = Self::typed_numeric(o, key) {
-            return Ok(self.typed_get(o, i).map(Property::data));
+            return Ok(self.typed_get(o, i).map(|value| {
+                let mutable = !Self::typed_is_immutable(o);
+                Property { slot: Slot::Data(value), enumerable: true, writable: mutable, configurable: mutable }
+            }));
         }
         if o.has_ordinary_properties() {
             return Ok(o.own_slot(self.mc, key));
@@ -223,6 +226,10 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(desc.value.is_none_or(|v| cur.value().is_some_and(|c| c.same_value(v))));
         }
         if let Some(i) = Self::typed_numeric(o, key) {
+            if Self::typed_is_immutable(o) {
+                let Some(current) = self.get_own_property(o, key)? else { return Ok(false) };
+                return Ok(validate(false, &desc, Some(current)).is_some());
+            }
             if !Self::typed_has(o, i) || desc.configurable == Some(false) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
                 return Ok(false);
             }

@@ -220,7 +220,7 @@ fn write<'scope>(a: &Scope<'scope, '_>, view: ViewData<'scope>, bytes: &[u8]) {
     let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
         unreachable!("typed array backing");
     };
-    let backing = buffer.bytes.as_mut().expect("validated attached buffer");
+    let backing = buffer.bytes_mut().expect("validated attached buffer");
     if backing.shared().is_some() {
         for (i, &byte) in bytes.iter().enumerate() {
             backing.update(view.offset + i, 1, |_| Some(u64::from(byte)));
@@ -255,6 +255,7 @@ pub(super) fn set_from_base64<'scope>(
     args: &[Value<'scope>],
 ) -> Result<Value<'scope>, Error> {
     let view = view(a, this)?;
+    a.require_mutable_buffer(view.buffer)?;
     let input = input(a, args.at(0))?;
     let options = args.at(1);
     let alphabet = Alphabet::option(a, options)?;
@@ -264,10 +265,43 @@ pub(super) fn set_from_base64<'scope>(
     let read = decode(input.as_str().as_bytes(), alphabet, tail, len, &mut bytes);
     write(a, view, &bytes);
     let read = read.map_err(|()| a.throw(ErrorKind::Syntax, "Invalid base64 input"))?;
+    Ok(written(a, read, bytes.len()))
+}
+
+fn written<'scope>(a: &Scope<'scope, '_>, read: usize, written: usize) -> Value<'scope> {
     let result = a.object_with(2);
     result.borrow_mut(a.mc).define("read", Property::data(Typed::usize_value(read)));
-    result.borrow_mut(a.mc).define("written", Property::data(Typed::usize_value(bytes.len())));
-    Ok(result.into())
+    result.borrow_mut(a.mc).define("written", Property::data(Typed::usize_value(written)));
+    result.into()
+}
+
+pub(super) fn set_from_hex<'scope>(
+    a: &mut Scope<'scope, '_>,
+    this: Value<'scope>,
+    args: &[Value<'scope>],
+) -> Result<Value<'scope>, Error> {
+    let view = view(a, this)?;
+    a.require_mutable_buffer(view.buffer)?;
+    let input = input(a, args.at(0))?;
+    let max = length(a, &view)?;
+    let len = input.utf16_len();
+    if !len.is_multiple_of(2) {
+        return Err(a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"));
+    }
+    let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|c| c.to_digit(16));
+    let mut units = input.units().iter();
+    let mut bytes = Vec::new();
+    for _ in 0..max.min(len / 2) {
+        let hi = units.next().and_then(digit);
+        let lo = units.next().and_then(digit);
+        let (Some(hi), Some(lo)) = (hi, lo) else {
+            write(a, view, &bytes);
+            return Err(a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"));
+        };
+        bytes.push(u8::try_from(hi * 16 + lo).expect("two hex digits fit in one byte"));
+    }
+    write(a, view, &bytes);
+    Ok(written(a, bytes.len() * 2, bytes.len()))
 }
 
 pub(super) fn to_base64<'scope>(
@@ -285,15 +319,16 @@ pub(super) fn to_base64<'scope>(
         let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
             unreachable!("typed array backing");
         };
-        let backing = buffer.bytes.as_mut().expect("validated attached buffer");
-        match backing {
-            Backing::Shared(_) => encode(
+        if let Some(backing @ Backing::Shared(_)) = buffer.bytes_mut() {
+            encode(
                 len,
                 |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"),
                 alphabet,
                 omit_padding,
-            ),
-            _ => encode(len, |i| backing[view.offset + i], alphabet, omit_padding),
+            )
+        } else {
+            let backing = buffer.bytes().expect("validated attached buffer");
+            encode(len, |i| backing[view.offset + i], alphabet, omit_padding)
         }
     };
     Ok(a.string(&encoded).into())

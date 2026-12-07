@@ -321,9 +321,9 @@ impl Case {
     }
 }
 
-const HOST_262: &str = "var $262 = (function (transfer) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
+const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
 createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
-detachArrayBuffer: function (b) { transfer.call(b); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer);\n\
+detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply);\n\
 delete globalThis.__j8Test262Agent;\n";
 
 struct Ran {
