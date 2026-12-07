@@ -5,6 +5,46 @@ use j8executor::Executor;
 use j8framework::{CodeKind, CreateParams, Isolate, Source};
 use j8platform::DefaultPlatform;
 
+j8framework::paragc::brand!(ObjectBrand = for<'heap, 'scope> j8framework::Object<'scope>);
+
+#[test]
+fn dictionary_properties_release_fast_slots_after_conversion() {
+    use j8framework::Value;
+
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let (held, inline, spilled, kept) = isolate.enter(&cx, &executor, |a| {
+        let root = a.object();
+        let inline = a.object();
+        let spilled = a.object();
+        let kept = a.object();
+        a.put_named(root.into(), "drop_inline", inline.into(), true).unwrap();
+        a.put_named(root.into(), "keep", kept.into(), true).unwrap();
+        for i in 0..j8framework::Props::INLINE {
+            a.put_named(root.into(), &format!("pad{i}"), Value::Undefined, true).unwrap();
+        }
+        a.put_named(root.into(), "drop_spilled", spilled.into(), true).unwrap();
+        assert!(a.delete(root.into(), "drop_inline").unwrap());
+        assert!(a.delete(root.into(), "drop_spilled").unwrap());
+        (
+            a.mc.stash::<ObjectBrand>(root),
+            a.mc.weak::<ObjectBrand>(inline),
+            a.mc.weak::<ObjectBrand>(spilled),
+            a.mc.weak::<ObjectBrand>(kept),
+        )
+    });
+    isolate.collect();
+    isolate.enter(&cx, &executor, |a| {
+        let root = a.mc.fetch(&held);
+        assert!(a.mc.upgrade(&inline).is_none());
+        assert!(a.mc.upgrade(&spilled).is_none());
+        let kept = a.mc.upgrade(&kept).expect("the dictionary still roots its live properties");
+        assert_eq!(a.get_named(root.into(), "keep").unwrap(), kept.into());
+    });
+}
+
 const THRESHOLD: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
 const MIN_COLLECTIONS: u64 = 3;
 
