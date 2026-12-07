@@ -756,3 +756,29 @@ fn module_body_loads_other_modules_and_reuses_import_meta_and_namespace() {
         assert_eq!(rt.text(&got), "entry.mjs|entry.mjs|42");
     });
 }
+
+#[test]
+fn uint8array_base64_handles_shared_and_resized_backing() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let result = rt.eval(
+            r#"
+            const shared = new Uint8Array(new SharedArrayBuffer(6));
+            shared.fill(255);
+            const view = shared.subarray(1, 5);
+            const {read, written} = view.setFromBase64(' Zm9v YmFy');
+            const encoded = view.subarray(0, written).toBase64();
+            const resized = new ArrayBuffer(4, {maxByteLength: 8});
+            const fixed = new Uint8Array(resized, 0, 4);
+            let error;
+            try {
+                fixed.toBase64({get omitPadding() { resized.resize(1); return false; }});
+            } catch (e) { error = e.name; }
+            [read, written, shared.join(), encoded, error].join('|')
+            "#,
+            "base64.js",
+        ).expect("base64 methods run");
+        assert_eq!(rt.text(&result), "5|3|255,102,111,111,255,255|Zm9v|TypeError");
+    });
+}
