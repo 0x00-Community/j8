@@ -82,8 +82,9 @@ The test262, wasmspec and wasmjsapi baselines may only grow. When a change makes
 Every release goes through a pull request and a tag; nobody runs `cargo publish` by hand.
 
 - All crates share one version: `j8` and every crate under `crates/` take `version.workspace = true`. A release changes only `[workspace.package].version`, the `j8*` entries of `[workspace.dependencies]` and `Cargo.lock`.
-- `tools/check-versions.sh [X.Y.Z]` checks that every crate is at one version, takes `version.workspace = true`, and depends on the other crates at that version. It runs on every pull request that touches a manifest (`versions` workflow) and in the release workflow against the tag.
-- Steps: draft a GitHub release `vX.Y.Z` ⇒ `chore(release): prepare j8 X.Y.Z` pull request ⇒ merge ⇒ publish the draft, which creates the tag; the `j8 release` workflow publishes every crate to crates.io.
+- `tools/check-versions.sh [X.Y.Z]` checks that every crate is at one version, takes `version.workspace = true`, and depends on the other crates at that version. It runs on every pull request that touches a manifest (`versions` workflow) and in both release workflows against the tag.
+- Never push a release tag by hand: tags come from publishing GitHub releases.
+- Steps: draft a GitHub release `vX.Y.Z` ⇒ `chore(release): prepare j8 X.Y.Z` pull request ⇒ merge ⇒ publish a GitHub **pre-release** `vX.Y.Z-alpha.N` on the merge commit; the `j8 prerelease` workflow checks the versions and publishes every crate to crates.io as `X.Y.Z-alpha.N` ⇒ try the alpha from crates.io ⇒ publish the draft `vX.Y.Z` as a full release on the same commit; the `j8 release` workflow publishes every crate as `X.Y.Z`.
 - While < 1.0: new features or API changes bump the minor version, fixes only the patch version.
 
 ## Issues

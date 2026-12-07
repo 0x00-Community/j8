@@ -82,8 +82,9 @@ test262、wasmspec、wasmjsapi 的基线只许增长。改动让更多用例通�
 每次发版都走 PR + tag，不手动 `cargo publish`。
 
 - 所有 crate 同一个版本：`j8` 和 `crates/` 下每个 crate 都写 `version.workspace = true`。发版只改 `[workspace.package].version`、`[workspace.dependencies]` 里的 `j8*` 条目和 `Cargo.lock`。
-- `tools/check-versions.sh [X.Y.Z]` 检查所有 crate 版本相同、都写了 `version.workspace = true`、互相依赖的版本也是这个版本。改到 manifest 的 PR 会自动跑（`versions` workflow），发版 workflow 也会对着 tag 跑。
-- 步骤：建 draft release `vX.Y.Z` ⇒ 开 `chore(release): prepare j8 X.Y.Z` PR ⇒ 合并 ⇒ 发布 draft（此时生成 tag），`j8 release` workflow 把所有 crate 发到 crates.io。
+- `tools/check-versions.sh [X.Y.Z]` 检查所有 crate 版本相同、都写了 `version.workspace = true`、互相依赖的版本也是这个版本。改到 manifest 的 PR 会自动跑（`versions` workflow），两个发版 workflow 也会对着 tag 跑。
+- 不手动推送发版 tag：tag 一律由发布 GitHub release 生成。
+- 步骤：建 draft release `vX.Y.Z` ⇒ 开 `chore(release): prepare j8 X.Y.Z` PR ⇒ 合并 ⇒ 在合并提交上发布 GitHub **pre-release** `vX.Y.Z-alpha.N`，`j8 prerelease` workflow 检查版本并把所有 crate 以 `X.Y.Z-alpha.N` 发到 crates.io ⇒ 从 crates.io 试用 alpha ⇒ 把 draft `vX.Y.Z` 以正式 release 发布到同一提交，`j8 release` workflow 以 `X.Y.Z` 发布所有 crate。
 - 1.0 之前：新功能或 API 变化升次版本号，只有修复升补丁号。
 
 ## Issue

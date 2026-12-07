@@ -1,9 +1,9 @@
 name: j8 prerelease
 
 # Publishing a GitHub release marked as a pre-release, tagged vX.Y.Z-alpha.N, publishes every workspace crate to
-# crates.io as X.Y.Z-alpha.N: the release is tried out from crates.io before the real one. X.Y.Z must be the workspace
-# version; the j8* versions are rewritten to X.Y.Z-alpha.N in the runner only, nothing is committed. Turning the
-# release into a full release (vX.Y.Z) publishes X.Y.Z through j8-release.yml.
+# crates.io as X.Y.Z-alpha.N: the release is tried out from crates.io before the real one. X.Y.Z must be the version
+# of every workspace crate (tools/check-versions.sh); the j8* versions are rewritten to X.Y.Z-alpha.N in the runner
+# only, nothing is committed. Turning the release into a full release (vX.Y.Z) publishes X.Y.Z through j8-release.yml.
 # crates.io publishing uses the repository secret CRATE_TOKEN. Versions already on crates.io are skipped.
 on:
   release:
@@ -41,11 +41,7 @@ jobs:
             exit 1
           fi
           base=${BASH_REMATCH[1]}
-          workspace=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "j8") | .version')
-          if [[ $base != "$workspace" ]]; then
-            echo "::error::tag $TAG is a pre-release of $base but the workspace says $workspace"
-            exit 1
-          fi
+          tools/check-versions.sh "$base"
           echo "base=$base" >>"$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
       - name: set the pre-release version
@@ -59,11 +55,7 @@ jobs:
             -e "/^j8[a-z]* = \{ version = \"$base\"/s/\"$base\"/\"$VERSION\"/" \
             Cargo.toml
           cargo update --workspace
-          others=$(cargo metadata --no-deps --format-version 1 | jq -r --arg v "$VERSION" '.packages[] | select(.version != $v) | .name')
-          if [[ -n $others ]]; then
-            echo "::error::not at $VERSION after the rewrite: $others"
-            exit 1
-          fi
+          tools/check-versions.sh "$VERSION"
           git diff --stat
       - name: crates not yet on crates.io
         id: pending
