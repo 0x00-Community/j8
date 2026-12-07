@@ -1,7 +1,7 @@
 use j8bytecode::{Bytecode, Decoder, Intrinsic, Register, Runtime};
 
 fn printed_register(arg: &str) -> Option<Register> {
-    let first = arg.split('-').next()?;
+    let first = arg.split_whitespace().next()?.split('-').next()?;
     match first {
         "<this>" => Some(Register::receiver()),
         "<context>" => Some(Register::current_context()),
@@ -38,12 +38,11 @@ fn decodes_v8_output() {
             }
             _ => {}
         }
-        let printed = args.split(", ").filter_map(printed_register);
-        let ours = d.bytecode.operand_types().iter().zip(d.operands.iter()).filter(|(t, _)| t.is_register()).map(|(_, &v)| Register::from(i32::try_from(v).expect("register operand")));
-        for (p, o) in printed.zip(ours) {
-            assert_eq!(p, o, "{line}");
-            registers += 1;
-        }
+        let printed: Vec<_> = args.split(", ").filter_map(printed_register).collect();
+        let ours: Vec<_> = d.bytecode.operand_types().iter().zip(d.operands.iter()).filter(|(t, _)| t.is_register())
+            .map(|(_, &v)| Register::from(i32::try_from(v).expect("register operand"))).collect();
+        assert_eq!(printed, ours, "{line}");
+        registers += printed.len();
     }
     assert!(registers > 300);
 }
