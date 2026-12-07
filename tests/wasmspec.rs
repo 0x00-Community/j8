@@ -515,10 +515,20 @@ fn main() -> ExitCode {
     }
     let passing: BTreeSet<&str> = cases.iter().filter(|c| c.outcome == Outcome::Pass).map(|c| c.id.as_str()).collect();
     println!("{} files ({broken} unparsable), {} directives, {} passing", files.len(), cases.len(), passing.len());
-    let base_text = std::fs::read_to_string(BASELINE).unwrap_or_default();
+    let base_text = match std::fs::read_to_string(BASELINE) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("wasmspec: {BASELINE}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let base: BTreeSet<&str> = base_text.lines().filter(|l| !l.is_empty()).collect();
     let ran: BTreeSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
-    let lost: Vec<&&str> = base.iter().filter(|b| ran.contains(**b) && !passing.contains(**b)).collect();
+    let selected = |id: &str| {
+        let file = id.rsplit_once(':').map_or(id, |(file, _)| file);
+        filters.is_empty() || filters.iter().any(|filter| file.starts_with(filter.as_str()))
+    };
+    let lost: Vec<&str> = base.iter().copied().filter(|id| selected(id) && !passing.contains(id)).collect();
     if std::env::var_os(UPDATE_ENV).is_some() {
         let merged: BTreeSet<&str> = base.iter().copied().filter(|b| !ran.contains(b)).chain(passing.iter().copied()).collect();
         let body: String = merged.iter().flat_map(|l| [*l, "\n"]).collect();
