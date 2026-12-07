@@ -300,6 +300,7 @@ pub struct StoreLookupSlotFlags;
 impl StoreLookupSlotFlags {
     pub const STRICT: u8 = 1;
     pub const LOOKUP_HOISTING: u8 = 1 << 1;
+    pub const INITIALIZE_THIS: u8 = 1 << 2;
 }
 
 pub struct ContinuationToken;

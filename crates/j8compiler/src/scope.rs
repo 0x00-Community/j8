@@ -448,6 +448,9 @@ impl Hidden {
     pub const HOME: &str = ".home_object";
     pub const STATIC_HOME: &str = ".static_home_object";
     pub const THIS_FUNCTION: &str = ".this_function";
+    pub const EVAL_HOME: &str = ".eval_home";
+    pub const EVAL_BRAND: &str = ".eval_brand";
+    pub const EVAL_FIELDS: &str = ".eval_fields";
     pub const FIELDS: &str = ".instance_members_initializer";
     pub const CLASS: [&str; 3] = [Self::HOME, Self::STATIC_HOME, Self::FIELDS];
 
@@ -493,6 +496,7 @@ pub(crate) struct Resolver<'a> {
     strict: bool,
     eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
     pub eval_fns: HashSet<u32>,
+    pub eval_this: HashSet<Key>,
     pub suspends: HashMap<u32, u32>,
     pub suspend_count: u32,
     async_generator: bool,
@@ -500,7 +504,7 @@ pub(crate) struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     pub fn script(stmts: &'a [Statement<'a>], this: Key, alloc: &'a Allocator, local: Option<&Decls<'a>>, strict: bool, eval_scopes: HashSet<oxc_syntax::scope::ScopeId>, outer: Option<&[Vec<&'a str>]>) -> Self {
-        let mut r = Self { levels: Vec::new(), funcs: 0, func: 0, alloc, captured: HashSet::new(), used: HashSet::new(), strict, eval_scopes, eval_fns: HashSet::new(), suspends: HashMap::new(), suspend_count: 0, async_generator: false };
+        let mut r = Self { levels: Vec::new(), funcs: 0, func: 0, alloc, captured: HashSet::new(), used: HashSet::new(), strict, eval_scopes, eval_fns: HashSet::new(), eval_this: HashSet::new(), suspends: HashMap::new(), suspend_count: 0, async_generator: false };
         let mut n = 0;
         for level in outer.unwrap_or(&[]).iter().rev() {
             let names = level.iter().map(|&name| {
@@ -557,6 +561,13 @@ impl<'a> Resolver<'a> {
                 dynamic = true;
             }
         }
+    }
+
+    fn capture_eval_context(&mut self) {
+        if let Some(&(_, key)) = self.levels.iter().rev().flat_map(|level| &level.names).find(|(name, _)| *name == THIS) {
+            self.eval_this.insert(key);
+        }
+        self.capture_all();
     }
 
     fn capture_all(&mut self) {
@@ -1061,8 +1072,8 @@ impl<'a> Resolver<'a> {
             }
             Expression::UpdateExpression(u) => self.simple_target(&u.argument),
             Expression::CallExpression(c) => {
-                if matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") {
-                    self.capture_all();
+                if !c.optional && c.callee.is_specific_id("eval") {
+                    self.capture_eval_context();
                 }
                 self.expr(&c.callee);
                 c.arguments.iter().for_each(|a| self.argument(a));

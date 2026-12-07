@@ -20762,6 +20762,7 @@ language/eval-code/direct/lex-env-no-init-cls.js
 language/eval-code/direct/lex-env-no-init-const.js
 language/eval-code/direct/lex-env-no-init-let.js
 language/eval-code/direct/new.target-arrow.js
+language/eval-code/direct/new.target-fn.js
 language/eval-code/direct/new.target.js
 language/eval-code/direct/non-definable-function-with-function.js
 language/eval-code/direct/non-definable-function-with-variable.js
@@ -20785,6 +20786,7 @@ language/eval-code/direct/super-prop-arrow.js
 language/eval-code/direct/super-prop-dot-no-home.js
 language/eval-code/direct/super-prop-expr-no-home-no-eval.js
 language/eval-code/direct/super-prop-expr-no-home.js
+language/eval-code/direct/super-prop-method.js
 language/eval-code/direct/super-prop.js
 language/eval-code/direct/switch-case-decl-eval-source-is-strict-nostrict.js
 language/eval-code/direct/switch-case-decl-eval-source-is-strict-onlystrict.js
@@ -25680,6 +25682,8 @@ language/expressions/class/elements/after-same-line-static-method-static-private
 language/expressions/class/elements/after-same-line-static-method-static-private-methods-with-fields.js
 language/expressions/class/elements/after-same-line-static-method-static-private-methods.js
 language/expressions/class/elements/after-same-line-static-method-string-literal-names.js
+language/expressions/class/elements/arrow-body-derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/arrow-body-derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall.js
@@ -25688,7 +25692,10 @@ language/expressions/class/elements/arrow-body-derived-cls-indirect-eval-contain
 language/expressions/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/arrow-body-direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/arrow-body-indirect-eval-err-contains-newtarget.js
+language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall.js
@@ -25697,6 +25704,7 @@ language/expressions/class/elements/arrow-body-private-derived-cls-indirect-eval
 language/expressions/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/arrow-body-private-direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/arrow-body-private-indirect-eval-err-contains-newtarget.js
 language/expressions/class/elements/arrow-fnc-init-err-contains-arguments.js
 language/expressions/class/elements/arrow-fnc-init-err-contains-super.js
@@ -25890,6 +25898,8 @@ language/expressions/class/elements/comp-name-init-err-contains-arguments.js
 language/expressions/class/elements/comp-name-init-err-contains-super.js
 language/expressions/class/elements/computed-name-toprimitive.js
 language/expressions/class/elements/ctor-called-after-fields-init.js
+language/expressions/class/elements/derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/derived-cls-direct-eval-err-contains-supercall.js
@@ -25898,6 +25908,7 @@ language/expressions/class/elements/derived-cls-indirect-eval-contains-superprop
 language/expressions/class/elements/derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/equality-init-err-contains-arguments.js
 language/expressions/class/elements/equality-init-err-contains-super.js
 language/expressions/class/elements/escaped-accessor-field-asi-before-comment.js
@@ -26090,6 +26101,8 @@ language/expressions/class/elements/nested-arrow-fnc-init-err-contains-arguments
 language/expressions/class/elements/nested-arrow-fnc-init-err-contains-super.js
 language/expressions/class/elements/nested-comp-name-init-err-contains-arguments.js
 language/expressions/class/elements/nested-comp-name-init-err-contains-super.js
+language/expressions/class/elements/nested-derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/nested-derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/nested-derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/nested-derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/nested-derived-cls-direct-eval-err-contains-supercall.js
@@ -26098,6 +26111,7 @@ language/expressions/class/elements/nested-derived-cls-indirect-eval-contains-su
 language/expressions/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/nested-direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/nested-equality-init-err-contains-arguments.js
 language/expressions/class/elements/nested-equality-init-err-contains-super.js
 language/expressions/class/elements/nested-indirect-eval-contains-arguments.js
@@ -26106,6 +26120,8 @@ language/expressions/class/elements/nested-literal-name-init-err-contains-argume
 language/expressions/class/elements/nested-literal-name-init-err-contains-super.js
 language/expressions/class/elements/nested-private-arrow-fnc-init-err-contains-arguments.js
 language/expressions/class/elements/nested-private-arrow-fnc-init-err-contains-super.js
+language/expressions/class/elements/nested-private-derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/nested-private-derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall.js
@@ -26114,6 +26130,7 @@ language/expressions/class/elements/nested-private-derived-cls-indirect-eval-con
 language/expressions/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/nested-private-direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/nested-private-indirect-eval-contains-arguments.js
 language/expressions/class/elements/nested-private-indirect-eval-err-contains-newtarget.js
 language/expressions/class/elements/nested-private-literal-name-init-err-contains-arguments.js
@@ -26280,6 +26297,8 @@ language/expressions/class/elements/private-arrow-fnc-init-err-contains-argument
 language/expressions/class/elements/private-arrow-fnc-init-err-contains-super.js
 language/expressions/class/elements/private-async-generator-method-name.js
 language/expressions/class/elements/private-async-method-name.js
+language/expressions/class/elements/private-derived-cls-direct-eval-contains-superproperty-1.js
+language/expressions/class/elements/private-derived-cls-direct-eval-contains-superproperty-2.js
 language/expressions/class/elements/private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/expressions/class/elements/private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/expressions/class/elements/private-derived-cls-direct-eval-err-contains-supercall.js
@@ -26288,6 +26307,7 @@ language/expressions/class/elements/private-derived-cls-indirect-eval-contains-s
 language/expressions/class/elements/private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/expressions/class/elements/private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/expressions/class/elements/private-derived-cls-indirect-eval-err-contains-supercall.js
+language/expressions/class/elements/private-direct-eval-err-contains-newtarget.js
 language/expressions/class/elements/private-field-access-on-inner-arrow-function.js
 language/expressions/class/elements/private-field-access-on-inner-function.js
 language/expressions/class/elements/private-field-after-optional-chain.js
@@ -31407,10 +31427,12 @@ language/expressions/super/prop-dot-cls-null-proto.js
 language/expressions/super/prop-dot-cls-ref-this.js
 language/expressions/super/prop-dot-cls-this-uninit.js
 language/expressions/super/prop-dot-cls-val-from-arrow.js
+language/expressions/super/prop-dot-cls-val-from-eval.js
 language/expressions/super/prop-dot-cls-val.js
 language/expressions/super/prop-dot-obj-null-proto.js
 language/expressions/super/prop-dot-obj-ref-this.js
 language/expressions/super/prop-dot-obj-val-from-arrow.js
+language/expressions/super/prop-dot-obj-val-from-eval.js
 language/expressions/super/prop-dot-obj-val.js
 language/expressions/super/prop-expr-cls-err.js
 language/expressions/super/prop-expr-cls-key-err.js
@@ -31419,6 +31441,7 @@ language/expressions/super/prop-expr-cls-ref-this.js
 language/expressions/super/prop-expr-cls-this-uninit.js
 language/expressions/super/prop-expr-cls-unresolvable.js
 language/expressions/super/prop-expr-cls-val-from-arrow.js
+language/expressions/super/prop-expr-cls-val-from-eval.js
 language/expressions/super/prop-expr-cls-val.js
 language/expressions/super/prop-expr-getsuperbase-before-topropertykey-getvalue.js
 language/expressions/super/prop-expr-obj-err.js
@@ -31427,6 +31450,7 @@ language/expressions/super/prop-expr-obj-null-proto.js
 language/expressions/super/prop-expr-obj-ref-this.js
 language/expressions/super/prop-expr-obj-unresolvable.js
 language/expressions/super/prop-expr-obj-val-from-arrow.js
+language/expressions/super/prop-expr-obj-val-from-eval.js
 language/expressions/super/prop-expr-obj-val.js
 language/expressions/super/prop-expr-uninitialized-this-getvalue.js
 language/expressions/super/prop-poisoned-underscore-proto.js
@@ -36713,6 +36737,8 @@ language/statements/class/elements/after-same-line-static-method-static-private-
 language/statements/class/elements/after-same-line-static-method-static-private-methods.js
 language/statements/class/elements/after-same-line-static-method-string-literal-names.js
 language/statements/class/elements/arrow-body-arguments-label.js
+language/statements/class/elements/arrow-body-derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/arrow-body-derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/arrow-body-derived-cls-direct-eval-err-contains-supercall.js
@@ -36721,7 +36747,10 @@ language/statements/class/elements/arrow-body-derived-cls-indirect-eval-contains
 language/statements/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/arrow-body-derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/arrow-body-direct-eval-err-contains-newtarget.js
 language/statements/class/elements/arrow-body-indirect-eval-err-contains-newtarget.js
+language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall.js
@@ -36730,6 +36759,7 @@ language/statements/class/elements/arrow-body-private-derived-cls-indirect-eval-
 language/statements/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/arrow-body-private-derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/arrow-body-private-direct-eval-err-contains-newtarget.js
 language/statements/class/elements/arrow-body-private-indirect-eval-err-contains-newtarget.js
 language/statements/class/elements/arrow-fnc-init-err-contains-arguments.js
 language/statements/class/elements/arrow-fnc-init-err-contains-super.js
@@ -36922,6 +36952,8 @@ language/statements/class/elements/comp-name-init-err-contains-super.js
 language/statements/class/elements/computed-name-toprimitive.js
 language/statements/class/elements/computed-property-abrupt-completition.js
 language/statements/class/elements/ctor-called-after-fields-init.js
+language/statements/class/elements/derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/derived-cls-direct-eval-err-contains-supercall.js
@@ -36930,6 +36962,7 @@ language/statements/class/elements/derived-cls-indirect-eval-contains-superprope
 language/statements/class/elements/derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/direct-eval-err-contains-newtarget.js
 language/statements/class/elements/equality-init-err-contains-arguments.js
 language/statements/class/elements/equality-init-err-contains-super.js
 language/statements/class/elements/escaped-accessor-field-asi-before-comment.js
@@ -37130,6 +37163,8 @@ language/statements/class/elements/nested-arrow-fnc-init-err-contains-arguments.
 language/statements/class/elements/nested-arrow-fnc-init-err-contains-super.js
 language/statements/class/elements/nested-comp-name-init-err-contains-arguments.js
 language/statements/class/elements/nested-comp-name-init-err-contains-super.js
+language/statements/class/elements/nested-derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/nested-derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/nested-derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/nested-derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/nested-derived-cls-direct-eval-err-contains-supercall.js
@@ -37138,6 +37173,7 @@ language/statements/class/elements/nested-derived-cls-indirect-eval-contains-sup
 language/statements/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/nested-derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/nested-direct-eval-err-contains-newtarget.js
 language/statements/class/elements/nested-equality-init-err-contains-arguments.js
 language/statements/class/elements/nested-equality-init-err-contains-super.js
 language/statements/class/elements/nested-indirect-eval-contains-arguments.js
@@ -37146,6 +37182,8 @@ language/statements/class/elements/nested-literal-name-init-err-contains-argumen
 language/statements/class/elements/nested-literal-name-init-err-contains-super.js
 language/statements/class/elements/nested-private-arrow-fnc-init-err-contains-arguments.js
 language/statements/class/elements/nested-private-arrow-fnc-init-err-contains-super.js
+language/statements/class/elements/nested-private-derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/nested-private-derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/nested-private-derived-cls-direct-eval-err-contains-supercall.js
@@ -37154,6 +37192,7 @@ language/statements/class/elements/nested-private-derived-cls-indirect-eval-cont
 language/statements/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/nested-private-derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/nested-private-direct-eval-err-contains-newtarget.js
 language/statements/class/elements/nested-private-indirect-eval-contains-arguments.js
 language/statements/class/elements/nested-private-indirect-eval-err-contains-newtarget.js
 language/statements/class/elements/nested-private-literal-name-init-err-contains-arguments.js
@@ -37322,6 +37361,8 @@ language/statements/class/elements/private-arrow-fnc-init-err-contains-super.js
 language/statements/class/elements/private-async-generator-method-name.js
 language/statements/class/elements/private-async-method-name.js
 language/statements/class/elements/private-class-field-on-nonextensible-objects.js
+language/statements/class/elements/private-derived-cls-direct-eval-contains-superproperty-1.js
+language/statements/class/elements/private-derived-cls-direct-eval-contains-superproperty-2.js
 language/statements/class/elements/private-derived-cls-direct-eval-err-contains-supercall-1.js
 language/statements/class/elements/private-derived-cls-direct-eval-err-contains-supercall-2.js
 language/statements/class/elements/private-derived-cls-direct-eval-err-contains-supercall.js
@@ -37330,6 +37371,7 @@ language/statements/class/elements/private-derived-cls-indirect-eval-contains-su
 language/statements/class/elements/private-derived-cls-indirect-eval-err-contains-supercall-1.js
 language/statements/class/elements/private-derived-cls-indirect-eval-err-contains-supercall-2.js
 language/statements/class/elements/private-derived-cls-indirect-eval-err-contains-supercall.js
+language/statements/class/elements/private-direct-eval-err-contains-newtarget.js
 language/statements/class/elements/private-field-access-on-inner-arrow-function.js
 language/statements/class/elements/private-field-access-on-inner-function.js
 language/statements/class/elements/private-field-after-optional-chain.js

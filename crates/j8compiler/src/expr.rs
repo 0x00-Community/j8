@@ -933,7 +933,7 @@ impl<'a> Compiler<'a, '_> {
             r => r,
         };
         let (args, spread) = self.argument_list(&c.arguments, receiver)?;
-        let eval = !c.optional && receiver.is_none() && matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") && spread == Spread::None;
+        let eval = !c.optional && receiver.is_none() && c.callee.is_specific_id("eval") && spread == Spread::None;
         if eval {
             self.resolve_possibly_direct_eval(callee, args, c.span);
         }
@@ -997,7 +997,8 @@ impl<'a> Compiler<'a, '_> {
         }
         self.b().mov(Register::function_closure(), list.at(2));
         let strict = self.strict_here();
-        self.b().load_smi(i32::from(strict));
+        let caller = self.eval_caller();
+        self.b().load_smi(caller.encode(strict));
         self.b().star(list.at(3));
         let parameter_scope = self.eval_parameter_scope().map_or(0, |index| i32::try_from(index + 1).expect("fewer than 2^31 constants"));
         self.b().load_smi(parameter_scope);
@@ -1368,7 +1369,12 @@ impl<'a> Compiler<'a, '_> {
 
     fn object(&mut self, o: &'a ObjectExpression<'a>) -> Result<(), Error> {
         let text = self.source_text();
-        let uses_super = o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if (p.method || p.kind != PropertyKind_::Init) && text[p.span.start as usize..p.span.end as usize].contains("super")));
+        let uses_super = o.properties.iter().any(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(p)
+                if (p.method || p.kind != PropertyKind_::Init)
+                    && (self.function_can_eval(p.value.span())
+                        || text[p.span.start as usize..p.span.end as usize].contains("super")))
+        });
         if !uses_super {
             return self.object_literal(o, false);
         }
