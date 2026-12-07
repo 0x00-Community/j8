@@ -584,7 +584,7 @@ impl Js {
         let o = v.as_object().ok_or_else(bad)?;
         let d = o.borrow();
         match &d.kind {
-            ObjectKind::ArrayBuffer(b) => Ok(b.bytes.as_deref().map(<[u8]>::to_vec).unwrap_or_default()),
+            ObjectKind::ArrayBuffer(b) => Ok(b.bytes().map_or_else(Vec::new, |bytes| bytes.to_vec())),
             ObjectKind::TypedArray(k, view) => Self::view(view, view.length.map(|n| n * k.size())).ok_or_else(bad),
             ObjectKind::DataView(view) => Self::view(view, view.length).ok_or_else(bad),
             _ => Err(bad()),
@@ -594,7 +594,7 @@ impl Js {
     fn view(view: &j8framework::ViewData<'_>, len: Option<usize>) -> Option<Vec<u8>> {
         let b = view.buffer.borrow();
         let ObjectKind::ArrayBuffer(data) = &b.kind else { return None };
-        let bytes = data.bytes.as_deref().unwrap_or(&[]);
+        let bytes = data.bytes().map_or(&[][..], |bytes| bytes);
         let len = len.unwrap_or_else(|| bytes.len().saturating_sub(view.offset));
         Some(bytes.get(view.offset..view.offset + len).map(<[u8]>::to_vec).unwrap_or_default())
     }
@@ -768,8 +768,8 @@ impl Js {
         Ok(Self::descriptors(a, &rows))
     }
 
-    fn buffer<'scope>(a: &Scope<'scope, '_>, bytes: Backing) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(BufferData { bytes: Some(bytes), max: None, shared: false })), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc)
+    fn buffer<'scope>(a: &Scope<'scope, '_>, data: BufferData) -> JsObject<'scope> {
+        ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc)
     }
 
     fn module_custom<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -778,7 +778,7 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "customSections requires a section name"));
         }
         let name = a.to_string(Self::arg(args, 1))?.units().to_vec();
-        let items: Vec<Value<'scope>> = m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, Backing::from(c.bytes.to_vec())).into()).collect();
+        let items: Vec<Value<'scope>> = m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
         Ok(a.array_from_slice(&items).into())
     }
 
@@ -1350,7 +1350,7 @@ impl Js {
             let data = m.data();
             let owner: Box<dyn Send> = Box::new(m.bytes.0.clone());
             let ext = unsafe { External::from_raw(data.as_mut_ptr(), data.len(), owner) };
-            Self::buffer(a, Backing::from(ext))
+            Self::buffer(a, BufferData::for_wasm_memory(Backing::from(ext)))
         }))
     }
 
@@ -1362,7 +1362,7 @@ impl Js {
         if let Some(o) = unsafe { Value::from_bits(bits) }.as_object()
             && let ObjectKind::ArrayBuffer(b) = &mut o.borrow_mut(mc).kind
         {
-            b.bytes = None;
+            b.detach_wasm_memory();
         }
         m.buffer.set(mc.gc_scope(), 0);
     }

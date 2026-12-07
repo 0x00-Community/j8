@@ -53,7 +53,7 @@ impl<'scope> FromJs<'scope> for Bytes {
         let bytes = v.as_object().and_then(|o| {
             let d = o.borrow();
             match &d.kind {
-                ObjectKind::ArrayBuffer(b) => b.bytes.as_deref().map(<[u8]>::to_vec),
+                ObjectKind::ArrayBuffer(b) => b.bytes().map(core::ops::Deref::deref).map(<[u8]>::to_vec),
                 ObjectKind::TypedArray(k, view) => Self::view(view, k.size()),
                 ObjectKind::DataView(view) => Self::view(view, 1),
                 _ => None,
@@ -70,7 +70,7 @@ impl Bytes {
     fn view(view: &ViewData<'_>, size: usize) -> Option<Vec<u8>> {
         let b = view.buffer.borrow();
         let ObjectKind::ArrayBuffer(data) = &b.kind else { return None };
-        let bytes = data.bytes.as_ref()?;
+        let bytes = data.bytes()?;
         let end = view.length.map_or(bytes.len(), |n| view.offset + n * size).min(bytes.len());
         bytes.get(view.offset..end).map(<[u8]>::to_vec)
     }
@@ -79,7 +79,7 @@ impl Bytes {
 impl<'scope> IntoJs<'scope> for Bytes {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let len = self.0.len();
-        let data = BufferData { bytes: Some(self.0.into()), max: None, shared: false };
+        let data = BufferData::new(self.0.into(), None, false);
         let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).expect("Uint8 is a typed array kind");
         let view = ViewData { buffer, offset: 0, length: Some(len) };
