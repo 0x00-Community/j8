@@ -24,7 +24,7 @@ enum Visit {
     FindLastIndex,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Overlap {
     Forward,
     Snapshot,
