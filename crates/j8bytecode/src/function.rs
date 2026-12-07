@@ -17,6 +17,8 @@ pub enum Constant {
     Class(ClassBoilerplate),
     Declarations(Vec<GlobalDeclaration>),
     Offset(u32),
+    /// A `jtab` table: one offset from the `jtab` instruction per case, `u32::MAX` for a case that falls through.
+    JumpTable(Box<[u32]>),
     AsyncIteratorSymbol,
     Reserved,
 }

@@ -37,7 +37,7 @@ pub struct Label {
 #[derive(Clone, Copy)]
 pub struct LoopHeader(u32);
 
-/// A jump table in the pool: one `Constant::Offset` per case, from the dispatching instruction.
+/// A jump table in the pool: one `Constant::JumpTable` with an offset per case, from the dispatching instruction.
 pub struct JumpTable {
     first: usize,
     size: u32,
@@ -331,7 +331,7 @@ impl Emitter {
     /// A table of `size` cases dispatched from the next instruction.
     pub fn jump_table(&mut self, size: u32, case_base: i32) -> (JumpTable, u16) {
         let first = self.constants.len();
-        self.constants.extend(core::iter::repeat_n(Constant::Reserved, size as usize));
+        self.constants.push(Constant::JumpTable(alloc::vec![u32::MAX; size as usize].into_boxed_slice()));
         let k = self.index(first);
         (JumpTable { first, size, case_base, from: self.pc() }, k)
     }
@@ -341,7 +341,9 @@ impl Emitter {
         self.joined = self.pc();
         let i = usize::try_from(case - table.case_base).expect("case in range");
         debug_assert!(i < table.size as usize);
-        self.constants[table.first + i] = Constant::Offset(self.pc() - table.from);
+        let at = self.pc() - table.from;
+        let Constant::JumpTable(cases) = &mut self.constants[table.first] else { unreachable!("a jump table") };
+        cases[i] = at;
     }
 
     // ---- handlers, positions, debug ----

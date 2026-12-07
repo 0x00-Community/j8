@@ -118,14 +118,23 @@ impl Executor<'_> {
                 {
                     #[expect(clippy::cast_possible_truncation, reason = "a case index")]
                     let case = n as i64 - i64::from(w.d().cast_signed());
-                    let entry = usize::try_from(case).ok().and_then(|i| loaded.func.code.constants.get(k + i));
-                    if let Some(Constant::Offset(o)) = entry {
-                        jump(st, i64::from(*o));
+                    let Some(Constant::JumpTable(cases)) = loaded.func.code.constants.get(k) else { unreachable!("a jump table") };
+                    if let Some(&o) = usize::try_from(case).ok().and_then(|i| cases.get(i))
+                        && o != u32::MAX
+                    {
+                        jump(st, i64::from(o));
                     }
                 }
             }
             Op::Return => {
-                let v = Self::constructed(a, st, loaded, st.regs[x])?;
+                // The check belongs to [[Construct]], after the body: no handler of this frame catches it.
+                let v = match Self::constructed(a, st, loaded, st.regs[x]) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st.pop_frame();
+                        return Err(e);
+                    }
+                };
                 return Ok(st.returned(v));
             }
             Op::Debugger => {

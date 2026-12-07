@@ -60,6 +60,16 @@ impl<'a> Compiler<'a, '_> {
         Ok(if spread_at.is_some() { Spread::Last } else { Spread::None })
     }
 
+    /// Whether evaluating the arguments can have no observable effect: a fused call reads its callee only after
+    /// them, which is right only then.
+    fn inert_arguments(&self, args: &[Argument<'a>]) -> bool {
+        args.iter().all(|a| match a {
+            Argument::NumericLiteral(_) | Argument::StringLiteral(_) | Argument::BooleanLiteral(_) | Argument::NullLiteral(_) | Argument::BigIntLiteral(_) => true,
+            Argument::Identifier(id) => self.register_of(id.name.as_str(), id.span.start).is_some(),
+            _ => false,
+        })
+    }
+
     /// `d = c`.
     #[expect(clippy::too_many_lines, reason = "one case per kind of callee")]
     pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg) -> Result<(), Error> {
@@ -75,7 +85,7 @@ impl<'a> Compiler<'a, '_> {
             Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
                 self.expr(&m.object, receiver)?;
                 self.optional(m.optional, m.span, receiver)?;
-                if c.optional || spread {
+                if c.optional || spread || !self.inert_arguments(&c.arguments) {
                     self.at(m.property.span.start);
                     self.get_named(w, receiver, m.property.name.as_str());
                 } else {
@@ -116,7 +126,7 @@ impl<'a> Compiler<'a, '_> {
                     self.mov(receiver, ctx);
                     self.runtime(Runtime::LoadLookupSlotForCall, w, 2);
                 }
-                Place::Global(g) if !c.optional && !spread && !matches!(g, "undefined" | "NaN" | "Infinity") => fused = Fused::Global(g),
+                Place::Global(g) if !c.optional && !spread && !matches!(g, "undefined" | "NaN" | "Infinity") && self.inert_arguments(&c.arguments) => fused = Fused::Global(g),
                 _ => {
                     self.expr(&c.callee, w)?;
                     self.undefined(receiver);
