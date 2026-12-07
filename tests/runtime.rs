@@ -89,6 +89,42 @@ fn runtime_layers_modules_and_preludes() {
     });
 }
 
+#[test]
+fn module_direct_eval_uses_the_callers_lexical_environment() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval("let n = 100; globalThis.classic = () => { let n = 1; n++; return eval('n += 2'); };", "classic.js").expect("classic script runs");
+        assert!(rt.eval_module(r"
+            let n = 1;
+            const fixed = 7;
+            globalThis.esm = () => { n++; return eval('n += 2'); };
+            globalThis.check = () => n;
+            globalThis.shadow = (n) => {
+                { let n = 10; eval('n += 2'); if (n !== 12) throw Error(n); }
+                return eval('n += 1');
+            };
+            globalThis.indirect = () => [(0, eval)('n'), eval?.('n')].join('|');
+            globalThis.writeConst = () => eval('fixed = 0');
+            globalThis.readTdz = () => {
+                eval('typeof pending');
+                let pending;
+            };
+            globalThis.moduleThis = eval('this') === undefined;
+            try { eval('typeof later'); } catch (e) { globalThis.moduleTdz = e.name; }
+            let later;
+        ", "eval.mjs").is_ok(), "{}", rt.exception_text());
+        let r = rt.eval("esm()", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "4");
+        let r = rt.eval("[esm(), check(), classic(), shadow(20), check(), indirect(), moduleThis, moduleTdz].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "7|7|4|21|7|100|100|true|ReferenceError");
+        assert!(rt.eval("writeConst()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("TypeError:"), "{}", rt.exception_text());
+        assert!(rt.eval("readTdz()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("ReferenceError: Cannot access 'pending' before initialization"), "{}", rt.exception_text());
+    });
+}
+
 struct Later;
 
 #[j8::object("later")]
@@ -196,6 +232,7 @@ impl j8::frame::Platform for Refusing {
             "./bad_syntax.mjs" => Ok((String::from("bad_syntax.mjs"), String::from("export const = ;"))),
             "./cyc_a.mjs" => Ok((String::from("cyc_a.mjs"), String::from("import { b } from './cyc_b.mjs'; export const a = 10; export function getB() { return b; }"))),
             "./cyc_b.mjs" => Ok((String::from("cyc_b.mjs"), String::from("import { a } from './cyc_a.mjs'; export const b = 20; export function getA() { return a; }"))),
+            "./live.mjs" => Ok((String::from("live.mjs"), String::from("export let count = 1; export function inc() { count++; }"))),
             _ => Err(scope.module_not_found(referrer, specifier)),
         }
     }
@@ -203,6 +240,25 @@ impl j8::frame::Platform for Refusing {
     fn print(&self, line: &str) {
         self.0.print(line);
     }
+}
+
+#[test]
+fn module_direct_eval_resolves_live_imports() {
+    let platform = Base::platform(Refusing(DefaultPlatform::default()));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        assert!(rt.eval_module(r"
+            import { count as current, inc } from './live.mjs';
+            import * as ns from './live.mjs';
+            globalThis.readImports = () => eval('[current, ns.count].join()');
+            globalThis.increment = inc;
+            globalThis.writeImport = () => eval('current = 10');
+        ", "imports.mjs").is_ok(), "{}", rt.exception_text());
+        let r = rt.eval("[readImports(), increment(), readImports()].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "1,1||2,2");
+        assert!(rt.eval("writeImport()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("TypeError:"), "{}", rt.exception_text());
+    });
 }
 
 #[test]

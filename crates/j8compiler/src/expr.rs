@@ -933,7 +933,7 @@ impl<'a> Compiler<'a, '_> {
             r => r,
         };
         let (args, spread) = self.argument_list(&c.arguments, receiver)?;
-        let eval = receiver.is_none() && matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") && spread == Spread::None;
+        let eval = !c.optional && receiver.is_none() && matches!(&c.callee, Expression::Identifier(id) if id.name == "eval") && spread == Spread::None;
         if eval {
             self.resolve_possibly_direct_eval(callee, args, c.span);
         }

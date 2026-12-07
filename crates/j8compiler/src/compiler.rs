@@ -545,7 +545,16 @@ impl Compiler<'_, '_> {
             })
             .collect();
         c.levels.push(Level { func: usize::MAX, names: bound, context: Some(Register::current_context()), scope: None, dynamic: false, mark: 0, switch: false, cells: false, locals: usize::MAX });
-        c.module_body(program, suspend_count)?;
+        // Keep names in slot order so direct eval can resolve the same bindings as module bytecode.
+        let variables = names.iter().filter_map(|&(name, binding)| match binding {
+            ModuleName::Slot { lexical, constant, .. } => {
+                let mode = if constant { VariableMode::Const } else if lexical { VariableMode::Let } else { VariableMode::Var };
+                Some(ContextVariable { name: name.into(), mode, role: VariableRole::Local })
+            }
+            ModuleName::Import(_) => None,
+        }).collect();
+        let scope = ScopeInfo { scope_type: Some(ScopeType::ModuleScope), variables, has_extension: false };
+        c.module_body(program, suspend_count, scope)?;
         Ok((Module { functions: c.module }, ModuleInfo { top_level_await: suspend_count > 0, ..info }))
     }
 
@@ -563,7 +572,7 @@ impl Compiler<'_, '_> {
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => (x.local.name.as_str(), ImportName::Namespace),
                         };
                         let idx = u16::try_from(l.info.imports.len()).unwrap_or(u16::MAX);
-                        l.info.imports.push(ImportEntry { request: req, name });
+                        l.info.imports.push(ImportEntry { request: req, name, local: local.into() });
                         l.names.push((local, ModuleName::Import(idx)));
                         l.imports.push((local, usize::from(idx)));
                     }
@@ -2440,7 +2449,7 @@ impl<'a> Compiler<'a, '_> {
         self.plain_function(f, false, "")
     }
 
-    fn module_body(&mut self, program: &'a Program<'a>, suspends: u32) -> Result<(), Error> {
+    fn module_body(&mut self, program: &'a Program<'a>, suspends: u32, scope: ScopeInfo) -> Result<(), Error> {
         let asynchronous = suspends > 0;
         let kind = if asynchronous { FunctionKind::AsyncFunction } else { FunctionKind::Module };
         self.module.push(SharedFunction { name: "".into(), kind, strict: true, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
@@ -2452,7 +2461,7 @@ impl<'a> Compiler<'a, '_> {
             default_constructor: false,
             length: 0,
             formals: 0,
-            scope: None,
+            scope: Some(scope),
             contexts: Vec::new(),
             loop_depth: 0,
             controls: Vec::new(),
