@@ -157,12 +157,26 @@ pub struct JsStr<'scope> {
     buf: Option<ScopeLocal<'scope, JsStr<'scope>>>,
     len: u32,
     units: u32,
+    #[cfg(all(target_os = "linux", feature = "crossheap"))]
     start: u32,
-    cap: u32,
+    // Only private heaps reuse the capacity field as the byte offset of a view.
+    cap_or_start: u32,
     used: AtomicU32,
 }
 
-const _: () = assert!(core::mem::size_of::<JsStr<'static>>() == 32, "a js string is four words before its bytes");
+#[cfg(not(all(target_os = "linux", feature = "crossheap")))]
+const _: () = assert!(core::mem::size_of::<JsStr<'static>>() == 24);
+#[cfg(all(target_os = "linux", feature = "crossheap"))]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<JsStr<'static>>() == 32);
+    assert!(offset_of!(JsStr<'static>, buf) == 0);
+    assert!(offset_of!(JsStr<'static>, len) == 8);
+    assert!(offset_of!(JsStr<'static>, start) == 16);
+    assert!(offset_of!(JsStr<'static>, cap_or_start) == 20);
+    assert!(offset_of!(JsStr<'static>, used) == 24);
+};
 const _: () = assert!(core::mem::offset_of!(JsStr<'static>, units) == 12);
 const _: () = assert!(JsStr::UNITS_OFFSET == 12);
 
@@ -174,21 +188,32 @@ impl<'scope> JsStr<'scope> {
     const LONE: u32 = 1 << 31;
 
     fn capacity(&self) -> usize {
-        (self.cap & !Self::LONE) as usize
+        debug_assert!(self.buf.is_none());
+        (self.cap_or_start & !Self::LONE) as usize
     }
 
     #[inline]
     pub fn lone_surrogates(&self) -> bool {
-        self.buf.is_none() && self.cap & Self::LONE != 0
+        self.buf.is_none() && self.cap_or_start & Self::LONE != 0
     }
 
     fn tail(&self) -> *const u8 {
         (&raw const *self).wrapping_add(1).cast()
     }
 
+    #[cfg(all(target_os = "linux", feature = "crossheap"))]
+    fn view_start(&self) -> usize {
+        self.start as usize
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
+    fn view_start(&self) -> usize {
+        self.cap_or_start as usize
+    }
+
     fn backing(this: ScopeLocal<'scope, Self>) -> (ScopeLocal<'scope, Self>, usize) {
         match this.buf {
-            Some(b) => (b, this.start as usize),
+            Some(b) => (b, this.view_start()),
             None => (this, 0),
         }
     }
@@ -201,7 +226,7 @@ impl<'scope> JsStr<'scope> {
     #[inline]
     pub fn as_str(&self) -> &str {
         let (tail, start) = match &self.buf {
-            Some(b) => (ScopeLocal::get(*b).tail(), self.start as usize),
+            Some(b) => (ScopeLocal::get(*b).tail(), self.view_start()),
             None => (self.tail(), 0),
         };
         unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(tail.add(start), self.byte_len())) }
@@ -256,7 +281,15 @@ impl<'scope> JsStr<'scope> {
         let wide = if len == units && !lone { 0 } else { 2 * units };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
         let mark = if lone { Self::LONE } else { 0 };
-        let s = Self { buf: None, len: n(len), units: n(units), start: 0, cap: n(cap) | mark, used: AtomicU32::new(n(len)) };
+        let s = Self {
+            buf: None,
+            len: n(len),
+            units: n(units),
+            #[cfg(all(target_os = "linux", feature = "crossheap"))]
+            start: 0,
+            cap_or_start: n(cap) | mark,
+            used: AtomicU32::new(n(len)),
+        };
         Self::place(mc, s, head + wide, |t| {
             let (bytes, rest) = t.split_at_mut(head);
             fill(&mut bytes[..len], &mut rest[..wide]);
@@ -294,12 +327,31 @@ impl<'scope> JsStr<'scope> {
     }
 
     pub fn alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> ScopeLocal<'scope, Self> {
-        if let Ok(s) = String::from_utf16(units) {
-            return Self::alloc(mc, &s);
+        if units.iter().all(|&u| u < 0x80) {
+            return Self::own(mc, units.len(), units.len(), units.len(), false, |bytes, _| {
+                for (byte, &u) in bytes.iter_mut().zip(units) {
+                    byte.write(u.to_le_bytes()[0]);
+                }
+            });
         }
-        let lossy = String::from_utf16_lossy(units);
-        Self::own(mc, lossy.len(), units.len(), lossy.len(), true, |bytes, wide| {
-            Self::write(bytes, lossy.as_bytes());
+        let mut len = 0;
+        let mut lone = false;
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(c) => len += c.len_utf8(),
+                Err(_) => {
+                    len += char::REPLACEMENT_CHARACTER.len_utf8();
+                    lone = true;
+                }
+            }
+        }
+        Self::own(mc, len, units.len(), len, lone, |bytes, wide| {
+            let mut at = 0;
+            let mut buffer = [0; 4];
+            for decoded in char::decode_utf16(units.iter().copied()) {
+                let c = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+                at += Self::write(&mut bytes[at..], c.encode_utf8(&mut buffer).as_bytes());
+            }
             Self::write_units(wide, units.iter().copied());
         })
     }
@@ -417,7 +469,19 @@ impl<'scope> JsStr<'scope> {
 
     fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
-        Self::place(mc, Self { buf: Some(own), len: n(len), units: n(len), start: n(start), cap: 0, used: AtomicU32::new(0) }, 0, |_| {})
+        let view = Self {
+            buf: Some(own),
+            len: n(len),
+            units: n(len),
+            #[cfg(all(target_os = "linux", feature = "crossheap"))]
+            start: n(start),
+            #[cfg(all(target_os = "linux", feature = "crossheap"))]
+            cap_or_start: 0,
+            #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
+            cap_or_start: n(start),
+            used: AtomicU32::new(0),
+        };
+        Self::place(mc, view, 0, |_| {})
     }
 
     pub fn piece(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, piece: &str) -> ScopeLocal<'scope, Self> {

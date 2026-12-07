@@ -55,7 +55,7 @@ impl<'a> Shared<'a> {
         self.halt.store(true, Ordering::Release);
     }
 
-    fn step(&self, id: TaskId<'a>, quota: usize) {
+    fn step(&self, id: TaskId<'a>, quota: usize, execs: &mut usize) {
         let Some(mut task) = (unsafe { id.0.take() }) else { return };
         if id.0.cancelled() {
             drop(task);
@@ -66,7 +66,7 @@ impl<'a> Shared<'a> {
         let mut left = Quota::from(quota);
         let flow = task.exec(&mut Spawn { shared: self, me: &id, recursable }, &mut left);
         self.spent.fetch_add(quota - left.left(), Ordering::AcqRel);
-        self.execs.fetch_add(1, Ordering::Relaxed);
+        *execs = execs.wrapping_add(1);
         let again = match (flow, recursable, left.exhausted()) {
             (Flow::Done, ..) => false,
             (Flow::Again, true, _) | (Flow::Yield, _, true) => true,
@@ -89,15 +89,26 @@ impl<'a> Shared<'a> {
     }
 }
 
-struct Worker<'s, 'a>(&'s Shared<'a>);
+struct Worker<'s, 'a> {
+    shared: &'s Shared<'a>,
+    execs: usize,
+}
 
 impl Worker<'_, '_> {
-    fn work(self) {
-        let s = self.0;
+    fn work(mut self) {
+        let s = self.shared;
         while !s.halt.load(Ordering::Acquire) {
             let Some(quota) = s.quota() else { return };
             let Some(id) = s.ready.pop() else { return };
-            s.step(id, quota);
+            s.step(id, quota, &mut self.execs);
+        }
+    }
+}
+
+impl Drop for Worker<'_, '_> {
+    fn drop(&mut self) {
+        if self.execs != 0 {
+            self.shared.execs.fetch_add(self.execs, Ordering::Relaxed);
         }
     }
 }
@@ -160,14 +171,14 @@ impl<'a> Queue<'a> {
 
     pub fn run(&mut self) -> Result<Ran, Fault> {
         self.begin();
-        Worker(&self.shared).work();
+        Worker { shared: &self.shared, execs: 0 }.work();
         self.end()
     }
 
     pub fn run_on(&mut self, pool: &dyn Pool) -> Result<Ran, Fault> {
         self.begin();
         let shared = &self.shared;
-        let jobs: Vec<Job<'_>> = (0..pool.threads().max(1)).map(|_| Box::new(move || Worker(shared).work()) as Job<'_>).collect();
+        let jobs: Vec<Job<'_>> = (0..pool.threads().max(1)).map(|_| Box::new(move || Worker { shared, execs: 0 }.work()) as Job<'_>).collect();
         pool.run(jobs);
         self.end()
     }
