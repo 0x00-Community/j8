@@ -10,6 +10,7 @@ use core::time::Duration;
 use std::sync::OnceLock;
 
 pub(crate) mod waiters;
+pub(crate) mod wait_async;
 pub use waiters::WaitResult;
 
 use crate::{Error, Termination};
@@ -209,7 +210,12 @@ impl SharedMemory {
     }
 
     pub fn notify(&self, at: usize, limit: usize) -> usize {
-        self.waiters.get().map_or(0, |queues| queues.notify(at, limit))
+        self.waiters.get().map_or(0, |queues| {
+            let notice = queues.notify(at, limit, None);
+            let count = notice.count;
+            notice.wake();
+            count
+        })
     }
 
     fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {

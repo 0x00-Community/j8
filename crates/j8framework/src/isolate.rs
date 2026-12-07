@@ -123,6 +123,7 @@ pub struct Isolate<'p> {
     stop: Arc<Termination>,
     exception: Option<ScopeGlobal<'p, ValueBrand>>,
     parked: core::cell::RefCell<Parked<'p>>,
+    async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
     stack_size: usize,
     allow_atomics_wait: bool,
@@ -150,6 +151,7 @@ impl<'p> Isolate<'p> {
             stop,
             exception: None,
             parked: core::cell::RefCell::default(),
+            async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
@@ -212,6 +214,7 @@ impl<'p> Isolate<'p> {
         let spawned = self.spawned.as_ref();
         let timers = self.timers.as_ref();
         let parked = &self.parked;
+        let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let shares = &mut self.shares;
@@ -236,6 +239,7 @@ impl<'p> Isolate<'p> {
                 timers: timers.map(|t| unsafe { rebrand_ref(t) }),
                 stop,
                 parked: unsafe { rebrand_ref(parked) },
+                async_waits: unsafe { rebrand_ref(async_waits) },
                 spare_regs: Vec::new(),
                 heap_limit: heap_limit.map(|l| unsafe { rebrand_ref(l) }),
                 stack_limit: Scope::stack_limit_here(stack_size),

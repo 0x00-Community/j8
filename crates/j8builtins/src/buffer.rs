@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData, WaitResult};
+use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData};
 
 use crate::{Args, Installer};
 
@@ -578,7 +578,7 @@ impl Buffers {
         Ok((n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0).into())
     }
 
-    fn wait<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    fn wait<'scope, const ASYNC: bool>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (kind, view, len) = Self::integer_array(a, args.at(0), true)?;
         let memory = match &view.buffer.borrow().kind {
             ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).map(Arc::clone),
@@ -592,15 +592,15 @@ impl Buffers {
         };
         let timeout = a.to_number(args.at(3))?;
         let timeout = if timeout.is_nan() { None } else { Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok() };
+        let expected = Self::raw(&kind.encode(&v));
+        if ASYNC {
+            return a.wait_async(memory, at, kind.size(), expected, timeout);
+        }
         if !a.can_block() {
             return Err(a.throw(ErrorKind::Type, "This agent is not allowed to block"));
         }
-        let result = match memory.wait(at, kind.size(), Self::raw(&kind.encode(&v)), timeout, a.stop)? {
-            WaitResult::NotEqual => "not-equal",
-            WaitResult::TimedOut => "timed-out",
-            WaitResult::Ok => "ok",
-        };
-        Ok(a.string(result).into())
+        let result = memory.wait(at, kind.size(), expected, timeout, a.stop)?;
+        Ok(a.string(result.text()).into())
     }
 
     fn notify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -612,10 +612,11 @@ impl Buffers {
             let limit = a.to_integer_or_infinity(args.at(2))?.max(0.0) as usize;
             limit
         };
-        let count = match &buffer.borrow().kind {
-            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).map_or(0, |mem| mem.notify(at, limit)),
-            _ => 0,
+        let memory = match &buffer.borrow().kind {
+            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).cloned(),
+            _ => None,
         };
+        let count = if let Some(memory) = memory { a.notify_waiters(&memory, at, limit)? } else { 0 };
         Ok(Self::number(count))
     }
 
@@ -706,7 +707,7 @@ impl<'scope> Installer<'_, 'scope> {
         }
         tag(dv, "DataView");
         let atomics = self.plain();
-        let methods: [(&str, j8framework::NativeFn, u32); 13] = [
+        let methods: [(&str, j8framework::NativeFn, u32); 14] = [
             ("add", Buffers::add, 3),
             ("and", Buffers::and, 3),
             ("compareExchange", Buffers::compare_exchange, 4),
@@ -718,7 +719,8 @@ impl<'scope> Installer<'_, 'scope> {
             ("pause", Buffers::pause, 0),
             ("store", Buffers::store, 3),
             ("sub", Buffers::sub, 3),
-            ("wait", Buffers::wait, 4),
+            ("wait", Buffers::wait::<false>, 4),
+            ("waitAsync", Buffers::wait::<true>, 4),
             ("xor", Buffers::xor, 3),
         ];
         for (name, f, n) in methods {
