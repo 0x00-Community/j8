@@ -9,6 +9,8 @@ use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, Error
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
 
+mod base64;
+
 struct Typed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -944,6 +946,11 @@ impl<'scope> Installer<'_, 'scope> {
             p.borrow_mut(self.mc).define("BYTES_PER_ELEMENT", fixed(bytes));
             self.set(p, "constructor", c.into());
             self.set(r.global, kind.name(), c.into());
+            if kind == ElementKind::Uint8 {
+                self.method(c, "fromBase64", base64::from_base64, 1);
+                self.method(p, "setFromBase64", base64::set_from_base64, 1);
+                self.method(p, "toBase64", base64::to_base64, 0);
+            }
         }
     }
 }
