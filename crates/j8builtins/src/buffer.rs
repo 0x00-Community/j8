@@ -1,7 +1,9 @@
 use j8framework::ValueKind;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::time::Duration;
 
-use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData, WaitResult};
 
 use crate::{Args, Installer};
 
@@ -55,7 +57,7 @@ impl Buffers {
 
     fn info(o: JsObject<'_>) -> (Option<usize>, Option<usize>) {
         match &o.borrow().kind {
-            ObjectKind::ArrayBuffer(b) => (b.bytes.as_deref().map(<[u8]>::len), b.max),
+            ObjectKind::ArrayBuffer(b) => (b.bytes.as_ref().map(Backing::len), b.max),
             _ => (None, None),
         }
     }
@@ -399,11 +401,16 @@ impl Buffers {
 
     fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, waitable: bool) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
         let (kind, view, len) = Self::integer_array(a, ta, waitable)?;
+        let at = Self::atomic_offset(a, kind, &view, len, index)?;
+        Ok((kind, view.buffer, at))
+    }
+
+    fn atomic_offset<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize, index: Value<'scope>) -> Result<usize, Error> {
         let i = a.to_index(index)?;
         if i >= len {
             return Err(a.throw(ErrorKind::Range, "Atomics access index out of range"));
         }
-        Ok((kind, view.buffer, view.offset + i * kind.size()))
+        Ok(view.offset + i * kind.size())
     }
 
     fn integer_array<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, waitable: bool) -> Result<(ElementKind, ViewData<'scope>, usize), Error> {
@@ -510,30 +517,45 @@ impl Buffers {
         Ok((n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0).into())
     }
 
-    fn shared(buffer: JsObject<'_>) -> bool {
-        matches!(&buffer.borrow().kind, ObjectKind::ArrayBuffer(b) if b.shared)
-    }
-
     fn wait<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, view, _) = Self::integer_array(a, args.at(0), true)?;
-        if !Self::shared(view.buffer) {
-            return Err(a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"));
+        let (kind, view, len) = Self::integer_array(a, args.at(0), true)?;
+        let memory = match &view.buffer.borrow().kind {
+            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes.as_ref().and_then(Backing::shared).map(Arc::clone),
+            _ => None,
+        }.ok_or_else(|| a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"))?;
+        let at = Self::atomic_offset(a, kind, &view, len, args.at(1))?;
+        let v = if kind.is_bigint() {
+            j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true))
+        } else {
+            j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?))
+        };
+        let timeout = a.to_number(args.at(3))?;
+        let timeout = if timeout.is_nan() { None } else { Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok() };
+        if !a.can_block() {
+            return Err(a.throw(ErrorKind::Type, "This agent is not allowed to block"));
         }
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
-        let v = if kind.is_bigint() { j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true)) } else { j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?)) };
-        let t = a.to_number(args.at(3))?;
-        let _ = if t.is_nan() { f64::INFINITY } else { t.max(0.0) };
-        let cur = Self::update(a, buffer, at, kind.size(), |_| None);
-        let result = if cur == Self::raw(&kind.encode(&v)) { "timed-out" } else { "not-equal" };
+        let result = match memory.wait(at, kind.size(), Self::raw(&kind.encode(&v)), timeout, a.stop)? {
+            WaitResult::NotEqual => "not-equal",
+            WaitResult::TimedOut => "timed-out",
+            WaitResult::Ok => "ok",
+        };
         Ok(a.string(result).into())
     }
 
     fn notify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, _, _) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
-        if args.at(2) != Value::Undefined {
-            a.to_integer_or_infinity(args.at(2))?;
-        }
-        Ok(0.0.into())
+        let (_, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), true)?;
+        let limit = if args.at(2) == Value::Undefined {
+            usize::MAX
+        } else {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "positive integer counts saturate at usize::MAX")]
+            let limit = a.to_integer_or_infinity(args.at(2))?.max(0.0) as usize;
+            limit
+        };
+        let count = match &buffer.borrow().kind {
+            ObjectKind::ArrayBuffer(b) if b.shared => b.bytes.as_ref().and_then(Backing::shared).map_or(0, |mem| mem.notify(at, limit)),
+            _ => 0,
+        };
+        Ok(Self::number(count))
     }
 
     fn pause<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
