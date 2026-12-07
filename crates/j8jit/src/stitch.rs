@@ -6,11 +6,12 @@ use core::fmt::Write;
 
 use j8executor::FrameSlots;
 use j8framework::{Layout, Value, ValueBits};
-use mlirpass::{HoleKind, Stencil, Stencils};
+use crate::stencil::{HoleKind, Stencil, Stencils};
 
 use crate::asm::{Asm, Label, RAX, RCX, RDI, RDX, RSI, R15, R8, R9, RBP};
 use crate::build::{Kind, OBJECT_TAG, STRING_TAG};
 use crate::codegen::{Exit, Generated, Reason, Sym, RETURNED};
+use crate::live::Template;
 use crate::ir::{Cond, FloatOp, Graph, Helper, IntOp, Op, Rep, Slot, B, Fs, V};
 use crate::runtime::{Ctx, Ret};
 
@@ -95,7 +96,7 @@ impl St {
     fn template(self) -> String {
         let mut t = Tpl::default();
         t.build(self);
-        format!("  llvm.func @{}(%ctx: i64, %fp: i64) attributes {{stencil}} {{\n{}    llvm.return\n  }}\n", self.name(), t.out)
+        Template::func(&self.name(), &t.out)
     }
 }
 
@@ -131,11 +132,11 @@ impl Tpl {
     }
 
     fn hole(&mut self, k: u8) -> String {
-        self.line(&format!("llvm.call @hole.{k}() : () -> i64"))
+        self.line(&Template::call(&format!("hole.{k}"), &[], &[], Some("i64")))
     }
 
     fn slot_ptr(&mut self, k: &str) -> String {
-        let o = self.line(&format!("llvm.call @slot.{k}() : () -> i64"));
+        let o = self.line(&Template::call(&format!("slot.{k}"), &[], &[], Some("i64")));
         let p = self.line(&format!("llvm.add %fp, {o} : i64"));
         self.line(&format!("llvm.inttoptr {p} : i64 to !llvm.ptr"))
     }
@@ -191,11 +192,11 @@ impl Tpl {
     fn exit_if(&mut self, c: &str, jump: u8) {
         let (fail, ok) = (self.label(), self.label());
         self.stmt(&format!("llvm.cond_br {c}, {fail}, {ok}"));
-        let _ = writeln!(self.out, "  {fail}:\n    llvm.call @jump.{jump}() : () -> ()\n    llvm.unreachable\n  {ok}:");
+        let _ = writeln!(self.out, "  {fail}:\n    {}\n    llvm.unreachable\n  {ok}:", Template::call(&format!("jump.{jump}"), &[], &[], None));
     }
 
     fn icmp(&mut self, p: &str, a: &str, b: &str, ty: &str) -> String {
-        self.line(&format!("llvm.icmp \"{p}\" {a}, {b} : {ty}"))
+        self.line(&Template::icmp(p, a, b, ty))
     }
 
     fn icmp64(&mut self, p: &str, a: &str, b: u64) -> String {
@@ -219,14 +220,14 @@ impl Tpl {
     }
 
     fn call(&mut self, callee: &str, args: &[String]) -> String {
-        let tys = vec!["i64"; args.len()].join(", ");
-        self.line(&format!("llvm.call @{callee}({}) : ({tys}) -> i64", args.join(", ")))
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.line(&Template::call(callee, &args, &vec!["i64"; args.len()], Some("i64")))
     }
 
     fn integral(&mut self, f: &str, raw: &str, jump: u8) -> String {
         let i = self.line(&format!("llvm.fptosi {f} : f64 to i32"));
         let back = self.line(&format!("llvm.sitofp {i} : i32 to f64"));
-        let inexact = self.line(&format!("llvm.fcmp \"une\" {f}, {back} : f64"));
+        let inexact = self.line(&Template::fcmp("une", &f, &back));
         self.exit_if(&inexact, jump);
         let zero = self.c32(0);
         let z = self.icmp("eq", &i, &zero, "i32");
@@ -269,7 +270,7 @@ impl Tpl {
             St::BoxFloat => {
                 let f = self.read(0, "f64");
                 let bits = self.line(&format!("llvm.bitcast {f} : f64 to i64"));
-                let nan = self.line(&format!("llvm.fcmp \"uno\" {f}, {f} : f64"));
+                let nan = self.line(&Template::fcmp("uno", &f, &f));
                 let canon = self.c64(ValueBits::CANONICAL_NAN);
                 let r = self.line(&format!("llvm.select {nan}, {canon}, {bits} : i1, i64"));
                 self.write(&r, "i64");
@@ -415,7 +416,7 @@ impl Tpl {
                     Cond::Eq => "oeq",
                     Cond::Ne => "one",
                 };
-                let r = self.line(&format!("llvm.fcmp \"{p}\" {a}, {b} : f64"));
+                let r = self.line(&Template::fcmp(p, &a, &b));
                 self.write_bool(&r);
             }
             St::LoadWord(ptr) => {
@@ -1287,5 +1288,15 @@ impl<'g, 't> Stitch<'g, 't> {
         let at = self.a.call_abs(0);
         self.relocs.push((at, Sym::Deopt));
         self.a.jmp(self.epilogue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stencils_compile() {
+        if let Err(e) = super::Table::compile(&crate::Compiler::default()) {
+            panic!("{e:?}");
+        }
     }
 }

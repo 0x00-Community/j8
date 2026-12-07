@@ -18,6 +18,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "anstream"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85c097ce94629611e0a15ef1078a2fe2ce3b4a0f4b44708e85eeb09dd5f188eb"
+dependencies = [
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0571a23d2188b4aae7adc1df454cc81d6232cf37674fa717ac119f6c74d0dc1"
+dependencies = [
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle-query"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -73,6 +123,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+ "clap_derive",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
 name = "clear-cache"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -81,6 +171,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "colorchoice"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compact_str"
@@ -198,6 +294,12 @@ dependencies = [
  "equivalent",
  "foldhash",
 ]
+
+[[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "icu_calendar"
@@ -606,6 +708,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "is_terminal_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -748,7 +856,7 @@ dependencies = [
  "j8framework",
  "j8lockfree",
  "libc",
- "mlirpass",
+ "mliruno",
  "moremath",
  "region",
 ]
@@ -884,12 +992,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mlirformat"
-version = "0.9.1"
+name = "mlircontext"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32f769f63eb872a950159a5e2769a8b9fc1ab46c3e745371d25eaeba3e2da9ce"
+checksum = "5d5f669aa61997483ea616f5ece2eaf2c724fba05f2b2c537f43683e6aa393ca"
 dependencies = [
- "mlirformat-macros",
  "moremath",
  "serde",
  "smallvec",
@@ -897,11 +1004,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlirformat-macros"
-version = "0.9.0"
+name = "mlirformat"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f5f571fe71c9447f5ae610cecfa588cff2282f982f43ce249218babf06c911"
+checksum = "50e38cd55173b1b50af05855a16fb9f2490b9444d6f720605258f788b329e510"
 dependencies = [
+ "mlircontext",
+ "mlirformat-macros",
+ "moremath",
+ "smallvec",
+]
+
+[[package]]
+name = "mlirformat-macros"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61b16d4ab862483969304c41ed473a9f19f56381179a2b619f09d60dc9c32df3"
+dependencies = [
+ "mlircontext",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -909,44 +1029,54 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.13.4"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da4cc1aff7cc4eda887027f47e4997c6733e1a378ea34bc5084da1e552d12d7d"
+checksum = "756a34d4d669b43b9f14500c7655a5abe02b6fe5ae22ad80977a167921812eff"
 dependencies = [
- "libm",
+ "mlircontext",
  "mlirformat",
- "mlirpass-macros",
  "moremath",
- "serde",
- "smallvec",
- "thiserror",
 ]
 
 [[package]]
-name = "mlirpass-macros"
-version = "0.5.0"
+name = "mlirtarget"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80fcefcc17a46729cc9c132d15c13bc1ebe955765e0603a1c9440efabd800d56"
+checksum = "a29a6af6a2e2582e5244cccf0c97761b7823610381c123e9e416a1bbcc715cbc"
 dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "mlircontext",
+ "mlirformat",
+ "moremath",
+]
+
+[[package]]
+name = "mliruno"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d01ed4fc6b22be6c7105983266f20caab1301cc9b6c8e422f12123293b28a14f"
+dependencies = [
+ "clap",
+ "mlircontext",
+ "mlirformat",
+ "mlirpass",
+ "mlirtarget",
+ "moremath",
 ]
 
 [[package]]
 name = "moremath"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "222dac42f563bfc4a31cd3b66903973f70d3864c760db64c1e512dcbe31111f0"
+checksum = "8ed37cb34d17d460409c667e3efa06fac4989358699c57ae0292897af6d47e6e"
 dependencies = [
  "moremath-macros",
 ]
 
 [[package]]
 name = "moremath-macros"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2b348c5959e73e3edf51d9a6e54fa7a1dd7fa2cfc357b7e79eb9104e8ce4caf"
+checksum = "4e0185fd50e725730729f92433ae4278e9192d09644f81a0f5d5156370603fb0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1008,6 +1138,12 @@ dependencies = [
  "autocfg",
  "libm",
 ]
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oxc_allocator"
@@ -1530,6 +1666,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1666,6 +1808,12 @@ checksum = "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
 dependencies = [
  "utf_types",
 ]
+
+[[package]]
+name = "utf8parse"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utf_types"

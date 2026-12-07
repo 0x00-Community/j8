@@ -1,6 +1,6 @@
 [package]
 name = "j8jit"
-description = "j8 JIT: bytecode ⇒ speculative graph ⇒ machine code, emitted directly or stitched from stencils mlirpass compiles once (x86-64, AArch64), plus the scheduling (picks hot functions, loads the machine code and replaces interpretation; falls back to the interpreter when a fast path doesn't hold)"
+description = "j8 JIT: bytecode ⇒ speculative graph ⇒ machine code, emitted directly or stitched from stencils mliruno compiles once (x86-64, AArch64), plus the scheduling (picks hot functions, loads the machine code and replaces interpretation; falls back to the interpreter when a fast path doesn't hold)"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ j8framework.workspace = true
 j8bytecode.workspace = true
 j8executor.workspace = true
 j8lockfree.workspace = true
-mlirpass.workspace = true
+mliruno.workspace = true
 libc.workspace = true
 region.workspace = true
 clear-cache.workspace = true
