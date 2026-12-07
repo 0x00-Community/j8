@@ -2648,7 +2648,15 @@ impl Executor<'_> {
                 }
                 let strict = arg(3).as_number().is_some_and(|x| x != 0.0);
                 let src = s.source_text();
-                let module = match Module::compile_direct(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info()) {
+                let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
+                    Some(index) => match loaded.func.bytecode.constants.get(index as usize - 1) {
+                        Some(Constant::Scope(scope)) => scope.variables.as_slice(),
+                        _ => &[],
+                    },
+                    None => &[],
+                };
+                let module = match j8compiler::compile_direct_with_parameters(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters) {
                     Ok(m) => m,
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),

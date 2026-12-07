@@ -838,3 +838,70 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
         assert_eq!(rt.text(&result), "5|3|255,102,111,111,255,255|Zm9v|TypeError");
     });
 }
+
+#[test]
+fn direct_eval_cannot_redeclare_parameters_during_initialization() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(r#"
+            globalThis.results = [];
+            const checks = [
+                async (a = eval('var a = 42')) => a,
+                async ({x} = {}, b = eval('function x() {}')) => b,
+                async function(a = eval('var arguments')) { return a; },
+                async (a = eval("eval('var a = 42')")) => a,
+                async (a = eval('"use strict"; var a = 42; a')) => a,
+                async (a = eval('let a = 42; a')) => a,
+                async (a = (0, eval)('var j8IndirectA = 42; j8IndirectA')) => a,
+                async (j8OptionalA = eval?.('var j8OptionalA = 42; j8OptionalA')) => j8OptionalA,
+                async (a = eval('{ function a() {} } 42')) => a,
+                async (a = 1) => { eval('var a = 42'); return a; },
+            ];
+            Promise.all(checks.map(f => f().catch(e => e.name))).then(values => { results = values; });
+        "#, "eval-params.js").expect("script runs");
+        rt.run_until_idle().expect("promises settle");
+        let r = rt.eval("results.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "SyntaxError|SyntaxError|SyntaxError|SyntaxError|42|42|42|42|42|42");
+    });
+}
+
+#[test]
+fn suspended_destructuring_closes_the_inner_iterator() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(r"
+            globalThis.results = [];
+            async function check(closeResult, injectedThrow) {
+                let closes = 0;
+                let body = 0;
+                const iterable = {
+                    [Symbol.iterator]() {
+                        return {
+                            next() { return {done: false, value: undefined}; },
+                            return() { closes++; return closeResult; },
+                        };
+                    },
+                };
+                async function *gen() {
+                    for await ([{} = yield] of [iterable]) body++;
+                }
+                const iter = gen();
+                const started = await iter.next();
+                let completion;
+                try {
+                    const result = await (injectedThrow ? iter.throw('original') : iter.return(42));
+                    completion = result.done + ':' + result.value;
+                } catch (e) {
+                    completion = e === 'original' ? e : e.name;
+                }
+                return [started.done, closes, body, completion].join(':');
+            }
+            Promise.all([check(null, false), check({}, false), check(null, true)]).then(values => { results = values; });
+        ", "iterator-close.js").expect("script runs");
+        rt.run_until_idle().expect("promises settle");
+        let r = rt.eval("results.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "false:1:0:TypeError|false:1:0:true:42|false:1:0:original");
+    });
+}
