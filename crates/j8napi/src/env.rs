@@ -15,8 +15,11 @@ use crate::{Finalize, Handle, Status};
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     base: usize,
-    escape: Option<(usize, bool)>,
+    // `None` is unescapable, `ESCAPED` is consumed, and live slots store the index plus two.
+    escape: Option<NonZeroUsize>,
 }
+
+const ESCAPED: NonZeroUsize = NonZeroUsize::MIN;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pending {
@@ -136,7 +139,7 @@ impl Env<'_> {
         let escape = escapable.then(|| {
             let mut h = self.handles.borrow_mut();
             h.push(Value::Undefined.bits());
-            (h.len() - 1, false)
+            NonZeroUsize::new(h.len() + 1).expect("an escape slot is nonzero")
         });
         let base = self.handles.borrow().len();
         let mut s = self.scopes.borrow_mut();
@@ -157,12 +160,12 @@ impl Env<'_> {
     pub fn escape(&self, scope: *mut c_void, v: Value<'_>) -> Result<Handle, Status> {
         let mut s = self.scopes.borrow_mut();
         let sc = s.get_mut(scope.addr().checked_sub(1).ok_or(Status::InvalidArg)?).ok_or(Status::InvalidArg)?;
-        let (slot, escaped) = sc.escape.as_mut().ok_or(Status::InvalidArg)?;
-        if *escaped {
+        let slot = sc.escape.ok_or(Status::InvalidArg)?;
+        if slot == ESCAPED {
             return Err(Status::EscapeCalledTwice);
         }
-        *escaped = true;
-        let at = *slot;
+        sc.escape = Some(ESCAPED);
+        let at = slot.get() - 2;
         *self.handles.borrow_mut().get_mut(at).ok_or(Status::InvalidArg)? = v.bits();
         Ok(Handle(NonZeroUsize::new(at + 1)))
     }
