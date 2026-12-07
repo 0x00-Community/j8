@@ -277,6 +277,9 @@ pub enum Op {
     /// Jump back by `off`: a loop back-edge with an interrupt check.
     #[op(code = 0x055, fmt = B, ext = Base, tiers = [generic], feedback = LoopCounter, safepoint, asm = "jloop", args = [none, none, off])]
     JumpLoop,
+    /// Jump by the 32-bit offset `imm`: for targets beyond the 16-bit offset of `B`.
+    #[op(code = 0x077, fmt = U, ext = Base, tiers = [generic], asm = "jl", args = [none, off])]
+    JumpLong,
     /// Branch when `a === b`.
     #[op(code = 0x056, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jeq")]
     JumpIfEq,

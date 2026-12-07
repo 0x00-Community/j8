@@ -2,6 +2,7 @@ extern crate alloc;
 extern crate self as j8bytecode;
 
 mod asm;
+mod code;
 mod codec;
 mod function;
 mod insn;
@@ -13,6 +14,7 @@ mod wasm_module;
 pub use asm::{Asm, AsmError};
 pub use insn::{Arg, Ext, FeedbackKind, Fmt, Insn, InsnError, OpSpec, Tier, Tiers};
 pub use isa::Op;
+pub use code::{Code, Function, Kind, KindMap, Unit};
 pub use codec::{BytecodeError, Decoded, Decoder, Encoder, Opcode, OperandScale, OperandSize, OperandValue, Operands};
 pub use v8::{Bytecode, FeedbackSlotKind, FunctionKind, ImplicitRegisterUse, Intrinsic, NativeContextIndex, OperandType, OperandTypeInfo, Register, Runtime, ScopeType, VariableMode};
 pub use wasm::{WasmBytecode, WasmOperandType};
