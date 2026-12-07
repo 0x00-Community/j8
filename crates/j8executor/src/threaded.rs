@@ -71,6 +71,12 @@ macro_rules! target {
     };
 }
 
+macro_rules! property_cache {
+    ($cx:ident, $pc:ident) => {
+        &$cx.prepared.ics[unsafe { (*$pc).property_cache } as usize]
+    };
+}
+
 macro_rules! reg {
     ($cx:ident, $regs:ident, $k:expr) => {{
         let k = $k;
@@ -284,7 +290,7 @@ handlers! {
     }
     get_named_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object() {
-            let ic = cx.prepared.property_ic(o[2] as usize).expect("a property feedback slot");
+            let ic = property_cache!(cx, pc);
             if let Some(v) = ic.get(ob) {
                 next!(cx, step!(pc), regs, v)
             }
@@ -322,7 +328,7 @@ handlers! {
 fn get_named_string<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
     let o = unsafe { &(*pc).operands };
     if let Some(s) = reg!(cx, regs, o[0]).as_string() {
-        let ic = cx.prepared.property_ic(o[2] as usize).expect("a property feedback slot");
+        let ic = property_cache!(cx, pc);
         if ic.names_length() {
             let n = u32::try_from(s.utf16_len()).unwrap_or(u32::MAX);
             next!(cx, step!(pc), regs, Value::Number(f64::from(n)))
@@ -545,7 +551,7 @@ handlers! {
     }
     set_named_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object()
-            && cx.prepared.property_ic(o[2] as usize).expect("a property feedback slot").set(cx.a.mc, ob, acc, true)
+            && property_cache!(cx, pc).set(cx.a.mc, ob, acc, true)
         {
             next!(cx, step!(pc), regs, acc)
         }
@@ -553,7 +559,7 @@ handlers! {
     }
     define_named_own_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object()
-            && cx.prepared.property_ic(o[2] as usize).expect("a property feedback slot").set(cx.a.mc, ob, acc, false)
+            && property_cache!(cx, pc).set(cx.a.mc, ob, acc, false)
         {
             next!(cx, step!(pc), regs, acc)
         }
