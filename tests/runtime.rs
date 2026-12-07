@@ -905,3 +905,105 @@ fn suspended_destructuring_closes_the_inner_iterator() {
         assert_eq!(rt.text(&r), "false:1:0:TypeError|false:1:0:true:42|false:1:0:original");
     });
 }
+
+mod atomics_wait {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use j8::builtins::Builtins;
+    use j8::frame::{CreateParams, Isolate, Property, Source};
+    use j8::{IntoJs, Shared, SharedMemory};
+    use j8executor::Executor;
+    use j8platform::DefaultPlatform;
+
+    fn with_agent(shared: Shared, allow_atomics_wait: bool, test: impl FnOnce(&mut dyn FnMut(&str) -> String)) {
+        let platform = DefaultPlatform::default();
+        let mut isolate = Isolate::new(&platform, CreateParams { allow_atomics_wait, ..CreateParams::default() });
+        let context = isolate.create_context(&Builtins);
+        let executor = Executor::default();
+        isolate.enter(&context, &executor, |a| {
+            let shared = shared.into_js(a).unwrap();
+            a.define(a.context.global, "shared", Property::data(shared)).unwrap();
+        });
+        test(&mut |text| {
+            let value = executor.eval(&mut isolate, &context, &Source { text, file: "agent.js" }).unwrap();
+            isolate.enter(&context, &executor, |a| {
+                let value = a.local(&value);
+                a.to_string(value).unwrap().to_string()
+            })
+        });
+    }
+
+    #[test]
+    fn notify_across_agents_uses_the_shared_backing_and_byte_offset() {
+        let shared = Shared(SharedMemory::new(32, None).unwrap());
+        let other = Shared(SharedMemory::new(32, None).unwrap());
+        let (waiting, start) = mpsc::channel();
+        thread::scope(|scope| {
+            let backing = shared.clone();
+            let worker = scope.spawn(move || with_agent(backing, true, |eval| {
+                assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
+                waiting.send(()).unwrap();
+                assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
+            }));
+            start.recv_timeout(Duration::from_secs(2)).unwrap();
+            with_agent(other, false, |eval| assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0"));
+            with_agent(shared, false, |eval| {
+                assert_eq!(eval("Atomics.notify(new Int32Array(shared), 1)"), "0");
+                assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2, -3)"), "0");
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let count = eval("Atomics.notify(new Int32Array(shared), 2, 1.9)");
+                    if count == "1" {
+                        break;
+                    }
+                    assert_eq!(count, "0");
+                    assert!(Instant::now() < deadline, "the other isolate never joined the waiter list");
+                    thread::yield_now();
+                }
+                assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0");
+            });
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn wait_checks_agent_permission_after_coercions() {
+        let shared = Shared(SharedMemory::new(16, None).unwrap());
+        with_agent(shared, false, |eval| {
+            assert_eq!(eval(r#"{
+                const ta = new Int32Array(shared);
+                const order = [];
+                const item = (name, value) => ({valueOf() {order.push(name); return value;}});
+                try { Atomics.wait(ta, item('index', 0), item('value', 1), item('timeout', 0)); }
+                catch (e) { [e.name, ...order].join(','); }
+            }"#), "TypeError,index,value,timeout");
+            assert_eq!(eval(r#"try {
+                Atomics.wait(new Int32Array(1), {valueOf() { throw new Error('index'); }}, 0, 0);
+            } catch (e) { e.name; }"#), "TypeError");
+            assert_eq!(eval(r#"try {
+                Atomics.notify(new Int32Array(1), 1, {valueOf() { throw new Error('count'); }});
+            } catch (e) { e.name; }"#), "RangeError");
+            assert_eq!(eval(r#"try {
+                Atomics.notify(new Int32Array(1), 0, {valueOf() { throw new SyntaxError('count'); }});
+            } catch (e) { e.name; }"#), "SyntaxError");
+            assert_eq!(eval("Atomics.notify(new BigInt64Array(1), 0, Infinity)"), "0");
+        });
+    }
+
+    #[test]
+    fn real_timeout_removes_the_waiter_and_does_not_change_memory() {
+        let shared = Shared(SharedMemory::new(8, None).unwrap());
+        with_agent(shared, true, |eval| {
+            assert_eq!(eval("Atomics.wait(new Int32Array(shared), 0, 1, -Infinity)"), "not-equal");
+            assert_eq!(eval("Atomics.wait(new Int32Array(shared), 0, 4294967296, 0)"), "timed-out");
+            assert_eq!(eval("Atomics.wait(new BigInt64Array(shared), 0, 18446744073709551616n, 0)"), "timed-out");
+            let start = Instant::now();
+            assert_eq!(eval("Atomics.wait(new Int32Array(shared), 0, 0, 25)"), "timed-out");
+            assert!(start.elapsed() >= Duration::from_millis(25));
+            assert_eq!(eval("Atomics.notify(new BigInt64Array(shared), 0)"), "0");
+            assert_eq!(eval("Atomics.load(new BigInt64Array(shared), 0)"), "0");
+        });
+    }
+}
