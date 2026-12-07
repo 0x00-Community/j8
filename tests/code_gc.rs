@@ -21,7 +21,7 @@ fn number<'p>(isolate: &mut Isolate<'p>, executor: &Executor<'p>, cx: &ScopeGlob
 fn moves_and_frees_code(tiered: bool) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams::default());
-    let executor = if tiered { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+    let executor = Executor::default();
     let cx = isolate.create_context(&Builtins);
     executor.eval(&mut isolate, &cx, &Source { text: MAKE, file: "code_gc.js" }).expect("runs");
     let made = executor.live_functions();

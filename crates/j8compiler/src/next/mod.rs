@@ -294,6 +294,29 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 }
 
+impl crate::Compile for Unit {
+    fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error> {
+        Compiler::compile_script(src, kind, None, false, debug, EvalCaller::default())
+    }
+
+    fn compile_direct(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
+        compile_direct_unit(src, strict, hidden, debug, &[], EvalCaller::default())
+    }
+
+    fn compile_eval(src: &Source<'_>, kind: CodeKind, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
+        Compiler::compile_script(src, kind, None, hidden, debug, EvalCaller::default())
+    }
+
+    fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Self, ModuleInfo), Error> {
+        Compiler::compile_module(src, debug)
+    }
+}
+
+/// A direct eval: `parameters` are the caller's parameter bindings a sloppy eval shares, `caller` what it may refer to.
+pub fn compile_direct_unit(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo, parameters: &[ContextVariable], caller: EvalCaller) -> Result<Unit, Error> {
+    Compiler::compile_script(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller)
+}
+
 impl Compiler<'_, '_> {
     /// A script, or the code of an indirect / direct eval.
     pub(crate) fn compile_script(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Unit, Error> {
@@ -598,6 +621,13 @@ impl<'a> Compiler<'a, '_> {
         self.op_n(Op::DefineNamed, value, obj, k);
     }
 
+    /// A dynamically scoped access to `name`, looked up from the innermost context: `op d, ctx, #name`.
+    fn lookup_op(&mut self, op: Op, d: Reg, name: &str) {
+        let k = self.name(name);
+        let ctx = self.context();
+        self.op_n(op, d, ctx, k);
+    }
+
     /// `B` with one register: `jt`, `jf`, `jundef`, `jnullish`, `jreceiver`…
     fn branch_if(&mut self, op: Op, a: Reg, label: &mut Label) {
         self.e().branch(op, a.0, 0, label);
@@ -672,6 +702,23 @@ mod tests {
         assert!(text.contains("mul"), "{text}");
         assert!(text.contains("add"), "{text}");
         assert!(text.contains("ret"), "{text}");
+    }
+
+    /// Prints the code of the script in `J8_LIST` (a file path or the source itself): a debugging aid.
+    #[test]
+    #[ignore = "a debugging aid: J8_LIST=<file or source> cargo test -p j8compiler list -- --ignored --nocapture"]
+    fn list() {
+        let Some(arg) = std::env::var_os("J8_LIST") else { return };
+        let arg = arg.to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&arg).unwrap_or(arg);
+        let unit = compile(&text);
+        for (i, f) in unit.functions.iter().enumerate() {
+            println!("== {i} {} params={} registers={} handlers={:?}", f.name, f.code.params, f.code.registers, f.code.handlers);
+            for (k, c) in f.code.constants.iter().enumerate() {
+                println!("  #{k} {c:?}");
+            }
+            println!("{}", Asm::print(&f.code.insns).expect("valid instructions"));
+        }
     }
 
     #[test]

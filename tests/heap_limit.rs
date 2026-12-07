@@ -15,7 +15,7 @@ const GARBAGE: &str = "(function () { let n = 0; for (let i = 0; i < 500; i++) n
 fn limited<R>(jit: bool, callback: Option<HeapLimitCallback<'static>>, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let executor = Executor::default();
         let js = set.spawn(executor, &Builtins);
         js.set_heap_limit(NonZeroUsize::new(LIMIT), callback);
         f(&js)

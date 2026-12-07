@@ -95,8 +95,12 @@ impl<'a> Compiler<'a, '_> {
                     None
                 }
                 DeclKind::Arguments if self.used.contains(&d.key) => {
-                    let mapped = self.frame().simple_params && !self.frame().strict;
-                    self.e().wide(if mapped { Op::NewMappedArguments } else { Op::NewUnmappedArguments }, hole, 0);
+                    if self.frame().simple_params && !self.frame().strict {
+                        let ctx = self.context();
+                        self.op(Op::NewMappedArguments, hole, ctx, Reg(0));
+                    } else {
+                        self.e().wide(Op::NewUnmappedArguments, hole, 0);
+                    }
                     self.init_binding(b, hole);
                     None
                 }
@@ -227,10 +231,7 @@ impl<'a> Compiler<'a, '_> {
                 let k = self.name(g);
                 self.op_k(Op::LoadGlobalTypeof, d, k);
             }
-            Place::Lookup(g) => {
-                let k = self.name(g);
-                self.op_k(Op::LoadLookupTypeof, d, k);
-            }
+            Place::Lookup(g) => self.lookup_op(Op::LoadLookupTypeof, d, g),
             _ => self.load_at(name, 0, d),
         }
     }
@@ -286,10 +287,7 @@ impl<'a> Compiler<'a, '_> {
                 self.op_k(Op::LoadGlobal, d, k);
             }
             Place::Import(cell) => _ = self.e().wide(Op::LoadModule, d, cell.cast_unsigned()),
-            Place::Lookup(g) => {
-                let k = self.name(g);
-                self.op_k(Op::LoadLookup, d, k);
-            }
+            Place::Lookup(g) => self.lookup_op(Op::LoadLookup, d, g),
         }
     }
 
@@ -358,9 +356,8 @@ impl<'a> Compiler<'a, '_> {
             }
             Place::Import(_) => self.throw_const_assign(),
             Place::Lookup(g) => {
-                let k = self.name(g);
                 let op = if self.strict_here() { Op::StoreLookupStrict } else { Op::StoreLookupSloppy };
-                self.op_k(op, v, k);
+                self.lookup_op(op, v, g);
             }
         }
     }
@@ -401,10 +398,7 @@ impl<'a> Compiler<'a, '_> {
                     None => {}
                 }
             }
-            None if eval => {
-                let k = self.name(name);
-                self.op_k(Op::StoreLookupHoisting, v, k);
-            }
+            None if eval => self.lookup_op(Op::StoreLookupHoisting, v, name),
             None => {
                 let k = self.name(name);
                 self.op_k(Op::StoreGlobalSloppy, v, k);

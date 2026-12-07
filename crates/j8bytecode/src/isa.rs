@@ -403,8 +403,8 @@ pub enum Op {
     /// `d = ` the template object `#k`.
     #[op(code = 0x206, fmt = U, ext = J, tiers = [generic], safepoint, asm = "get.template", args = [reg, pool])]
     GetTemplateObject,
-    /// `d = ` a sloppy `arguments` object.
-    #[op(code = 0x207, fmt = U, ext = J, tiers = [generic], safepoint, asm = "args.mapped", args = [reg, none])]
+    /// `d = ` a sloppy `arguments` object whose elements alias the parameters held in context `a`.
+    #[op(code = 0x207, fmt = R, ext = J, tiers = [generic], safepoint, asm = "args.mapped", args = [reg, reg, none])]
     NewMappedArguments,
     /// `d = ` a strict `arguments` object.
     #[op(code = 0x208, fmt = U, ext = J, tiers = [generic], safepoint, asm = "args.unmapped", args = [reg, none])]
@@ -465,20 +465,20 @@ pub enum Op {
     /// Global `#name = d` in strict code: an undeclared name throws.
     #[op(code = 0x21a, fmt = U, ext = J, tiers = [generic, guarded], feedback = Global, safepoint, asm = "st.global", args = [reg, pool])]
     StoreGlobal,
-    /// `d = ` the dynamically scoped `#name`.
-    #[op(code = 0x21b, fmt = U, ext = J, tiers = [generic], safepoint, asm = "ld.lookup", args = [reg, pool])]
+    /// `d = ` the dynamically scoped `#name`, looked up from context `a`.
+    #[op(code = 0x21b, fmt = I, ext = J, tiers = [generic], safepoint, asm = "ld.lookup", args = [reg, reg, pool])]
     LoadLookup,
-    /// `d = ` the dynamically scoped `#name` inside `typeof`.
-    #[op(code = 0x21c, fmt = U, ext = J, tiers = [generic], safepoint, asm = "ld.lookup.typeof", args = [reg, pool])]
+    /// `d = ` the dynamically scoped `#name` inside `typeof`, looked up from context `a`.
+    #[op(code = 0x21c, fmt = I, ext = J, tiers = [generic], safepoint, asm = "ld.lookup.typeof", args = [reg, reg, pool])]
     LoadLookupTypeof,
-    /// Dynamically scoped `#name = d` (strict).
-    #[op(code = 0x21d, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup", args = [reg, pool])]
+    /// Dynamically scoped `#name = d` (strict), looked up from context `a`.
+    #[op(code = 0x21d, fmt = I, ext = J, tiers = [generic], safepoint, asm = "st.lookup", args = [reg, reg, pool])]
     StoreLookupStrict,
-    /// Dynamically scoped `#name = d` (sloppy).
-    #[op(code = 0x21e, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup.sloppy", args = [reg, pool])]
+    /// Dynamically scoped `#name = d` (sloppy), looked up from context `a`.
+    #[op(code = 0x21e, fmt = I, ext = J, tiers = [generic], safepoint, asm = "st.lookup.sloppy", args = [reg, reg, pool])]
     StoreLookupSloppy,
-    /// `d = delete #name`.
-    #[op(code = 0x21f, fmt = U, ext = J, tiers = [generic], safepoint, asm = "del.lookup", args = [reg, pool])]
+    /// `d = delete #name`, looked up from context `a`.
+    #[op(code = 0x21f, fmt = I, ext = J, tiers = [generic], safepoint, asm = "del.lookup", args = [reg, reg, pool])]
     DeleteLookup,
     /// `d = ` module variable `imm` (imports negative).
     #[op(code = 0x220, fmt = U, ext = J, tiers = [generic], safepoint, asm = "ld.module")]
@@ -683,11 +683,12 @@ pub enum Op {
     /// `a[b] = d` in sloppy code: a failed assignment is ignored.
     #[op(code = 0x260, fmt = R, ext = J, tiers = [generic, guarded], feedback = Property, safepoint, asm = "set.keyed.sloppy")]
     SetKeyedSloppy,
-    /// Annex B.3.3: the function `d` is copied to the `var` named `#name` of the nearest function or eval scope.
-    #[op(code = 0x261, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup.hoist", args = [reg, pool])]
+    /// Annex B.3.3: the function `d` is copied to the `var` named `#name` of the function or eval scope nearest to
+    /// context `a`.
+    #[op(code = 0x261, fmt = I, ext = J, tiers = [generic], safepoint, asm = "st.lookup.hoist", args = [reg, reg, pool])]
     StoreLookupHoisting,
-    /// Initializes the dynamically scoped `this` with `d` (`super()` in a direct eval).
-    #[op(code = 0x262, fmt = U, ext = J, tiers = [generic], safepoint, asm = "st.lookup.this", args = [reg, none])]
+    /// Initializes the dynamically scoped `this`, looked up from context `a`, with `d` (`super()` in a direct eval).
+    #[op(code = 0x262, fmt = R, ext = J, tiers = [generic], safepoint, asm = "st.lookup.this", args = [reg, reg, none])]
     InitializeLookupThis,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.

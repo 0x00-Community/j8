@@ -32,7 +32,7 @@ impl Executor<'_> {
         let src = j8framework::Source { text, file: path };
         let (module, info) = match &self.cache {
             Some(cache) => cache.module(&src, self.debug_info())?,
-            None => <j8bytecode::Module as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
+            None => <j8bytecode::Unit as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
         let main = self.load(a.mc, module, alloc::sync::Arc::from(text));
         let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
@@ -60,7 +60,7 @@ impl Executor<'_> {
         };
         let mark = a.modules().len();
         let index = a.push_module(record);
-        self.module_of.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, index);
+        self.module_of.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
         for spec in &info.requests {
             let loaded = self.request_module(a, path, spec).and_then(|load| self.load_request(a, load));
@@ -131,7 +131,7 @@ impl Executor<'_> {
         if mods.len() > mark {
             let mut map = self.module_of.borrow_mut();
             for r in &mods[mark..] {
-                map.remove(&(r.main.0 - j8bytecode::Module::MAIN));
+                map.remove(&(r.main.0 - j8bytecode::Unit::MAIN));
             }
             drop(mods);
             a.truncate_modules(mark);
@@ -175,9 +175,9 @@ impl Executor<'_> {
         Ok(())
     }
 
-    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Module, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
+    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Unit, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
         let main = self.load(mc, module, text);
-        self.script_files.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, file.into());
+        self.script_files.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, file.into());
         main
     }
 

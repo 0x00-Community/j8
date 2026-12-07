@@ -22,7 +22,6 @@ const CASE_ENV: &str = "J8_TEST262_CASE";
 const UPDATE_ENV: &str = "J8_TEST262_UPDATE";
 const VERBOSE_ENV: &str = "J8_TEST262_VERBOSE";
 
-const JIT_ENV: &str = "J8_TEST262_JIT";
 
 const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
 
@@ -270,7 +269,7 @@ impl Case {
         }
         #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
         assert!(!crossheap, "{CROSSHEAP_ENV} needs the crossheap feature on Linux");
-        let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let executor = Executor::default();
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
@@ -336,7 +335,7 @@ impl Case {
 
     fn run_async_atomics(&self, platform: &Capture, strict: bool, allow_atomics_wait: bool) -> (Outcome, String) {
         let result = EventLoopSet::scope(platform, std::num::NonZeroUsize::MIN, |set| {
-            let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let executor = Executor::default();
             let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
             loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
             let execute = || {

@@ -503,7 +503,8 @@ impl<'a> Compiler<'a, '_> {
     /// After `super()`: `this = instance`, then the brand and the fields.
     pub(super) fn bind_this(&mut self, instance: Reg) {
         if self.in_inherited_eval() {
-            self.e().wide(Op::InitializeLookupThis, instance, 0);
+            let ctx = self.context();
+            self.op(Op::InitializeLookupThis, instance, ctx, Reg(0));
             self.define_instance_brand(instance, Hidden::EVAL_BRAND, true);
             self.run_field_initializer(instance, Hidden::EVAL_FIELDS);
         } else {

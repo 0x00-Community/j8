@@ -26,7 +26,6 @@ j8taskqueue = { workspace = true, optional = true }
 # Always used (the runtime's async queue); the `lockfree` feature only re-exports it
 j8lockfree.workspace = true
 j8compiler = { workspace = true, optional = true }
-j8jit = { workspace = true, optional = true }
 j8napi = { workspace = true, optional = true }
 
 # The root package re-exports by feature; every sub-crate is also published on crates.io and can be depended on directly
@@ -51,7 +50,7 @@ taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
 # j8::jit: the speculative JIT, bytecode ⇒ machine code (x86-64 Unix and Windows, AArch64 Linux)
-jit = ["executor", "dep:j8jit"]
+jit = ["executor"]
 # j8::Json<T>: Rust values crossing as JSON-shaped data through serde
 json = ["j8binding/json"]
 # j8::napi: Node-API (the C interface native addons link against)
@@ -65,7 +64,6 @@ paragc.workspace = true
 j8executor.workspace = true
 j8builtins = { workspace = true, features = ["intl"] }
 j8platform.workspace = true
-j8jit.workspace = true
 j8bytecode.workspace = true
 j8compiler.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -137,14 +135,17 @@ path = "tests/code_gc.rs"
 [[test]]
 name = "jit_typeof"
 path = "tests/jit_typeof.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "jit_lazy"
 path = "tests/jit_lazy.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "jit_stack"
 path = "tests/jit_stack.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "native_stack"
@@ -165,18 +166,22 @@ path = "tests/json_fast.rs"
 [[test]]
 name = "jit_callbacks"
 path = "tests/jit_callbacks.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "jit_args"
 path = "tests/jit_args.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "jit_intrinsics"
 path = "tests/jit_intrinsics.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "jit_regexp"
 path = "tests/jit_regexp.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "string_fast"
@@ -194,6 +199,7 @@ path = "tests/debugger.rs"
 [[test]]
 name = "jit_mod"
 path = "tests/jit_mod.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "param_tdz"
@@ -205,6 +211,8 @@ workspace = true
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The JIT reads the old bytecode: out of the build until it is ported to the new instruction set (branch 0.7)
+exclude = ["crates/j8jit"]
 
 [workspace.package]
 version = "0.6.3"

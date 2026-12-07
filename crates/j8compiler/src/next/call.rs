@@ -109,9 +109,12 @@ impl<'a> Compiler<'a, '_> {
             }
             Expression::Identifier(id) if id.name != "eval" => match self.resolve_place(id.name.as_str()) {
                 Place::Lookup(_) => {
-                    // The callee and the receiver (the `with` object or undefined).
+                    // The name and the context to look it up from; the result is the callee and the receiver (the
+                    // `with` object or undefined).
                     self.string(w, id.name.as_str());
-                    self.runtime(Runtime::LoadLookupSlotForCall, w, 1);
+                    let ctx = self.context();
+                    self.mov(receiver, ctx);
+                    self.runtime(Runtime::LoadLookupSlotForCall, w, 2);
                 }
                 Place::Global(g) if !c.optional && !spread && !matches!(g, "undefined" | "NaN" | "Infinity") => fused = Fused::Global(g),
                 _ => {
@@ -182,7 +185,7 @@ impl<'a> Compiler<'a, '_> {
 
     /// `eval(...)` may be a direct eval: replaces the callee with what to call.
     fn resolve_possibly_direct_eval(&mut self, w: Reg, argc: u16, span: Span) {
-        let list = self.temps(6);
+        let list = self.temps(7);
         self.mov(list, w);
         if argc > 0 {
             self.mov(list.offset(1), w.offset(2));
@@ -196,7 +199,9 @@ impl<'a> Compiler<'a, '_> {
         let parameter_scope = self.eval_parameter_scope().map_or(0, |index| i32::from(index) + 1);
         self.int(list.offset(4), parameter_scope);
         self.int(list.offset(5), i32::try_from(span.start).unwrap_or(i32::MAX));
-        self.runtime(Runtime::ResolvePossiblyDirectEval, list, 6);
+        let ctx = self.context();
+        self.mov(list.offset(6), ctx);
+        self.runtime(Runtime::ResolvePossiblyDirectEval, list, 7);
         self.mov(w, list);
         self.release(list);
     }

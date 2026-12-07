@@ -10,11 +10,11 @@ mod eval;
 mod expr;
 mod flavor;
 mod layout;
-#[allow(dead_code, reason = "the new-ISA compiler replaces `compiler` on branch 0.7; nothing calls it yet")]
 mod next;
 mod scope;
 mod wasm;
 
 pub use compiler::{Compile, DebugInfo, compile_direct_with_caller, compile_direct_with_parameters};
 pub use eval::EvalCaller;
+pub use next::compile_direct_unit;
 pub use wasm::{CompileWasm, WasmError, WasmErrorKind};

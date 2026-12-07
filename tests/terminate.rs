@@ -14,7 +14,7 @@ const SPIN: Duration = Duration::from_millis(50);
 fn terminate_from_another_thread() {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams::default());
-    let executor = Executor::default().with_tier(j8jit::Jit::from(0));
+    let executor = Executor::default();
     let cx = isolate.create_context(&Builtins);
     let handle = isolate.handle();
     let text = "function spin() { let n = 0; for (;;) n++; } try { spin(); } catch (e) { globalThis.caught = 1; } finally { globalThis.fin = 1; }";
@@ -46,7 +46,7 @@ fn terminate_on_an_event_loop(jit: bool) {
     let platform = DefaultPlatform::default();
     for (what, text) in SPINS {
         EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-            let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let executor = Executor::default();
             let js = set.spawn(executor, &Builtins);
             let handle = js.handle();
             let r = std::thread::scope(|s| {

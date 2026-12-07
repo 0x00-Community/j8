@@ -836,10 +836,7 @@ impl<'a> Compiler<'a, '_> {
                 self.release(obj);
             }
             Expression::Identifier(id) => match self.lookup(id.name.as_str()).0 {
-                super::Place::Global(_) | super::Place::Lookup(_) => {
-                    let k = self.name(id.name.as_str());
-                    self.op_k(Op::DeleteLookup, d, k);
-                }
+                super::Place::Global(_) | super::Place::Lookup(_) => self.lookup_op(Op::DeleteLookup, d, id.name.as_str()),
                 _ => self.boolean(d, false),
             },
             e => {

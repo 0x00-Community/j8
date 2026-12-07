@@ -71,26 +71,33 @@ impl<'a> Compiler<'a, '_> {
                         DeclKind::Function(_) => EvalDeclaration::Function,
                         _ => continue,
                     };
-                    let args = self.temps(2);
+                    let args = self.temps(3);
                     self.string(args, d.name);
                     self.int(args.offset(1), check.into());
-                    self.runtime(Runtime::DeclareEvalVar, args, 2);
+                    let ctx = self.context();
+                    self.mov(args.offset(2), ctx);
+                    self.runtime(Runtime::DeclareEvalVar, args, 3);
                     self.release(args);
                 }
                 for d in &globals.0 {
                     match d.kind {
                         DeclKind::Var => {
-                            let r = self.temp();
-                            self.string(r, d.name);
-                            self.runtime(Runtime::DeclareEvalVar, r, 1);
-                            self.release(r);
+                            let args = self.temps(3);
+                            self.string(args, d.name);
+                            self.undefined(args.offset(1));
+                            let ctx = self.context();
+                            self.mov(args.offset(2), ctx);
+                            self.runtime(Runtime::DeclareEvalVar, args, 3);
+                            self.release(args);
                         }
                         DeclKind::Function(f) => {
                             let n = self.function_declaration(f)?;
-                            let args = self.temps(2);
+                            let args = self.temps(3);
                             self.string(args, d.name);
                             self.closure(args.offset(1), n);
-                            self.runtime(Runtime::DeclareEvalFunction, args, 2);
+                            let ctx = self.context();
+                            self.mov(args.offset(2), ctx);
+                            self.runtime(Runtime::DeclareEvalFunction, args, 3);
                             self.release(args);
                         }
                         _ => {}

@@ -266,3 +266,13 @@ fn intl_formats() {
 fn intl_host_locale_and_time_zone() {
     check(&Host { inner: DefaultPlatform::default(), locale: "de-DE", time_zone: "Asia/Shanghai" }, INTL_HOST);
 }
+
+/// Evaluates `J8_EVAL` and prints the completion: `J8_EVAL='1+1' cargo test --test semantics eval -- --ignored --nocapture`.
+#[test]
+#[ignore = "a tool, driven by J8_EVAL"]
+fn eval() {
+    let text = std::env::var("J8_EVAL").unwrap_or_default();
+    for t in text.split("\n---\n") {
+        println!("{t}\n  => {}", outcome(&DefaultPlatform::default(), t));
+    }
+}

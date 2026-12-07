@@ -53,6 +53,27 @@ impl Code {
             Err(_) => Kind::Value,
         }
     }
+
+    /// The source position of the instruction `pc`.
+    pub fn position_at(&self, pc: u32) -> Option<SourcePosition> {
+        let i = self.positions.partition_point(|p| p.offset <= pc);
+        i.checked_sub(1).map(|i| self.positions[i])
+    }
+
+    /// The statement positions, for breakpoints and stepping.
+    pub fn statements(&self) -> &[SourcePosition] {
+        self.debug.as_ref().map_or(&[], |d| &d.statements)
+    }
+
+    /// The named locals live at the instruction `pc`.
+    pub fn locals_at(&self, pc: u32) -> impl Iterator<Item = &crate::LocalVariable> {
+        self.debug.iter().flat_map(|d| &d.locals).filter(move |l| (l.start..l.end).contains(&pc))
+    }
+
+    /// The innermost exception handler covering the instruction `pc`.
+    pub fn handler_at(&self, pc: u32) -> Option<&HandlerEntry> {
+        self.handlers.iter().filter(|h| h.start <= pc && pc < h.end).min_by_key(|h| h.end - h.start)
+    }
 }
 
 /// A JS function in the new instruction set.
