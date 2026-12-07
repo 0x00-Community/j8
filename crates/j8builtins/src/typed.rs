@@ -2,11 +2,14 @@ use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::ops::Range;
 
-use j8framework::{Scope, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
+
+mod base64;
 
 struct Typed;
 
@@ -21,6 +24,12 @@ enum Visit {
     FindIndex,
     FindLast,
     FindLastIndex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlap {
+    Forward,
+    Snapshot,
 }
 
 impl Typed {
@@ -679,6 +688,35 @@ impl Typed {
         Ok(out.into())
     }
 
+    fn copy_owned_bytes<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, from: Range<usize>, target: JsObject<'scope>, start: usize, overlap: Overlap) -> bool {
+        let len = from.len();
+        let to = start..start + len;
+        if ScopeLocal::ptr_eq(source, target) {
+            let ObjectKind::ArrayBuffer(buffer) = &mut source.borrow_mut(a.mc).kind else { return false };
+            let Some(Backing::Owned(bytes)) = &mut buffer.bytes else { return false };
+            if from.end > bytes.len() || to.end > bytes.len() {
+                return false;
+            }
+            if overlap == Overlap::Forward && to.start > from.start && to.start < from.end {
+                for i in 0..len {
+                    bytes[to.start + i] = bytes[from.start + i];
+                }
+            } else {
+                bytes.copy_within(from, to.start);
+            }
+            return true;
+        }
+        let source = source.borrow();
+        let ObjectKind::ArrayBuffer(source) = &source.kind else { return false };
+        let Some(Backing::Owned(bytes)) = &source.bytes else { return false };
+        let Some(bytes) = bytes.get(from) else { return false };
+        let ObjectKind::ArrayBuffer(buffer) = &mut target.borrow_mut(a.mc).kind else { return false };
+        let Some(Backing::Owned(target)) = &mut buffer.bytes else { return false };
+        let Some(target) = target.get_mut(to) else { return false };
+        target.copy_from_slice(bytes);
+        true
+    }
+
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, kind, _, len) = Self::validate(a, this)?;
         let lenf = Self::f(len);
@@ -689,6 +727,16 @@ impl Typed {
         if count > 0.0 {
             let (_, _, view, len) = Self::validate(a, o.into())?;
             let end = end.min(Self::f(len));
+            let (out_kind, out_view) = Scope::typed_array(out).expect("validated species result");
+            if kind == out_kind && start < end {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to the current view length")]
+                let (first, last) = (start as usize, end as usize);
+                let size = kind.size();
+                let from = view.offset + first * size..view.offset + last * size;
+                if Self::copy_owned_bytes(a, view.buffer, from, out_view.buffer, out_view.offset, Overlap::Forward) {
+                    return Ok(out.into());
+                }
+            }
             let mut k = start;
             let mut n = 0.0;
             while k < end {
@@ -743,6 +791,13 @@ impl Typed {
             }
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in bounds")]
             let off = offset as usize;
+            if sk == kind {
+                let size = kind.size();
+                let from = sview.offset..sview.offset + slen * size;
+                if Self::copy_owned_bytes(a, sview.buffer, from, tview.buffer, tview.offset + off * size, Overlap::Snapshot) {
+                    return Ok(Value::Undefined);
+                }
+            }
             let items: Vec<Element> = (0..slen).filter_map(|i| Scope::read_raw(sview.buffer, sview.offset + i * sk.size(), sk)).collect();
             for (i, e) in items.iter().enumerate() {
                 a.write_raw(tview.buffer, tview.offset + (off + i) * kind.size(), kind, e);
@@ -891,6 +946,11 @@ impl<'scope> Installer<'_, 'scope> {
             p.borrow_mut(self.mc).define("BYTES_PER_ELEMENT", fixed(bytes));
             self.set(p, "constructor", c.into());
             self.set(r.global, kind.name(), c.into());
+            if kind == ElementKind::Uint8 {
+                self.method(c, "fromBase64", base64::from_base64, 1);
+                self.method(p, "setFromBase64", base64::set_from_base64, 1);
+                self.method(p, "toBase64", base64::to_base64, 0);
+            }
         }
     }
 }

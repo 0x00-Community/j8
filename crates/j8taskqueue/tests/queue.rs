@@ -254,22 +254,23 @@ fn faults() {
 fn family_find_and_cancel() {
     let pool = Threads(THREADS.get());
     let ran = AtomicUsize::new(0);
-    let tick = || {
-        |_: &mut dyn ITaskPoll<'_>, _: &mut Quota| {
-            ran.fetch_add(1, Ordering::AcqRel);
+    let tick = |bit| {
+        let ran = &ran;
+        move |_: &mut dyn ITaskPoll<'_>, _: &mut Quota| {
+            ran.fetch_or(bit, Ordering::AcqRel);
             Flow::Done
         }
     };
     let mut q = TaskQueue::from(&pool);
-    let x1 = q.add(Job::leaf(vec![], tick())).unwrap();
-    let y1 = q.add(Job::leaf(vec![], tick())).unwrap();
-    let x2 = q.add(Job::leaf(vec![x1.clone()], tick())).unwrap();
-    let y2 = q.add(Job::leaf(vec![y1.clone()], tick())).unwrap();
-    let x3 = q.add(Job::leaf(vec![x2.clone()], tick())).unwrap();
+    let x1 = q.add(Job::leaf(vec![], tick(1 << 0))).unwrap();
+    let y1 = q.add(Job::leaf(vec![], tick(1 << 1))).unwrap();
+    let x2 = q.add(Job::leaf(vec![x1.clone()], tick(1 << 2))).unwrap();
+    let y2 = q.add(Job::leaf(vec![y1.clone()], tick(1 << 3))).unwrap();
+    let x3 = q.add(Job::leaf(vec![x2.clone()], tick(1 << 4))).unwrap();
     assert_eq!(x3.family(), x1);
     assert_eq!(y2.family(), y1);
     assert_ne!(x3.family(), y2.family());
     x2.cancel();
     assert_eq!(q.run().unwrap().execs, 2);
-    assert_eq!(ran.load(Ordering::Acquire), 2);
+    assert_eq!(ran.load(Ordering::Acquire), (1 << 1) | (1 << 3), "only y1 and y2 ran");
 }

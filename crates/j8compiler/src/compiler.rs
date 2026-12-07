@@ -209,6 +209,7 @@ struct Frame<'a> {
     var_level: Option<usize>,
     eval: bool,
     prologue: bool,
+    eval_parameter_scope: Option<usize>,
     simple_params: bool,
     param_dead_zone: u16,
     param_names: Vec<(&'a str, u16)>,
@@ -392,15 +393,15 @@ pub trait Compile: Sized {
 
 impl Compile for Module {
     fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_in(src, kind, false, false, debug)
+        Compiler::compile_in(src, kind, None, false, debug)
     }
 
     fn compile_direct(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_in(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, true, hidden, debug)
+        compile_direct_with_parameters(src, strict, hidden, debug, &[])
     }
 
     fn compile_eval(src: &Source<'_>, kind: CodeKind, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_in(src, kind, false, hidden, debug)
+        Compiler::compile_in(src, kind, None, hidden, debug)
     }
 
     fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Self, ModuleInfo), Error> {
@@ -408,8 +409,12 @@ impl Compile for Module {
     }
 }
 
+pub fn compile_direct_with_parameters(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo, parameters: &[ContextVariable]) -> Result<Module, Error> {
+    Compiler::compile_in(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug)
+}
+
 impl Compiler<'_, '_> {
-    fn compile_in(src: &Source<'_>, kind: CodeKind, direct: bool, hidden: bool, debug: DebugInfo) -> Result<Module, Error> {
+    fn compile_in(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo) -> Result<Module, Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::script()).with_options(options).parse();
@@ -427,7 +432,7 @@ impl Compiler<'_, '_> {
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
         let Resolver { captured, used, eval_fns, suspends, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
         let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden, debug };
-        c.script(program, local.as_ref(), strict, direct)?;
+        c.script(program, local.as_ref(), strict, direct_parameters)?;
         Ok(Module { functions: c.module })
     }
 }
@@ -545,7 +550,16 @@ impl Compiler<'_, '_> {
             })
             .collect();
         c.levels.push(Level { func: usize::MAX, names: bound, context: Some(Register::current_context()), scope: None, dynamic: false, mark: 0, switch: false, cells: false, locals: usize::MAX });
-        c.module_body(program, suspend_count)?;
+        // Keep names in slot order so direct eval can resolve the same bindings as module bytecode.
+        let variables = names.iter().filter_map(|&(name, binding)| match binding {
+            ModuleName::Slot { lexical, constant, .. } => {
+                let mode = if constant { VariableMode::Const } else if lexical { VariableMode::Let } else { VariableMode::Var };
+                Some(ContextVariable { name: name.into(), mode, role: VariableRole::Local })
+            }
+            ModuleName::Import(_) => None,
+        }).collect();
+        let scope = ScopeInfo { scope_type: Some(ScopeType::ModuleScope), variables, has_extension: false };
+        c.module_body(program, suspend_count, scope)?;
         Ok((Module { functions: c.module }, ModuleInfo { top_level_await: suspend_count > 0, ..info }))
     }
 
@@ -563,7 +577,7 @@ impl Compiler<'_, '_> {
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => (x.local.name.as_str(), ImportName::Namespace),
                         };
                         let idx = u16::try_from(l.info.imports.len()).unwrap_or(u16::MAX);
-                        l.info.imports.push(ImportEntry { request: req, name });
+                        l.info.imports.push(ImportEntry { request: req, name, local: local.into() });
                         l.names.push((local, ModuleName::Import(idx)));
                         l.imports.push((local, usize::from(idx)));
                     }
@@ -687,6 +701,10 @@ impl<'a> Compiler<'a, '_> {
 
     pub fn strict(&self) -> bool {
         self.frames.last().is_some_and(|f| f.strict)
+    }
+
+    pub fn eval_parameter_scope(&self) -> Option<usize> {
+        self.frames.last().and_then(|f| f.eval_parameter_scope)
     }
 
     fn frame(&mut self) -> &mut Frame<'a> {
@@ -1031,6 +1049,7 @@ impl<'a> Compiler<'a, '_> {
             var_level: None,
             eval: false,
             prologue: false,
+            eval_parameter_scope: None,
             simple_params,
             param_dead_zone: 0,
             param_names: Vec::new(),
@@ -1208,6 +1227,17 @@ impl<'a> Compiler<'a, '_> {
                 })
                 .collect();
             self.frame().param_names = names;
+            if !self.strict_here() && self.eval_fns.contains(&params.span.start) {
+                // Sloppy eval in a default initializer declares vars outside the parameter bindings.
+                let this = (self.frame().flavor.kind != Kind::Arrow).then_some(0);
+                let variables = Decls::function(this, None, Some(params), &[], false, None).0.into_iter()
+                    .filter(|d| matches!(d.kind, DeclKind::Param(_) | DeclKind::Var | DeclKind::Arguments))
+                    .map(|d| ContextVariable { name: d.name.into(), mode: VariableMode::Let, role: VariableRole::Local })
+                    .collect();
+                let scope = ScopeInfo { scope_type: Some(ScopeType::BlockScope), variables, has_extension: false };
+                let index = self.constant(Constant::Scope(scope));
+                self.frame().eval_parameter_scope = Some(index);
+            }
         }
         for (i, p) in (0u16..).zip(&params.items) {
             let reg = Register::parameter(i32::from(i) + 1);
@@ -1242,6 +1272,7 @@ impl<'a> Compiler<'a, '_> {
             self.bind_pattern(&r.rest.argument, t, true)?;
             self.release(t);
         }
+        self.frame().eval_parameter_scope = None;
         Ok(())
     }
 
@@ -1299,7 +1330,7 @@ impl<'a> Compiler<'a, '_> {
             }
             BindingPattern::ArrayPattern(a) => {
                 let iter = self.iterate(value);
-                self.closing_on_throw(iter, |c| {
+                self.close_iterator_on_abrupt(iter, |c| {
                     for e in &a.elements {
                         c.iterator_next(iter);
                         let Some(e) = e else { continue };
@@ -1344,7 +1375,17 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    pub fn closing_on_throw(&mut self, iter: Register, f: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+    pub fn close_iterator_on_abrupt(&mut self, iter: Register, f: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        self.closing_on_throw(iter, |c| {
+            // A return injected at a suspended yield also exits the destructuring pattern.
+            c.frame().controls.push(Control::Iterator(iter));
+            f(c)?;
+            c.frame().controls.pop();
+            Ok(())
+        })
+    }
+
+    fn closing_on_throw(&mut self, iter: Register, f: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         self.try_catch(j8bytecode::CatchPrediction::Uncaught, f, |c, _| {
             let e = c.temp();
             c.b().star(e);
@@ -2440,7 +2481,7 @@ impl<'a> Compiler<'a, '_> {
         self.plain_function(f, false, "")
     }
 
-    fn module_body(&mut self, program: &'a Program<'a>, suspends: u32) -> Result<(), Error> {
+    fn module_body(&mut self, program: &'a Program<'a>, suspends: u32, scope: ScopeInfo) -> Result<(), Error> {
         let asynchronous = suspends > 0;
         let kind = if asynchronous { FunctionKind::AsyncFunction } else { FunctionKind::Module };
         self.module.push(SharedFunction { name: "".into(), kind, strict: true, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
@@ -2452,7 +2493,7 @@ impl<'a> Compiler<'a, '_> {
             default_constructor: false,
             length: 0,
             formals: 0,
-            scope: None,
+            scope: Some(scope),
             contexts: Vec::new(),
             loop_depth: 0,
             controls: Vec::new(),
@@ -2468,6 +2509,7 @@ impl<'a> Compiler<'a, '_> {
             var_level: None,
             eval: false,
             prologue: false,
+            eval_parameter_scope: None,
             simple_params: false,
             param_dead_zone: 0,
             param_names: Vec::new(),
@@ -2558,9 +2600,10 @@ impl<'a> Compiler<'a, '_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "follows V8's GenerateBytecodeBody for a script / eval scope step by step")]
-    fn script(&mut self, program: &'a Program<'a>, local: Option<&Decls<'a>>, strict: bool, direct: bool) -> Result<(), Error> {
+    fn script(&mut self, program: &'a Program<'a>, local: Option<&Decls<'a>>, strict: bool, direct_parameters: Option<&[ContextVariable]>) -> Result<(), Error> {
         self.module.push(SharedFunction { name: "".into(), kind: FunctionKind::NormalFunction, strict, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
         let eval = local.is_some();
+        let direct = direct_parameters.is_some();
         self.frames.push(Frame {
             index: 0,
             b: Builder::new(1, 0),
@@ -2585,10 +2628,17 @@ impl<'a> Compiler<'a, '_> {
             var_level: None,
             eval: eval && direct,
             prologue: false,
+            eval_parameter_scope: None,
             simple_params: false,
             param_dead_zone: 0,
             param_names: Vec::new(),
         });
+        if let Some(parameters) = direct_parameters.filter(|parameters| !parameters.is_empty() && !strict) {
+            // Nested sloppy direct eval uses the same variable environment as its caller.
+            let scope = ScopeInfo { scope_type: Some(ScopeType::BlockScope), variables: parameters.to_vec(), has_extension: false };
+            let index = self.constant(Constant::Scope(scope));
+            self.frame().eval_parameter_scope = Some(index);
+        }
         let completion = self.temp();
         self.frame().completion = Some(completion);
         let mut rw = Rewriter::default();
@@ -2605,9 +2655,18 @@ impl<'a> Compiler<'a, '_> {
         if !(eval && strict) {
             globals.vars(&program.body);
             globals.lexical(&program.body);
+            if let Some(parameters) = direct_parameters
+                && let Some(conflict) = globals.0.iter().find(|d| matches!(d.kind, DeclKind::Var | DeclKind::Function(_))
+                    && parameters.iter().any(|parameter| *parameter.name == *d.name))
+            {
+                return Err(Error::Syntax(format!("Identifier '{}' has already been declared", conflict.name)));
+            }
         }
         if !strict {
-            let hoisted = Decls::annexb_functions(&program.body, None);
+            let mut hoisted = Decls::annexb_functions(&program.body, None);
+            if let Some(parameters) = direct_parameters {
+                hoisted.retain(|f| f.id.as_ref().is_some_and(|id| !parameters.iter().any(|parameter| *parameter.name == *id.name.as_str())));
+            }
             self.frame().annexb = hoisted.iter().map(|f| f.span.start).collect();
             globals.annexb_globals(&hoisted);
         }

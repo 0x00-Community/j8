@@ -61,6 +61,76 @@ const CASES: &[(&str, &str)] = &[
     ),
 ];
 
+const ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
+    (
+        r"(() => {
+            const original = {};
+            const closeError = {};
+            const log = [];
+            const iterable = { [Symbol.iterator]() {
+                return {
+                    next() { log.push('next'); return { value: 1, done: false }; },
+                    return() { log.push('close'); throw closeError; },
+                };
+            }};
+            let caught;
+            try {
+                for (const value of iterable) { log.push(value); throw original; }
+            } catch (error) { caught = error; }
+            return [caught === original, caught === closeError, log.join()].join('|');
+        })()",
+        "true|false|next,1,close",
+    ),
+    (
+        r"(() => {
+            const log = [];
+            function run() {
+                try { log.push('try'); return 1; }
+                finally { log.push('finally'); throw log; }
+            }
+            try { run(); } catch (error) { return [error === log, log.join()].join('|'); }
+            return 'completed';
+        })()",
+        "true|try,finally",
+    ),
+];
+
+const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
+    (
+        r"(() => {
+            const target = new Uint8Array([10, 20, 30, 40]);
+            const error = {};
+            const log = [];
+            const source = {
+                get length() { log.push('length'); return 3; },
+                get 0() { log.push('0'); return { valueOf() { log.push('convert'); return 257; } }; },
+                get 1() { log.push('1'); throw error; },
+                get 2() { log.push('2'); return 9; },
+            };
+            let thrown;
+            try { target.set(source, { valueOf() { log.push('offset'); return 1; } }); }
+            catch (caught) { thrown = caught; }
+            return [thrown === error, log.join(), target.join()].join('|');
+        })()",
+        "true|offset,length,0,convert,1|10,1,30,40",
+    ),
+    (
+        r"(() => {
+            const buffer = new ArrayBuffer(4, { maxByteLength: 8 });
+            const view = new Uint8Array(buffer);
+            view.set([1, 2, 3, 4]);
+            const fixed = new Uint8Array(buffer, 1, 3);
+            buffer.resize(2);
+            let name;
+            try { fixed.set([7]); } catch (error) { name = error.name; }
+            const shortened = [fixed.length, view.join(), name].join('|');
+            buffer.resize(5);
+            return [shortened, fixed.length, view.join()].join('|');
+        })()",
+        "0|1,2|TypeError|3|1,2,0,0,0",
+    ),
+];
+
 struct Host {
     inner: DefaultPlatform,
     locale: &'static str,
@@ -175,6 +245,16 @@ fn check<P: Platform>(platform: &P, cases: &[(&str, &str)]) {
 #[test]
 fn javascript_semantics() {
     check(&DefaultPlatform::default(), CASES);
+}
+
+#[test]
+fn abrupt_completions_preserve_exception_precedence() {
+    check(&DefaultPlatform::default(), ABRUPT_COMPLETIONS);
+}
+
+#[test]
+fn typed_arrays_observe_failures_and_resize_at_the_right_time() {
+    check(&DefaultPlatform::default(), TYPED_ARRAY_ABRUPT_COMPLETIONS);
 }
 
 #[test]

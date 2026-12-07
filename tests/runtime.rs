@@ -35,6 +35,50 @@ j8::runtime! {
 }
 
 #[test]
+fn typed_slice_preserves_offsets_bits_and_species_effects() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let checks = [
+            ("const a = new Uint8Array([11, 22, 33, 44]); const copy = new Uint8Array(a.buffer, 1, 3).slice(1); copy[0] = 99; [copy.join(), a.join()].join('|')", "99,44|11,22,33,44"),
+            ("const a = new Int16Array([257, -1]); a.constructor = {[Symbol.species]: Uint8Array}; a.slice().join()", "1,255"),
+            ("const a = new Uint8Array([1, 2, 3, 4]); a.constructor = {[Symbol.species]: function() {return new Uint8Array(a.buffer, 1, 3)}}; [a.slice(0, 3).join(), a.join()].join('|')", "1,1,1|1,1,1,1"),
+            ("const b = new ArrayBuffer(12, {maxByteLength: 24}); const a = new Uint8Array(b).fill(5); a.constructor = {[Symbol.species]: function(n) {b.resize(5); return new Uint8Array(n).fill(7)}}; a.slice(0, 8).join()", "5,5,5,5,5,7,7,7"),
+            ("const a = new Uint8Array([1, 2, 3]); a.constructor = {[Symbol.species]: function(n) {a.buffer.transfer(); return new Uint8Array(n)}}; try {a.slice();} catch (e) {e.name;}", "TypeError"),
+            ("const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(bits.buffer).slice(); new BigUint64Array(copy.buffer).join()", "9221120237041091332,9223372036854775808"),
+        ];
+        for (text, expected) in checks {
+            let text = format!("{{ {text} }}");
+            let answer = rt.eval(&text, "slice.js").unwrap();
+            assert_eq!(rt.text(&answer), expected, "{text}");
+        }
+    });
+}
+
+#[test]
+fn typed_set_preserves_snapshot_and_conversion_order() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let cases = [
+            ("const a = new Uint8Array([1, 2, 3, 4, 5]); new Uint8Array(a.buffer, 1, 4).set(a.subarray(0, 3), 1); a.join()", "1,2,1,2,3"),
+            ("const a = new Uint8Array([1, 2, 3, 4, 5]); a.set(a.subarray(1, 4), 0); a.join()", "2,3,4,4,5"),
+            ("const a = new Uint8Array(4); a.set(new Int16Array([257, -1]), 1); a.join()", "0,1,255,0"),
+            ("const a = new Uint8Array(2); const log = []; a.set({ get length(){ log.push('length');return 2; }, get 0(){ log.push('first');return 4; }, get 1(){ log.push(a[0]);return 8; } }); [a.join(),log.join()].join('|')", "4,8|length,first,4"),
+            ("const a = new Uint8Array(2); const b = new Uint8Array(1); try { a.set(b, { valueOf(){ a.buffer.transfer();return 0; } }); } catch (e) { e.name; }", "TypeError"),
+            ("const backing = new ArrayBuffer(8, {maxByteLength:16}); const a = new Uint8Array(backing); try { a.set(new Uint8Array(2), { valueOf(){ backing.resize(2);return 1; } }); } catch (e) {e.name;}", "RangeError"),
+            ("const a = new Uint8Array(new SharedArrayBuffer(3)); a.set(new Uint8Array([7, 9]), 1); a.join()", "0,7,9"),
+            ("const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(2); copy.set(new Float64Array(bits.buffer)); new BigUint64Array(copy.buffer).join()", "9221120237041091332,9223372036854775808"),
+        ];
+        for (text, expected) in cases {
+            let text = format!("{{ {text} }}");
+            let answer = rt.eval(&text, "set.js").unwrap();
+            assert_eq!(rt.text(&answer), expected, "{text}");
+        }
+    });
+}
+
+#[test]
 fn runtime_layers_modules_and_preludes() {
     let platform = Child::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
@@ -42,6 +86,42 @@ fn runtime_layers_modules_and_preludes() {
         rt.eval_module("import calc, { add } from 'calc'; import again from 'demo:calc'; globalThis.sum = add(1, 2) + calc.add(3, 4) + (again === calc ? 100 : 0);", "main.mjs").expect("module runs");
         let r = rt.eval("[sum, layers.join(), greeter.hello('j8'), typeof __j8_native.greeter.hello, Object.keys(globalThis).includes('__j8_native')].join('|')", "check.js").expect("script runs");
         assert_eq!(rt.text(&r), "110|base,child|hello j8|function|false");
+    });
+}
+
+#[test]
+fn module_direct_eval_uses_the_callers_lexical_environment() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval("let n = 100; globalThis.classic = () => { let n = 1; n++; return eval('n += 2'); };", "classic.js").expect("classic script runs");
+        assert!(rt.eval_module(r"
+            let n = 1;
+            const fixed = 7;
+            globalThis.esm = () => { n++; return eval('n += 2'); };
+            globalThis.check = () => n;
+            globalThis.shadow = (n) => {
+                { let n = 10; eval('n += 2'); if (n !== 12) throw Error(n); }
+                return eval('n += 1');
+            };
+            globalThis.indirect = () => [(0, eval)('n'), eval?.('n')].join('|');
+            globalThis.writeConst = () => eval('fixed = 0');
+            globalThis.readTdz = () => {
+                eval('typeof pending');
+                let pending;
+            };
+            globalThis.moduleThis = eval('this') === undefined;
+            try { eval('typeof later'); } catch (e) { globalThis.moduleTdz = e.name; }
+            let later;
+        ", "eval.mjs").is_ok(), "{}", rt.exception_text());
+        let r = rt.eval("esm()", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "4");
+        let r = rt.eval("[esm(), check(), classic(), shadow(20), check(), indirect(), moduleThis, moduleTdz].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "7|7|4|21|7|100|100|true|ReferenceError");
+        assert!(rt.eval("writeConst()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("TypeError:"), "{}", rt.exception_text());
+        assert!(rt.eval("readTdz()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("ReferenceError: Cannot access 'pending' before initialization"), "{}", rt.exception_text());
     });
 }
 
@@ -152,6 +232,7 @@ impl j8::frame::Platform for Refusing {
             "./bad_syntax.mjs" => Ok((String::from("bad_syntax.mjs"), String::from("export const = ;"))),
             "./cyc_a.mjs" => Ok((String::from("cyc_a.mjs"), String::from("import { b } from './cyc_b.mjs'; export const a = 10; export function getB() { return b; }"))),
             "./cyc_b.mjs" => Ok((String::from("cyc_b.mjs"), String::from("import { a } from './cyc_a.mjs'; export const b = 20; export function getA() { return a; }"))),
+            "./live.mjs" => Ok((String::from("live.mjs"), String::from("export let count = 1; export function inc() { count++; }"))),
             _ => Err(scope.module_not_found(referrer, specifier)),
         }
     }
@@ -159,6 +240,25 @@ impl j8::frame::Platform for Refusing {
     fn print(&self, line: &str) {
         self.0.print(line);
     }
+}
+
+#[test]
+fn module_direct_eval_resolves_live_imports() {
+    let platform = Base::platform(Refusing(DefaultPlatform::default()));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        assert!(rt.eval_module(r"
+            import { count as current, inc } from './live.mjs';
+            import * as ns from './live.mjs';
+            globalThis.readImports = () => eval('[current, ns.count].join()');
+            globalThis.increment = inc;
+            globalThis.writeImport = () => eval('current = 10');
+        ", "imports.mjs").is_ok(), "{}", rt.exception_text());
+        let r = rt.eval("[readImports(), increment(), readImports()].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "1,1||2,2");
+        assert!(rt.eval("writeImport()", "check.js").is_err());
+        assert!(rt.exception_text().starts_with("TypeError:"), "{}", rt.exception_text());
+    });
 }
 
 #[test]
@@ -710,5 +810,98 @@ fn module_body_loads_other_modules_and_reuses_import_meta_and_namespace() {
         .expect("entry module runs");
         let got = rt.eval("globalThis.out", "check.js").expect("check");
         assert_eq!(rt.text(&got), "entry.mjs|entry.mjs|42");
+    });
+}
+
+#[test]
+fn uint8array_base64_handles_shared_and_resized_backing() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let result = rt.eval(
+            r"
+            const shared = new Uint8Array(new SharedArrayBuffer(6));
+            shared.fill(255);
+            const view = shared.subarray(1, 5);
+            const {read, written} = view.setFromBase64(' Zm9v YmFy');
+            const encoded = view.subarray(0, written).toBase64();
+            const resized = new ArrayBuffer(4, {maxByteLength: 8});
+            const fixed = new Uint8Array(resized, 0, 4);
+            let error;
+            try {
+                fixed.toBase64({get omitPadding() { resized.resize(1); return false; }});
+            } catch (e) { error = e.name; }
+            [read, written, shared.join(), encoded, error].join('|')
+            ",
+            "base64.js",
+        ).expect("base64 methods run");
+        assert_eq!(rt.text(&result), "5|3|255,102,111,111,255,255|Zm9v|TypeError");
+    });
+}
+
+#[test]
+fn direct_eval_cannot_redeclare_parameters_during_initialization() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(r#"
+            globalThis.results = [];
+            const checks = [
+                async (a = eval('var a = 42')) => a,
+                async ({x} = {}, b = eval('function x() {}')) => b,
+                async function(a = eval('var arguments')) { return a; },
+                async (a = eval("eval('var a = 42')")) => a,
+                async (a = eval('"use strict"; var a = 42; a')) => a,
+                async (a = eval('let a = 42; a')) => a,
+                async (a = (0, eval)('var j8IndirectA = 42; j8IndirectA')) => a,
+                async (j8OptionalA = eval?.('var j8OptionalA = 42; j8OptionalA')) => j8OptionalA,
+                async (a = eval('{ function a() {} } 42')) => a,
+                async (a = 1) => { eval('var a = 42'); return a; },
+            ];
+            Promise.all(checks.map(f => f().catch(e => e.name))).then(values => { results = values; });
+        "#, "eval-params.js").expect("script runs");
+        rt.run_until_idle().expect("promises settle");
+        let r = rt.eval("results.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "SyntaxError|SyntaxError|SyntaxError|SyntaxError|42|42|42|42|42|42");
+    });
+}
+
+#[test]
+fn suspended_destructuring_closes_the_inner_iterator() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(r"
+            globalThis.results = [];
+            async function check(closeResult, injectedThrow) {
+                let closes = 0;
+                let body = 0;
+                const iterable = {
+                    [Symbol.iterator]() {
+                        return {
+                            next() { return {done: false, value: undefined}; },
+                            return() { closes++; return closeResult; },
+                        };
+                    },
+                };
+                async function *gen() {
+                    for await ([{} = yield] of [iterable]) body++;
+                }
+                const iter = gen();
+                const started = await iter.next();
+                let completion;
+                try {
+                    const result = await (injectedThrow ? iter.throw('original') : iter.return(42));
+                    completion = result.done + ':' + result.value;
+                } catch (e) {
+                    completion = e === 'original' ? e : e.name;
+                }
+                return [started.done, closes, body, completion].join(':');
+            }
+            Promise.all([check(null, false), check({}, false), check(null, true)]).then(values => { results = values; });
+        ", "iterator-close.js").expect("script runs");
+        rt.run_until_idle().expect("promises settle");
+        let r = rt.eval("results.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "false:1:0:TypeError|false:1:0:true:42|false:1:0:original");
     });
 }

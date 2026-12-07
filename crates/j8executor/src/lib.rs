@@ -67,6 +67,7 @@ struct Insn {
     operands: [OperandValue; Operands::MAX],
     start: u32,
     target: u32,
+    property_cache: u32,
 }
 
 enum FeedbackSlot {
@@ -96,8 +97,6 @@ struct ExecutionData {
 impl ExecutionData {
     #[cold]
     fn new(bc: &j8bytecode::BytecodeArray) -> Self {
-        let insns = Loaded::decode(bc);
-        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         use j8bytecode::FeedbackSlotKind as Kind;
         let (mut properties, mut globals, mut calls) = (0, 0, 0);
         let index = |count: &mut u32| {
@@ -105,12 +104,14 @@ impl ExecutionData {
             *count += 1;
             i
         };
-        let feedback_slots = bc.feedback.iter().map(|kind| match kind {
+        let feedback_slots: Box<[FeedbackSlot]> = bc.feedback.iter().map(|kind| match kind {
             Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
             Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
             Kind::Call => FeedbackSlot::Call(index(&mut calls)),
             _ => FeedbackSlot::Unused,
         }).collect();
+        let insns = Loaded::decode(bc, &feedback_slots);
+        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         Self {
             insns,
             feedback_slots,
@@ -232,7 +233,7 @@ impl Loaded {
         self.prepared.get_or_init(|| ExecutionData::new(&self.func.bytecode))
     }
 
-    fn decode(bc: &j8bytecode::BytecodeArray) -> Box<[Insn]> {
+    fn decode(bc: &j8bytecode::BytecodeArray, feedback_slots: &[FeedbackSlot]) -> Box<[Insn]> {
         let decoded: Vec<Decoded> = j8bytecode::Decoder::from(&bc.code[..]).map(|d| d.expect("compiled bytecode decodes")).collect();
         let index = |byte: usize| u32::try_from(decoded.partition_point(|d| d.offset < byte)).unwrap_or(u32::MAX);
         decoded
@@ -259,9 +260,16 @@ impl Loaded {
                 } else {
                     d.bytecode
                 };
-                Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target }
+                let property_cache = if matches!(bytecode, Bytecode::GetNamedProperty | Bytecode::SetNamedProperty | Bytecode::DefineNamedOwnProperty) {
+                    let slot = usize::try_from(operands[2]).expect("a property feedback slot");
+                    let FeedbackSlot::Property(i) = feedback_slots[slot] else { unreachable!("a property feedback slot") };
+                    i
+                } else {
+                    u32::MAX
+                };
+                Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
             })
-            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0 }))
+            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0, property_cache: u32::MAX }))
             .collect()
     }
 
@@ -1228,8 +1236,16 @@ impl Executor<'_> {
                     return Ok(if with { Found::With(ext) } else { Found::Object(ext) });
                 }
             }
-            if let Some((i, n)) = c.shape.and_then(|s| self.context_shape(s).slot(name)) {
-                return Ok(Found::Slot(c, i, Mutability::from(n)));
+            if let Some(shape) = c.shape.map(|s| self.context_shape(s)) {
+                if let Some((i, n)) = shape.slot(name) {
+                    return Ok(Found::Slot(c, i, Mutability::from(n)));
+                }
+                if shape.kind == ContextKind::Module
+                    && let Some(module) = a.modules().iter().find(|m| ScopeLocal::ptr_eq(m.env, c))
+                    && let Some(index) = module.info.imports.iter().position(|entry| *entry.local == *name)
+                {
+                    return Ok(Found::Import(module.imports[index]));
+                }
             }
             e = c.parent;
         }
@@ -1263,6 +1279,7 @@ impl Executor<'_> {
                 let v = c.load(i);
                 if matches!(v.kind(), ValueKind::Uninit) { Err(Self::uninitialized(a, name)) } else { Ok(v) }
             }
+            Found::Import(binding) => a.binding_value(binding, name),
             Found::Object(o) | Found::With(o) => a.get_named(Value::Object(o), name),
             Found::Nothing if name == "this" => Ok(Value::Object(a.context.global)),
             Found::Nothing if inside_typeof => Ok(Value::Undefined),
@@ -1293,6 +1310,7 @@ impl Executor<'_> {
                     }
                 }
             }
+            Found::Import(_) => Err(a.throw(ErrorKind::Type, "Assignment to constant variable.")),
             Found::Object(o) | Found::With(o) => a.put_named(Value::Object(o), name, v, strict),
             Found::Nothing if strict => Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))),
             Found::Nothing => a.put_named(Value::Object(a.context.global), name, v, false),
@@ -2630,7 +2648,15 @@ impl Executor<'_> {
                 }
                 let strict = arg(3).as_number().is_some_and(|x| x != 0.0);
                 let src = s.source_text();
-                let module = match Module::compile_direct(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info()) {
+                let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
+                    Some(index) => match loaded.func.bytecode.constants.get(index as usize - 1) {
+                        Some(Constant::Scope(scope)) => scope.variables.as_slice(),
+                        _ => &[],
+                    },
+                    None => &[],
+                };
+                let module = match j8compiler::compile_direct_with_parameters(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters) {
                     Ok(m) => m,
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),
@@ -2646,7 +2672,7 @@ impl Executor<'_> {
             Runtime::DeleteLookupSlot => {
                 let name = text(a, arg(0))?;
                 Ok(Value::Bool(match self.lookup(a, st.f().env(&st.regs), &name)? {
-                    Found::Slot(..) => false,
+                    Found::Slot(..) | Found::Import(_) => false,
                     Found::Object(o) | Found::With(o) => a.delete(Value::Object(o), &name)?,
                     Found::Nothing => true,
                 }))
@@ -2801,6 +2827,7 @@ impl From<&ContextName> for Mutability {
 
 enum Found<'scope> {
     Slot(JsEnv<'scope>, usize, Mutability),
+    Import(j8framework::ResolvedBinding<'scope>),
     Object(JsObject<'scope>),
     With(JsObject<'scope>),
     Nothing,
@@ -3179,7 +3206,7 @@ mod tests {
     #[test]
     fn execution_data_is_lazy_and_partitions_feedback_slots() {
         use j8bytecode::FeedbackSlotKind as Kind;
-        let text = "function cold(o) { return globalVar + o.prop + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
+        let text = "function cold(o) { o.value = globalVar; const p = { value: o.prop }; return p.value + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
         let compiled = <Module as Compile>::compile_direct(&j8framework::Source { text, file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
         let cold_func = compiled.functions.iter().find(|f| &*f.name == "cold").expect("cold function").clone();
         let warm_func = compiled.functions.iter().find(|f| &*f.name == "warm").expect("warm function").clone();
@@ -3217,6 +3244,23 @@ mod tests {
             }
         }
         assert!(prepared.property_ic(cold_func.bytecode.feedback.len()).is_none());
+
+        let mut named_ops = [false; 3];
+        for insn in &prepared.insns {
+            let i = match insn.bytecode {
+                Bytecode::GetNamedProperty => 0,
+                Bytecode::SetNamedProperty => 1,
+                Bytecode::DefineNamedOwnProperty => 2,
+                _ => continue,
+            };
+            named_ops[i] = true;
+            let slot = usize::try_from(insn.operands[2]).unwrap();
+            let original = prepared.property_ic(slot).expect("a property feedback slot");
+            let decoded = &prepared.ics[insn.property_cache as usize];
+            assert!(core::ptr::eq(original, decoded));
+        }
+        assert_eq!(named_ops, [true; 3]);
+
 
         let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
         assert!(warm.prepared.get().is_none());

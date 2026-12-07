@@ -203,6 +203,10 @@ impl File {
     }
 }
 
+fn file_for(id: &str) -> &str {
+    id.split_once('\t').map_or(id, |(file, _)| file)
+}
+
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     if let Some(rel) = std::env::var_os(CASE_ENV) {
@@ -256,11 +260,25 @@ fn main() -> ExitCode {
     }
     let passing: BTreeSet<&str> = cases.iter().filter(|c| c.outcome == Outcome::Pass).map(|c| c.id.as_str()).collect();
     println!("{} files, {} subtests, {} passing", files.len(), cases.len(), passing.len());
-    let base_text = std::fs::read_to_string(BASELINE).unwrap_or_default();
+    let base_text = match std::fs::read_to_string(BASELINE) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("wasmjsapi: {BASELINE}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let base: BTreeSet<&str> = base_text.lines().filter(|l| !l.is_empty()).collect();
     let ran: BTreeSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-    let in_ran = |id: &str| ran.contains(id.split('\t').next().unwrap_or_default());
-    let lost: Vec<&&str> = base.iter().filter(|b| in_ran(b) && !passing.contains(**b)).collect();
+    let in_ran = |id: &str| ran.contains(file_for(id));
+    let lost: Vec<&str> = base
+        .iter()
+        .copied()
+        .filter(|id| {
+            let file = file_for(id);
+            let selected = filters.is_empty() || filters.iter().any(|filter| file.starts_with(filter.as_str()));
+            selected && !passing.contains(id)
+        })
+        .collect();
     if std::env::var_os(UPDATE_ENV).is_some() {
         let merged: BTreeSet<&str> = base.iter().copied().filter(|b| !in_ran(b)).chain(passing.iter().copied()).collect();
         let body: String = merged.iter().flat_map(|l| [*l, "\n"]).collect();
