@@ -363,7 +363,11 @@ impl Suite {
             if p.is_file() {
                 cases.push(f.clone());
             } else if p.is_dir() {
+                let before = cases.len();
                 Self::walk(&p, &mut cases);
+                if cases.len() == before {
+                    return Err(format!("{}: no test cases found", p.display()));
+                }
             } else {
                 return Err(format!("{}: no such test file or directory", p.display()));
             }
@@ -504,8 +508,8 @@ fn main() -> ExitCode {
         }
     };
     if suite.cases.is_empty() {
-        println!("test262: nothing to run (empty baseline; pass directories, e.g. `-- language/expressions`)");
-        return ExitCode::SUCCESS;
+        eprintln!("test262: no tests selected (check the baseline or pass a test directory)");
+        return ExitCode::FAILURE;
     }
     let ran = suite.run();
     let report = Report { ran: &ran };

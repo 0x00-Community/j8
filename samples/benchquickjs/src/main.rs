@@ -1,6 +1,9 @@
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+#[path = "../../benchv8/check.rs"]
+mod check;
+
 const BENCHES: [(&str, &str); 11] = [
     ("fib", include_str!("../../benchv8/bench/fib.js")),
     ("loop", include_str!("../../benchv8/bench/loop.js")),
@@ -50,7 +53,7 @@ type Outcome = Result<(f64, String), String>;
 struct J8Runner;
 
 impl J8Runner {
-    fn run(src: &str, runs: usize) -> Outcome {
+    fn run(name: &str, src: &str, runs: usize) -> Outcome {
         use j8::builtins::Builtins;
         use j8::executor::Executor;
         use j8::frame::{CreateParams, Error, Isolate, Source};
@@ -89,6 +92,7 @@ impl J8Runner {
                     Err(e) => Err(e.to_string()),
                 }
             })?;
+            check::verify(name, &text)?;
             result = text;
         }
         Ok((best, result))
@@ -98,7 +102,7 @@ impl J8Runner {
 struct QuickJsRunner;
 
 impl QuickJsRunner {
-    fn run(src: &str, runs: usize) -> Outcome {
+    fn run(name: &str, src: &str, runs: usize) -> Outcome {
         use rquickjs::{Context, Ctx, Error, Runtime, Value, convert::Coerced};
         let text = |ctx: &Ctx<'_>, v: Value<'_>| {
             v.get::<Coerced<String>>()
@@ -124,6 +128,7 @@ impl QuickJsRunner {
                     Err(e) => Err(e.to_string()),
                 }
             })?;
+            check::verify(name, &result)?;
         }
         Ok((best, result))
     }
@@ -134,17 +139,22 @@ impl QuickJsRunner {
 }
 
 impl Engine {
-    fn run_all(self, runs: usize) {
+    fn run_all(self, runs: usize) -> Result<(), String> {
+        let mut valid = true;
         for (name, src) in BENCHES {
             let r = match self {
-                Engine::J8 => J8Runner::run(src, runs),
-                Engine::QuickJs => QuickJsRunner::run(src, runs),
+                Engine::J8 => J8Runner::run(name, src, runs),
+                Engine::QuickJs => QuickJsRunner::run(name, src, runs),
             };
             match r {
-                Ok((ms, sum)) => println!("{name}\t{ms:.2}\t{sum}"),
-                Err(e) => println!("{name}\tERR\t{}", e.replace(['\t', '\n'], " ")),
+                Ok((ms, sum)) => println!("{name}\t{ms:.6}\t{sum}"),
+                Err(e) => {
+                    valid = false;
+                    println!("{name}\tERR\t{}", e.replace(['\t', '\n'], " "));
+                }
             }
         }
+        valid.then_some(()).ok_or_else(|| format!("{}: benchmark failed", self.name()))
     }
 }
 
@@ -165,18 +175,22 @@ impl Comparison {
                 .args(["--engine", engine.name(), "--runs", &runs.to_string()])
                 .output().map_err(|e| e.to_string())?;
             let text = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                return Err(format!("{} exited {}:\n{text}{}", engine.name(), out.status, String::from_utf8_lossy(&out.stderr)));
+            }
             let rows = BENCHES
                 .iter()
                 .map(|(name, _)| {
                     let line = text.lines().find(|l| l.split('\t').next() == Some(name));
                     let mut parts = line.unwrap_or("").splitn(3, '\t').skip(1);
-                    let ms = parts.next().and_then(|m| m.parse().ok());
-                    Row {
-                        ms,
-                        sum: parts.next().unwrap_or("crashed").to_owned(),
-                    }
+                    let ms = parts.next().and_then(|m| m.parse::<f64>().ok())
+                        .filter(|m| m.is_finite() && *m > 0.0)
+                        .ok_or_else(|| format!("{}: missing or invalid timing for {name}", engine.name()))?;
+                    let sum = parts.next().unwrap_or_default();
+                    check::verify(name, sum)?;
+                    Ok::<_, String>(Row { ms: Some(ms), sum: sum.to_owned() })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             table.push(rows);
         }
         let ms = |r: &Row| r.ms.map_or_else(|| String::from("—"), |m| format!("{m:.1}"));
@@ -214,8 +228,12 @@ fn main() -> ExitCode {
     let runs = flag("--runs")
         .and_then(|r| r.parse().ok())
         .unwrap_or(DEFAULT_RUNS);
+    if runs == 0 {
+        eprintln!("--runs must be positive");
+        return ExitCode::FAILURE;
+    }
     let r = match flag("--engine") {
-        Some(e) => Engine::try_from(e.as_str()).map(|engine| engine.run_all(runs)),
+        Some(e) => Engine::try_from(e.as_str()).and_then(|engine| engine.run_all(runs)),
         None => Comparison::run(runs),
     };
     match r {

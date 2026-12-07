@@ -1,0 +1,10 @@
+[package]
+name = "bench-embed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+j8 = { path = "../..", features = ["json", "intl", "napi"] }
