@@ -1236,8 +1236,16 @@ impl Executor<'_> {
                     return Ok(if with { Found::With(ext) } else { Found::Object(ext) });
                 }
             }
-            if let Some((i, n)) = c.shape.and_then(|s| self.context_shape(s).slot(name)) {
-                return Ok(Found::Slot(c, i, Mutability::from(n)));
+            if let Some(shape) = c.shape.map(|s| self.context_shape(s)) {
+                if let Some((i, n)) = shape.slot(name) {
+                    return Ok(Found::Slot(c, i, Mutability::from(n)));
+                }
+                if shape.kind == ContextKind::Module
+                    && let Some(module) = a.modules().iter().find(|m| ScopeLocal::ptr_eq(m.env, c))
+                    && let Some(index) = module.info.imports.iter().position(|entry| *entry.local == *name)
+                {
+                    return Ok(Found::Import(module.imports[index]));
+                }
             }
             e = c.parent;
         }
@@ -1271,6 +1279,7 @@ impl Executor<'_> {
                 let v = c.load(i);
                 if matches!(v.kind(), ValueKind::Uninit) { Err(Self::uninitialized(a, name)) } else { Ok(v) }
             }
+            Found::Import(binding) => a.binding_value(binding, name),
             Found::Object(o) | Found::With(o) => a.get_named(Value::Object(o), name),
             Found::Nothing if name == "this" => Ok(Value::Object(a.context.global)),
             Found::Nothing if inside_typeof => Ok(Value::Undefined),
@@ -1301,6 +1310,7 @@ impl Executor<'_> {
                     }
                 }
             }
+            Found::Import(_) => Err(a.throw(ErrorKind::Type, "Assignment to constant variable.")),
             Found::Object(o) | Found::With(o) => a.put_named(Value::Object(o), name, v, strict),
             Found::Nothing if strict => Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))),
             Found::Nothing => a.put_named(Value::Object(a.context.global), name, v, false),
@@ -2654,7 +2664,7 @@ impl Executor<'_> {
             Runtime::DeleteLookupSlot => {
                 let name = text(a, arg(0))?;
                 Ok(Value::Bool(match self.lookup(a, st.f().env(&st.regs), &name)? {
-                    Found::Slot(..) => false,
+                    Found::Slot(..) | Found::Import(_) => false,
                     Found::Object(o) | Found::With(o) => a.delete(Value::Object(o), &name)?,
                     Found::Nothing => true,
                 }))
@@ -2809,6 +2819,7 @@ impl From<&ContextName> for Mutability {
 
 enum Found<'scope> {
     Slot(JsEnv<'scope>, usize, Mutability),
+    Import(j8framework::ResolvedBinding<'scope>),
     Object(JsObject<'scope>),
     With(JsObject<'scope>),
     Nothing,

@@ -16,6 +16,7 @@ pub enum ImportName {
 pub struct ImportEntry {
     pub request: usize,
     pub name: ImportName,
+    pub local: Box<str>,
 }
 
 #[derive(Clone, Debug, Default)]
