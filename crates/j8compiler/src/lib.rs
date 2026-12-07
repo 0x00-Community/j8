@@ -1,6 +1,8 @@
 extern crate alloc;
 
 mod builder;
+#[allow(dead_code, reason = "the new-ISA compiler is being written on top of it (branch 0.7)")]
+mod emit;
 mod compiler;
 mod eval;
 mod expr;
