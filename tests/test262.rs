@@ -28,6 +28,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(2);
 
 const ASYNC_DONE: &str = "Test262:AsyncTestComplete";
+const ASYNC_FAILURE: &str = "Test262:AsyncTestFailure:";
 
 const GROUP_DEPTH: usize = 2;
 
@@ -207,24 +208,8 @@ impl Case {
         self.meta.flags.contains(&flag)
     }
 
-    fn source(&self) -> Result<String, String> {
-        let (mut src, text) = self.parts()?;
-        if !self.has(Flag::Module) {
-            src.push_str(text);
-        }
-        Ok(src)
-    }
-
-    fn strict(&self) -> &'static str {
-        if self.has(Flag::OnlyStrict) { "\"use strict\";\n" } else { "" }
-    }
-
-    fn parts(&self) -> Result<(String, &str), String> {
-        if self.has(Flag::Raw) {
-            return Ok((String::new(), &self.text));
-        }
-        let mut src = String::from(self.strict());
-        src.push_str(HOST_262);
+    fn harness(&self) -> Result<String, String> {
+        let mut src = String::from(HOST_262);
         let mut harness = vec!["assert.js", "sta.js"];
         if self.has(Flag::Async) {
             src.push_str("function print(m) { console.log(m); }\n");
@@ -235,14 +220,24 @@ impl Case {
             src.push_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?);
             src.push('\n');
         }
-        Ok((src, &self.text))
+        Ok(src)
     }
 
     fn run(&self) -> (Outcome, String) {
-        let src = match self.source() {
-            Ok(s) => s,
-            Err(e) => return (Outcome::Fail, e),
-        };
+        if self.has(Flag::Module) || self.has(Flag::Raw) || self.has(Flag::NoStrict) {
+            return self.run_mode(false);
+        }
+        if !self.has(Flag::OnlyStrict) {
+            let (outcome, why) = self.run_mode(false);
+            if outcome != Outcome::Pass {
+                return (outcome, format!("sloppy: {why}"));
+            }
+        }
+        let (outcome, why) = self.run_mode(true);
+        (outcome, if outcome == Outcome::Pass { why } else { format!("strict: {why}") })
+    }
+
+    fn run_mode(&self, strict: bool) -> (Outcome, String) {
         let platform = Capture { start: Instant::now(), lines: Mutex::default() };
         let mut isolate = Isolate::new(&platform, CreateParams::default());
         let crossheap = std::env::var_os(CROSSHEAP_ENV).is_some();
@@ -258,26 +253,24 @@ impl Case {
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
+        if !self.has(Flag::Raw) {
+            let harness = match self.harness() {
+                Ok(source) => source,
+                Err(error) => return (Outcome::Fail, error),
+            };
+            if let Err(error) = executor.eval(&mut isolate, &cx, &Source { text: &harness, file: "[harness]" }) {
+                return (Outcome::Fail, format!("could not initialize harness: {error}"));
+            }
+            if crossheap {
+                isolate.collect();
+            }
+        }
         let r = if self.has(Flag::Module) {
             let module = std::fs::canonicalize(&self.path).map_or(file, |p| p.display().to_string());
-            match executor.eval(&mut isolate, &cx, &Source { text: &src, file: "[harness]" }) {
-                Ok(_) => executor.eval_module(&mut isolate, &cx, &Source { text: &self.text, file: &module }),
-                e => e,
-            }
-        } else if crossheap && !self.has(Flag::Raw) {
-            let (harness, text) = match self.parts() {
-                Ok(p) => p,
-                Err(e) => return (Outcome::Fail, e),
-            };
-            match executor.eval(&mut isolate, &cx, &Source { text: &harness, file: "[harness]" }) {
-                Ok(_) => {
-                    isolate.collect();
-                    executor.eval(&mut isolate, &cx, &Source { text: &format!("{}{text}", self.strict()), file: &file })
-                }
-                e => e,
-            }
+            executor.eval_module(&mut isolate, &cx, &Source { text: &self.text, file: &module })
         } else {
-            executor.eval(&mut isolate, &cx, &Source { text: &src, file: &file })
+            let text = if strict { std::borrow::Cow::Owned(format!("\"use strict\";\n{}", self.text)) } else { std::borrow::Cow::Borrowed(self.text.as_str()) };
+            executor.eval(&mut isolate, &cx, &Source { text: &text, file: &file })
         };
         let (outcome, why) = isolate.enter(&cx, &executor, |agent| {
             match (r, expected) {
@@ -307,7 +300,7 @@ impl Case {
         }
         if outcome == Outcome::Pass && self.has(Flag::Async) {
             let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
-            if !lines.iter().any(|l| l == ASYNC_DONE) {
+            if !lines.iter().any(|line| line == ASYNC_DONE) || lines.iter().any(|line| line.starts_with(ASYNC_FAILURE)) {
                 return (Outcome::Fail, format!("async: {}", lines.join(" | ")));
             }
         }
@@ -392,6 +385,12 @@ impl Suite {
             Ok(c) => c,
             Err(e) => return Ran { rel: rel.into(), outcome: Outcome::Crash, why: e.to_string() },
         };
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let diagnostics = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -404,10 +403,7 @@ impl Suite {
                 }
             }
         };
-        let mut why = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut why);
-        }
+        let why = diagnostics.join().expect("reading stderr does not panic");
         let outcome = match status.map(|s| s.code()) {
             None => Outcome::Timeout,
             Some(code) => code.and_then(|c| Outcome::try_from(c).ok()).unwrap_or(Outcome::Crash),
