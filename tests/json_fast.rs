@@ -15,6 +15,10 @@ const CASES: &[Case] = &[
     Case { script: "JSON.stringify([])", expect: "[]" },
     Case { script: "JSON.stringify('')", expect: "\"\"" },
     Case { script: "JSON.stringify('a'.repeat(80))", expect: "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"" },
+    Case {
+        script: r#"(() => { const value = 'prefix with é and 🙂 before escapes\n\t"\\ trailing'; return JSON.parse(JSON.stringify(value)) === value; })()"#,
+        expect: "true",
+    },
     Case { script: "JSON.stringify({'': 1})", expect: "{\"\":1}" },
     Case {
         script: r#"JSON.stringify('\u0000\u0008\u000c\n\r\t\u001f\u007f')"#,
