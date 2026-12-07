@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::{FeedbackSlotKind, FunctionKind, Op, ScopeType, VariableMode, WasmRefType};
+use crate::{Op, ScopeType, VariableMode, WasmRefType};
 
 #[derive(Clone, Debug)]
 pub enum Constant {
@@ -199,55 +199,6 @@ pub struct LocalVariable {
 pub struct DebugTable {
     pub statements: Vec<SourcePosition>,
     pub locals: Vec<LocalVariable>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BytecodeArray {
-    pub code: Box<[u8]>,
-    pub constants: Vec<Constant>,
-    pub handlers: Vec<HandlerEntry>,
-    pub positions: Vec<SourcePosition>,
-    pub debug: Option<Box<DebugTable>>,
-    pub parameter_count: u16,
-    pub register_count: u32,
-    pub feedback: Vec<FeedbackSlotKind>,
-    pub new_target_or_generator: Option<i32>,
-}
-
-impl BytecodeArray {
-    pub fn position_at(&self, offset: u32) -> Option<SourcePosition> {
-        let i = self.positions.partition_point(|p| p.offset <= offset);
-        i.checked_sub(1).map(|i| self.positions[i])
-    }
-
-    pub fn statements(&self) -> &[SourcePosition] {
-        self.debug.as_ref().map_or(&[], |d| &d.statements)
-    }
-
-    pub fn locals_at(&self, offset: u32) -> impl Iterator<Item = &LocalVariable> {
-        self.debug.iter().flat_map(|d| &d.locals).filter(move |l| (l.start..l.end).contains(&offset))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SharedFunction {
-    pub name: Box<str>,
-    pub kind: FunctionKind,
-    pub strict: bool,
-    pub length: u16,
-    pub formal_parameters: u16,
-    pub scope: Option<ScopeInfo>,
-    pub source: Option<core::ops::Range<u32>>,
-    pub bytecode: BytecodeArray,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Module {
-    pub functions: Vec<SharedFunction>,
-}
-
-impl Module {
-    pub const MAIN: u32 = 0;
 }
 
 pub struct CreateArrayLiteralFlags;

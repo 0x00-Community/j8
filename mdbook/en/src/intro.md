@@ -39,7 +39,6 @@ Every commit must keep it with zero regressions, and the same baseline runs with
 | `dune/` | a runtime on par with Node and Bun, plus `dunx` (npx / bunx) |
 | `samples/` | sample hosts and tools: workerd, jumpheap, j8bcdbg, three benchmark suites |
 | `tests/` | integration tests and the test262 runner |
-| `tools/` | `v8bytecodes.py`: generates the bytecode tables from V8's headers |
 | `mdbook/` | this book |
 
 ## Releases

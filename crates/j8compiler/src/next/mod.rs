@@ -29,12 +29,30 @@ use j8bytecode::{Code, Constant, Context, ContextVariable, FunctionKind, Functio
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
 
 use crate::class_info::ClassInfo;
-use crate::compiler::DebugInfo;
 use crate::emit::{Emitter, JumpTable, Label, Overflow, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::Flavor;
 use crate::layout::{Layout, ModuleName};
 use crate::scope::{Decls, Key, Resolver};
+
+/// Whether to keep what a debugger needs: statement positions and local names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugInfo {
+    #[default]
+    Omit,
+    Record,
+}
+
+/// Compiling a source into a unit of code.
+pub trait Compile: Sized {
+    fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error>;
+
+    fn compile_direct(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo) -> Result<Self, Error>;
+
+    fn compile_eval(src: &Source<'_>, kind: CodeKind, hidden: bool, debug: DebugInfo) -> Result<Self, Error>;
+
+    fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Self, ModuleInfo), Error>;
+}
 
 /// The completion tokens of a `finally`: what to do once it has run.
 const COMPLETION_NORMAL: i32 = j8bytecode::ContinuationToken::FALLTHROUGH;
@@ -294,7 +312,7 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 }
 
-impl crate::Compile for Unit {
+impl Compile for Unit {
     fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error> {
         Compiler::compile_script(src, kind, None, false, debug, EvalCaller::default())
     }
@@ -682,7 +700,7 @@ mod tests {
     use j8framework::{CodeKind, Source};
 
     use super::Compiler;
-    use crate::compiler::DebugInfo;
+    use super::DebugInfo;
     use crate::eval::EvalCaller;
 
     fn compile(text: &str) -> Unit {
@@ -739,8 +757,8 @@ mod tests {
         }
     }
 
-    /// Compiles every script of test262's `language` and `built-ins` directories with both compilers: the new one must
-    /// not panic, must accept and reject the same sources, and must emit only well-formed instructions.
+    /// Compiles every script of test262's `language` and `built-ins` directories: the compiler must not panic and must
+    /// emit only well-formed instructions.
     #[test]
     #[ignore = "walks test262; run with --ignored"]
     fn test262_compiles() {
@@ -758,31 +776,24 @@ mod tests {
         let mut files = Vec::new();
         walk(&root.join("language"), &mut files);
         walk(&root.join("built-ins"), &mut files);
-        let (mut panics, mut differ, mut bad) = (Vec::new(), Vec::new(), 0usize);
+        let (mut panics, mut bad) = (Vec::new(), 0usize);
         for p in &files {
             let text = std::fs::read_to_string(p).unwrap_or_default();
             if text.contains("flags: [module]") || text.contains("flags: [raw, module]") {
                 continue;
             }
             let src = Source { text: &text, file: "t.js" };
-            let old = <j8bytecode::Module as crate::compiler::Compile>::compile(&src, CodeKind::Script, DebugInfo::Omit);
             let new = std::panic::catch_unwind(|| Compiler::compile_script(&src, CodeKind::Script, None, false, DebugInfo::Omit, EvalCaller::default()));
             match new {
                 Err(_) => panics.push(p.clone()),
-                Ok(n) => {
-                    if n.is_ok() != old.is_ok() {
-                        differ.push(p.clone());
-                    }
-                    if let Ok(unit) = n {
-                        bad += unit.functions.iter().flat_map(|f| f.code.insns.iter()).filter(|w| w.check().is_err()).count();
-                    }
-                }
+                Ok(Ok(unit)) => bad += unit.functions.iter().flat_map(|f| f.code.insns.iter()).filter(|w| w.check().is_err()).count(),
+                Ok(Err(_)) => {}
             }
         }
-        println!("{} files, {} panics, {} differ, {bad} bad words", files.len(), panics.len(), differ.len());
-        for p in panics.iter().chain(&differ).take(30) {
+        println!("{} files, {} panics, {bad} bad words", files.len(), panics.len());
+        for p in panics.iter().take(30) {
             println!("  {}", p.display());
         }
-        assert!(panics.is_empty() && differ.is_empty() && bad == 0);
+        assert!(panics.is_empty() && bad == 0);
     }
 }

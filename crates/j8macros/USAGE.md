@@ -1,18 +1,11 @@
 # j8macros usage
 
-## `bytecodes!("v8.json")`
+## `#[isa]`
 
-Generates j8bytecode's bytecode tables from `crates/j8bytecode/v8.json`, which `tools/v8bytecodes.py <v8 checkout>`
-writes from V8's `src/interpreter/bytecodes.h` and `bytecode-operands.h`: `Bytecode` (`repr(u8)`, V8's numbering),
-`OperandType`, `OperandTypeInfo`, `ImplicitRegisterUse`, and per bytecode `operand_types()` /
-`implicit_register_use()`. ⛔ edit the JSON or the generated tables by hand: regenerate from a V8 checkout.
-
-## `wasm_bytecodes!("wasm.json")`
-
-Generates j8bytecode's WebAssembly bytecode table from `crates/j8bytecode/wasm.json`, which
-`tools/wasmbytecodes.py <v8 checkout>` writes from V8's `src/wasm/wasm-opcodes.h`: `WasmBytecode` (`repr(u16)`,
-page << 8 | index), `WasmOperandType`, and `operand_types()`, `from_page()` / `page_prefix()` / `PAGES`,
-`wasm()` / `from_wasm()` (V8's `WasmOpcode` numbering). ⛔ edit the JSON by hand: regenerate from a V8 checkout.
+Turns j8bytecode's hand-written `enum Op` into the instruction set table. Each variant carries `#[op(code = ..,
+fmt = R|I|B|U, ext = .., tiers = [..], asm = "..", args = [..], wasm = ..)]`: `code` is the 12-bit opcode, `wasm` the
+WebAssembly opcode it implements (the byte, or `0xPP_iiii` for prefixed ones). The macro checks that codes and wasm
+opcodes are unique and generates `spec()` and `from_wasm()`.
 
 ## Binding macros: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`
 
