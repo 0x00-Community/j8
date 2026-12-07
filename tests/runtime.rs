@@ -819,7 +819,7 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
         let result = rt.eval(
-            r#"
+            r"
             const shared = new Uint8Array(new SharedArrayBuffer(6));
             shared.fill(255);
             const view = shared.subarray(1, 5);
@@ -832,7 +832,7 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
                 fixed.toBase64({get omitPadding() { resized.resize(1); return false; }});
             } catch (e) { error = e.name; }
             [read, written, shared.join(), encoded, error].join('|')
-            "#,
+            ",
             "base64.js",
         ).expect("base64 methods run");
         assert_eq!(rt.text(&result), "5|3|255,102,111,111,255,255|Zm9v|TypeError");

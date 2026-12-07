@@ -70,27 +70,6 @@ fn unescaped_words(bytes: &[u8]) -> usize {
     bytes.len() - tail.len() + tail.iter().position(special).unwrap_or(tail.len())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ESCAPE, unescaped_prefix};
-
-    #[test]
-    fn word_scan_matches_byte_scan_across_boundaries() {
-        for len in [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 64] {
-            let mut bytes = vec![b'a'; len];
-            assert_eq!(unescaped_prefix(&bytes), len);
-            for at in 0..len {
-                for byte in 0..=u8::MAX {
-                    bytes[at] = byte;
-                    let expected = if ESCAPE[usize::from(byte)] == 0 { len } else { at };
-                    assert_eq!(unescaped_prefix(&bytes), expected);
-                }
-                bytes[at] = b'a';
-            }
-        }
-    }
-}
-
 struct Parser<'s, 'a, 'scope, 'x> {
     a: &'a mut Scope<'scope, 'x>,
     text: &'s str,
@@ -1072,4 +1051,25 @@ fn push_u00(out: &mut String, b: u8) {
     out.push_str("\\u00");
     out.push(char::from(HEX[usize::from(b >> 4)]));
     out.push(char::from(HEX[usize::from(b & 0x0f)]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ESCAPE, unescaped_prefix};
+
+    #[test]
+    fn word_scan_matches_byte_scan_across_boundaries() {
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 64] {
+            let mut bytes = vec![b'a'; len];
+            assert_eq!(unescaped_prefix(&bytes), len);
+            for at in 0..len {
+                for byte in 0..=u8::MAX {
+                    bytes[at] = byte;
+                    let expected = if ESCAPE[usize::from(byte)] == 0 { len } else { at };
+                    assert_eq!(unescaped_prefix(&bytes), expected);
+                }
+                bytes[at] = b'a';
+            }
+        }
+    }
 }
