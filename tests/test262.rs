@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
-use j8executor::Executor;
-use j8framework::{Error, Isolate, Platform, Scope, Source, Task};
+use j8executor::{EventLoopSet, Executor};
+use j8framework::{Error, Isolate, Platform, Scope, ScriptKind, Source, Task, Value};
 use serde::Deserialize;
 
 #[path = "test262_agent.rs"]
@@ -31,6 +31,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(2);
 
 const ASYNC_DONE: &str = "Test262:AsyncTestComplete";
+const UNHANDLED: &str = "unhandled rejection: ";
 const ASYNC_FAILURE: &str = "Test262:AsyncTestFailure:";
 
 const GROUP_DEPTH: usize = 2;
@@ -160,6 +161,12 @@ struct Capture {
     lines: Mutex<Vec<String>>,
 }
 
+impl Capture {
+    fn failure(&self) -> Option<String> {
+        self.lines.lock().expect("an unpoisoned log").iter().find(|line| line.starts_with(ASYNC_FAILURE) || line.starts_with(UNHANDLED)).cloned()
+    }
+}
+
 impl j8framework::Pool for Capture {
     fn threads(&self) -> usize {
         1
@@ -190,6 +197,10 @@ impl Platform for Capture {
 
     fn print(&self, line: &str) {
         self.lines.lock().expect("an unpoisoned log").push(line.into());
+    }
+
+    fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: j8framework::JsObject<'scope>, reason: Value<'scope>) {
+        self.print(&format!("{UNHANDLED}{}", scope.describe(reason)));
     }
 }
 
@@ -246,6 +257,9 @@ impl Case {
         let platform = Capture { start: Instant::now(), lines: Mutex::default() };
         let uses_agents = self.text.contains("$262.agent.") || self.meta.includes.iter().any(|file| file == "atomicsHelper.js");
         let allow_atomics_wait = !self.has(Flag::CanBlockIsFalse) && (self.has(Flag::CanBlockIsTrue) || uses_agents);
+        if self.has(Flag::Async) && self.path.components().any(|part| part.as_os_str() == "Atomics") {
+            return self.run_async_atomics(&platform, strict, allow_atomics_wait);
+        }
         let mut isolate = Isolate::new(&platform, agent::params(allow_atomics_wait));
         let crossheap = std::env::var_os(CROSSHEAP_ENV).is_some();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -260,7 +274,7 @@ impl Case {
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
-        if uses_agents && let Err(e) = isolate.enter(&cx, &executor, agent::install_main) {
+        if uses_agents && let Err(e) = isolate.enter(&cx, &executor, |a| agent::install_main(a, false)) {
             return (Outcome::Fail, format!("install main agent: {e:?}"));
         }
         if !self.has(Flag::Raw) {
@@ -318,6 +332,42 @@ impl Case {
             }
         }
         (outcome, why)
+    }
+
+    fn run_async_atomics(&self, platform: &Capture, strict: bool, allow_atomics_wait: bool) -> (Outcome, String) {
+        let result = EventLoopSet::scope(platform, std::num::NonZeroUsize::MIN, |set| {
+            let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
+            loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
+            let execute = || {
+                agent::eval(&loop_, &Source { text: agent::TIMERS, file: "[agent timers]" }, ScriptKind::Classic)?;
+                let file = self.path.display().to_string();
+                if !self.has(Flag::Raw) {
+                    let harness = self.harness()?;
+                    agent::eval(&loop_, &Source { text: &harness, file: "[harness]" }, ScriptKind::Classic)?;
+                }
+                if self.has(Flag::Module) {
+                    agent::eval(&loop_, &Source { text: &self.text, file: &file }, ScriptKind::Module)?;
+                } else {
+                    let text = if strict { std::borrow::Cow::Owned(format!("\"use strict\";\n{}", self.text)) } else { std::borrow::Cow::Borrowed(self.text.as_str()) };
+                    agent::eval(&loop_, &Source { text: &text, file: &file }, ScriptKind::Classic)?;
+                }
+                agent::run(&loop_)?;
+                if let Some(failure) = platform.failure() {
+                    return Err(failure);
+                }
+                let lines = platform.lines.lock().expect("an unpoisoned log");
+                if lines.iter().filter(|line| line.as_str() == ASYNC_DONE).count() != 1 {
+                    return Err(format!("expected exactly one successful $DONE: {}", lines.join(" | ")));
+                }
+                Ok(())
+            };
+            let status = execute();
+            let passed = status.is_ok();
+            let cleaned = loop_.enter(move |_| agent::finish_main(passed));
+            status.and(cleaned)
+        });
+        result.map_or_else(|why| (Outcome::Fail, why), |()| (Outcome::Pass, String::new()))
     }
 }
 
