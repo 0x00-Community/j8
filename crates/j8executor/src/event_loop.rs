@@ -482,8 +482,8 @@ struct Lane<'p> {
 }
 
 impl<'p> Lane<'p> {
-    fn new(platform: &'p dyn Platform, engine: Executor<'p>, intrinsics: &dyn Intrinsics, doors: &Arc<Doors>, home: usize) -> Box<Self> {
-        let mut isolate = Isolate::new(platform, CreateParams { event_loop: true, collector_threads: Some(NonZeroUsize::MIN), ..CreateParams::default() });
+    fn new(platform: &'p dyn Platform, engine: Executor<'p>, intrinsics: &dyn Intrinsics, doors: &Arc<Doors>, home: usize, params: CreateParams) -> Box<Self> {
+        let mut isolate = Isolate::new(platform, CreateParams { event_loop: true, ..params });
         let cx = isolate.create_context(intrinsics);
         let bell = Arc::new(Bell {
             doors: Arc::clone(doors),
@@ -1014,13 +1014,17 @@ impl<'p> EventLoopSet<'_, 'p> {
     }
 
     pub fn spawn(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync)) -> EventLoop<'p> {
+        self.spawn_with_params(engine, intrinsics, CreateParams { collector_threads: Some(NonZeroUsize::MIN), ..CreateParams::default() })
+    }
+
+    pub fn spawn_with_params(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync), params: CreateParams) -> EventLoop<'p> {
         let home = self.set.least_loaded();
         let (tx, rx) = Oneshot::new();
         let reply = Reply(Some(tx));
         let platform = self.set.platform;
         let interrupts = Arc::clone(&engine.interrupts);
         let make: OnThread<'_, 'p> = Box::new(move |s| {
-            let lane = Lane::new(platform, engine, intrinsics, &s.set.doors, s.me);
+            let lane = Lane::new(platform, engine, intrinsics, &s.set.doors, s.me, params);
             let submitted = Arc::clone(&lane.submitted);
             reply.send((s.insert(lane), submitted));
         });
