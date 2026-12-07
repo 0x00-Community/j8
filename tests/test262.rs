@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::Executor;
-use j8framework::{CreateParams, Error, Isolate, Platform, Scope, Source, Task};
+use j8framework::{Error, Isolate, Platform, Scope, Source, Task};
 use serde::Deserialize;
+
+#[path = "test262_agent.rs"]
+mod agent;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test262");
 
@@ -53,6 +56,8 @@ enum Flag {
     Raw,
     #[serde(rename = "async")]
     Async,
+    CanBlockIsFalse,
+    CanBlockIsTrue,
     #[serde(other)]
     Other,
 }
@@ -239,7 +244,9 @@ impl Case {
 
     fn run_mode(&self, strict: bool) -> (Outcome, String) {
         let platform = Capture { start: Instant::now(), lines: Mutex::default() };
-        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let uses_agents = self.text.contains("$262.agent.") || self.meta.includes.iter().any(|file| file == "atomicsHelper.js");
+        let allow_atomics_wait = !self.has(Flag::CanBlockIsFalse) && (self.has(Flag::CanBlockIsTrue) || uses_agents);
+        let mut isolate = Isolate::new(&platform, agent::params(allow_atomics_wait));
         let crossheap = std::env::var_os(CROSSHEAP_ENV).is_some();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let space = crossheap.then(|| paragc::CrossHeapSpace::reserve_fixed().expect("the fixed-address region is free"));
@@ -253,6 +260,9 @@ impl Case {
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
+        if uses_agents && let Err(e) = isolate.enter(&cx, &executor, agent::install_main) {
+            return (Outcome::Fail, format!("install main agent: {e:?}"));
+        }
         if !self.has(Flag::Raw) {
             let harness = match self.harness() {
                 Ok(source) => source,
@@ -298,6 +308,9 @@ impl Case {
         if crossheap {
             isolate.collect();
         }
+        if uses_agents && let Err(why) = agent::finish_main(outcome == Outcome::Pass) {
+            return (Outcome::Fail, why);
+        }
         if outcome == Outcome::Pass && self.has(Flag::Async) {
             let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
             if !lines.iter().any(|line| line == ASYNC_DONE) || lines.iter().any(|line| line.starts_with(ASYNC_FAILURE)) {
@@ -310,7 +323,8 @@ impl Case {
 
 const HOST_262: &str = "var $262 = (function (transfer) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
 createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
-detachArrayBuffer: function (b) { transfer.call(b); return null; }, agent: {} }; })(ArrayBuffer.prototype.transfer);\n";
+detachArrayBuffer: function (b) { transfer.call(b); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer);\n\
+delete globalThis.__j8Test262Agent;\n";
 
 struct Ran {
     rel: String,

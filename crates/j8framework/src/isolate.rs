@@ -65,6 +65,8 @@ impl<'i> Parked<'i> {
 pub struct CreateParams {
     pub profile: bool,
     pub event_loop: bool,
+    /// Allow synchronous Atomics.wait on this agent's dedicated thread.
+    pub allow_atomics_wait: bool,
     pub collector_threads: Option<NonZeroUsize>,
     pub stack_size: Option<NonZeroUsize>,
     pub collect_threshold: Option<NonZeroUsize>,
@@ -123,6 +125,7 @@ pub struct Isolate<'p> {
     parked: core::cell::RefCell<Parked<'p>>,
     heap_limit: Option<HeapLimit<'p>>,
     stack_size: usize,
+    allow_atomics_wait: bool,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     shares: Shares<'p>,
 }
@@ -148,6 +151,7 @@ impl<'p> Isolate<'p> {
             exception: None,
             parked: core::cell::RefCell::default(),
             heap_limit: None,
+            allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             shares: Shares::default(),
@@ -204,6 +208,7 @@ impl<'p> Isolate<'p> {
 
     pub fn enter<R>(&mut self, cx: &ScopeGlobal<'p, crate::ContextBrand>, invoke: &dyn for<'s> crate::Invoke<'s>, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
         let (platform, profiler, generation, stop, stack_size) = (self.platform, &mut self.profiler, self.generation, &*self.stop, self.stack_size);
+        let allow_atomics_wait = self.allow_atomics_wait;
         let spawned = self.spawned.as_ref();
         let timers = self.timers.as_ref();
         let parked = &self.parked;
@@ -234,6 +239,7 @@ impl<'p> Isolate<'p> {
                 spare_regs: Vec::new(),
                 heap_limit: heap_limit.map(|l| unsafe { rebrand_ref(l) }),
                 stack_limit: Scope::stack_limit_here(stack_size),
+                allow_atomics_wait,
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
                 handles: Vec::new(),

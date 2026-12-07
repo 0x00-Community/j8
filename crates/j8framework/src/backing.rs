@@ -6,6 +6,13 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::sync::OnceLock;
+
+pub(crate) mod waiters;
+pub use waiters::WaitResult;
+
+use crate::{Error, Termination};
 
 const SHARED_ALIGN: usize = 16;
 
@@ -16,6 +23,18 @@ pub enum Backing {
 }
 
 impl Backing {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::External(e) => e.len,
+            Self::Shared(s) => s.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn resize(&mut self, len: usize) -> bool {
         match self {
             Self::Owned(v) => {
@@ -150,6 +169,7 @@ pub struct SharedMemory {
     len: AtomicUsize,
     cap: usize,
     max: Option<usize>,
+    waiters: OnceLock<Arc<waiters::WaitQueues>>,
 }
 
 unsafe impl Send for SharedMemory {}
@@ -165,7 +185,7 @@ impl SharedMemory {
             let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
             NonNull::new(unsafe { alloc_zeroed(layout) })?
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceLock::new() }))
     }
 
     pub fn len(&self) -> usize {
@@ -182,6 +202,14 @@ impl SharedMemory {
 
     pub fn grow(&self, len: usize) -> bool {
         len <= self.cap && self.len.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+    }
+
+    pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
+        self.waiters.get_or_init(Arc::default).wait(at, || self.update(at, size, |_| None) == expected, timeout, stop)
+    }
+
+    pub fn notify(&self, at: usize, limit: usize) -> usize {
+        self.waiters.get().map_or(0, |queues| queues.notify(at, limit))
     }
 
     fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
