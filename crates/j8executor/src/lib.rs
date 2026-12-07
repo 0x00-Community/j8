@@ -67,6 +67,7 @@ struct Insn {
     operands: [OperandValue; Operands::MAX],
     start: u32,
     target: u32,
+    property_cache: u32,
 }
 
 enum FeedbackSlot {
@@ -96,8 +97,6 @@ struct ExecutionData {
 impl ExecutionData {
     #[cold]
     fn new(bc: &j8bytecode::BytecodeArray) -> Self {
-        let insns = Loaded::decode(bc);
-        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         use j8bytecode::FeedbackSlotKind as Kind;
         let (mut properties, mut globals, mut calls) = (0, 0, 0);
         let index = |count: &mut u32| {
@@ -105,12 +104,14 @@ impl ExecutionData {
             *count += 1;
             i
         };
-        let feedback_slots = bc.feedback.iter().map(|kind| match kind {
+        let feedback_slots: Box<[FeedbackSlot]> = bc.feedback.iter().map(|kind| match kind {
             Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
             Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
             Kind::Call => FeedbackSlot::Call(index(&mut calls)),
             _ => FeedbackSlot::Unused,
         }).collect();
+        let insns = Loaded::decode(bc, &feedback_slots);
+        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         Self {
             insns,
             feedback_slots,
@@ -232,7 +233,7 @@ impl Loaded {
         self.prepared.get_or_init(|| ExecutionData::new(&self.func.bytecode))
     }
 
-    fn decode(bc: &j8bytecode::BytecodeArray) -> Box<[Insn]> {
+    fn decode(bc: &j8bytecode::BytecodeArray, feedback_slots: &[FeedbackSlot]) -> Box<[Insn]> {
         let decoded: Vec<Decoded> = j8bytecode::Decoder::from(&bc.code[..]).map(|d| d.expect("compiled bytecode decodes")).collect();
         let index = |byte: usize| u32::try_from(decoded.partition_point(|d| d.offset < byte)).unwrap_or(u32::MAX);
         decoded
@@ -259,9 +260,16 @@ impl Loaded {
                 } else {
                     d.bytecode
                 };
-                Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target }
+                let property_cache = if matches!(bytecode, Bytecode::GetNamedProperty | Bytecode::SetNamedProperty | Bytecode::DefineNamedOwnProperty) {
+                    let slot = usize::try_from(operands[2]).expect("a property feedback slot");
+                    let FeedbackSlot::Property(i) = feedback_slots[slot] else { unreachable!("a property feedback slot") };
+                    i
+                } else {
+                    u32::MAX
+                };
+                Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
             })
-            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0 }))
+            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0, property_cache: u32::MAX }))
             .collect()
     }
 
@@ -3179,7 +3187,7 @@ mod tests {
     #[test]
     fn execution_data_is_lazy_and_partitions_feedback_slots() {
         use j8bytecode::FeedbackSlotKind as Kind;
-        let text = "function cold(o) { return globalVar + o.prop + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
+        let text = "function cold(o) { o.value = globalVar; const p = { value: o.prop }; return p.value + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
         let compiled = <Module as Compile>::compile_direct(&j8framework::Source { text, file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
         let cold_func = compiled.functions.iter().find(|f| &*f.name == "cold").expect("cold function").clone();
         let warm_func = compiled.functions.iter().find(|f| &*f.name == "warm").expect("warm function").clone();
@@ -3217,6 +3225,23 @@ mod tests {
             }
         }
         assert!(prepared.property_ic(cold_func.bytecode.feedback.len()).is_none());
+
+        let mut named_ops = [false; 3];
+        for insn in &prepared.insns {
+            let i = match insn.bytecode {
+                Bytecode::GetNamedProperty => 0,
+                Bytecode::SetNamedProperty => 1,
+                Bytecode::DefineNamedOwnProperty => 2,
+                _ => continue,
+            };
+            named_ops[i] = true;
+            let slot = usize::try_from(insn.operands[2]).unwrap();
+            let original = prepared.property_ic(slot).expect("a property feedback slot");
+            let decoded = &prepared.ics[insn.property_cache as usize];
+            assert!(core::ptr::eq(original, decoded));
+        }
+        assert_eq!(named_ops, [true; 3]);
+
 
         let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
         assert!(warm.prepared.get().is_none());
