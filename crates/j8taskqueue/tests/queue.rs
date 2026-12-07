@@ -254,22 +254,102 @@ fn faults() {
 fn family_find_and_cancel() {
     let pool = Threads(THREADS.get());
     let ran = AtomicUsize::new(0);
-    let tick = || {
-        |_: &mut dyn ITaskPoll<'_>, _: &mut Quota| {
-            ran.fetch_add(1, Ordering::AcqRel);
+    let tick = |bit| {
+        let ran = &ran;
+        move |_: &mut dyn ITaskPoll<'_>, _: &mut Quota| {
+            ran.fetch_or(bit, Ordering::AcqRel);
             Flow::Done
         }
     };
     let mut q = TaskQueue::from(&pool);
-    let x1 = q.add(Job::leaf(vec![], tick())).unwrap();
-    let y1 = q.add(Job::leaf(vec![], tick())).unwrap();
-    let x2 = q.add(Job::leaf(vec![x1.clone()], tick())).unwrap();
-    let y2 = q.add(Job::leaf(vec![y1.clone()], tick())).unwrap();
-    let x3 = q.add(Job::leaf(vec![x2.clone()], tick())).unwrap();
+    let x1 = q.add(Job::leaf(vec![], tick(1 << 0))).unwrap();
+    let y1 = q.add(Job::leaf(vec![], tick(1 << 1))).unwrap();
+    let x2 = q.add(Job::leaf(vec![x1.clone()], tick(1 << 2))).unwrap();
+    let y2 = q.add(Job::leaf(vec![y1.clone()], tick(1 << 3))).unwrap();
+    let x3 = q.add(Job::leaf(vec![x2.clone()], tick(1 << 4))).unwrap();
     assert_eq!(x3.family(), x1);
     assert_eq!(y2.family(), y1);
     assert_ne!(x3.family(), y2.family());
     x2.cancel();
     assert_eq!(q.run().unwrap().execs, 2);
-    assert_eq!(ran.load(Ordering::Acquire), 2);
+    assert_eq!(ran.load(Ordering::Acquire), (1 << 1) | (1 << 3), "only y1 and y2 ran");
+}
+
+#[test]
+fn completed_work_is_counted_when_the_pool_catches_a_panic() {
+    struct Catch;
+
+    impl Pool for Catch {
+        fn threads(&self) -> usize {
+            1
+        }
+
+        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+            for job in jobs {
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err());
+            }
+        }
+    }
+
+    let mut q = TaskQueue::from(&Catch);
+    q.add(Job::leaf(vec![], |_, quota| {
+        quota.spend(1);
+        Flow::Done
+    }))
+    .unwrap();
+    q.add(Job::leaf(vec![], |_, _| panic!("worker panics after completing earlier work"))).unwrap();
+    let ran = q.run().unwrap();
+    assert_eq!((ran.execs, ran.spent, ran.stop), (1, 1, Stop::Empty));
+}
+
+#[test]
+fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
+    struct RetireHelpers {
+        started: std::sync::Mutex<mpsc::Receiver<()>>,
+        retired: mpsc::Sender<()>,
+    }
+
+    impl Pool for RetireHelpers {
+        fn threads(&self) -> usize {
+            THREADS.get()
+        }
+
+        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+            let mut jobs = jobs.into_iter();
+            std::thread::scope(|scope| {
+                scope.spawn(jobs.next().unwrap());
+                self.started.lock().unwrap().recv_timeout(RENDEZVOUS).unwrap();
+                for helper in jobs {
+                    helper();
+                }
+                self.retired.send(()).unwrap();
+            });
+        }
+    }
+
+    let (start, started) = mpsc::channel();
+    let (retired, resume) = mpsc::channel();
+    let pool = RetireHelpers { started: std::sync::Mutex::new(started), retired };
+    let count = AtomicUsize::new(0);
+    let count = &count;
+    let mut q = TaskQueue::from(&pool);
+    q.add(Job::recursable(vec![], move |poll, _| {
+        start.send(()).unwrap();
+        resume.recv_timeout(RENDEZVOUS).unwrap();
+        let first = poll
+            .add(Job::leaf(vec![], |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Flow::Done
+            }))
+            .unwrap();
+        poll.add(Job::leaf(vec![first], |_, _| {
+            assert_eq!(count.fetch_add(1, Ordering::Relaxed), 1);
+            Flow::Done
+        }))
+        .unwrap();
+        Flow::Done
+    }))
+    .unwrap();
+    assert_eq!(q.run().unwrap().execs, 3);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
 }

@@ -39,8 +39,7 @@ impl Layout {
 
 const _: () = assert!(core::mem::size_of::<crate::ValueCell<'static>>() == 16);
 const _: () = assert!(Layout::STR_UNITS == crate::JsStr::UNITS_OFFSET);
-const _: () = assert!(Layout::STR_UNITS == 12 && Layout::STR_UNITS + 4 <= 32);
-const _: () = assert!(core::mem::size_of::<crate::JsStr<'static>>() == 32);
+const _: () = assert!(Layout::STR_UNITS == 12);
 const _: () = assert!(core::mem::size_of::<crate::JsString<'static>>() == 8);
 const _: () = assert!(Object::CLASS_OFFSET == Object::SPARSE_OFFSET + 4);
 const _: () = assert!(Layout::ARRAY_LEN == 152 && Layout::ARRAY_ROOT == 136);

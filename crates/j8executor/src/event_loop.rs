@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
-use core::cmp::Reverse;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::time::Duration;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -232,8 +231,8 @@ struct JsState<'p> {
     holes: Vec<usize>,
     last: Option<TaskId<'p>>,
     platform: &'p dyn Platform,
-    due: BinaryHeap<Reverse<(Duration, u64)>>,
-    armed: BTreeMap<u64, (ScopeGlobal<'p, ValueBrand>, bool)>,
+    due: BTreeSet<(Duration, u64)>,
+    armed: BTreeMap<u64, (Duration, ScopeGlobal<'p, ValueBrand>, bool)>,
 }
 
 struct Js<'p> {
@@ -262,12 +261,15 @@ impl<'p> JsState<'p> {
                     if keep_alive {
                         self.bell.begin();
                     }
-                    self.due.push(Reverse((due, id)));
-                    self.armed.insert(id, (resolve, keep_alive));
+                    self.due.insert((due, id));
+                    self.armed.insert(id, (due, resolve, keep_alive));
                 }
                 TimerRequest::Cancel(id) => {
-                    if let Some((_, true)) = self.armed.remove(&id) {
-                        self.bell.end();
+                    if let Some((due, _, keep_alive)) = self.armed.remove(&id) {
+                        self.due.remove(&(due, id));
+                        if keep_alive {
+                            self.bell.end();
+                        }
                     }
                 }
             }
@@ -275,16 +277,16 @@ impl<'p> JsState<'p> {
     }
 
     fn next_due(&self) -> Option<Duration> {
-        self.due.peek().map(|Reverse((at, _))| *at)
+        self.due.first().map(|(at, _)| *at)
     }
 
     fn fire_due(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>) -> TaskId<'p>) {
         let now = self.platform.now();
-        while let Some(&Reverse((at, id))) = self.due.peek()
+        while let Some(&(at, id)) = self.due.first()
             && at <= now
         {
-            self.due.pop();
-            if let Some((resolve, keep_alive)) = self.armed.remove(&id) {
+            self.due.pop_first();
+            if let Some((_, resolve, keep_alive)) = self.armed.remove(&id) {
                 let js = Arc::clone(js);
                 self.chain(&mut add, |after| Box::new(SettleTask { js, after, resolve, reject: None, settle: Some(Box::new(|_| Ok(Value::Bool(true)))), checkpoint: None, keep_alive }));
             }
@@ -480,8 +482,8 @@ struct Lane<'p> {
 }
 
 impl<'p> Lane<'p> {
-    fn new(platform: &'p dyn Platform, engine: Executor<'p>, intrinsics: &dyn Intrinsics, doors: &Arc<Doors>, home: usize) -> Box<Self> {
-        let mut isolate = Isolate::new(platform, CreateParams { event_loop: true, collector_threads: Some(NonZeroUsize::MIN), ..CreateParams::default() });
+    fn new(platform: &'p dyn Platform, engine: Executor<'p>, intrinsics: &dyn Intrinsics, doors: &Arc<Doors>, home: usize, params: CreateParams) -> Box<Self> {
+        let mut isolate = Isolate::new(platform, CreateParams { event_loop: true, ..params });
         let cx = isolate.create_context(intrinsics);
         let bell = Arc::new(Bell {
             doors: Arc::clone(doors),
@@ -496,7 +498,7 @@ impl<'p> Lane<'p> {
             spent: AtomicU64::new(0),
             handle: isolate.handle(),
         });
-        let state = JsState { bell: Arc::clone(&bell), isolate, engine, cx, pending: Vec::new(), holes: Vec::new(), last: None, platform, due: BinaryHeap::new(), armed: BTreeMap::new() };
+        let state = JsState { bell: Arc::clone(&bell), isolate, engine, cx, pending: Vec::new(), holes: Vec::new(), last: None, platform, due: BTreeSet::new(), armed: BTreeMap::new() };
         Box::new(Self { tasks: Queue::default(), js: Arc::new(Js { state: UnsafeCell::new(state) }), bell, submitted: Arc::default() })
     }
 
@@ -1012,13 +1014,17 @@ impl<'p> EventLoopSet<'_, 'p> {
     }
 
     pub fn spawn(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync)) -> EventLoop<'p> {
+        self.spawn_with_params(engine, intrinsics, CreateParams { collector_threads: Some(NonZeroUsize::MIN), ..CreateParams::default() })
+    }
+
+    pub fn spawn_with_params(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync), params: CreateParams) -> EventLoop<'p> {
         let home = self.set.least_loaded();
         let (tx, rx) = Oneshot::new();
         let reply = Reply(Some(tx));
         let platform = self.set.platform;
         let interrupts = Arc::clone(&engine.interrupts);
         let make: OnThread<'_, 'p> = Box::new(move |s| {
-            let lane = Lane::new(platform, engine, intrinsics, &s.set.doors, s.me);
+            let lane = Lane::new(platform, engine, intrinsics, &s.set.doors, s.me, params);
             let submitted = Arc::clone(&lane.submitted);
             reply.send((s.insert(lane), submitted));
         });

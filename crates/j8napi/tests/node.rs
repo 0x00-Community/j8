@@ -2,6 +2,9 @@ use core::ffi::{c_char, c_void};
 use core::num::NonZeroUsize;
 use core::ptr::{null, null_mut};
 use core::time::Duration;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use j8builtins::Builtins;
 use j8executor::{EventLoopSet, Executor};
@@ -20,7 +23,13 @@ unsafe extern "C" {
     fn napi_set_named_property(env: *mut Env, o: Handle, name: *const c_char, v: Handle) -> Status;
     fn napi_get_cb_info(env: *mut Env, info: *mut CallbackInfo, argc: *mut usize, argv: *mut Handle, this: *mut Handle, data: *mut *mut c_void) -> Status;
     fn napi_create_double(env: *mut Env, x: f64, result: *mut Handle) -> Status;
+    fn napi_create_string_utf8(env: *mut Env, s: *const c_char, len: usize, result: *mut Handle) -> Status;
     fn napi_get_undefined(env: *mut Env, result: *mut Handle) -> Status;
+    fn napi_open_handle_scope(env: *mut Env, result: *mut *mut c_void) -> Status;
+    fn napi_close_handle_scope(env: *mut Env, scope: *mut c_void) -> Status;
+    fn napi_open_escapable_handle_scope(env: *mut Env, result: *mut *mut c_void) -> Status;
+    fn napi_close_escapable_handle_scope(env: *mut Env, scope: *mut c_void) -> Status;
+    fn napi_escape_handle(env: *mut Env, scope: *mut c_void, escapee: Handle, result: *mut Handle) -> Status;
     fn napi_call_function(env: *mut Env, recv: Handle, f: Handle, argc: usize, argv: *const Handle, result: *mut Handle) -> Status;
     fn napi_create_reference(env: *mut Env, v: Handle, count: u32, result: *mut *mut c_void) -> Status;
     fn napi_get_reference_value(env: *mut Env, r: *mut c_void, result: *mut Handle) -> Status;
@@ -95,6 +104,101 @@ struct Remote(*mut c_void);
 
 unsafe impl Send for Remote {}
 
+const CAPACITY_CALLERS: usize = 8;
+const CAPACITY_TRIALS: usize = 128;
+
+unsafe fn bounded(env: *mut Env, callback: Handle, threads: usize) -> *mut c_void {
+    let mut function = null_mut();
+    let mut name = Handle::default();
+    let resource = c"bounded-tsfn";
+    assert_eq!(unsafe { napi_create_string_utf8(env, resource.as_ptr(), resource.to_bytes().len(), &raw mut name) }, Status::Ok);
+    assert_eq!(
+        unsafe { napi_create_threadsafe_function(env, callback, Handle::default(), name, 1, threads, null_mut(), None, null_mut(), Some(call_js), &raw mut function) },
+        Status::Ok,
+    );
+    function
+}
+
+unsafe extern "C" fn race_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
+    let callback = unsafe { first(env, info) };
+    let function = AtomicPtr::new(null_mut());
+    let start = Barrier::new(CAPACITY_CALLERS + 1);
+    let done = Barrier::new(CAPACITY_CALLERS + 1);
+    let accepted = AtomicUsize::new(0);
+    let mut excess: u32 = 0;
+    std::thread::scope(|scope| {
+        for _ in 0..CAPACITY_CALLERS {
+            scope.spawn(|| {
+                for _ in 0..CAPACITY_TRIALS {
+                    start.wait();
+                    let t = function.load(Ordering::Acquire);
+                    let status = unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) };
+                    if status == Status::Ok {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        assert_eq!(status, Status::QueueFull);
+                    }
+                    assert_eq!(unsafe { napi_release_threadsafe_function(t, 0) }, Status::Ok);
+                    done.wait();
+                }
+            });
+        }
+        for _ in 0..CAPACITY_TRIALS {
+            function.store(unsafe { bounded(env, callback, CAPACITY_CALLERS) }, Ordering::Release);
+            start.wait();
+            done.wait();
+            excess += u32::try_from(accepted.swap(0, Ordering::Relaxed).saturating_sub(1)).unwrap();
+        }
+    });
+    let mut result = Handle::default();
+    assert_eq!(unsafe { napi_create_double(env, f64::from(excess), &raw mut result) }, Status::Ok);
+    result
+}
+
+unsafe fn send_bounded(env: *mut Env, info: *mut CallbackInfo, abort: bool) -> Handle {
+    let t = unsafe { bounded(env, first(env, info), 2) };
+    assert_eq!(unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) }, Status::Ok);
+    let remote = Remote(t);
+    let (full, ready) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let remote = remote;
+        let data = core::ptr::without_provenance_mut(2);
+        assert_eq!(unsafe { napi_call_threadsafe_function(remote.0, data, 0) }, Status::QueueFull);
+        full.send(()).unwrap();
+        let status = unsafe { napi_call_threadsafe_function(remote.0, data, 1) };
+        if abort {
+            assert_eq!(status, Status::Closing);
+        } else {
+            assert_eq!(status, Status::Ok);
+            assert_eq!(unsafe { napi_release_threadsafe_function(remote.0, 0) }, Status::Ok);
+        }
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(unsafe { napi_release_threadsafe_function(t, i32::from(abort)) }, Status::Ok);
+    if abort {
+        worker.join().unwrap();
+    }
+    Handle::default()
+}
+
+unsafe extern "C" fn drain_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
+    unsafe { send_bounded(env, info, false) }
+}
+
+unsafe extern "C" fn abort_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
+    unsafe { send_bounded(env, info, true) }
+}
+
+unsafe extern "C" fn register_bounded(env: *mut Env, exports: Handle) -> Handle {
+    let methods: [(&core::ffi::CStr, Cb); 3] = [(c"race", Some(race_bounded)), (c"drain", Some(drain_bounded)), (c"abort", Some(abort_bounded))];
+    for (name, callback) in methods {
+        let mut f = Handle::default();
+        assert_eq!(unsafe { napi_create_function(env, null(), 0, callback, null_mut(), &raw mut f) }, Status::Ok);
+        assert_eq!(unsafe { napi_set_named_property(env, exports, name.as_ptr(), f) }, Status::Ok);
+    }
+    exports
+}
+
 unsafe extern "C" fn feed(env: *mut Env, info: *mut CallbackInfo) -> Handle {
     let cb = unsafe { first(env, info) };
     let mut t = null_mut();
@@ -162,6 +266,70 @@ fn text(l: &j8executor::EventLoop<'_>, script: &str) -> String {
         let v = a.local(&g);
         String::from(&**a.to_string(v).expect("ToString"))
     })
+}
+
+#[test]
+fn bounded_threadsafe_function_rejects_excess_concurrent_calls() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_bounded).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        let excess = text(&l, "globalThis.got = []; addon.race(n => got.push(n))");
+        l.run().expect("drain accepted calls");
+        let delivered = text(&l, "got.length");
+        assert_eq!(excess, "0", "{delivered} callbacks delivered for {CAPACITY_TRIALS} one-slot queues");
+        assert_eq!(delivered, CAPACITY_TRIALS.to_string());
+    });
+}
+
+#[test]
+fn bounded_threadsafe_function_wakes_on_drain_and_close() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_bounded).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        text(&l, "globalThis.got = []; addon.abort(n => got.push(n)); addon.drain(n => got.push(n)); 0");
+        l.run().expect("drain and close bounded functions");
+        assert_eq!(text(&l, "got.join(' ')"), "1 2");
+    });
+}
+
+unsafe extern "C" fn register_escaped_handle(env: *mut Env, exports: Handle) -> Handle {
+    let (mut outer, mut inner) = (null_mut(), null_mut());
+    let (mut local, mut escaped) = (Handle::default(), Handle::default());
+    unsafe {
+        assert_eq!(napi_open_handle_scope(env, &raw mut outer), Status::Ok);
+        assert_eq!(napi_open_escapable_handle_scope(env, &raw mut inner), Status::Ok);
+        assert_eq!(napi_create_double(env, 42.0, &raw mut local), Status::Ok);
+        assert_eq!(napi_escape_handle(env, outer, local, &raw mut escaped), Status::InvalidArg);
+        assert_eq!(napi_close_handle_scope(env, outer), Status::HandleScopeMismatch);
+        assert_eq!(napi_escape_handle(env, inner, local, &raw mut escaped), Status::Ok);
+        assert_eq!(napi_escape_handle(env, inner, local, &raw mut local), Status::EscapeCalledTwice);
+        assert_eq!(napi_close_escapable_handle_scope(env, inner), Status::Ok);
+        assert_eq!(napi_set_named_property(env, exports, c"escaped".as_ptr(), local), Status::InvalidArg);
+        assert_eq!(napi_set_named_property(env, exports, c"escaped".as_ptr(), escaped), Status::Ok);
+        assert_eq!(napi_close_handle_scope(env, outer), Status::Ok);
+    }
+    exports
+}
+
+#[test]
+fn handle_scope_escape_preserves_only_the_escaped_value() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_escaped_handle).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        assert_eq!(text(&l, "addon.escaped"), "42");
+    });
 }
 
 #[test]

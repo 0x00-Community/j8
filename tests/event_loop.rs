@@ -195,3 +195,155 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         assert_eq!(text(&lp, &log), "long done | settled 7 after long done");
     });
 }
+
+#[test]
+fn thenable_assimilation_orders_jobs_and_settles_once() {
+    let platform = Host::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Host::runtime(set, Executor::default()).expect("runtime");
+        let script = r"
+            const log = [];
+            const lateError = {};
+            const thenable = {
+                get then() {
+                    log.push('get');
+                    return function (resolve, reject) {
+                        log.push('call');
+                        resolve(7);
+                        reject(lateError);
+                        throw lateError;
+                    };
+                },
+            };
+            Promise.resolve(thenable)
+                .then(value => {
+                    log.push('value ' + value);
+                    throw lateError;
+                })
+                .catch(reason => log.push('caught ' + (reason === lateError)));
+            Promise.resolve().then(() => log.push('peer'));
+            log.push('sync');
+        ";
+        rt.eval(script, "microtasks.js").expect("script runs");
+        rt.run_until_idle().expect("loop settles");
+        let result = rt.eval("log.join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&result), "get|sync|call|peer|value 7|caught true");
+    });
+}
+
+#[test]
+fn wasm_jsapi_harness_reports_falsy_failures() {
+    let platform = Host::platform(DefaultPlatform::default());
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let rt = Host::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(include_str!("wasmjsapi.harness.js"), "wpt-harness.js").expect("harness runs");
+        rt.eval(
+            r"
+            const log = [];
+            console.log = line => log.push(line);
+            test(() => { throw undefined; }, 'sync');
+            promise_test(() => Promise.reject(undefined), 'promise');
+            test(() => {}, 'control');
+            test(t => {
+                t.add_cleanup(() => { throw null; });
+                t.add_cleanup(() => console.log('second cleanup'));
+            }, 'cleanup');
+            __run();
+            ",
+            "wpt-cases.js",
+        ).expect("cases run");
+        rt.run_until_idle().expect("promise tests settle");
+        let got = rt.eval(
+            "setup(() => { throw null; }); test(() => {}, 'setup'); log.join('|')",
+            "wpt-check.js",
+        ).expect("check runs");
+        assert_eq!(
+            rt.text(&got),
+            "FAIL\tsync\tundefined|PASS\tcontrol|second cleanup|FAIL\tcleanup\tnull|FAIL\tpromise\tundefined|DONE|FAIL\tsetup\tnull",
+        );
+    });
+}
+
+#[test]
+fn atomics_wait_async_resolves_in_fifo_order_across_agents() {
+    let platform = DefaultPlatform::default();
+    let shared = j8::Shared(j8::SharedMemory::new(16, None).unwrap());
+    EventLoopSet::scope(&platform, NonZeroUsize::new(2).unwrap(), |set| {
+        let waiter = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        let notifier = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        waiter.set("shared", shared.clone()).unwrap();
+        notifier.set("shared", shared).unwrap();
+        let result = waiter
+            .eval(
+                r#"
+            const values = new Int32Array(shared, 8);
+            const first = Atomics.waitAsync(values, 0, 0, 60_000);
+            const second = Atomics.waitAsync(values, 0, 0);
+            globalThis.outcomes = [];
+            first.value.then(x => outcomes.push('first:' + x));
+            second.value.then(x => outcomes.push('second:' + x));
+            [Object.keys(first).join(','), first.async, first.value instanceof Promise].join('|')
+        "#,
+                "wait.js",
+            )
+            .unwrap();
+        assert_eq!(waiter.text(&result), "async,value|true|true");
+
+        let notify = |source| notifier.text(&notifier.eval(source, "notify.js").unwrap());
+        assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 0)"), "0");
+        assert_eq!(
+            notify("Atomics.notify(new BigInt64Array(shared), 1, 1)"),
+            "1"
+        );
+        let outcomes = || waiter.text(&waiter.eval("outcomes.join(',')", "check.js").unwrap());
+        assert!(until(|| outcomes() == "first:ok"));
+        assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 1)"), "1");
+        assert!(until(|| outcomes() == "first:ok,second:ok"));
+        assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 1)"), "0");
+    });
+}
+
+#[test]
+fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let runtime = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        let eval = |source| runtime.text(&runtime.eval(source, "wait.js").unwrap());
+        let start = Instant::now();
+        assert_eq!(
+            eval(
+                r#"
+            const words = new BigInt64Array(new SharedArrayBuffer(16));
+            const miss = Atomics.waitAsync(words, 0, 1n, 0);
+            const zero = Atomics.waitAsync(words, 0, 0n, 0);
+            globalThis.outcomes = [];
+            Atomics.waitAsync(words, 0, 0n, 25).value.then(x => outcomes.push(x));
+            Atomics.waitAsync(words, 1, 0n).value.then(x => outcomes.push(x));
+            Atomics.notify(words, 1);
+            Promise.resolve().then(() => outcomes.push('microtask'));
+            const tiny = Atomics.waitAsync(words, 0, 0n, Number.MIN_VALUE);
+                [miss.async, miss.value, zero.async, zero.value, tiny.async].join(',')
+        "#
+            ),
+            "false,not-equal,false,timed-out,true"
+        );
+        assert!(until(
+            || eval("outcomes.join(',')") == "ok,microtask,timed-out"
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        assert_eq!(eval("Atomics.notify(words, 0)"), "0");
+    });
+}
+
+#[test]
+fn atomics_wait_async_drops_waiters_with_their_agent() {
+    let platform = DefaultPlatform::default();
+    let memory = j8::SharedMemory::new(16, None).unwrap();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let waiter = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        waiter.set("shared", j8::Shared(memory.clone())).unwrap();
+        let result = waiter.eval("Atomics.waitAsync(new Int32Array(shared), 0, 0).async", "wait.js").unwrap();
+        assert_eq!(waiter.text(&result), "true");
+    });
+    assert_eq!(memory.notify(0, usize::MAX), 0);
+}

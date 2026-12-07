@@ -118,8 +118,8 @@ const CASES: &[(&str, &str)] = &[
         "ee|\u{e9}b|x|xx|-\u{1F600}-|axb",
     ),
     (
-        "'\\u{1F600}'.replace(/(?:)/g, '-')",
-        "-\u{FFFD}-\u{FFFD}-",
+        "const s = '\\u{1F600}'.replace(/(?:)/g, '-'); Array.from({length: s.length}, (_, i) => s.charCodeAt(i)).join(',')",
+        "45,55357,45,56832,45",
     ),
     (
         "let a = 'hi'.replace(/i/, '!'); let b = 'abcdefghijklmnopqrstuvwxyz'.replace(/z/g, '0123456789'); [a.length, a.charCodeAt(1), a[0], a.codePointAt(0), b.length, b.charCodeAt(34), b[0], b.codePointAt(26)].join('|')",

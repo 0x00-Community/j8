@@ -1,7 +1,7 @@
 use j8bytecode::{Bytecode, Constant, OperandValue};
 use j8framework::{Scope, Env, Error, ErrorKind, Value, ValueBits};
 
-use crate::{Args, Budget, Executor, Flow, Frame, Insn, Loaded, Opening, Outcome, State};
+use crate::{Args, Budget, ExecutionData, Executor, Flow, Frame, Insn, Loaded, Opening, Outcome, State};
 
 #[expect(private_interfaces, reason = "crate-internal types; the module is private")]
 pub struct Cx<'r, 'scope, 'x, 'b, 'p> {
@@ -9,8 +9,17 @@ pub struct Cx<'r, 'scope, 'x, 'b, 'p> {
     pub a: &'r mut Scope<'scope, 'x>,
     pub st: &'r mut State<'scope>,
     pub loaded: &'r Loaded,
+    pub prepared: &'r ExecutionData,
     pub budget: &'r mut Budget<'b>,
     pub generation: u64,
+}
+
+impl<'r> Cx<'r, '_, '_, '_, '_> {
+    #[inline]
+    fn set_loaded(&mut self, loaded: &'r Loaded) {
+        self.loaded = loaded;
+        self.prepared = loaded.prepared();
+    }
 }
 
 #[expect(private_interfaces, reason = "crate-internal types; the module is private")]
@@ -44,7 +53,7 @@ macro_rules! handlers {
     ($($name:ident($cx:ident, $pc:ident, $regs:ident, $acc:ident, $o:ident) $body:block)*) => {$(
         #[allow(unused_mut, unused_variables, clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "operands are in range")]
         fn $name<'scope>($cx: &mut Cx<'_, 'scope, '_, '_, '_>, $pc: *const Insn, $regs: *mut Value<'scope>, mut $acc: Value<'scope>) -> Exit<'scope> {
-            let $o = unsafe { (*$pc).operands.all() };
+            let $o = unsafe { &(*$pc).operands };
             $body
         }
     )*};
@@ -58,7 +67,13 @@ macro_rules! step {
 
 macro_rules! target {
     ($cx:ident, $pc:ident) => {
-        unsafe { $cx.loaded.insns.as_ptr().add((*$pc).target as usize) }
+        unsafe { $cx.prepared.insns.as_ptr().add((*$pc).target as usize) }
+    };
+}
+
+macro_rules! property_cache {
+    ($cx:ident, $pc:ident) => {
+        &$cx.prepared.ics[unsafe { (*$pc).property_cache } as usize]
     };
 }
 
@@ -275,7 +290,8 @@ handlers! {
     }
     get_named_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object() {
-            if let Some(v) = cx.loaded.ics[o[2] as usize].get(ob) {
+            let ic = property_cache!(cx, pc);
+            if let Some(v) = ic.get(ob) {
                 next!(cx, step!(pc), regs, v)
             }
             fall!(cx, pc, regs, acc)
@@ -299,7 +315,8 @@ handlers! {
     }
     lda_global(cx, pc, regs, acc, o) {
         let (scope, global) = (cx.a.context.script_scope, cx.a.context.global);
-        match cx.loaded.globals[o[1] as usize].get(scope, global) {
+        let ic = cx.prepared.global_ic(o[1] as usize).expect("a global feedback slot");
+        match ic.get(scope, global) {
             Some(v) => next!(cx, step!(pc), regs, v),
             None => fall!(cx, pc, regs, acc),
         }
@@ -309,9 +326,9 @@ handlers! {
 #[inline(never)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a register index fits in isize and a feedback slot is not negative")]
 fn get_named_string<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
-    let o = unsafe { (*pc).operands.all() };
+    let o = unsafe { &(*pc).operands };
     if let Some(s) = reg!(cx, regs, o[0]).as_string() {
-        let ic = &cx.loaded.ics[o[2] as usize];
+        let ic = property_cache!(cx, pc);
         if ic.names_length() {
             let n = u32::try_from(s.utf16_len()).unwrap_or(u32::MAX);
             next!(cx, step!(pc), regs, Value::Number(f64::from(n)))
@@ -326,7 +343,7 @@ fn get_named_string<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn
 #[inline(never)]
 #[allow(clippy::cast_possible_truncation, reason = "a register index fits in isize")]
 fn add_text<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
-    let o = unsafe { (*pc).operands.all() };
+    let o = unsafe { &(*pc).operands };
     if let Some(v) = cx.a.try_concat(reg!(cx, regs, o[0]), acc) {
         next!(cx, step!(pc), regs, v)
     }
@@ -336,7 +353,7 @@ fn add_text<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: 
 #[inline(never)]
 #[allow(clippy::cast_precision_loss, reason = "an smi operand fits in an f64")]
 fn add_smi_text<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
-    let o = unsafe { (*pc).operands.all() };
+    let o = unsafe { &(*pc).operands };
     if let Some(v) = cx.a.try_concat(acc, Value::Number(o[0] as f64)) {
         next!(cx, step!(pc), regs, v)
     }
@@ -357,8 +374,8 @@ fn enter<'r, 'scope>(cx: &mut Cx<'r, 'scope, '_, '_, '_>, pc: *const Insn, calle
     if l.class_constructor || !cx.st.room() {
         return Entered::No;
     }
-    Executor::record_call(cx.loaded, fb, c.func);
-    let at = usize::try_from(unsafe { pc.offset_from(cx.loaded.insns.as_ptr()) }).unwrap_or(0);
+    Executor::record_call(cx.prepared, fb, c.func);
+    let at = usize::try_from(unsafe { pc.offset_from(cx.prepared.insns.as_ptr()) }).unwrap_or(0);
     let f = cx.st.f_mut();
     f.insn = at;
     f.pc = at + 1;
@@ -382,11 +399,11 @@ fn enter<'r, 'scope>(cx: &mut Cx<'r, 'scope, '_, '_, '_>, pc: *const Insn, calle
     }
     let next = Executor::open(cx.a, &mut cx.st.regs, l, c, callee, this, args, Opening::Call);
     let base = cx.st.push(next);
-    cx.loaded = l;
+    cx.set_loaded(l);
     if cx.exe.tier.is_some() {
         return tier_enter(cx);
     }
-    Entered::At(l.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined)
+    Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined)
 }
 
 #[inline(never)]
@@ -396,7 +413,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
     l.calls.set(n);
     if l.tier.get() == 0 && n % crate::TIER_CALLS != 0 && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
         let base = cx.st.f().base;
-        return Entered::At(l.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined);
+        return Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined);
     }
     let Some(t) = &cx.exe.tier else { unreachable!("checked by the caller") };
     let raw = cx.exe.raw_frame(cx.a.stop);
@@ -407,8 +424,8 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
         _ => {
             let f = *cx.st.f();
             let l: &Loaded = unsafe { f.loaded.get() };
-            cx.loaded = l;
-            Entered::At(l.insns.as_ptr().wrapping_add(f.pc), cx.st.regs.as_mut_ptr().wrapping_add(f.base), cx.st.acc)
+            cx.set_loaded(l);
+            Entered::At(cx.prepared.insns.as_ptr().wrapping_add(f.pc), cx.st.regs.as_mut_ptr().wrapping_add(f.base), cx.st.acc)
         }
     }
 }
@@ -417,7 +434,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
 fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], fb: OperandValue) -> Option<Result<Value<'scope>, Error>> {
     let Some(o) = callee.as_object() else { return None };
     let n = o.native()?;
-    Executor::record_native(cx.loaded, fb, n.f);
+    Executor::record_native(cx.prepared, fb, n.f);
     if n.forward != j8framework::Forward::No || !cx.st.room() {
         return None;
     }
@@ -427,7 +444,7 @@ fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: 
 
 #[inline]
 fn sync(cx: &mut Cx<'_, '_, '_, '_, '_>, pc: *const Insn) {
-    let at = usize::try_from(unsafe { pc.offset_from(cx.loaded.insns.as_ptr()) }).unwrap_or(0);
+    let at = usize::try_from(unsafe { pc.offset_from(cx.prepared.insns.as_ptr()) }).unwrap_or(0);
     let f = cx.st.f_mut();
     f.insn = at;
     f.pc = at + 1;
@@ -503,7 +520,7 @@ handlers! {
         if !(l.constructs || l.class_constructor) || l.generator || l.asynchronous || !cx.st.room() {
             fall!(cx, pc, regs, acc)
         }
-        Executor::record_call(cx.loaded, o[3], c.func);
+        Executor::record_call(cx.prepared, o[3], c.func);
         sync(cx, pc);
         let this = if l.derived {
             Value::Uninit
@@ -517,7 +534,7 @@ handlers! {
         let args = Args::Regs { first, count: o[2] as usize };
         let next = Executor::open(cx.a, &mut cx.st.regs, l, c, callee, this, args, Opening::Construct(acc));
         let base = cx.st.push(next);
-        cx.loaded = l;
+        cx.set_loaded(l);
         if cx.exe.tier.is_some() {
             match tier_enter(cx) {
                 Entered::At(pc, regs, acc) => next!(cx, pc, regs, acc),
@@ -526,7 +543,7 @@ handlers! {
             }
         }
         let regs = cx.st.regs.as_mut_ptr().wrapping_add(base);
-        next!(cx, l.insns.as_ptr(), regs, Value::Undefined)
+        next!(cx, cx.prepared.insns.as_ptr(), regs, Value::Undefined)
     }
     create_object_literal(cx, pc, regs, acc, o) {
         let ob = Executor::object_literal(cx.a, cx.loaded, o[0]);
@@ -534,7 +551,7 @@ handlers! {
     }
     set_named_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object()
-            && cx.loaded.ics[o[2] as usize].set(cx.a.mc, ob, acc, true)
+            && property_cache!(cx, pc).set(cx.a.mc, ob, acc, true)
         {
             next!(cx, step!(pc), regs, acc)
         }
@@ -542,7 +559,7 @@ handlers! {
     }
     define_named_own_property(cx, pc, regs, acc, o) {
         if let Some(ob) = reg!(cx, regs, o[0]).as_object()
-            && cx.loaded.ics[o[2] as usize].set(cx.a.mc, ob, acc, false)
+            && property_cache!(cx, pc).set(cx.a.mc, ob, acc, false)
         {
             next!(cx, step!(pc), regs, acc)
         }
@@ -606,8 +623,8 @@ handlers! {
         let caller = st.f();
         let (at, base) = (caller.pc, caller.base);
         let l = unsafe { caller.loaded.get() };
-        cx.loaded = l;
-        let pc = unsafe { l.insns.as_ptr().add(at) };
+        cx.set_loaded(l);
+        let pc = unsafe { cx.prepared.insns.as_ptr().add(at) };
         let regs = cx.st.regs.as_mut_ptr().wrapping_add(base);
         next!(cx, pc, regs, acc)
     }
@@ -615,7 +632,7 @@ handlers! {
 
 #[inline(never)]
 fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
-    let base = cx.loaded.insns.as_ptr();
+    let base = cx.prepared.insns.as_ptr();
     let at = usize::try_from(unsafe { pc.offset_from(base) }).unwrap_or(0);
     let st = &mut *cx.st;
     let f = st.f_mut();
@@ -623,7 +640,7 @@ fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Va
     f.pc = at + 1;
     st.acc = acc;
     let d = unsafe { &*pc };
-    match cx.exe.step(cx.a, st, cx.loaded, d, cx.budget) {
+    match cx.exe.step(cx.a, st, cx.loaded, cx.prepared, d, cx.budget) {
         Ok(Flow::Next) if cx.a.mc.generation() != cx.generation => Exit::Frame,
         Ok(Flow::Next) => {
             #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop reloads the registers"))]
@@ -638,7 +655,7 @@ fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Va
 }
 
 fn hold<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, acc: Value<'scope>) -> usize {
-    let at = usize::try_from(unsafe { pc.offset_from(cx.loaded.insns.as_ptr()) }).unwrap_or(0);
+    let at = usize::try_from(unsafe { pc.offset_from(cx.prepared.insns.as_ptr()) }).unwrap_or(0);
     let f = cx.st.f_mut();
     f.insn = at;
     f.pc = at;
@@ -765,14 +782,14 @@ impl Executor<'_> {
                     crate::Tiered::Threw(e) => return Exit::Throw(e),
                     crate::Tiered::Resumed => {
                         let f = *cx.st.f();
-                        cx.loaded = unsafe { f.loaded.get() };
+                        cx.set_loaded(unsafe { f.loaded.get() });
                     }
                     crate::Tiered::Interpret => {}
                 }
             }
         }
         let st = &mut *cx.st;
-        let pc = &raw const cx.loaded.insns[st.f().pc];
+        let pc = &raw const cx.prepared.insns[st.f().pc];
         let regs = st.regs.as_mut_ptr().wrapping_add(st.f().base);
         let acc = st.acc;
         let h = unsafe { (*pc).handler.get() };

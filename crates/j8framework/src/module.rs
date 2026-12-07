@@ -2,7 +2,7 @@ use crate::ValueKind;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::{Collect, ScopeLocal};
+use crate::{CellRef, Collect, ScopeLocal};
 
 use crate::{Scope, Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, Key, ObjectKind, Property, PropertyKey, Slot, Value};
 
@@ -16,6 +16,7 @@ pub enum ImportName {
 pub struct ImportEntry {
     pub request: usize,
     pub name: ImportName,
+    pub local: Box<str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,6 +61,7 @@ pub enum ResolvedBinding<'scope> {
 #[collect(no_drop)]
 pub struct ModuleRecord<'scope> {
     pub path: JsString<'scope>,
+    pub source_fingerprint: Option<crate::ModuleFingerprint>,
     pub env: JsEnv<'scope>,
     #[collect(require_static)]
     pub info: alloc::sync::Arc<ModuleInfo>,
@@ -101,33 +103,41 @@ impl ResolvedBinding<'_> {
 }
 
 impl<'scope> Scope<'scope, '_> {
-    pub fn modules(&self) -> &'scope [ModuleRecord<'scope>] {
-        self.context.modules.get()
+    /// Borrow the module table for inspection. The returned guard ties its lifetime to `self`,
+    /// preventing calls that run JS or mutate the module table while held.
+    ///
+    /// ```compile_fail,E0502
+    /// fn hold_across_eval(a: &mut j8framework::Scope<'_, '_>) {
+    ///     let mods = a.modules();
+    ///     let _ = a.evaluate_module(0);
+    ///     let _ = mods.len();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0502
+    /// fn hold_across_truncate(a: &mut j8framework::Scope<'_, '_>) {
+    ///     let mods = a.modules();
+    ///     a.truncate_modules(0);
+    ///     let _ = mods.len();
+    /// }
+    /// ```
+    pub fn modules(&self) -> CellRef<'_, Vec<ModuleRecord<'scope>>> {
+        self.context.modules.borrow()
     }
 
-    pub fn update_module(&self, m: u32, mut f: impl FnMut(&mut ModuleRecord<'scope>)) {
-        self.context.modules.update(self.mc, |mods| {
-            let mut mods = mods.clone();
-            f(&mut mods[m as usize]);
-            mods
-        });
+    pub fn update_module(&mut self, m: u32, f: impl FnOnce(&mut ModuleRecord<'scope>)) {
+        f(&mut self.context.modules.borrow_mut(self.mc)[m as usize]);
     }
 
-    pub fn push_module(&self, record: &ModuleRecord<'scope>) -> u32 {
-        self.context.modules.update_with(self.mc, |mods| {
-            let mut mods = mods.clone();
-            mods.push(record.clone());
-            let id = u32::try_from(mods.len() - 1).unwrap_or(u32::MAX);
-            (mods, id)
-        })
+    pub fn push_module(&mut self, record: ModuleRecord<'scope>) -> u32 {
+        let mut modules = self.context.modules.borrow_mut(self.mc);
+        let id = u32::try_from(modules.len()).unwrap_or(u32::MAX);
+        modules.push(record);
+        id
     }
 
-    pub fn truncate_modules(&self, len: usize) {
-        self.context.modules.update(self.mc, |mods| {
-            let mut mods = mods.clone();
-            mods.truncate(len);
-            mods
-        });
+    pub fn truncate_modules(&mut self, len: usize) {
+        self.context.modules.borrow_mut(self.mc).truncate(len);
     }
 
     fn module_info(&self, m: u32) -> (alloc::sync::Arc<ModuleInfo>, JsEnv<'scope>, Vec<u32>) {
@@ -197,7 +207,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn module_namespace(&mut self, m: u32) -> JsObject<'scope> {
-        if let Some(ns) = self.modules()[m as usize].namespace {
+        let ns = self.modules()[m as usize].namespace;
+        if let Some(ns) = ns {
             return ns;
         }
         let mut names = self.exported_names(m, &mut Vec::new());
