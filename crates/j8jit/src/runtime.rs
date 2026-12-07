@@ -343,6 +343,10 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         }
         Helper::Unary(op) => a.unary(op, v(0))?.bits(),
         Helper::Increment(n) => a.increment(v(0), n)?.bits(),
+        Helper::ToNumeric => match a.to_numeric(v(0))? {
+            j8framework::Numeric::Number(n) => Value::from(n).bits(),
+            j8framework::Numeric::BigInt(b) => Value::BigInt(b).bits(),
+        },
         Helper::LooseEquals => u64::from(a.loose_equals(v(0), v(1))?),
         Helper::InstanceOf => u64::from(a.instance_of(v(0), v(1))?),
         Helper::Compare(op) => u64::from(a.compare(op, v(0), v(1))?),

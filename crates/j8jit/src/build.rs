@@ -88,6 +88,9 @@ struct Heap {
     objs: Vec<(V, VObj)>,
     mem: Vec<Mem>,
     known: Vec<Fact>,
+    /// Virtual objects already materialized on this path, and what they became: a value read before its
+    /// materialization still finds the real object.
+    done: Vec<(V, V)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -121,8 +124,12 @@ impl Fact {
 type Regs = Vec<V>;
 
 #[derive(Clone)]
+/// The registers of the whole inlined call chain, as the interpreter's value stack would hold them: each caller's
+/// window, then (for an inlined construct) its `[new.target, this]`, then the running function's window from `base`.
+/// A caller's values live here rather than in a snapshot, so materializing a virtual object updates them too.
 struct St {
     r: Regs,
+    base: usize,
     heap: Heap,
 }
 
@@ -131,8 +138,11 @@ struct Caller {
     func: FuncId,
     pc: u32,
     argc: u32,
-    r: Regs,
-    construct: Option<(V, V)>,
+    /// Its window in `St::r`.
+    base: usize,
+    len: usize,
+    /// Its `[new.target, this]` are just below `base`.
+    construct: bool,
     parent: Option<Rc<Caller>>,
 }
 
@@ -172,7 +182,8 @@ struct Act<'e> {
     id: FuncId,
     cfg: Rc<Cfg>,
     argc: u32,
-    construct: Option<(V, V)>,
+    /// Its `[new.target, this]` are just below its window in `St::r`.
+    construct: bool,
     caller: Option<Rc<Caller>>,
     depth: usize,
     inst: u32,
@@ -332,8 +343,12 @@ impl<'e, 'p> Builder<'e, 'p> {
                 start_pc = 0;
             }
         }
-        let st = St { r: regs, heap: Heap::default() };
-        let mut act = self.activation(f, argc, construct, None, 0, regions);
+        let (r, base) = match construct {
+            Some((nt, this)) => ([nt, this].into_iter().chain(regs).collect(), 2),
+            None => (regs, 0),
+        };
+        let st = St { r, base, heap: Heap::default() };
+        let mut act = self.activation(f, argc, construct.is_some(), None, 0, regions);
         if let Kind::Native(_) = self.kind {
             let fs = self.state(&act, &st, 0);
             self.emit(Op::Enter(fs), Rep::None);
@@ -372,7 +387,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         out
     }
 
-    fn activation(&mut self, f: Function<'e>, argc: u32, construct: Option<(V, V)>, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
+    fn activation(&mut self, f: Function<'e>, argc: u32, construct: bool, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
         let cfg = self.cfg(f);
         self.instances += 1;
         Act { f, id: f.id(), cfg, argc, construct, caller, depth, inst: self.instances, regions, edges: BTreeMap::new(), headers: BTreeMap::new(), rets: Vec::new() }
@@ -447,7 +462,9 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn materialize(&mut self, st: &mut St, id: V, p: Option<B>) -> V {
-        let Some(pos) = st.heap.objs.iter().position(|(v, _)| *v == id) else { return id };
+        let Some(pos) = st.heap.objs.iter().position(|(v, _)| *v == id) else {
+            return st.heap.done.iter().find(|(v, _)| *v == id).map_or(id, |(_, r)| *r);
+        };
         let (_, o) = st.heap.objs.remove(pos);
         let mut fields = Vec::with_capacity(o.fields.len() + 1);
         fields.push(o.proto);
@@ -467,6 +484,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             None => self.emit(op, Rep::Ptr),
         };
         Self::replace(st, id, real);
+        st.heap.done.push((id, real));
         real
     }
 
@@ -511,7 +529,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         let n = cfg.regs;
         let mut edges: Vec<(B, St)> = edges.to_vec();
         let hkey = |k: Key| (act.inst, ri, bb as usize, k);
-        let slots: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).collect();
+        // The callers' registers are all kept: their liveness is not known here.
+        let base = edges[0].1.base;
+        let slots: Vec<Key> = (0..base).chain((0..n).filter(|&i| live.get(i)).map(|i| base + i)).map(Key::Reg).collect();
         let slot_val = |st: &St, k: Key| match k {
             Key::Reg(i) => st.r[i],
             Key::Mem(_) => unreachable!("memory is merged below"),
@@ -671,6 +691,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             known.retain(|f| !self.widen.bad.iter().any(|(k, b)| *k == hk && b == f));
         }
         out.heap.known = known.clone();
+        // Values read before a join are not used after it.
+        out.heap.done.clear();
         if header {
             if edges.len() == 1 {
                 let pc = act.cfg.starts[bb as usize];
@@ -764,7 +786,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn real(&mut self, st: &mut St, v: V) -> V {
-        let v = if Self::is_virtual(st, v) { self.materialize(st, v, None) } else { v };
+        let v = self.materialize(st, v, None);
         self.to_word(v)
     }
 
@@ -780,9 +802,11 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         chain.reverse();
         for c in &chain {
-            frames.push(self.frame(st, &mut objects, &mut ids, c.func, c.pc, c.argc, &c.r, c.construct));
+            let construct = c.construct.then(|| (st.r[c.base - 2], st.r[c.base - 1]));
+            frames.push(self.frame(st, &mut objects, &mut ids, c.func, c.pc, c.argc, &st.r[c.base..c.base + c.len], construct));
         }
-        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.argc, &st.r, act.construct));
+        let construct = Self::construct_of(act, st);
+        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.argc, &st.r[st.base..], construct));
         let mut writes = Vec::new();
         for m in &st.heap.mem {
             if m.dirty {
@@ -794,7 +818,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "a frame's parts")]
-    fn frame(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, func: FuncId, pc: u32, argc: u32, r: &Regs, construct: Option<(V, V)>) -> Frame {
+    fn frame(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, func: FuncId, pc: u32, argc: u32, r: &[V], construct: Option<(V, V)>) -> Frame {
         let regs = r.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
         let construct = construct.map(|(n, t)| (self.slot(st, objects, ids, n), self.slot(st, objects, ids, t)));
         Frame { func, pc, regs, argc, construct }
@@ -945,7 +969,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         let hst = h.st.clone();
         let live = cfg.live[cfg.starts[tb as usize]].clone();
         let n = cfg.regs;
-        let keys: Vec<Key> = (0..n).filter(|&i| live.get(i)).map(Key::Reg).collect();
+        let base = st.base;
+        let keys: Vec<Key> = (0..base).chain((0..n).filter(|&i| live.get(i)).map(|i| base + i)).map(Key::Reg).collect();
         let get = |s: &St, k: Key| match k {
             Key::Reg(i) => s.r[i],
             Key::Mem(_) => 0,
@@ -1164,12 +1189,17 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn reg(st: &St, r: u16) -> R<V> {
-        st.r.get(usize::from(r)).copied().ok_or(Reject::Unsupported)
+        st.r.get(st.base + usize::from(r)).copied().ok_or(Reject::Unsupported)
     }
 
     fn set_reg(st: &mut St, r: u16, v: V) -> R<()> {
-        *st.r.get_mut(usize::from(r)).ok_or(Reject::Unsupported)? = v;
+        *st.r.get_mut(st.base + usize::from(r)).ok_or(Reject::Unsupported)? = v;
         Ok(())
+    }
+
+    /// The running function's `[new.target, this]` when it constructs.
+    fn construct_of(act: &Act<'e>, st: &St) -> Option<(V, V)> {
+        act.construct.then(|| (st.r[st.base - 2], st.r[st.base - 1]))
     }
 
     fn as_int(&mut self, act: &Act<'e>, st: &mut St, v: V, pc: usize) -> R<Option<V>> {
@@ -1902,20 +1932,26 @@ impl<'e, 'p> Builder<'e, 'p> {
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
     fn inline(&mut self, act: &mut Act<'e>, st: &mut St, fp: V, tf: Function<'e>, this: V, args: Vec<V>, construct: Option<(V, V)>, pc: usize, dest: u16) -> R<V> {
         let cfg = self.cfg(tf);
-        let dest = usize::from(dest);
+        let dest = st.base + usize::from(dest);
         if dest >= st.r.len() {
             return Err(Reject::Unsupported);
         }
-        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), argc: act.argc, r: st.r.clone(), construct: act.construct, parent: act.caller.clone() });
-        let mut regs = vec![self.undef; cfg.regs];
-        regs[0] = fp;
-        regs[1] = this;
-        for (i, a) in args.iter().take(tf.params()).enumerate() {
-            regs[2 + i] = *a;
+        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), argc: act.argc, base: st.base, len: st.r.len() - st.base, construct: act.construct, parent: act.caller.clone() });
+        let outer = st.r.len();
+        let mut regs = st.r.clone();
+        if let Some((nt, this)) = construct {
+            regs.extend([nt, this]);
         }
-        let inner = St { r: regs, heap: core::mem::take(&mut st.heap) };
+        let base = regs.len();
+        regs.resize(base + cfg.regs, self.undef);
+        regs[base] = fp;
+        regs[base + 1] = this;
+        for (i, a) in args.iter().take(tf.params()).enumerate() {
+            regs[base + 2 + i] = *a;
+        }
+        let inner = St { r: regs, base, heap: core::mem::take(&mut st.heap) };
         let regions = vec![Region { start: 0, end: tf.len().saturating_sub(1), peel: None }];
-        let mut a = self.activation(tf, u32::try_from(args.len()).unwrap_or(0), construct, Some(caller), act.depth + 1, regions);
+        let mut a = self.activation(tf, u32::try_from(args.len()).unwrap_or(0), construct.is_some(), Some(caller), act.depth + 1, regions);
         let start = self.jump(u32::MAX);
         a.edges.entry((0, 0)).or_default().push((start, inner));
         if self.walk(&mut a).is_err() {
@@ -1935,34 +1971,41 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.retarget(*b, join);
         }
         self.g.blocks[join as usize].preds = rets.iter().map(|(b, _, _)| *b).collect();
+        // Back in the caller: its window (which the callee may have changed by materializing) with the result.
         let mut edges: Vec<(B, St)> = rets.iter().map(|(b, v, s)| {
             let mut s = s.clone();
-            s.r = st.r.clone();
+            s.r.truncate(outer);
+            s.base = st.base;
             s.r[dest] = *v;
             (*b, s)
         }).collect();
         if edges.len() == 1 {
             let (_, s) = edges.pop().expect("one edge");
             self.cur = Some(join);
-            st.heap = s.heap;
-            return Ok(s.r[dest]);
-        }
-        let results: Vec<V> = edges.iter().map(|(_, s)| s.r[dest]).collect();
-        for (p, s) in &mut edges {
             let v = s.r[dest];
-            if Self::is_virtual(s, v) && !results.iter().all(|x| *x == v) {
-                self.materialize(s, v, Some(*p));
+            *st = s;
+            return Ok(v);
+        }
+        // Every register the returns disagree on: a virtual object must be real to join, then a phi.
+        loop {
+            let mut changed = false;
+            for i in 0..outer {
+                let vals: Vec<V> = edges.iter().map(|(_, s)| s.r[i]).collect();
+                if vals.iter().all(|x| *x == vals[0]) {
+                    continue;
+                }
+                for (p, s) in &mut edges {
+                    let v = s.r[i];
+                    if Self::is_virtual(s, v) {
+                        self.materialize(s, v, Some(*p));
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
-        let results: Vec<V> = edges.iter().map(|(_, s)| s.r[dest]).collect();
-        let rep = results.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
-        let rep = if rep == Rep::Bool { Rep::Word } else { rep };
-        let result = if results.iter().all(|x| *x == results[0]) {
-            results[0]
-        } else {
-            let ins: Vec<V> = edges.iter().zip(&results).map(|((p, _), v)| self.convert_at(*p, *v, rep)).collect();
-            self.g.push_phi(join, ins, rep)
-        };
         let mut mem = Vec::new();
         for m in &edges[0].1.heap.mem {
             if edges.iter().all(|(_, s)| s.heap.mem.iter().any(|x| x.ctx == m.ctx && x.idx == m.idx && x.val == m.val)) {
@@ -1990,9 +2033,26 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
         }
+        // Registers last: writing back and materializing above may still have changed them.
+        let mut merged = Vec::with_capacity(outer);
+        for i in 0..outer {
+            let vals: Vec<V> = edges.iter().map(|(_, s)| s.r[i]).collect();
+            if vals.iter().all(|x| *x == vals[0]) {
+                merged.push(vals[0]);
+                continue;
+            }
+            let rep = vals.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
+            let rep = if rep == Rep::Bool { Rep::Word } else { rep };
+            let ins: Vec<V> = edges.iter().zip(&vals).map(|((p, _), v)| self.convert_at(*p, *v, rep)).collect();
+            merged.push(self.g.push_phi(join, ins, rep));
+        }
+        let result = merged[dest];
+        st.r = merged;
         let mut known = edges[0].1.heap.known.clone();
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
-        st.heap = Heap { objs, mem, known };
+        let mut done = edges[0].1.heap.done.clone();
+        done.retain(|x| edges.iter().all(|(_, s)| s.heap.done.contains(x)));
+        st.heap = Heap { objs, mem, known, done };
         self.cur = Some(join);
         Ok(result)
     }
@@ -2267,6 +2327,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     Rep::I32 | Rep::F64 => x,
                     _ => match self.as_float(act, st, x, pc)? {
                         Some(f) => f,
+                        None if op == Bc::ToNumeric => self.helper_call(act, st, Helper::ToNumeric, &[x], pc),
                         None => self.helper_call(act, st, Helper::Unary(j8framework::UnaryOp::Plus), &[x], pc),
                     },
                 };
@@ -2294,7 +2355,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             Bc::Return => {
                 let v = Self::reg(st, a)?;
                 if act.caller.is_some() {
-                    let v = match act.construct {
+                    let v = match Self::construct_of(act, st) {
                         Some((_, this)) if self.const_word(v) == Some(ValueBits::UNDEFINED) => this,
                         Some(_) if !(Self::is_virtual(st, v) || self.g.rep(v) == Rep::Ptr) => return Err(Reject::Unsupported),
                         _ => v,
@@ -2394,7 +2455,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 Self::set_reg(st, d, v)?;
             }
             Bc::LoadNewTarget => {
-                let v = act.construct.map_or(self.undef, |(nt, _)| nt);
+                let v = Self::construct_of(act, st).map_or(self.undef, |(nt, _)| nt);
                 Self::set_reg(st, d, v)?;
             }
             Bc::LoadGlobal | Bc::LoadGlobalTypeof => {
@@ -2417,30 +2478,29 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             Bc::Call | Bc::CallNamed | Bc::CallGlobal | Bc::Construct => {
                 let (argc, base) = (usize::from(a), b);
-                let args = (0..argc).map(|i| Self::reg(st, base + 2 + u16::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
                 let dest = if matches!(op, Bc::Call | Bc::Construct) { d } else { base };
-                let v = match op {
-                    Bc::Call => {
-                        let (callee, this) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
-                        self.call(act, st, callee, this, args, pc, dest)?
-                    }
+                // Look the callee up first: that may materialize a virtual receiver or argument and so rewrite the
+                // window's registers, which are read only afterwards.
+                match op {
                     Bc::CallNamed => {
                         let this = Self::reg(st, base + 1)?;
                         let callee = self.get_named(act, st, this, usize::from(d), pc)?;
                         let callee = self.real(st, callee);
                         Self::set_reg(st, base, callee)?;
-                        self.call(act, st, callee, this, args, pc, dest)?
                     }
                     Bc::CallGlobal => {
                         let callee = self.global(act, st, usize::from(d), pc, false)?;
                         Self::set_reg(st, base, callee)?;
                         Self::set_reg(st, base + 1, self.undef)?;
-                        self.call(act, st, callee, self.undef, args, pc, dest)?
                     }
-                    _ => {
-                        let (callee, nt) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
-                        self.construct(act, st, callee, nt, args, pc, dest)?
-                    }
+                    _ => {}
+                }
+                let args = (0..argc).map(|i| Self::reg(st, base + 2 + u16::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
+                let (callee, this) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
+                let v = if op == Bc::Construct {
+                    self.construct(act, st, callee, this, args, pc, dest)?
+                } else {
+                    self.call(act, st, callee, this, args, pc, dest)?
                 };
                 if self.cur.is_none() {
                     return Ok(Flow::End);

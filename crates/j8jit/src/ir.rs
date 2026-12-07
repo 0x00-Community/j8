@@ -95,13 +95,15 @@ pub enum Helper {
     Unary(j8framework::UnaryOp),
     /// `ToNumeric(a) + n` in `a`'s numeric type (`++` / `--`, also on BigInt).
     Increment(i8),
+    /// `ToNumeric(a)`: a Number, or a BigInt as it is.
+    ToNumeric,
     LooseEquals,
     InstanceOf,
 }
 
 impl Helper {
     pub fn throws(self) -> bool {
-        matches!(self, Helper::Call | Helper::Construct | Helper::GetNamed(..) | Helper::SetNamed(..) | Helper::GetKeyed | Helper::SetKeyed(_) | Helper::Unary(_) | Helper::Increment(_) | Helper::LooseEquals | Helper::InstanceOf | Helper::LoadGlobal(..) | Helper::GlobalProbe(_) | Helper::Binary(_) | Helper::Concat | Helper::Compare(_) | Helper::Direct(..) | Helper::InlinePush(_) | Helper::RegExpLiteral(..))
+        matches!(self, Helper::Call | Helper::Construct | Helper::GetNamed(..) | Helper::SetNamed(..) | Helper::GetKeyed | Helper::SetKeyed(_) | Helper::Unary(_) | Helper::Increment(_) | Helper::ToNumeric | Helper::LooseEquals | Helper::InstanceOf | Helper::LoadGlobal(..) | Helper::GlobalProbe(_) | Helper::Binary(_) | Helper::Concat | Helper::Compare(_) | Helper::Direct(..) | Helper::InlinePush(_) | Helper::RegExpLiteral(..))
     }
 
     pub fn rep(self) -> Rep {
