@@ -7,6 +7,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use j8framework::{CodeKind, CompareOp, Error, ImportEntry, ImportName, ModuleInfo, Source};
 
+use crate::eval::EvalCaller;
 use crate::builder::{Builder, JumpTable, Label, RegisterList};
 use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, Resolver, NEW_TARGET, THIS};
 use j8bytecode::{Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, MemberKind, CreateClosureFlags, FunctionKind, GlobalDeclaration, Module, Register, Runtime, ScopeInfo, ScopeType, SharedFunction, VariableMode, VariableRole, EvalDeclaration};
@@ -202,6 +203,7 @@ struct Frame<'a> {
     generator: Option<Register>,
     suspends: u32,
     home: Option<&'static str>,
+    eval_caller: EvalCaller,
     resume_table: Option<JumpTable>,
     async_generator: bool,
     strict: bool,
@@ -253,6 +255,7 @@ pub struct Compiler<'a, 's> {
     levels: Vec<Level<'a>>,
     pub chains: Vec<Label>,
     eval_fns: HashSet<u32>,
+    eval_this: HashSet<Key>,
     suspends: std::collections::HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
     completion_reset: HashSet<u32>,
@@ -393,7 +396,7 @@ pub trait Compile: Sized {
 
 impl Compile for Module {
     fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_in(src, kind, None, false, debug)
+        Compiler::compile_in(src, kind, None, false, debug, EvalCaller::default())
     }
 
     fn compile_direct(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
@@ -401,7 +404,7 @@ impl Compile for Module {
     }
 
     fn compile_eval(src: &Source<'_>, kind: CodeKind, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_in(src, kind, None, hidden, debug)
+        Compiler::compile_in(src, kind, None, hidden, debug, EvalCaller::default())
     }
 
     fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Self, ModuleInfo), Error> {
@@ -410,29 +413,31 @@ impl Compile for Module {
 }
 
 pub fn compile_direct_with_parameters(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo, parameters: &[ContextVariable]) -> Result<Module, Error> {
-    Compiler::compile_in(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug)
+    compile_direct_with_caller(src, strict, hidden, debug, parameters, EvalCaller::default())
+}
+
+pub fn compile_direct_with_caller(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo, parameters: &[ContextVariable], caller: EvalCaller) -> Result<Module, Error> {
+    Compiler::compile_in(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller)
 }
 
 impl Compiler<'_, '_> {
-    fn compile_in(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo) -> Result<Module, Error> {
+    fn compile_in(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Module, Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::script()).with_options(options).parse();
-        if let Some(d) = ret.diagnostics.first() {
+        if let Some(d) = ret.diagnostics.iter().find(|d| ret.fatal_error || !caller.in_function() || d.message != "Unexpected new.target expression") {
             return Err(Error::Syntax(format!("{}: {d}", src.file)));
         }
         let program = &ret.program;
-        let checked = SemanticBuilder::new().with_check_syntax_error(true).build(program);
-        if let Some(d) = checked.diagnostics.errors().next() {
-            return Err(Error::Syntax(format!("{}: {d}", src.file)));
-        }
+        let checked = SemanticBuilder::new().with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
+        caller.check(src.file, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
-        let Resolver { captured, used, eval_fns, suspends, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
-        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden, debug };
-        c.script(program, local.as_ref(), strict, direct_parameters)?;
+        let Resolver { captured, used, eval_fns, eval_this, suspends, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
+        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, eval_this, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden, debug };
+        c.script(program, local.as_ref(), strict, direct_parameters, caller)?;
         Ok(Module { functions: c.module })
     }
 }
@@ -540,8 +545,8 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Compiler::module_layout(program);
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let Resolver { captured, used, eval_fns, suspends, suspend_count, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
-        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden: false, debug };
+        let Resolver { captured, used, eval_fns, eval_this, suspends, suspend_count, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
+        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, eval_this, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden: false, debug };
         let bound = names
             .iter()
             .map(|&(name, n)| match n {
@@ -703,6 +708,14 @@ impl<'a> Compiler<'a, '_> {
         self.frames.last().is_some_and(|f| f.strict)
     }
 
+    pub fn eval_caller(&self) -> EvalCaller {
+        self.frames.last().map_or(EvalCaller::default(), |f| f.eval_caller)
+    }
+
+    pub fn function_can_eval(&self, span: Span) -> bool {
+        self.eval_this.contains(&Decls::this_key(span))
+    }
+
     pub fn eval_parameter_scope(&self) -> Option<usize> {
         self.frames.last().and_then(|f| f.eval_parameter_scope)
     }
@@ -816,7 +829,11 @@ impl<'a> Compiler<'a, '_> {
                     self.bind(b);
                     None
                 }
-                DeclKind::NewTarget if self.frame().generator.is_some() => None,
+                DeclKind::NewTarget if self.frame().generator.is_some() => {
+                    self.b().load_undefined();
+                    self.bind(b);
+                    None
+                }
                 DeclKind::NewTarget if self.used.contains(&d.key) => {
                     let r = self.temp();
                     self.b().new_target_or_generator = Some(r.0);
@@ -1025,6 +1042,13 @@ impl<'a> Compiler<'a, '_> {
         let next_home = self.next_home.take();
         let source = self.next_source.take();
         let home = if flavor.kind == Kind::Arrow { self.frames.last().and_then(|f| f.home) } else { next_home };
+        let eval_caller = match flavor.kind {
+            Kind::Arrow => self.eval_caller(),
+            Kind::Constructor { derived: true } => EvalCaller::Derived,
+            Kind::Initializer { .. } => EvalCaller::Initializer,
+            _ if home.is_some() => EvalCaller::Method,
+            _ => EvalCaller::Function,
+        };
         self.frames.push(Frame {
             index,
             b: Builder::new(n + 1, 0),
@@ -1043,6 +1067,7 @@ impl<'a> Compiler<'a, '_> {
             suspends: 0,
             resume_table: None,
             home,
+            eval_caller,
             async_generator: flavor.generator && flavor.asynchronous,
             strict,
             annexb: Vec::new(),
@@ -1078,28 +1103,48 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         }
-        let super_in_arrow = flavor.kind == (Kind::Constructor { derived: true })
+        let can_eval = this.is_some_and(|key| self.eval_this.contains(&key));
+        let derived = flavor.kind == (Kind::Constructor { derived: true });
+        let super_in_arrow = derived
             && params.is_some_and(|p| {
                 let text = &self.src.text[p.span.start as usize..];
                 let body = stmts.last().map_or(0, |st| st.span().end as usize).saturating_sub(p.span.start as usize);
                 let text = &text[..body.min(text.len())];
                 text.contains("=>") && text.contains("super")
             });
-        if flavor.kind == (Kind::Constructor { derived: true }) {
+        if derived {
             for d in decls.0.iter().filter(|d| matches!(d.kind, DeclKind::NewTarget | DeclKind::This)) {
                 self.used.insert(d.key);
-                if super_in_arrow {
+                if super_in_arrow || can_eval {
                     self.captured.insert(d.key);
                 }
             }
-            if super_in_arrow && let Some(p) = params {
-                let key = Decls::key(p.span);
-                self.captured.insert(key);
-                decls.0.push(Decl { name: Hidden::THIS_FUNCTION, key, kind: DeclKind::Const, ready: None });
-            }
+        }
+        let mut eval_bindings = Vec::new();
+        if can_eval && let Some(home) = home {
+            eval_bindings.push((Hidden::EVAL_HOME, Some(home)));
+        }
+        if derived && can_eval {
+            let info = self.classes.last().expect("a derived constructor's class");
+            eval_bindings.push((Hidden::EVAL_BRAND, info.brand.then_some(info.brands[0])));
+            eval_bindings.push((Hidden::EVAL_FIELDS, info.fields.then_some(Hidden::FIELDS)));
+        }
+        for (index, &(name, _)) in eval_bindings.iter().enumerate() {
+            self.add_eval_binding(&mut decls, this.expect("method has a this binding"), name, index);
+        }
+        if derived && (super_in_arrow || can_eval) {
+            self.add_eval_binding(&mut decls, this.expect("constructor has a this binding"), Hidden::THIS_FUNCTION, 3);
         }
         self.enter(&decls, ScopeType::FunctionScope)?;
-        if super_in_arrow {
+        for (name, source) in eval_bindings {
+            if let Some(binding) = source {
+                self.load(binding);
+            } else {
+                self.b().load_undefined();
+            }
+            self.store(name, true);
+        }
+        if derived && (super_in_arrow || can_eval) {
             self.b().ldar(Register::function_closure());
             self.store(Hidden::THIS_FUNCTION, true);
         }
@@ -1181,6 +1226,13 @@ impl<'a> Compiler<'a, '_> {
         let at = f.index;
         self.module[at] = SharedFunction { source: source.map(|s| s.start..s.end), ..f.finish() };
         Ok(u32::try_from(index).expect("fewer than 2^32 functions"))
+    }
+
+    fn add_eval_binding(&mut self, decls: &mut Decls<'a>, this: Key, name: &'static str, index: usize) {
+        // Keep synthetic names distinct from source declarations and from one another.
+        let key = this | ((8 + u64::try_from(index).expect("a small binding index")) << 32);
+        self.captured.insert(key);
+        decls.0.push(Decl { name, key, kind: DeclKind::Const, ready: None });
     }
 
     fn reject_async_function(&mut self) {
@@ -2397,7 +2449,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub fn in_derived_constructor(&self) -> bool {
-        self.frames.iter().rev().find(|f| f.flavor.kind != Kind::Arrow).is_some_and(|f| f.flavor.kind == (Kind::Constructor { derived: true }))
+        self.eval_caller() == EvalCaller::Derived
     }
 
     pub fn frame_kind(&mut self) -> Kind {
@@ -2413,41 +2465,67 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub fn bind_this(&mut self, instance: Register) {
-        self.load_raw(THIS);
-        self.b().plain(Bytecode::ThrowSuperAlreadyCalledIfNotHole);
+        if self.in_inherited_eval() {
+            self.b().ldar(instance);
+            self.b().store_lookup_slot(THIS, j8bytecode::StoreLookupSlotFlags::INITIALIZE_THIS);
+            self.define_instance_brand(instance, Hidden::EVAL_BRAND, true);
+            self.run_field_initializer(instance, Hidden::EVAL_FIELDS);
+        } else {
+            self.load_raw(THIS);
+            self.b().plain(Bytecode::ThrowSuperAlreadyCalledIfNotHole);
+            self.b().ldar(instance);
+            self.store(THIS, true);
+            self.instance_init(instance);
+        }
         self.b().ldar(instance);
-        self.store(THIS, true);
-        self.instance_init(instance);
-        self.b().ldar(instance);
+    }
+
+    fn in_inherited_eval(&self) -> bool {
+        self.frames.iter().rev().find(|f| f.flavor.kind != Kind::Arrow).is_some_and(|f| f.eval)
     }
 
     fn instance_init(&mut self, this: Register) {
         let Some(info) = self.classes.last() else { return };
         let (brand, fields) = (info.brand, info.fields);
+        let binding = info.brands[0];
         if brand {
-            let key = self.temp();
-            let binding = self.classes.last().map_or("", |c| c.brands[0]);
-            self.load(binding);
-            self.b().star(key);
-            self.b().ldar(this);
-            self.b().define_keyed_own(this, key, 0);
-            self.release(key);
+            self.define_instance_brand(this, binding, false);
         }
         if fields {
-            let mut skip = Label::default();
-            self.load(Hidden::FIELDS);
+            self.run_field_initializer(this, Hidden::FIELDS);
+        }
+    }
+
+    fn define_instance_brand(&mut self, this: Register, binding: &'a str, optional: bool) {
+        let key = self.temp();
+        let mut skip = Label::default();
+        self.load(binding);
+        if optional {
             self.b().jump(Bytecode::JumpIfUndefined, &mut skip);
-            let init = self.temp();
-            self.b().star(init);
-            self.b().call_property(init, RegisterList { first: this, count: 1 });
-            self.release(init);
+        }
+        self.b().star(key);
+        self.b().ldar(this);
+        self.b().define_keyed_own(this, key, 0);
+        self.release(key);
+        if optional {
             self.b().bind(&mut skip);
         }
     }
 
+    fn run_field_initializer(&mut self, this: Register, binding: &'a str) {
+        let mut skip = Label::default();
+        self.load(binding);
+        self.b().jump(Bytecode::JumpIfUndefined, &mut skip);
+        let init = self.temp();
+        self.b().star(init);
+        self.b().call_property(init, RegisterList { first: this, count: 1 });
+        self.release(init);
+        self.b().bind(&mut skip);
+    }
+
     pub fn super_constructor(&mut self) -> (RegisterList, Register) {
         let this_function = self.temp();
-        if self.frame_kind() == Kind::Arrow {
+        if self.frame_kind() == Kind::Arrow || self.in_inherited_eval() {
             self.load(Hidden::THIS_FUNCTION);
             self.b().star(this_function);
         } else {
@@ -2503,6 +2581,7 @@ impl<'a> Compiler<'a, '_> {
             suspends: 0,
             resume_table: None,
             home: None,
+            eval_caller: EvalCaller::Script,
             async_generator: false,
             strict: true,
             annexb: Vec::new(),
@@ -2600,7 +2679,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "follows V8's GenerateBytecodeBody for a script / eval scope step by step")]
-    fn script(&mut self, program: &'a Program<'a>, local: Option<&Decls<'a>>, strict: bool, direct_parameters: Option<&[ContextVariable]>) -> Result<(), Error> {
+    fn script(&mut self, program: &'a Program<'a>, local: Option<&Decls<'a>>, strict: bool, direct_parameters: Option<&[ContextVariable]>, caller: EvalCaller) -> Result<(), Error> {
         self.module.push(SharedFunction { name: "".into(), kind: FunctionKind::NormalFunction, strict, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
         let eval = local.is_some();
         let direct = direct_parameters.is_some();
@@ -2621,7 +2700,8 @@ impl<'a> Compiler<'a, '_> {
             generator: None,
             suspends: 0,
             resume_table: None,
-            home: None,
+            home: caller.has_home().then_some(Hidden::EVAL_HOME),
+            eval_caller: caller,
             async_generator: false,
             strict,
             annexb: Vec::new(),
