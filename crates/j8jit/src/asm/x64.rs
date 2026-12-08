@@ -147,6 +147,7 @@ impl Asm {
         self.bytes.extend_from_slice(&imm.to_le_bytes());
     }
 
+    #[cfg(windows)]
     pub fn test_rr(&mut self, w: bool, a: R, b: R) {
         self.op_rr(None, w, &[0x85], b, a);
     }
@@ -164,12 +165,6 @@ impl Asm {
         let at = self.here();
         self.bytes.extend_from_slice(&[0; 4]);
         self.fixups.push((at, l));
-    }
-
-    pub fn call_r(&mut self, r: R) {
-        self.rex(false, 0, 0, r, false);
-        self.b(0xff);
-        self.b(0xd0 | (r & 7));
     }
 
     pub fn call_abs(&mut self, target: u64) -> usize {

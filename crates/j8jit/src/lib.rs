@@ -34,6 +34,7 @@ mod helper;
 mod ir;
 mod js;
 mod live;
+mod native;
 mod opt;
 mod runtime;
 mod stencil;

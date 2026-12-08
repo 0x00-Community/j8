@@ -62,7 +62,7 @@ impl WasmCtx<'_, '_> {
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, depth: 0, osr: 0, store: core::ptr::null_mut(), instance: core::ptr::null() }
+        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, depth: 0, osr: u64::MAX, store: core::ptr::null_mut(), instance: core::ptr::null() }
     }
 
     /// The store running the machine code.
