@@ -182,11 +182,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();
-        if gc.used() > limit.current() {
+        if gc.used() > limit.total() {
             limit.pending().set(true);
             self.stop.request_collect();
         } else {
-            gc.set_limit(Some(limit.current()));
+            gc.set_limit(Some(limit.total()));
         }
     }
 
@@ -202,14 +202,14 @@ impl<'scope> Scope<'scope, '_> {
     pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
         let gc = self.mc.gc_scope();
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
-        if !limit.admits(gc.used(), bytes) {
+        if !limit.admits(gc.used(), gc.external(), bytes) {
             return None;
         }
         if !limit.pending().get() {
-            gc.set_limit(Some(limit.current()));
+            gc.set_limit(Some(limit.total()));
         }
         let charge = gc.charge_external(bytes);
-        if gc.taken_since_collection() >= limit.current().saturating_sub(gc.used()) {
+        if gc.taken_since_collection() >= limit.total().saturating_sub(gc.used()) {
             limit.pending().set(true);
             self.stop.request_collect();
         }
@@ -221,16 +221,16 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// The collection the heap limit asked for cannot run yet: raw frames are on the stack (compiled code that called JS through a helper,
-    /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the limit is watched at twice
-    /// its value: a heap that doubles past the limit without a chance to collect is judged as it is (the callback may still raise it),
-    /// instead of growing without bound. Garbage made in the meantime gets the other half as room.
+    /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the objects' limit is watched at
+    /// twice its value: a heap whose objects double past the limit without a chance to collect is judged as it is (the callback may still raise
+    /// it), instead of growing without bound. Garbage made in the meantime gets the other half as room.
     pub fn defer_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         if !limit.pending().get() {
             return;
         }
         let gc = self.mc.gc_scope();
-        let doubled = limit.current().saturating_mul(2);
+        let doubled = limit.total().saturating_add(limit.current());
         if gc.used() > doubled {
             self.recheck_heap_limit();
         } else {
@@ -248,7 +248,7 @@ impl<'scope> Scope<'scope, '_> {
             limit.stopped().set(true);
             self.stop.request();
         } else {
-            gc.set_limit(Some(limit.current()));
+            gc.set_limit(Some(limit.total()));
         }
     }
 

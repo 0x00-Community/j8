@@ -1,13 +1,15 @@
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{Error, HeapGrowCallback, ScriptKind, Source};
+use j8framework::{Error, HeapRoomCallback, ScriptKind, Source};
 use j8platform::DefaultPlatform;
 
 const MIB: usize = 1 << 20;
 const LIMIT: usize = 256 * MIB;
+const GIB: usize = 1 << 30;
 
 fn with_loop<R>(jit: bool, limit: Option<usize>, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
@@ -112,24 +114,70 @@ fn a_drop_loop_under_the_limit_does_not_throw() {
 }
 
 #[test]
-fn the_grow_callback_raises_the_limit_for_a_buffer() {
+fn the_room_callback_grants_room_for_buffers() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
-    let grow: HeapGrowCallback<'static> = Box::new(move |current, need| {
-        seen.lock().unwrap().push((current, need));
-        if current < 512 * MIB { current * 2 } else { current }
+    let rooms: HeapRoomCallback<'static> = Box::new(move |room, want| {
+        seen.lock().unwrap().push((room, want));
+        if want <= 512 * MIB { want } else { room }
     });
     with_loop(false, Some(64 * MIB), |js| {
-        js.set_heap_grow(Some(grow));
+        js.set_heap_room(Some(rooms));
         let r = run(js, "globalThis.keep = []; try { for (let i = 0; i < 12; i++) keep.push(new ArrayBuffer(50 * 2 ** 20)); globalThis.result = 'ok' } catch (e) { globalThis.result = e.name }");
         assert!(r.is_ok(), "{:?}", r.err());
-        assert_eq!(read(js, "result"), "RangeError", "the callback stops raising at 512 MiB");
+        assert_eq!(read(js, "result"), "RangeError", "the callback grants no more than 512 MiB");
         let kept: usize = read(js, "keep.length").parse().expect("a count");
-        assert!((9..=11).contains(&kept), "{kept} buffers of 50 MiB under a limit raised up to 512 MiB");
+        assert_eq!(kept, 10, "ten buffers of 50 MiB in 512 MiB of room, beside the 64 MiB limit");
     });
     let calls = calls.lock().unwrap();
-    assert!(calls.len() >= 4, "{calls:?}");
-    assert!(calls.iter().all(|&(current, need)| need > current), "{calls:?}");
+    assert!(calls.len() >= 10, "{calls:?}");
+    assert!(calls.iter().all(|&(room, want)| want > room), "{calls:?}");
+}
+
+/// A host's budget for buffer room: it grants room while the budget lasts and takes back what an isolate returns.
+fn from_pool(pool: &Arc<AtomicUsize>) -> HeapRoomCallback<'static> {
+    let pool = Arc::clone(pool);
+    Box::new(move |room, want| {
+        if want <= room {
+            pool.fetch_add(room - want, Ordering::SeqCst);
+            return want;
+        }
+        match pool.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(want - room)) {
+            Ok(_) => want,
+            Err(_) => room,
+        }
+    })
+}
+
+#[test]
+fn objects_keep_their_limit_beside_room_for_buffers() {
+    for jit in [false, true] {
+        let pool = Arc::new(AtomicUsize::new(GIB));
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(from_pool(&pool)));
+            let r = run(js, "globalThis.big = new ArrayBuffer(300 * 2 ** 20); new Uint8Array(big).fill(1); globalThis.objects = []; for (let i = 0; i < 200; i++) objects.push(new Array(10000).fill(i)); globalThis.done = 'yes'");
+            assert!(r.is_ok(), "jit {jit}: 32 MB of objects fit the 64 MiB limit beside a 300 MiB buffer: {:?}", r.err());
+            assert_eq!(read(js, "done + ' ' + big.byteLength + ' ' + objects.length"), "yes 314572800 200", "jit {jit}");
+            assert!(pool.load(Ordering::SeqCst) <= GIB - 300 * MIB, "jit {jit}: the buffer's room came from the pool");
+        });
+    }
+}
+
+#[test]
+fn room_goes_back_to_the_host_after_a_collection() {
+    for jit in [false, true] {
+        let pool = Arc::new(AtomicUsize::new(GIB));
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(from_pool(&pool)));
+            for turn in 0..2 {
+                let r = run(js, "for (let i = 0; i < 12; i++) { const b = new ArrayBuffer(100 * 2 ** 20); new Uint8Array(b)[i] = 1 }");
+                assert!(r.is_ok(), "jit {jit} turn {turn}: {:?}", r.err());
+                assert!(run(js, "for (let i = 0; i < 4; i++) new Array(100000).fill(i)").is_ok());
+                let left = pool.load(Ordering::SeqCst);
+                assert!(left >= GIB - 32 * MIB, "jit {jit} turn {turn}: the dropped buffers' room went back to the pool: {} MiB left", left / MIB);
+            }
+        });
+    }
 }
 
 #[test]

@@ -80,16 +80,21 @@ const COLLECT_FRACTION: usize = 2;
 
 pub type HeapLimitCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
 
-/// Asked for room when a buffer would take the heap past its limit: called with the current limit and the bytes the heap would then use, it returns the new
-/// limit (the current one to refuse). Unlike [`HeapLimitCallback`] it is asked in the middle of running code, which then goes on (with a `RangeError` when
-/// refused), so it must not stop the isolate.
-pub type HeapGrowCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
+/// Room for buffers beside the heap limit, from a budget the host keeps: called with the room held and the room wanted, it returns the room granted. A
+/// buffer that needs more room asks for the bytes all buffers would then hold, and is refused with a `RangeError` when the room granted is less; after a
+/// collection that left most of the room unused, the isolate asks for less, and the host takes back what is above the room it returns. Unlike
+/// [`HeapLimitCallback`] it is asked in the middle of running code, which then goes on, so it must not stop the isolate.
+pub type HeapRoomCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
+
+/// Room kept for buffers past what they hold after a collection, so that a few new ones do not ask the host again at once.
+const ROOM_KEPT: usize = 8 << 20;
 
 pub(crate) struct HeapLimit<'p> {
     current: Cell<usize>,
     initial: usize,
     callback: RefCell<Option<HeapLimitCallback<'p>>>,
-    grow: RefCell<Option<HeapGrowCallback<'p>>>,
+    rooms: RefCell<Option<HeapRoomCallback<'p>>>,
+    room: Cell<usize>,
     collected_at: Cell<usize>,
     pending: Cell<bool>,
     stopped: Cell<bool>,
@@ -99,7 +104,7 @@ impl HeapLimit<'_> {
     pub(crate) fn exceeded(&self, used: usize) -> bool {
         let mut callback = self.callback.borrow_mut();
         let mut current = self.current.get();
-        while used > current {
+        while used > current.saturating_add(self.room.get()) {
             let Some(raise) = callback.as_mut() else { return true };
             let raised = raise(current, self.initial);
             self.current.set(raised);
@@ -115,26 +120,37 @@ impl HeapLimit<'_> {
         self.current.get()
     }
 
-    /// Whether the heap, now using `used` bytes, may take `bytes` more outside it (a buffer's bytes): within the limit it may, and past it only when the grow
-    /// callback raises the limit. A buffer never takes the heap past the limit, as no collection can run inside an allocation to free what it would need, and
-    /// a heap past its limit after a collection stops the isolate.
-    pub(crate) fn admits(&self, used: usize, bytes: usize) -> bool {
-        let need = used.saturating_add(bytes);
-        let mut current = self.current.get();
-        if need <= current {
+    /// What the heap may hold: the limit for its objects and the room granted for buffers.
+    pub(crate) fn total(&self) -> usize {
+        self.current.get().saturating_add(self.room.get())
+    }
+
+    /// Whether the heap, now using `used` bytes of which buffers hold `external`, may take `bytes` more outside it (a buffer's bytes). With a room callback
+    /// buffers are kept to the room it grants, and the limit is left to the heap's objects; without one they share the limit with them. A buffer never takes
+    /// the heap past what it may hold, as no collection can run inside an allocation to free what it would need, and a heap past it after a collection stops
+    /// the isolate.
+    pub(crate) fn admits(&self, used: usize, external: usize, bytes: usize) -> bool {
+        let mut rooms = self.rooms.borrow_mut();
+        let Some(ask) = rooms.as_mut() else { return used.saturating_add(bytes) <= self.total() };
+        let want = external.saturating_add(bytes);
+        let room = self.room.get();
+        if want <= room {
             return true;
         }
-        let mut grow = self.grow.borrow_mut();
-        let Some(grow) = grow.as_mut() else { return false };
-        while need > current {
-            let raised = grow(current, need);
-            if raised <= current {
-                return false;
-            }
-            self.current.set(raised);
-            current = raised;
+        let granted = ask(room, want);
+        self.room.set(granted);
+        granted >= want
+    }
+
+    /// After a collection, give back buffer room that what buffers still hold leaves mostly unused.
+    fn settle(&self, external: usize) {
+        let mut rooms = self.rooms.borrow_mut();
+        let Some(ask) = rooms.as_mut() else { return };
+        let keep = external.saturating_add(external / 2).saturating_add(ROOM_KEPT);
+        let room = self.room.get();
+        if room > keep.saturating_mul(2) {
+            self.room.set(ask(room, keep).min(room));
         }
-        true
     }
 
     pub(crate) fn pending(&self) -> &Cell<bool> {
@@ -159,7 +175,7 @@ pub struct Isolate<'p> {
     parked: core::cell::RefCell<Parked<'p>>,
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
-    heap_grow: Option<HeapGrowCallback<'p>>,
+    heap_room: Option<HeapRoomCallback<'p>>,
     stack_size: usize,
     allow_atomics_wait: bool,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -188,7 +204,7 @@ impl<'p> Isolate<'p> {
             parked: core::cell::RefCell::default(),
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
-            heap_grow: None,
+            heap_room: None,
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -327,26 +343,37 @@ impl<'p> Isolate<'p> {
         self.heap.used()
     }
 
-    /// Limit the heap to `limit` bytes, counting the bytes buffers own outside it. Past the limit the isolate collects at its next safe point and, still over,
-    /// asks `callback` (which may raise the limit) and else stops. A buffer that would take the heap past the limit is first judged when it is made: it is
-    /// refused with a `RangeError` unless the callback of [`Isolate::set_heap_grow`] raises the limit.
+    /// Limit the heap to `limit` bytes, counting the bytes buffers own outside it (unless [`Isolate::set_heap_room`] gives them room of their own). Past the
+    /// limit the isolate collects at its next safe point and, still over, asks `callback` (which may raise the limit) and else stops. A buffer that would take
+    /// the heap past the limit is first judged when it is made, and refused with a `RangeError`.
     pub fn set_heap_limit(&mut self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>, interrupt: impl Fn() + Send + Sync + 'p) {
         let used = self.heap_used();
-        let grow = self.heap_limit.take().map_or_else(|| self.heap_grow.take(), |l| l.grow.into_inner());
+        let (rooms, room) = self.heap_limit.take().map_or_else(|| (self.heap_room.take(), 0), |l| (l.rooms.into_inner(), l.room.get()));
         match limit {
-            Some(l) => self.heap_limit = Some(HeapLimit { current: Cell::new(l.get()), initial: l.get(), callback: RefCell::new(callback), grow: RefCell::new(grow), collected_at: Cell::new(used), pending: Cell::new(false), stopped: Cell::new(false) }),
-            None => self.heap_grow = grow,
+            Some(l) => {
+                self.heap_limit = Some(HeapLimit {
+                    current: Cell::new(l.get()),
+                    initial: l.get(),
+                    callback: RefCell::new(callback),
+                    rooms: RefCell::new(rooms),
+                    room: Cell::new(room),
+                    collected_at: Cell::new(used),
+                    pending: Cell::new(false),
+                    stopped: Cell::new(false),
+                });
+            }
+            None => self.heap_room = rooms,
         }
         self.heap.on_limit(interrupt);
-        self.heap.set_limit(limit.map(NonZeroUsize::get));
+        self.heap.set_limit(self.heap_limit.as_ref().map(HeapLimit::total));
     }
 
-    /// Set the callback that may raise the heap limit for a buffer made past it, instead of refusing the buffer with a `RangeError`. It is kept across
-    /// [`Isolate::set_heap_limit`] calls.
-    pub fn set_heap_grow(&mut self, grow: Option<HeapGrowCallback<'p>>) {
+    /// Give buffers room of their own beside the heap limit, granted by `rooms` from a budget the host keeps (see [`HeapRoomCallback`]): the limit is then
+    /// left to the heap's objects. It is kept across [`Isolate::set_heap_limit`] calls.
+    pub fn set_heap_room(&mut self, rooms: Option<HeapRoomCallback<'p>>) {
         match &self.heap_limit {
-            Some(limit) => *limit.grow.borrow_mut() = grow,
-            None => self.heap_grow = grow,
+            Some(limit) => *limit.rooms.borrow_mut() = rooms,
+            None => self.heap_room = rooms,
         }
     }
 
@@ -359,7 +386,12 @@ impl<'p> Isolate<'p> {
                 limit.collected_at.set(used);
             }
         }
-        self.heap.set_limit(Some(current));
+        let external = self.heap.external();
+        let total = self.heap_limit.as_ref().map(|limit| {
+            limit.settle(external);
+            limit.total()
+        });
+        self.heap.set_limit(total);
     }
 
     pub fn collect(&mut self) {
