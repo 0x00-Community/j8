@@ -7,6 +7,10 @@ use j8framework::{Scope, Error, ErrorKind, JsObject, JsString, ObjectData, Prope
 
 use crate::{Args, Installer};
 
+/// Output past this many bytes holds more than [`j8framework::MAX_STRING_LENGTH`] code units (a code unit takes at most three UTF-8 bytes), so
+/// stringify stops there instead of building text it cannot return.
+const OUT_MAX: usize = 3 * j8framework::MAX_STRING_LENGTH;
+
 const MAX_GAP: usize = 10;
 
 const SHAPES_CACHED: usize = 8;
@@ -515,7 +519,7 @@ impl<'scope> Writer<'scope> {
             ValueKind::Number(x) if !x.is_finite() => out.push_str("null"),
             ValueKind::Bool(true) => out.push_str("true"),
             ValueKind::Bool(false) => out.push_str("false"),
-            ValueKind::String(s) => Self::quote_string(out, j8framework::ScopeLocal::get(s)),
+            ValueKind::String(s) => Self::write_string(a, out, j8framework::ScopeLocal::get(s))?,
             ValueKind::Number(x) => push_number(out, x),
             ValueKind::BigInt(_) => return Err(a.throw(ErrorKind::Type, "Do not know how to serialize a BigInt")),
             ValueKind::Object(o) if !o.is_callable() => {
@@ -529,6 +533,14 @@ impl<'scope> Writer<'scope> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Quote a string value, stopping once the output is past what a string can hold. Strings are what makes the output long fast (an escaped one is up to
+    /// six times longer); the final string is checked exactly anyway. Kept out of [`Writer::write_value`], whose frame every level of nesting takes.
+    #[inline(never)]
+    fn write_string(a: &Scope<'_, '_>, out: &mut String, s: &j8framework::JsStr<'_>) -> Result<(), Error> {
+        Self::quote_string(out, s);
+        if out.len() > OUT_MAX { Err(a.string_too_long()) } else { Ok(()) }
     }
 
     fn newline(&self, out: &mut String) {
@@ -721,6 +733,10 @@ impl<'scope> Writer<'scope> {
                 out.push(',');
             }
             Self::push_plain(out, v);
+            if out.len() > OUT_MAX {
+                out.truncate(before);
+                return false;
+            }
         }
         out.push(']');
         true
@@ -762,6 +778,9 @@ impl<'scope> Writer<'scope> {
             s
         });
         let bytes = pieces.iter().map(String::len).sum::<usize>() + pieces.len() + 1;
+        if out.len() + bytes > OUT_MAX {
+            return false;
+        }
         out.reserve(bytes);
         out.push('[');
         for (i, p) in pieces.iter().enumerate() {
@@ -903,7 +922,7 @@ impl Json {
         wrapper.borrow_mut(a.mc).set("", args.at(0));
         let key = SmallStr::from("");
         let mut out = String::new();
-        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.string(&out).into()) } else { Ok(Value::Undefined) }
+        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.try_string(&out)?.into()) } else { Ok(Value::Undefined) }
     }
 }
 

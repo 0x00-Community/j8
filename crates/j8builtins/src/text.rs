@@ -65,7 +65,7 @@ impl Texts {
             let u = j8framework::ElementKind::Uint16.encode(&j8framework::Element::Number(n));
             units.push(u16::from_le_bytes([u[0], u[1]]));
         }
-        Ok(a.string_units(&units).into())
+        Ok(a.try_string_units(&units)?.into())
     }
 
     fn from_code_point<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -83,7 +83,7 @@ impl Texts {
                 None => out.push(u16::try_from(cp).unwrap_or(0xFFFD)),
             }
         }
-        Ok(a.string_units(&out).into())
+        Ok(a.try_string_units(&out)?.into())
     }
 
     fn raw<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -91,22 +91,24 @@ impl Texts {
         let literals = a.get_named(cooked.into(), "raw")?;
         let literals = a.to_object(literals)?;
         let len = a.length_of_array_like(literals.into())?;
-        let mut out = String::new();
+        let mut out = j8framework::TextBuilder::new();
         let mut i = 0.0;
         while i < len {
             let seg = a.get_index(literals.into(), i)?;
-            out.push_str(&a.to_string(seg)?);
+            let seg = a.to_string(seg)?;
+            out.push_js(&seg).map_err(|_| a.string_too_long())?;
             if i + 1.0 >= len {
                 break;
             }
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "index is non-negative")]
             let k = i as usize + 1;
             if let Some(&sub) = args.get(k) {
-                out.push_str(&a.to_string(sub)?);
+                let sub = a.to_string(sub)?;
+                out.push_js(&sub).map_err(|_| a.string_too_long())?;
             }
             i += 1.0;
         }
-        Ok(a.string(&out).into())
+        Ok(a.try_string(out.as_str())?.into())
     }
 
     fn this_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsString<'scope>, Error> {
@@ -179,7 +181,7 @@ impl Texts {
             Form::Nfkc => s.nfkc().collect(),
             Form::Nfkd => s.nfkd().collect(),
         };
-        Ok(a.string(&out).into())
+        Ok(a.try_string(&out)?.into())
     }
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -206,7 +208,7 @@ impl Texts {
             let v = a.to_string(args.at(0))?;
             let _ = write!(open, " {attr}=\"{}\"", v.replace('"', "&quot;"));
         }
-        Ok(a.string(&alloc::format!("{open}>{}</{tag}>", &**s)).into())
+        Ok(a.try_string(&alloc::format!("{open}>{}</{tag}>", &**s))?.into())
     }
 
     fn this_number<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<f64, Error> {
@@ -530,8 +532,11 @@ impl Texts {
                     let _ = write!(out, "%{b:02X}");
                 }
             }
+            if out.len() > j8framework::MAX_STRING_LENGTH {
+                return Err(a.string_too_long());
+            }
         }
-        Ok(a.string(&out).into())
+        Ok(a.try_string(&out)?.into())
     }
 
     fn uri_error(a: &Scope<'_, '_>) -> Error {
@@ -551,7 +556,7 @@ impl Texts {
         let s = a.to_string(v)?;
         if !s.lone_surrogates() {
             let text = Self::decode_text(a, s.as_str(), preserve)?;
-            return Ok(a.string(&text).into());
+            return Ok(a.try_string(&text)?.into());
         }
         let mut out: Vec<u16> = Vec::new();
         let mut run: Vec<u16> = Vec::new();
@@ -566,7 +571,7 @@ impl Texts {
             }
         }
         out.extend(Self::decode_text(a, &String::from_utf16_lossy(&run), preserve)?.encode_utf16());
-        Ok(a.string_units(&out).into())
+        Ok(a.try_string_units(&out)?.into())
     }
 
     fn decode_text(a: &mut Scope<'_, '_>, s: &str, preserve: &str) -> Result<String, Error> {
@@ -636,8 +641,11 @@ impl Texts {
                 _ if u < 0x100 => _ = write!(out, "%{u:02X}"),
                 _ => _ = write!(out, "%u{u:04X}"),
             }
+            if out.len() > j8framework::MAX_STRING_LENGTH {
+                return Err(a.string_too_long());
+            }
         }
-        Ok(a.string(&out).into())
+        Ok(a.try_string(&out)?.into())
     }
 
     fn unescape<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -671,7 +679,7 @@ impl Texts {
             out.push(c);
             i += 1;
         }
-        Ok(a.string_units(&out).into())
+        Ok(a.try_string_units(&out)?.into())
     }
 }
 

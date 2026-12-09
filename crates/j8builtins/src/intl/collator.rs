@@ -222,7 +222,7 @@ impl Cases {
         let id = LanguageIdentifier::from(language);
         let mapper = CaseMapper::new();
         let out = if upper { mapper.uppercase_to_string(s.as_str(), &id) } else { mapper.lowercase_to_string(s.as_str(), &id) };
-        Ok(a.string(&out).into())
+        Ok(a.try_string(&out)?.into())
     }
 
     pub(crate) fn to_upper<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

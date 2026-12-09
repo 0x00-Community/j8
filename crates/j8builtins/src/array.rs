@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use j8framework::{Scope, Callback, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ValueBits};
+use j8framework::{Scope, Callback, Error, ErrorKind, JsObject, JsString, ObjectData, ObjectKind, Property, Slot, StringTooLong, TextBuilder, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -460,23 +460,26 @@ impl Arrays {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
-        if let Some(s) = Self::join_plain(a, o, len, &sep) {
-            return Ok(a.string(&s).into());
+        match Self::join_plain(a, o, len, sep) {
+            Some(Ok(s)) => return Ok(a.try_string(&s)?.into()),
+            Some(Err(StringTooLong)) => return Err(a.string_too_long()),
+            None => {}
         }
         Self::unless_joining(a, o, |a| {
-            let mut out = String::new();
+            let mut out = TextBuilder::new();
             let mut k = 0.0;
             while k < len {
                 if k > 0.0 {
-                    out.push_str(&sep);
+                    out.push_js(&sep).map_err(|_| a.string_too_long())?;
                 }
                 let v = a.get_index(o.into(), k)?;
                 if !v.is_nullish() {
-                    out.push_str(&a.to_string(v)?);
+                    let s = a.to_string(v)?;
+                    out.push_js(&s).map_err(|_| a.string_too_long())?;
                 }
                 k += 1.0;
             }
-            Ok(out)
+            Ok(out.into_string())
         })
     }
 
@@ -486,10 +489,12 @@ impl Arrays {
         }
         let joined = join(a);
         a.joining().leave();
-        Ok(a.string(&joined?).into())
+        Ok(a.try_string(&joined?)?.into())
     }
 
-    fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: &str) -> Option<String> {
+    /// Joins a dense array of primitives (None for any other array). The result's length is bounded before any text is built: every number adds
+    /// at least one code unit, so text, separators and numbers past [`j8framework::MAX_STRING_LENGTH`] are refused up front.
+    fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: JsString<'scope>) -> Option<Result<String, StringTooLong>> {
         #[derive(Clone, Copy)]
         enum Part<'s> {
             Number(f64),
@@ -502,9 +507,24 @@ impl Arrays {
         let items = o.elements().to_vec();
         #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
         let dense = items.len() as f64 == len && d.sparse_length() == 0;
-        if !dense || !items.iter().all(|v| matches!(v.kind(), ValueKind::Number(_) | ValueKind::String(_) | ValueKind::Bool(_) | ValueKind::Null | ValueKind::Undefined)) {
+        if !dense {
             return None;
         }
+        let mut least = sep.utf16_len().saturating_mul(items.len().saturating_sub(1));
+        for v in &items {
+            least = least.saturating_add(match v.kind() {
+                ValueKind::Number(_) => 1,
+                ValueKind::String(s) => s.utf16_len(),
+                ValueKind::Bool(true) => 4,
+                ValueKind::Bool(false) => 5,
+                ValueKind::Null | ValueKind::Undefined => 0,
+                _ => return None,
+            });
+        }
+        if least > j8framework::MAX_STRING_LENGTH {
+            return Some(Err(StringTooLong));
+        }
+        let sep: &str = &sep;
         let parts: Vec<Part<'_>> = items
             .iter()
             .map(|v| match v.kind() {
@@ -536,7 +556,7 @@ impl Arrays {
             }
             out.push_str(p);
         }
-        Some(out)
+        Some(Ok(out))
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

@@ -2417,11 +2417,8 @@ impl<'p> Executor<'p> {
                         && let l = self.code(&c)
                         && !l.class_constructor
                     {
-                        self.note_user();
-                        let mut regs = a.take_regs();
-                        regs.clear();
-                        let f = Self::open(a, &mut regs, l, c, entry, Value::Undefined, Args::Values(&[host.into()]), Opening::Call);
-                        return Ok(Next::Run(Execution { state: self.state(regs, f), after: After::Entry }));
+                        let state = self.state_for(a, l, c, entry, Value::Undefined, Args::Values(&[host.into()]), Opening::Call);
+                        return Ok(Next::Run(Execution { state, after: After::Entry }));
                     }
                     let r = a.call(entry, Value::Undefined, &[host.into()]);
                     self.finished(a, job, After::Entry, r)?;

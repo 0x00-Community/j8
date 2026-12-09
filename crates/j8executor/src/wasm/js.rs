@@ -953,7 +953,7 @@ impl Js {
         let int = |i: usize| super::Slot(word(i)).u32();
         let js = |a: &mut Scope<'scope, '_>, i: usize| Self::any_to_js(a, realm, word(i));
         let out = |v: u64| Ok(alloc::vec![(v, 0)]);
-        let make = |a: &mut Scope<'scope, '_>, units: &[u16]| Value::from(j8framework::JsStr::alloc_units(a.mc, units)).bits();
+        let make = |a: &mut Scope<'scope, '_>, units: &[u16]| a.try_string_units(units).map(|s| Value::from(s).bits()).map_err(Fault::Js);
         let layout = |o: &WasmObject<'_>| realm.types.get().0.borrow().get(o.head()).layout.clone();
         match b {
             Builtin::Test => out(u64::from(js(a, 0).as_string().is_some())),
@@ -964,7 +964,7 @@ impl Js {
             Builtin::Length => out(u64::try_from(Self::string(js(a, 0))?.units().len()).unwrap_or(0)),
             Builtin::FromCharCode => {
                 let u = u16::try_from(int(0) & UNIT_MASK).unwrap_or(0);
-                out(make(a, &[u]))
+                out(make(a, &[u])?)
             }
             Builtin::FromCodePoint => {
                 let cp = int(0);
@@ -979,7 +979,7 @@ impl Js {
                         &buf[..1]
                     }
                 };
-                out(make(a, units))
+                out(make(a, units)?)
             }
             Builtin::CharCodeAt | Builtin::CodePointAt => {
                 let u = Self::units(Self::string(js(a, 0))?);
@@ -995,17 +995,17 @@ impl Js {
             }
             Builtin::Concat => {
                 let (x, y) = (Self::string(js(a, 0))?, Self::string(js(a, 1))?);
-                out(Value::from(j8framework::JsStr::concat(a.mc, x, y)).bits())
+                out(Value::from(a.concat_strings(x, y).map_err(Fault::Js)?).bits())
             }
             Builtin::Substring => {
                 let s = Self::string(js(a, 0))?;
                 let u = Self::units(s);
                 let (start, end) = (int(1) as usize, int(2) as usize);
                 if end < start {
-                    return out(make(a, &[]));
+                    return out(make(a, &[])?);
                 }
                 let (start, end) = (start.min(u.len()), end.min(u.len()));
-                out(make(a, &u[start..end]))
+                out(make(a, &u[start..end])?)
             }
             Builtin::Equals => {
                 let (x, y) = (js(a, 0), js(a, 1));
@@ -1027,7 +1027,7 @@ impl Js {
                 let end = start.checked_add(count).filter(|&e| e <= arr.length()).ok_or(Fault::Trap)?;
                 let l = layout(arr);
                 let units: Vec<u16> = (start..end).map(|i| u16::try_from(arr.read(l.fields[0], i, &l).0 & u64::from(UNIT_MASK)).unwrap_or(0)).collect();
-                out(make(a, &units))
+                out(make(a, &units)?)
             }
             Builtin::IntoCharCodeArray => {
                 let u = Self::units(Self::string(js(a, 0))?);

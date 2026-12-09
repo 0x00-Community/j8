@@ -316,6 +316,28 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::alloc(self.mc, s)
     }
 
+    /// A string from text a program built (it may be arbitrarily long): a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap
+    /// cannot hold it, where [`Scope::string`] would panic.
+    pub fn try_string(&self, s: &str) -> Result<JsString<'scope>, Error> {
+        crate::JsStr::try_alloc(self.mc, s).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
+    /// As [`Scope::try_string`] for UTF-16 code units.
+    pub fn try_string_units(&self, units: &[u16]) -> Result<JsString<'scope>, Error> {
+        crate::JsStr::try_alloc_units(self.mc, units).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
+    /// `a + b` for two strings: a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub fn concat_strings(&self, a: JsString<'scope>, b: JsString<'scope>) -> Result<JsString<'scope>, Error> {
+        crate::JsStr::try_concat(self.mc, a, b).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
+    /// The RangeError for a string that cannot be made.
+    #[cold]
+    pub fn string_too_long(&self) -> Error {
+        self.throw(ErrorKind::Range, "Invalid string length")
+    }
+
     pub fn slice_units(&self, of: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
         crate::JsStr::slice_units(self.mc, of, r)
     }
@@ -492,15 +514,27 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// `lhs + rhs` when one is a string and the other a primitive that needs no conversion: None for other operands, a RangeError when the result
+    /// would be too long.
     #[inline]
-    pub fn try_concat(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Option<Value<'scope>> {
-        match (lhs.kind(), rhs.kind()) {
-            (ValueKind::String(a), ValueKind::String(b)) => Some(Value::String(crate::JsStr::concat(self.mc, a, b))),
-            (ValueKind::String(s), ValueKind::Number(x)) => Some(self.concat_number(s, x, false)),
-            (ValueKind::Number(x), ValueKind::String(s)) => Some(self.concat_number(s, x, true)),
-            (ValueKind::String(s), _) => Self::primitive_bytes(rhs).map(|t| Value::String(crate::JsStr::concat_ascii(self.mc, s, t, false))),
-            (_, ValueKind::String(s)) => Self::primitive_bytes(lhs).map(|t| Value::String(crate::JsStr::concat_ascii(self.mc, s, t, true))),
-            _ => None,
+    pub fn try_concat(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let made = match (lhs.kind(), rhs.kind()) {
+            (ValueKind::String(a), ValueKind::String(b)) => crate::JsStr::try_concat(self.mc, a, b),
+            (ValueKind::String(s), ValueKind::Number(x)) => self.concat_number(s, x, false),
+            (ValueKind::Number(x), ValueKind::String(s)) => self.concat_number(s, x, true),
+            (ValueKind::String(s), _) => match Self::primitive_bytes(rhs) {
+                Some(t) => crate::JsStr::try_concat_ascii(self.mc, s, t, false),
+                None => return Ok(None),
+            },
+            (_, ValueKind::String(s)) => match Self::primitive_bytes(lhs) {
+                Some(t) => crate::JsStr::try_concat_ascii(self.mc, s, t, true),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        match made {
+            Ok(s) => Ok(Some(Value::String(s))),
+            Err(crate::StringTooLong) => Err(self.string_too_long()),
         }
     }
 
@@ -519,7 +553,7 @@ impl<'scope> Scope<'scope, '_> {
         if let (Some(x), Some(y)) = (lhs.as_number(), rhs.as_number()) {
             return Ok((Value::Number(x + y), true));
         }
-        if let Some(v) = self.try_concat(lhs, rhs) {
+        if let Some(v) = self.try_concat(lhs, rhs)? {
             return Ok((v, true));
         }
         let keep = lhs.as_object().is_none() && rhs.as_object().is_none();
@@ -527,19 +561,19 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     #[inline]
-    fn concat_number(&self, s: JsString<'scope>, x: f64, number_first: bool) -> Value<'scope> {
+    fn concat_number(&self, s: JsString<'scope>, x: f64, number_first: bool) -> Result<JsString<'scope>, crate::StringTooLong> {
         let mut buf = [0u8; 20];
         if let Some(digits) = integer_digits(x, &mut buf) {
-            return Value::String(crate::JsStr::concat_ascii(self.mc, s, digits, number_first));
+            return crate::JsStr::try_concat_ascii(self.mc, s, digits, number_first);
         }
         self.concat_number_slow(s, x, number_first)
     }
 
     #[cold]
     #[inline(never)]
-    fn concat_number_slow(&self, s: JsString<'scope>, x: f64, number_first: bool) -> Value<'scope> {
+    fn concat_number_slow(&self, s: JsString<'scope>, x: f64, number_first: bool) -> Result<JsString<'scope>, crate::StringTooLong> {
         let digits = number_text(x);
-        Value::String(crate::JsStr::concat_ascii(self.mc, s, digits.as_str().as_bytes(), number_first))
+        crate::JsStr::try_concat_ascii(self.mc, s, digits.as_str().as_bytes(), number_first)
     }
 
     const STRING_CONSTANTS: usize = 1024;
@@ -591,16 +625,16 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(op.numbers(a, b).into());
         }
         let (l, r) = if op == BinaryOp::Add {
-            if let Some(v) = self.try_concat(lhs, rhs) {
+            if let Some(v) = self.try_concat(lhs, rhs)? {
                 return Ok(v);
             }
             let (l, r) = (self.to_primitive(lhs, Hint::Default)?, self.to_primitive(rhs, Hint::Default)?);
-            if let Some(v) = self.try_concat(l, r) {
+            if let Some(v) = self.try_concat(l, r)? {
                 return Ok(v);
             }
             if matches!(l.kind(), ValueKind::String(_)) || matches!(r.kind(), ValueKind::String(_)) {
                 let (a, b) = (self.to_string(l)?, self.to_string(r)?);
-                return Ok(Value::String(crate::JsStr::concat(self.mc, a, b)));
+                return Ok(Value::String(self.concat_strings(a, b)?));
             }
             (l, r)
         } else {

@@ -864,7 +864,7 @@ impl ObjectKind<'_> {
     }
 }
 
-pub use crate::text::{HiddenSurrogates, JsStr, Pieces, SmallStr, Units};
+pub use crate::text::{HiddenSurrogates, JsStr, MAX_STRING_LENGTH, Pieces, SmallStr, StringTooLong, TextBuilder, Units};
 
 #[derive(Collect)]
 #[collect(no_drop)]

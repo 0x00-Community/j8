@@ -148,6 +148,67 @@ impl Hash for SmallStr {
 
 const EXTEND_MIN: usize = 128;
 
+/// Room kept past a string that `+` may extend in place: as much as the string holds, but at most this much, so a long string asks for little more than it needs.
+const EXTEND_SLACK_MAX: usize = 16 << 20;
+
+/// The longest JS string, in UTF-16 code units (V8's limit, 2^29 - 24). Making a longer one throws a RangeError ("Invalid string length").
+pub const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
+
+/// A string could not be made: it would be longer than [`MAX_STRING_LENGTH`], or the heap could not hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StringTooLong;
+
+/// The text of a new JS string built piece by piece in Rust. A piece that would make it longer than [`MAX_STRING_LENGTH`] code units is refused
+/// before the text grows, so a builder never holds much more than the longest string it may return.
+#[derive(Default)]
+pub struct TextBuilder {
+    text: String,
+    units: usize,
+}
+
+impl TextBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_str(&mut self, piece: &str) -> Result<(), StringTooLong> {
+        let units = if piece.is_ascii() { piece.len() } else { piece.encode_utf16().count() };
+        self.grow(units)?;
+        self.text.push_str(piece);
+        Ok(())
+    }
+
+    /// A JS string's text: its code units are already counted.
+    pub fn push_js(&mut self, piece: &JsStr<'_>) -> Result<(), StringTooLong> {
+        self.grow(piece.utf16_len())?;
+        self.text.push_str(piece.as_str());
+        Ok(())
+    }
+
+    pub fn push(&mut self, c: char) -> Result<(), StringTooLong> {
+        self.grow(c.len_utf16())?;
+        self.text.push(c);
+        Ok(())
+    }
+
+    fn grow(&mut self, units: usize) -> Result<(), StringTooLong> {
+        self.units = self.units.checked_add(units).filter(|&n| n <= MAX_STRING_LENGTH).ok_or(StringTooLong)?;
+        Ok(())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
+    }
+}
+
 const VIEW_MIN: usize = 32;
 
 #[repr(C)]
@@ -270,30 +331,41 @@ impl<'scope> JsStr<'scope> {
     }
 
     fn place(mc: &Mutation<'scope>, s: Self, tail: usize, fill: impl FnOnce(Tail<'_>)) -> ScopeLocal<'scope, Self> {
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        return mc.gc_scope().alloc_shared_tail(s, tail, fill);
-        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
-        mc.gc_scope().alloc_tail(s, tail, fill)
+        Self::try_place(mc, s, tail, fill).unwrap_or_else(|e| panic!("a string's {tail} bytes: {e}"))
     }
 
-    fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, lone: bool, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
-        let n = |x: usize| u32::try_from(x).ok().filter(|x| x & Self::LONE == 0).expect("a string is shorter than 2 GiB");
-        let wide = if len == units && !lone { 0 } else { 2 * units };
+    fn try_place(mc: &Mutation<'scope>, s: Self, tail: usize, fill: impl FnOnce(Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, paragc::AllocError> {
+        #[cfg(all(target_os = "linux", feature = "crossheap"))]
+        return mc.gc_scope().try_alloc_shared_tail(s, tail, fill);
+        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
+        mc.gc_scope().try_alloc_tail(s, tail, fill)
+    }
+
+    /// Make a string of `len` bytes and `units` code units in a buffer of `cap` bytes, refused when it has more than `max_units` code units (the JS limit
+    /// [`MAX_STRING_LENGTH`] for text a program builds) or does not fit the string header or the heap. Nothing is allocated when it is refused.
+    fn try_own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, lone: bool, max_units: usize, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        if units > max_units {
+            return Err(StringTooLong);
+        }
+        let n = |x: usize| u32::try_from(x).ok().filter(|x| x & Self::LONE == 0).ok_or(StringTooLong);
+        let wide = if len == units && !lone { 0 } else { units.checked_mul(2).ok_or(StringTooLong)? };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
         let mark = if lone { Self::LONE } else { 0 };
         let s = Self {
             buf: None,
-            len: n(len),
-            units: n(units),
+            len: n(len)?,
+            units: n(units)?,
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             start: 0,
-            cap_or_start: n(cap) | mark,
-            used: AtomicU32::new(n(len)),
+            cap_or_start: n(cap)? | mark,
+            used: AtomicU32::new(n(len)?),
         };
-        Self::place(mc, s, head + wide, |t| {
+        let tail = head.checked_add(wide).ok_or(StringTooLong)?;
+        Self::try_place(mc, s, tail, |t| {
             let (bytes, rest) = t.split_at_mut(head);
             fill(&mut bytes[..len], &mut rest[..wide]);
         })
+        .map_err(|_| StringTooLong)
     }
 
     fn write(to: Tail<'_>, from: &[u8]) -> usize {
@@ -319,16 +391,37 @@ impl<'scope> JsStr<'scope> {
     }
 
     pub fn alloc_known(mc: &Mutation<'scope>, s: &str, ascii: bool) -> ScopeLocal<'scope, Self> {
+        Self::text(mc, s, ascii, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.len()))
+    }
+
+    /// As [`JsStr::alloc`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub fn try_alloc(mc: &Mutation<'scope>, s: &str) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        Self::text(mc, s, s.is_ascii(), MAX_STRING_LENGTH)
+    }
+
+    fn text(mc: &Mutation<'scope>, s: &str, ascii: bool, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         let units = if ascii { s.len() } else { s.encode_utf16().count() };
-        Self::own(mc, s.len(), units, s.len(), false, |bytes, wide| {
+        Self::try_own(mc, s.len(), units, s.len(), false, max_units, |bytes, wide| {
             Self::write(bytes, s.as_bytes());
             Self::write_units(wide, s.encode_utf16());
         })
     }
 
     pub fn alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> ScopeLocal<'scope, Self> {
+        Self::units_text(mc, units, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} code units cannot be made", units.len()))
+    }
+
+    /// As [`JsStr::alloc_units`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub fn try_alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        Self::units_text(mc, units, MAX_STRING_LENGTH)
+    }
+
+    fn units_text(mc: &Mutation<'scope>, units: &[u16], max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        if units.len() > max_units {
+            return Err(StringTooLong);
+        }
         if units.iter().all(|&u| u < 0x80) {
-            return Self::own(mc, units.len(), units.len(), units.len(), false, |bytes, _| {
+            return Self::try_own(mc, units.len(), units.len(), units.len(), false, max_units, |bytes, _| {
                 for (byte, &u) in bytes.iter_mut().zip(units) {
                     byte.write(u.to_le_bytes()[0]);
                 }
@@ -345,7 +438,7 @@ impl<'scope> JsStr<'scope> {
                 }
             }
         }
-        Self::own(mc, len, units.len(), len, lone, |bytes, wide| {
+        Self::try_own(mc, len, units.len(), len, lone, max_units, |bytes, wide| {
             let mut at = 0;
             let mut buffer = [0; 4];
             for decoded in char::decode_utf16(units.iter().copied()) {
@@ -367,15 +460,24 @@ impl<'scope> JsStr<'scope> {
     }
 
     pub fn concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> ScopeLocal<'scope, Self> {
+        Self::try_concat(mc, a, b).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", a.byte_len() + b.byte_len()))
+    }
+
+    /// `a + b`, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub fn try_concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         if b.len == 0 {
-            return a;
+            return Ok(a);
         }
         if a.len == 0 {
-            return b;
+            return Ok(b);
+        }
+        let units = a.utf16_len() + b.utf16_len();
+        if units > MAX_STRING_LENGTH {
+            return Err(StringTooLong);
         }
         if a.lone_surrogates() || b.lone_surrogates() {
             let units: alloc::vec::Vec<u16> = a.encode_utf16().chain(b.encode_utf16()).collect();
-            return Self::alloc_units(mc, &units);
+            return Self::try_alloc_units(mc, &units);
         }
         let total = a.byte_len() + b.byte_len();
         let ascii = a.unit_ascii() && b.unit_ascii();
@@ -383,24 +485,42 @@ impl<'scope> JsStr<'scope> {
             && total >= EXTEND_MIN
             && let Some(s) = Self::extend(mc, a, b)
         {
-            return s;
+            return Ok(s);
         }
-        let cap = if ascii && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, a.utf16_len() + b.utf16_len(), cap, false, |bytes, wide| {
+        let fill = |bytes: Tail<'_>, wide: Tail<'_>| {
             let at = Self::write(bytes, a.as_bytes());
             Self::write(&mut bytes[at..], b.as_bytes());
             let at = Self::write_units(wide, a.units().iter());
             Self::write_units(&mut wide[at..], b.units().iter());
-        })
+        };
+        if ascii && total >= EXTEND_MIN {
+            Self::own_with_room(mc, total, units, fill)
+        } else {
+            Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill)
+        }
+    }
+
+    /// A string that `+` may extend in place later: with room past its text ([`EXTEND_SLACK_MAX`] at most), or without when the heap cannot hold the room.
+    fn own_with_room(mc: &Mutation<'scope>, total: usize, units: usize, fill: impl Fn(Tail<'_>, Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let cap = total.saturating_add(total.min(EXTEND_SLACK_MAX)).min((Self::LONE - 1) as usize);
+        Self::try_own(mc, total, units, cap, false, MAX_STRING_LENGTH, &fill).or_else(|StringTooLong| Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill))
     }
 
     pub fn concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
+        Self::try_concat_ascii(mc, s, extra, extra_first).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.byte_len() + extra.len()))
+    }
+
+    /// `s` with ASCII text before or after it, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub fn try_concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         debug_assert!(extra.is_ascii(), "appended text is ASCII");
         if extra.is_empty() {
-            return s;
+            return Ok(s);
         }
         if s.len == 0 {
-            return Self::alloc_known(mc, core::str::from_utf8(extra).expect("appended text is ASCII"), true);
+            return Self::try_alloc(mc, core::str::from_utf8(extra).map_err(|_| StringTooLong)?);
+        }
+        if s.utf16_len() + extra.len() > MAX_STRING_LENGTH {
+            return Err(StringTooLong);
         }
         if s.lone_surrogates() || !s.unit_ascii() {
             return Self::concat_wide(mc, s, extra, extra_first);
@@ -410,19 +530,23 @@ impl<'scope> JsStr<'scope> {
             && total >= EXTEND_MIN
             && let Some(v) = Self::extend_bytes(mc, s, extra)
         {
-            return v;
+            return Ok(v);
         }
-        let cap = if !extra_first && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, total, cap, false, |bytes, _| {
+        let fill = |bytes: Tail<'_>, _: Tail<'_>| {
             let (first, second) = if extra_first { (extra, s.as_bytes()) } else { (s.as_bytes(), extra) };
             let at = Self::write(bytes, first);
             Self::write(&mut bytes[at..], second);
-        })
+        };
+        if !extra_first && total >= EXTEND_MIN {
+            Self::own_with_room(mc, total, total, fill)
+        } else {
+            Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill)
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn concat_wide(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
+    fn concat_wide(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         if s.lone_surrogates() {
             let mut units = alloc::vec::Vec::with_capacity(s.utf16_len() + extra.len());
             if extra_first {
@@ -432,11 +556,11 @@ impl<'scope> JsStr<'scope> {
                 units.extend(s.encode_utf16());
                 units.extend(extra.iter().copied().map(u16::from));
             }
-            return Self::alloc_units(mc, &units);
+            return Self::try_alloc_units(mc, &units);
         }
         let total = s.byte_len() + extra.len();
         let units = s.utf16_len() + extra.len();
-        Self::own(mc, total, units, total, false, |bytes, wide| {
+        Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, |bytes, wide| {
             if extra_first {
                 let at = Self::write(bytes, extra);
                 Self::write(&mut bytes[at..], s.as_bytes());

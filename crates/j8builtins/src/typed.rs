@@ -1,10 +1,9 @@
 use j8framework::ValueKind;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::Range;
 
-use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, TextBuilder, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -550,23 +549,24 @@ impl Typed {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
-        let mut out = String::new();
+        let mut out = TextBuilder::new();
         for k in 0..len {
             if k > 0 {
-                out.push_str(&sep);
+                out.push_js(&sep).map_err(|_| a.string_too_long())?;
             }
             let v = a.get_index(o.into(), Self::f(k))?;
             if v != Value::Undefined {
-                out.push_str(&a.to_string(v)?);
+                let s = a.to_string(v)?;
+                out.push_js(&s).map_err(|_| a.string_too_long())?;
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.try_string(out.as_str())?.into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, _, _, len) = Self::validate(a, this)?;
         let joined = crate::LocaleJoin::join(a, o, Self::f(len), args)?;
-        Ok(a.string(&joined).into())
+        Ok(a.try_string(&joined)?.into())
     }
 
     fn elements<'scope>(a: &Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize) -> Vec<Value<'scope>> {

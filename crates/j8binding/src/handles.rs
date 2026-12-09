@@ -114,7 +114,7 @@ impl<'scope, T: serde::de::DeserializeOwned> FromJs<'scope> for Json<T> {
 impl<'scope, T: serde::Serialize> IntoJs<'scope> for Json<T> {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let text = serde_json::to_string(&self.0).map_err(|e| a.throw(ErrorKind::Type, &alloc::format!("cannot write this value: {e}")))?;
-        let s = a.string(&text);
+        let s = a.try_string(&text)?;
         Self::json(a, "parse", s.into())
     }
 }
