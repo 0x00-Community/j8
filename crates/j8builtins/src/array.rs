@@ -9,6 +9,12 @@ use crate::{Args, Installer};
 
 struct Arrays;
 
+/// How a fast array loop ended: with the result, or handing over at an element (and, for filter, the count of elements kept so far).
+enum Pass<'scope> {
+    Done(Value<'scope>),
+    From(u32, u32),
+}
+
 const MAX_LENGTH: f64 = 9_007_199_254_740_991.0;
 
 const MAX_ARRAY_LENGTH: f64 = 4_294_967_295.0;
@@ -816,20 +822,25 @@ impl Arrays {
         a.create_index(arr, k, v)
     }
 
+    /// The fast loops below hold the array in plain locals, so no collection can run until they return. When a call leaves a collection or an interrupt
+    /// waiting (the stop flags are set), they hand the rest of the elements to [`Arrays::drive`], which holds what it needs where a collection can find it.
     #[inline(never)]
-    fn each_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<(), Error> {
+    fn each_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<Pass<'scope>, Error> {
         let mut run = None;
         let mut quiet = false;
         for i in 0..n {
             let Some(v) = Self::dense_or(a, o, i, &mut run, true, &mut quiet)? else { continue };
             Self::call3(a, cb, arity, quiet, v, f64::from(i), o)?;
             quiet = true;
+            if a.stop.is_set() {
+                return Ok(Pass::From(i + 1, 0));
+            }
         }
-        Ok(())
+        Ok(Pass::Done(Value::Undefined))
     }
 
     #[inline(never)]
-    fn map_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, arr: JsObject<'scope>, fresh: bool, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<Value<'scope>, Error> {
+    fn map_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, arr: JsObject<'scope>, fresh: bool, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<Pass<'scope>, Error> {
         let mut run = None;
         let mut quiet = false;
         for i in 0..n {
@@ -839,12 +850,15 @@ impl Arrays {
             if !quiet {
                 Self::write_at(a, arr, f64::from(i), r)?;
             }
+            if a.stop.is_set() {
+                return Ok(Pass::From(i + 1, 0));
+            }
         }
-        Ok(arr.into())
+        Ok(Pass::Done(arr.into()))
     }
 
     #[inline(never)]
-    fn filter_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, arr: JsObject<'scope>, fresh: bool, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<Value<'scope>, Error> {
+    fn filter_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, arr: JsObject<'scope>, fresh: bool, n: u32, cb: &Callback<'scope>, arity: usize) -> Result<Pass<'scope>, Error> {
         let mut run = None;
         let mut to = 0u32;
         let mut quiet = false;
@@ -859,12 +873,15 @@ impl Arrays {
                 }
                 to += 1;
             }
+            if a.stop.is_set() {
+                return Ok(Pass::From(i + 1, to));
+            }
         }
-        Ok(arr.into())
+        Ok(Pass::Done(arr.into()))
     }
 
     #[inline(never)]
-    fn pred_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, n: u32, cb: &Callback<'scope>, arity: usize, stop_on: bool) -> Result<Value<'scope>, Error> {
+    fn pred_fast<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, n: u32, cb: &Callback<'scope>, arity: usize, stop_on: bool) -> Result<Pass<'scope>, Error> {
         let mut run = None;
         let mut quiet = false;
         for i in 0..n {
@@ -872,10 +889,13 @@ impl Arrays {
             let r = Self::call3(a, cb, arity, quiet, v, f64::from(i), o)?;
             quiet = true;
             if a.to_boolean(r) == stop_on {
-                return Ok(stop_on.into());
+                return Ok(Pass::Done(stop_on.into()));
+            }
+            if a.stop.is_set() {
+                return Ok(Pass::From(i + 1, 0));
             }
         }
-        Ok((!stop_on).into())
+        Ok(Pass::Done((!stop_on).into()))
     }
 
     #[inline(never)]
@@ -945,22 +965,27 @@ impl Arrays {
         };
         let mut cb = a.callback(f, this_arg);
         let (mut o, mut out) = (o, out);
+        let mut start = 0;
+        let mut to = 0.0;
         if o.is_array()
             && let Some(n) = Self::span(len)
             && let Some(arity) = cb.passed()
         {
-            return match how {
-                Visit::ForEach => Self::each_fast(a, o, n, &cb, arity).map(|()| Value::Undefined),
-                Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, &cb, arity),
-                Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, &cb, arity),
-                Visit::Some => Self::pred_fast(a, o, n, &cb, arity, true),
-                Visit::Every => Self::pred_fast(a, o, n, &cb, arity, false),
+            let pass = match how {
+                Visit::ForEach => Self::each_fast(a, o, n, &cb, arity)?,
+                Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, &cb, arity)?,
+                Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, &cb, arity)?,
+                Visit::Some => Self::pred_fast(a, o, n, &cb, arity, true)?,
+                Visit::Every => Self::pred_fast(a, o, n, &cb, arity, false)?,
             };
+            match pass {
+                Pass::Done(v) => return Ok(v),
+                Pass::From(i, kept) => (start, to) = (i, f64::from(kept)),
+            }
         }
         let mut run = None;
-        let mut to = 0.0;
         if let Some(n) = Self::span(len) {
-            for i in 0..n {
+            for i in start..n {
                 if let Some(done) = Self::drive(a, &mut cb, how, &mut o, &mut out, fresh, f64::from(i), Some(i), &mut run, &mut to)? {
                     return Ok(done);
                 }

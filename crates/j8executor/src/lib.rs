@@ -566,6 +566,20 @@ impl<'s> Budget<'s> {
         false
     }
 
+    /// Check the stop flags at the next poll instead of after the steps left in this slice, when they are set: a native call that made a big buffer may have
+    /// made a collection due, and the next allocation may need it. The steps left go back to the budget.
+    #[inline]
+    fn poll_soon(&mut self) -> bool {
+        if !self.stop.is_set() {
+            return false;
+        }
+        if let Some(l) = &mut self.left {
+            *l += self.tick;
+        }
+        self.tick = 0;
+        true
+    }
+
     #[inline]
     fn spent(&mut self) -> bool {
         if self.tick == 0 {
@@ -1582,6 +1596,16 @@ impl Executor<'_> {
 
     /// Calls `callee` with the window at `base`; the result goes to `ret`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
+    /// After a call that returned without opening a frame (a native, or a tier): when the stop flags are set, the
+    /// call may have made a collection due that the next allocation needs, so leave the step loop and poll now.
+    #[inline]
+    fn served<'scope>(budget: &mut Budget<'_>, r: Result<Flow<'scope>, Error>) -> Result<Flow<'scope>, Error> {
+        match r {
+            Ok(Flow::Next) if budget.poll_soon() => Ok(Flow::Frame),
+            r => r,
+        }
+    }
+
     fn call_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>, base: usize, ret: usize) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         match self.resolve(a, &st.regs, callee, this, args, level)? {

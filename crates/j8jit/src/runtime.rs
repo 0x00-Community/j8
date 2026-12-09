@@ -504,6 +504,10 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
     let r = a.call(f, t, &args[..n]);
+    if a.stop.is_set() {
+        // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
+        ctx.budget = 0;
+    }
     ctx.epoch = jit.bump();
     match r {
         Ok(v) => v.bits(),

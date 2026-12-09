@@ -394,7 +394,7 @@ impl Executor<'_> {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
                 Self::record_call(prepared, f.insn, callee);
-                return self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d);
+                return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d));
             }
             Op::CallNamed => {
                 let (argc, win) = (usize::from(w.a()), y);
@@ -403,7 +403,7 @@ impl Executor<'_> {
                 let callee = Self::get_named(a, prepared.property_ic(f.insn), receiver, name)?;
                 st.regs[win] = callee;
                 Self::record_call(prepared, f.insn, callee);
-                return self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win);
+                return Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win));
             }
             Op::CallGlobal => {
                 let (argc, win) = (usize::from(w.a()), y);
@@ -412,13 +412,13 @@ impl Executor<'_> {
                 st.regs[win] = callee;
                 st.regs[win + 1] = Value::Undefined;
                 Self::record_call(prepared, f.insn, callee);
-                return self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win);
+                return Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win));
             }
             Op::CallSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
                 let args = Self::spread_args(a, st, win + 2, argc)?;
-                return self.call_from(a, st, callee, this, Args::Values(&args), win, d);
+                return Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d));
             }
             Op::Construct | Op::ConstructSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
@@ -427,13 +427,13 @@ impl Executor<'_> {
                     Self::record_call(prepared, f.insn, callee);
                 }
                 let args = if op == Op::ConstructSpread { Self::spread_args(a, st, win + 2, argc)? } else { st.regs[win + 2..win + 2 + argc].to_vec() };
-                return self.construct_from(a, st, callee, args, new_target, win, d);
+                return Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d));
             }
             Op::ConstructForward => {
                 let win = y;
                 let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
                 let args = f.args(&st.side);
-                return self.construct_from(a, st, callee, args, new_target, win, d);
+                return Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d));
             }
             Op::FindConstructor => {
                 let parent = match st.regs[x].as_object() {
@@ -470,12 +470,12 @@ impl Executor<'_> {
                 return match u8::try_from(w.d()).ok().and_then(NativeContextIndex::from_u8) {
                     Some(NativeContextIndex::ReflectApply) => {
                         let args = a.list_from_array_like(arg(2))?;
-                        self.call_from(a, st, arg(0), arg(1), Args::Values(&args), win, win)
+                        Self::served(budget, self.call_from(a, st, arg(0), arg(1), Args::Values(&args), win, win))
                     }
                     Some(NativeContextIndex::ReflectConstruct) => {
                         let args = a.list_from_array_like(arg(1))?;
                         let new_target = if list.len() > 2 { arg(2) } else { arg(0) };
-                        self.construct_from(a, st, arg(0), args, new_target, win, win)
+                        Self::served(budget, self.construct_from(a, st, arg(0), args, new_target, win, win))
                     }
                     _ => Err(a.throw(ErrorKind::Type, "unsupported native context function")),
                 };

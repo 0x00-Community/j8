@@ -469,6 +469,7 @@ impl Executor<'_> {
         let raw = self.raw_frame(a.stop);
         let r = t.enter(&mut Entry { exe: self, a, st, budget });
         drop(raw);
+        budget.poll_soon();
         match r {
             Tiered::Interpret => Ok(false),
             Tiered::Resumed => Ok(true),
@@ -487,6 +488,7 @@ impl Executor<'_> {
         let raw = self.raw_frame(a.stop);
         let r = t.osr(&mut Entry { exe: self, a, st, budget }, at);
         drop(raw);
+        budget.poll_soon();
         match r {
             Tiered::Interpret => Ok(false),
             Tiered::Resumed => Ok(true),
