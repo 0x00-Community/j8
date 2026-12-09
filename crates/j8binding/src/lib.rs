@@ -12,7 +12,7 @@ pub use convert::{FromJs, IntoJs, Rest, This};
 #[cfg(feature = "json")]
 pub use handles::Json;
 pub use handles::{Bytes, Function, Promise};
-pub use module::{Install, Module, NATIVE};
+pub use module::{Install, Module};
 
 #[doc(hidden)]
 pub use class::Glue;

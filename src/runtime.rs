@@ -8,7 +8,11 @@ use j8framework::{Error, ErrorKind, HeapLimitCallback, ModuleLoad, ModuleLookup,
 pub trait Host {
     fn install(a: &mut Scope<'_, '_>);
 
-    fn module_source(specifier: &str) -> Option<String>;
+    /// The export names of the native module `specifier`, if this runtime has one.
+    fn module_exports(specifier: &str) -> Option<Vec<String>>;
+
+    /// The value of export `name` of the native module `specifier`.
+    fn module_export<'scope>(a: &mut Scope<'scope, '_>, specifier: &str, name: &str) -> Option<Result<Value<'scope>, Error>>;
 
     fn preludes(out: &mut Vec<(&'static str, &'static str)>);
 }
@@ -48,16 +52,23 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
     }
 
     fn load_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), Error> {
-        match H::module_source(specifier) {
-            Some(text) => Ok((specifier.to_owned(), text)),
-            None => self.inner.load_module(scope, referrer, specifier),
+        if H::module_exports(specifier).is_some() {
+            return Err(scope.throw(ErrorKind::Type, &format!("{specifier} is a native module: load it with load_module_with_cache")));
         }
+        self.inner.load_module(scope, referrer, specifier)
     }
 
     fn load_module_with_cache(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, cached: &ModuleLookup<'_>) -> Result<ModuleLoad, Error> {
-        match H::module_source(specifier) {
-            Some(text) => Ok((specifier.to_owned(), text).into()),
+        match H::module_exports(specifier) {
+            Some(exports) => Ok(ModuleLoad::Host { path: specifier.to_owned(), exports }),
             None => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+
+    fn host_module<'scope>(&self, scope: &mut Scope<'scope, '_>, path: &str, name: &str) -> Result<Value<'scope>, Error> {
+        match H::module_export(scope, path, name) {
+            Some(value) => value,
+            None => self.inner.host_module(scope, path, name),
         }
     }
 
@@ -94,9 +105,37 @@ impl<'p> Runtime<'p> {
         let mut preludes = Vec::new();
         H::preludes(&mut preludes);
         for (name, text) in preludes {
-            rt.js.eval(&Source { text, file: name }, ScriptKind::Shared)?;
+            let prelude = rt.js.eval(&Source { text, file: name }, ScriptKind::Shared)?;
+            rt.enter(|a| {
+                let prelude = a.local(&prelude);
+                if !a.is_callable(prelude) {
+                    return Err(a.throw(ErrorKind::Type, &format!("{name}: a prelude is a function expression; j8 calls it with the native registry")));
+                }
+                let natives = crate::Glue::natives(a);
+                a.call(prelude, Value::Undefined, &[natives.into()]).map(drop)
+            })?;
         }
         Ok(rt)
+    }
+
+    /// Call `name` on the native registry with one argument: how a host starts what its prelude put there.
+    pub fn call_native<A: for<'g> crate::IntoJs<'g> + Send>(&self, name: &str, arg: A) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        self.enter(|a| {
+            let natives = crate::Glue::natives(a);
+            let f = a.get_named(natives.into(), name)?;
+            if !a.is_callable(f) {
+                return Err(a.throw(ErrorKind::Type, &format!("the native registry has no function {name}")));
+            }
+            let arg = arg.into_js(a)?;
+            let out = a.call(f, Value::Undefined, &[arg])?;
+            Ok(a.global(out))
+        })
+    }
+
+    /// Load `text` as the module `file`, evaluate it synchronously and call its default export with the native
+    /// registry: how a host starts trusted glue without putting the registry anywhere script can find it.
+    pub fn boot_module(&self, text: &str, file: &str) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        self.enter(|a| crate::Glue::boot_module(a, text, file).map(|v| a.global(v)))
     }
 
     pub fn eval(&self, text: &str, file: &str) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
@@ -186,18 +225,33 @@ macro_rules! runtime {
                 let _ = global;
             }
 
-            fn module_source(specifier: &str) -> ::core::option::Option<::std::string::String> {
+            fn module_exports(specifier: &str) -> ::core::option::Option<::std::vec::Vec<::std::string::String>> {
                 $($(
-                    if let ::core::option::Option::Some(s) = $crate::Glue::module_source::<$module>(specifier) {
-                        return ::core::option::Option::Some(s);
+                    if let ::core::option::Option::Some(names) = $crate::Glue::module_exports::<$module>(specifier) {
+                        return ::core::option::Option::Some(names);
                     }
                 )*)?
                 $(
-                    if let ::core::option::Option::Some(s) = <$parent as $crate::Host>::module_source(specifier) {
-                        return ::core::option::Option::Some(s);
+                    if let ::core::option::Option::Some(names) = <$parent as $crate::Host>::module_exports(specifier) {
+                        return ::core::option::Option::Some(names);
                     }
                 )?
                 let _ = specifier;
+                ::core::option::Option::None
+            }
+
+            fn module_export<'scope>(a: &mut $crate::frame::Scope<'scope, '_>, specifier: &str, name: &str) -> ::core::option::Option<::core::result::Result<$crate::frame::Value<'scope>, $crate::frame::Error>> {
+                $($(
+                    if let ::core::option::Option::Some(value) = $crate::Glue::module_export::<$module>(a, specifier, name) {
+                        return ::core::option::Option::Some(value);
+                    }
+                )*)?
+                $(
+                    if let ::core::option::Option::Some(value) = <$parent as $crate::Host>::module_export(a, specifier, name) {
+                        return ::core::option::Option::Some(value);
+                    }
+                )?
+                let _ = (a, specifier, name);
                 ::core::option::Option::None
             }
 
