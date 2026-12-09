@@ -32,21 +32,30 @@ j8::runtime! { pub MyHost { modules: [Kv], } }
 ```
 
 `import kv, { get } from "myhost:kv"` works through `HostPlatform`. A prelude reaches the same object as
-`__j8_native["myhost:kv"]`, for example to implement `require`.
+`native["myhost:kv"]`, for example to implement `require`.
+
+A native module has no source text. `HostPlatform` answers the import with `ModuleLoad::Host { path, exports }`; the
+executor declares one binding per export, asks `Platform::host_module(scope, path, name)` for each value and marks the
+module evaluated. The values are read in Rust, so script gets the exports and nothing that leads to the registry.
 
 ## A custom platform
 
-dune's `node:` modules are JavaScript objects built by the prelude, not Rust types. dune serves them to `import` with a
-platform of its own, `NodePlatform` (`dune/src/node/mod.rs`): `load_module` returns a small generated ES module that
-re-exports an object from `__j8_native`, and passes every other specifier to the inner platform.
+dune's `node:` modules are JavaScript objects built by the prelude, not Rust types. dune serves them to `import` as
+host modules from a platform of its own: `load_module_with_cache` names the exports, `host_module` reads each value
+from the registry in Rust, and every other specifier goes to the inner platform.
 
 ```rust,ignore
 impl<P: Platform> Platform for NodePlatform<P> {
-    fn load_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), Error> {
+    fn load_module_with_cache(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, cached: &ModuleLookup<'_>) -> Result<ModuleLoad, Error> {
         match Builtin::try_from(specifier) {
-            // "const m = globalThis.__j8_native.builtin(\"fs\"); export default m; export const readFileSync = m.readFileSync; …"
-            Ok(b) => Ok((format!("node:{}", b.spec().0), b.source())),
-            Err(()) => self.inner.load_module(scope, referrer, specifier),
+            Ok(b) => Ok(ModuleLoad::Host { path: format!("node:{}", b.spec().0), exports: b.export_names() }),
+            Err(()) => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+    fn host_module<'s>(&self, scope: &mut Scope<'s, '_>, path: &str, name: &str) -> Result<Value<'s>, Error> {
+        match Builtin::try_from(path) {
+            Ok(b) => b.export(scope, Glue::natives(scope), name), // read from the registry in Rust
+            Err(()) => self.inner.host_module(scope, path, name),
         }
     }
     fn now(&self) -> Duration { self.inner.now() }

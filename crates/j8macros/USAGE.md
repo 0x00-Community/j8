@@ -91,7 +91,8 @@ greet::install(&mut scope, global);
 
 Like `#[j8::object]`, but answers to one or more module specifiers (the first is canonical). In a runtime declared
 with `j8::runtime!` it is served to `import` (a default export plus one named export per member) and kept in the
-hidden registry `globalThis.__j8_native["node:fs"]`, so a prelude's `require` can hand it out.
+hidden registry as `native["node:fs"]`, so a prelude's `require` can hand it out. The import is bound from Rust;
+no source text and no global stand between the module and its exports.
 
 ```rust
 struct Fs;
@@ -114,8 +115,8 @@ j8::runtime! {
     pub Dune {
         globals: [Process],          // #[j8::class] / #[j8::object] types, installed on the global object
         modules: [Fs, Paths],        // #[j8::module] types: import / require
-        natives: [KvStore],          // bound types the prelude uses: globalThis.__j8_native.KvStore
-        prelude: PRELUDE,            // JavaScript run after installing
+        natives: [KvStore],          // bound types the prelude uses: native.KvStore
+        prelude: PRELUDE,            // `(function (native) { … })`, called with the registry after installing
     }
 }
 

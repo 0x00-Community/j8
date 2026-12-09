@@ -27,7 +27,7 @@ What you use from it:
 | `j8::executor::Executor` | The bytecode executor; `with_tier` adds the JIT |
 | `j8::Promise<T>` | A JS promise awaited from Rust (see [5.4](#54-awaiting-a-js-promise-from-rust)) |
 | `j8::Glue` | `Glue::spawn` / `Glue::settle`: hand-made promises (see [5.3](#53-a-method-that-returns-a-promise)) |
-| `j8::NATIVE` | `"__j8_native"`, the name of the hidden registry object |
+| `j8::Glue::natives` / `Glue::seal` | The realm's hidden registry (no global leads to it) / freeze it once installed |
 
 ## 2. The smallest host
 
@@ -39,7 +39,7 @@ use j8::executor::Executor;
 use j8::frame::{Scope, Error, ErrorKind};
 use j8::platform::DefaultPlatform;
 
-/// Machine access, kept in `__j8_native.env`
+/// Machine access, kept in the registry as `env`
 struct Env;
 
 #[j8::object("env")]
@@ -59,7 +59,7 @@ const PRELUDE: &str = r#"
 (function (native) {
   'use strict';
   globalThis.home = () => native.env.var('HOME');
-})(globalThis.__j8_native);
+})
 "#;
 
 j8::runtime! {
@@ -134,9 +134,9 @@ Both samples split the work the same way:
 | Section | Takes | Ends up at |
 |---|---|---|
 | `globals: [..]` | `#[j8::class]` / `#[j8::object]` types | the global object: `globalThis.Process` |
-| `modules: [..]` | `#[j8::module("node:x", "x")]` types | `import … from "node:x"` and `__j8_native["node:x"]` |
-| `natives: [..]` | `#[j8::class]` / `#[j8::object]` types | the hidden registry: `__j8_native.env`, `__j8_native.KvStore` |
-| `prelude: EXPR` | a `&'static str` of JavaScript | run once, as a script, after everything is installed |
+| `modules: [..]` | `#[j8::module("node:x", "x")]` types | `import … from "node:x"` and `native["node:x"]` in the prelude |
+| `natives: [..]` | `#[j8::class]` / `#[j8::object]` types | the hidden registry the prelude receives: `native.env`, `native.KvStore` |
+| `prelude: EXPR` | a `&'static str` of JavaScript | evaluated once after everything is installed; it must be a function expression, which j8 calls with the registry |
 
 The JS name is the macro argument (`#[j8::object("env")]` ⇒ `env`). Without one, it is the Rust type name
 (`#[j8::class] impl KvStore` ⇒ `KvStore`). Methods are renamed to camelCase (`exists_sync` ⇒ `existsSync`) unless
@@ -144,8 +144,9 @@ The JS name is the macro argument (`#[j8::object("env")]` ⇒ `env`). Without on
 `#[j8::object("name", enumerable)]` (every member, as V8's `ObjectTemplate` does) or the method is marked
 `#[js(enumerable)]`; then `Object.keys`, `{ ...o }` and `Object.assign` see them.
 
-`__j8_native` is a non-enumerable property of the global object. User code can still reach it, so treat it as hidden
-from casual use, not as a security boundary. The conventional prelude shape is an IIFE that takes it:
+The registry lives in the realm's host slot (`Context::host`), not on the global object: no property, prototype or
+binding leads to it, so `eval`, `import()` and `globalThis` walks cannot find it. j8 hands it to the code it trusts,
+as an argument. A prelude is therefore a function expression (not a call), and j8 calls it with the registry:
 
 ```js
 (function (native) {
@@ -153,8 +154,17 @@ from casual use, not as a security boundary. The conventional prelude shape is a
   const { clock, Timer } = native;      // natives bound in Rust
   globalThis.setTimeout = (f, ms) => { /* … */ };
   native.runMain = (file) => { /* … */ }; // entry points the host calls (see 3.2)
-})(globalThis.__j8_native);
+})
 ```
+
+The registry and anything the prelude keeps from it are only as private as the prelude keeps them: do not store them
+where user code can read them, and do not call them through methods user code can replace (`Function.prototype.call`,
+`Array.prototype.map` …). Capture what you need when the prelude starts. When everything is installed,
+`Glue::seal(a, Glue::natives(a))` gives the registry and the plain objects in it a null prototype and freezes them,
+so a lookup that misses cannot reach a getter planted on `Object.prototype`.
+
+A host whose glue is an ES module (a bundle, say) boots it with `rt.boot_module(text, file)`: the module is evaluated
+synchronously (no top-level `await`) and its default export is called with the registry.
 
 A long prelude can be split into several files and joined with `concat!(include_str!("a.js"), include_str!("b.js"))`,
 as `dune/src/node/mod.rs` does.
@@ -174,12 +184,11 @@ without the prelude knowing about Rust.
 
 ### 3.2 Calling into the prelude
 
-To start something the prelude defines, put a function on `__j8_native` and `eval` a call to it. Quote the
-arguments as JS string literals (see `Session::quote` in dune):
+To start something the prelude defines, put a function on the registry and call it with `rt.call_native`. The
+argument is converted with `IntoJs`, so no quoting is needed:
 
 ```rust,ignore
-let call = format!("__j8_native.runMain({})", quote(file));
-rt.eval(&call, file)?;
+rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 
@@ -525,21 +534,31 @@ j8::runtime! { pub MyHost { modules: [Kv], } }
 ```
 
 `import kv, { get } from "myhost:kv"` works through `HostPlatform`. A prelude can reach the same object as
-`__j8_native["myhost:kv"]`, for example to implement `require`.
+`native["myhost:kv"]`, for example to implement `require`.
+
+A native module has no source text. `HostPlatform` answers the import with `ModuleLoad::Host { path, exports }`; the
+executor declares one binding per export name, then asks `Platform::host_module(scope, path, name)` for each value
+and marks the module evaluated. The values are read in Rust, so the module gives script the exports and nothing
+that leads back to the registry.
 
 ### 6.3 Built-in modules written in JavaScript: a custom `Platform`
 
-dune's `node:` modules are JavaScript objects built by the prelude, not Rust types. It serves them to `import` with a
-platform of its own, `NodePlatform` in `dune/src/node/mod.rs`. Its `load_module` returns a small generated ES module
-that re-exports an object from `__j8_native`, and passes every other specifier on to the inner platform:
+dune's `node:` modules are JavaScript objects built by the prelude, not Rust types. A platform of its own serves them
+to `import` as host modules: `load_module_with_cache` names the exports, `host_module` reads each value from the
+registry in Rust, and every other specifier goes on to the inner platform:
 
 ```rust,ignore
 impl<P: Platform> Platform for NodePlatform<P> {
-    fn load_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), Error> {
+    fn load_module_with_cache(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, cached: &ModuleLookup<'_>) -> Result<ModuleLoad, Error> {
         match Builtin::try_from(specifier) {
-            // "const m = globalThis.__j8_native.builtin(\"fs\"); export default m; export const readFileSync = m.readFileSync; …"
-            Ok(b) => Ok((format!("node:{}", b.spec().0), b.source())),
-            Err(()) => self.inner.load_module(scope, referrer, specifier),
+            Ok(b) => Ok(ModuleLoad::Host { path: format!("node:{}", b.spec().0), exports: b.export_names() }),
+            Err(()) => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+    fn host_module<'s>(&self, scope: &mut Scope<'s, '_>, path: &str, name: &str) -> Result<Value<'s>, Error> {
+        match Builtin::try_from(path) {
+            Ok(b) => b.export(scope, Glue::natives(scope), name), // read from the registry in Rust
+            Err(()) => self.inner.host_module(scope, path, name),
         }
     }
     fn now(&self) -> Duration { self.inner.now() }

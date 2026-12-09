@@ -75,7 +75,7 @@ greet::install(&mut scope, global);   // 原函数保留，旁边生成同名模
 ## `#[j8::module]`：原生模块
 
 和 `#[j8::object]` 一样，但应答一个或多个模块说明符（第一个是规范名）。在 `j8::runtime!` 声明的运行时里，它供给
-`import`（一个缺省导出加每个成员一个具名导出），并放进隐藏注册表 `__j8_native["node:fs"]`，供序言的 `require` 使用。
+`import`（一个缺省导出加每个成员一个具名导出），并放进隐藏注册表（序言里是 `native["node:fs"]`），供序言的 `require` 使用；导入在 Rust 里绑定，没有源码文本。
 
 ```rust,ignore
 #[j8::module("node:fs", "fs")]

@@ -27,21 +27,30 @@ impl Kv {
 j8::runtime! { pub MyHost { modules: [Kv], } }
 ```
 
-`import kv, { get } from "myhost:kv"` 经 `HostPlatform` 工作。序言可以用 `__j8_native["myhost:kv"]` 拿到同一个对象，
+`import kv, { get } from "myhost:kv"` 经 `HostPlatform` 工作。序言可以用 `native["myhost:kv"]` 拿到同一个对象，
 比如用来实现 `require`。
+
+原生模块没有源码文本。`HostPlatform` 用 `ModuleLoad::Host { path, exports }` 应答导入；执行器给每个导出名声明一个绑定，
+再向 `Platform::host_module(scope, path, name)` 要每个值，然后把模块标成已求值。值在 Rust 里读出，脚本拿到的只有导出，
+没有任何通向注册表的东西。
 
 ## 自定义平台
 
-dune 的 `node:` 模块是序言建的 JavaScript 对象，不是 Rust 类型。它用自己的平台 `NodePlatform`（`dune/src/node/mod.rs`）
-把它们供给 `import`：`load_module` 返回一小段生成的 ES 模块，从 `__j8_native` 重新导出一个对象；别的说明符交给里面那层平台。
+dune 的 `node:` 模块是序言建的 JavaScript 对象，不是 Rust 类型。它用自己的平台把它们作为宿主模块供给 `import`：
+`load_module_with_cache` 报出导出名，`host_module` 在 Rust 里从注册表读出每个值；别的说明符交给里面那层平台。
 
 ```rust,ignore
 impl<P: Platform> Platform for NodePlatform<P> {
-    fn load_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), Error> {
+    fn load_module_with_cache(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, cached: &ModuleLookup<'_>) -> Result<ModuleLoad, Error> {
         match Builtin::try_from(specifier) {
-            // "const m = globalThis.__j8_native.builtin(\"fs\"); export default m; export const readFileSync = m.readFileSync; …"
-            Ok(b) => Ok((format!("node:{}", b.spec().0), b.source())),
-            Err(()) => self.inner.load_module(scope, referrer, specifier),
+            Ok(b) => Ok(ModuleLoad::Host { path: format!("node:{}", b.spec().0), exports: b.export_names() }),
+            Err(()) => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+    fn host_module<'s>(&self, scope: &mut Scope<'s, '_>, path: &str, name: &str) -> Result<Value<'s>, Error> {
+        match Builtin::try_from(path) {
+            Ok(b) => b.export(scope, Glue::natives(scope), name), // 在 Rust 里从注册表读
+            Err(()) => self.inner.host_module(scope, path, name),
         }
     }
     fn now(&self) -> Duration { self.inner.now() }
