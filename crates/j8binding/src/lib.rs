@@ -12,7 +12,7 @@ pub use convert::{FromJs, IntoJs, Rest, This};
 pub use handles::{Bytes, Function, Promise};
 #[cfg(feature = "json")]
 pub use handles::Json;
-pub use module::{Install, Module, NATIVE};
+pub use module::{Install, Module};
 
 pub use j8framework::{Backing, External, SharedMemory};
 #[doc(hidden)]
