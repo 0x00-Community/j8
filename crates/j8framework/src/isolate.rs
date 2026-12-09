@@ -101,10 +101,12 @@ pub(crate) struct HeapLimit<'p> {
 }
 
 impl HeapLimit<'_> {
-    pub(crate) fn exceeded(&self, used: usize) -> bool {
+    /// Whether the heap, using `used` bytes of which buffers hold `external`, is over what it may hold (see [`HeapLimit::bound`]), after asking the
+    /// callback to raise the limit.
+    pub(crate) fn exceeded(&self, used: usize, external: usize) -> bool {
         let mut callback = self.callback.borrow_mut();
         let mut current = self.current.get();
-        while used > current.saturating_add(self.room.get()) {
+        while used > self.bound_at(current, external) {
             let Some(raise) = callback.as_mut() else { return true };
             let raised = raise(current, self.initial);
             self.current.set(raised);
@@ -120,9 +122,17 @@ impl HeapLimit<'_> {
         self.current.get()
     }
 
-    /// What the heap may hold: the limit for its objects and the room granted for buffers.
-    pub(crate) fn total(&self) -> usize {
-        self.current.get().saturating_add(self.room.get())
+    /// What the heap may hold while buffers hold `external` bytes: without a room callback the limit, which buffers share with objects; with one the limit
+    /// for its objects and what buffers hold of the room granted to them, so that room taken for buffers is never room for objects and the reverse.
+    pub(crate) fn bound(&self, external: usize) -> usize {
+        self.bound_at(self.current.get(), external)
+    }
+
+    fn bound_at(&self, current: usize, external: usize) -> usize {
+        if self.rooms.borrow().is_none() {
+            return current;
+        }
+        current.saturating_add(external.min(self.room.get()))
     }
 
     /// Whether the heap, now using `used` bytes of which buffers hold `external`, may take `bytes` more outside it (a buffer's bytes). With a room callback
@@ -131,7 +141,7 @@ impl HeapLimit<'_> {
     /// the isolate.
     pub(crate) fn admits(&self, used: usize, external: usize, bytes: usize) -> bool {
         let mut rooms = self.rooms.borrow_mut();
-        let Some(ask) = rooms.as_mut() else { return used.saturating_add(bytes) <= self.total() };
+        let Some(ask) = rooms.as_mut() else { return used.saturating_add(bytes) <= self.current.get() };
         let want = external.saturating_add(bytes);
         let room = self.room.get();
         if want <= room {
@@ -153,6 +163,17 @@ impl HeapLimit<'_> {
         }
     }
 
+    /// Give all buffer room back to the host, as when the room callback is replaced or removed, the limit is, or the isolate is dropped.
+    fn give_back(&self) {
+        let room = self.room.replace(0);
+        if room > 0
+            && let Ok(mut rooms) = self.rooms.try_borrow_mut()
+            && let Some(ask) = rooms.as_mut()
+        {
+            ask(room, 0);
+        }
+    }
+
     pub(crate) fn pending(&self) -> &Cell<bool> {
         &self.pending
     }
@@ -160,6 +181,12 @@ impl HeapLimit<'_> {
     /// Set when the limit stopped the isolate: what the stopped code held is garbage now, and is collected when the isolate is left.
     pub(crate) fn stopped(&self) -> &Cell<bool> {
         &self.stopped
+    }
+}
+
+impl Drop for HeapLimit<'_> {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 
@@ -348,7 +375,15 @@ impl<'p> Isolate<'p> {
     /// the heap past the limit is first judged when it is made, and refused with a `RangeError`.
     pub fn set_heap_limit(&mut self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>, interrupt: impl Fn() + Send + Sync + 'p) {
         let used = self.heap_used();
-        let (rooms, room) = self.heap_limit.take().map_or_else(|| (self.heap_room.take(), 0), |l| (l.rooms.into_inner(), l.room.get()));
+        let old = self.heap_limit.take();
+        let room = old.as_ref().filter(|_| limit.is_some()).map_or(0, |old| old.room.replace(0));
+        let rooms = old.map_or_else(
+            || self.heap_room.take(),
+            |old| {
+                old.give_back();
+                old.rooms.take()
+            },
+        );
         match limit {
             Some(l) => {
                 self.heap_limit = Some(HeapLimit {
@@ -364,17 +399,27 @@ impl<'p> Isolate<'p> {
             }
             None => self.heap_room = rooms,
         }
+        let external = self.heap.external();
+        if let Some(limit) = &self.heap_limit {
+            limit.admits(external, external, 0);
+        }
         self.heap.on_limit(interrupt);
-        self.heap.set_limit(self.heap_limit.as_ref().map(HeapLimit::total));
+        self.heap.set_limit(self.heap_limit.as_ref().map(|limit| limit.bound(external)));
     }
 
     /// Give buffers room of their own beside the heap limit, granted by `rooms` from a budget the host keeps (see [`HeapRoomCallback`]): the limit is then
-    /// left to the heap's objects. It is kept across [`Isolate::set_heap_limit`] calls.
+    /// left to the heap's objects. It is kept across [`Isolate::set_heap_limit`] calls. The room taken from the callback it replaces is given back to it, and
+    /// `rooms` is asked at once for room for the buffers the heap holds.
     pub fn set_heap_room(&mut self, rooms: Option<HeapRoomCallback<'p>>) {
-        match &self.heap_limit {
-            Some(limit) => *limit.rooms.borrow_mut() = rooms,
-            None => self.heap_room = rooms,
-        }
+        let Some(limit) = &self.heap_limit else {
+            self.heap_room = rooms;
+            return;
+        };
+        limit.give_back();
+        *limit.rooms.borrow_mut() = rooms;
+        let external = self.heap.external();
+        limit.admits(external, external, 0);
+        self.heap.set_limit(Some(limit.bound(external)));
     }
 
     fn rearm_heap_limit(&mut self) {
@@ -387,11 +432,11 @@ impl<'p> Isolate<'p> {
             }
         }
         let external = self.heap.external();
-        let total = self.heap_limit.as_ref().map(|limit| {
+        let bound = self.heap_limit.as_ref().map(|limit| {
             limit.settle(external);
-            limit.total()
+            limit.bound(external)
         });
-        self.heap.set_limit(total);
+        self.heap.set_limit(bound);
     }
 
     pub fn collect(&mut self) {

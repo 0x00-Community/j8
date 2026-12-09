@@ -182,11 +182,12 @@ impl<'scope> Scope<'scope, '_> {
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();
-        if gc.used() > limit.total() {
+        let bound = limit.bound(gc.external());
+        if gc.used() > bound {
             limit.pending().set(true);
             self.stop.request_collect();
         } else {
-            gc.set_limit(Some(limit.total()));
+            gc.set_limit(Some(bound));
         }
     }
 
@@ -202,14 +203,16 @@ impl<'scope> Scope<'scope, '_> {
     pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
         let gc = self.mc.gc_scope();
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
-        if !limit.admits(gc.used(), gc.external(), bytes) {
+        let external = gc.external();
+        if !limit.admits(gc.used(), external, bytes) {
             return None;
         }
+        let bound = limit.bound(external.saturating_add(bytes));
         if !limit.pending().get() {
-            gc.set_limit(Some(limit.total()));
+            gc.set_limit(Some(bound));
         }
         let charge = gc.charge_external(bytes);
-        if gc.taken_since_collection() >= limit.total().saturating_sub(gc.used()) {
+        if gc.taken_since_collection() >= bound.saturating_sub(gc.used()) {
             limit.pending().set(true);
             self.stop.request_collect();
         }
@@ -230,7 +233,7 @@ impl<'scope> Scope<'scope, '_> {
             return;
         }
         let gc = self.mc.gc_scope();
-        let doubled = limit.total().saturating_add(limit.current());
+        let doubled = limit.bound(gc.external()).saturating_add(limit.current());
         if gc.used() > doubled {
             self.recheck_heap_limit();
         } else {
@@ -244,11 +247,12 @@ impl<'scope> Scope<'scope, '_> {
             return;
         }
         let gc = self.mc.gc_scope();
-        if limit.exceeded(gc.used()) {
+        let external = gc.external();
+        if limit.exceeded(gc.used(), external) {
             limit.stopped().set(true);
             self.stop.request();
         } else {
-            gc.set_limit(Some(limit.total()));
+            gc.set_limit(Some(limit.bound(external)));
         }
     }
 

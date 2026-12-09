@@ -131,7 +131,9 @@ fn the_room_callback_grants_room_for_buffers() {
     });
     let calls = calls.lock().unwrap();
     assert!(calls.len() >= 10, "{calls:?}");
-    assert!(calls.iter().all(|&(room, want)| want > room), "{calls:?}");
+    let (back, asked) = calls.split_last().expect("calls");
+    assert!(asked.iter().all(|&(room, want)| want > room), "{calls:?}");
+    assert_eq!(*back, (500 * MIB, 0), "dropping the isolate gives the room back");
 }
 
 /// A host's budget for buffer room: it grants room while the budget lasts and takes back what an isolate returns.
@@ -251,4 +253,93 @@ fn a_steady_set_of_buffers_is_not_collected_every_turn() {
         let collected = collections(js) - before;
         assert!(collected < 10, "{collected} collections in 50 small turns");
     });
+}
+
+const FILL: &str = "(() => { const o = []; for (;;) { o.push(new Array(1000).fill(o.length)); globalThis.made = o.length } })()";
+
+/// Fill the heap with objects until the limit stops it, after `before` in the same script, and return how many it made.
+fn objects_until_stopped_after(js: &EventLoop<'_>, before: &str) -> usize {
+    let r = run(js, &format!("{before}; {FILL}"));
+    assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
+    read(js, "String(made)").parse().expect("a count")
+}
+
+/// Fill the heap with objects until the limit stops it, and return how many it made.
+fn objects_until_stopped(js: &EventLoop<'_>) -> usize {
+    let r = run(js, FILL);
+    assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
+    read(js, "String(made)").parse().expect("a count")
+}
+
+#[test]
+fn room_granted_for_buffers_is_not_room_for_objects() {
+    for jit in [false, true] {
+        let plain = with_loop(jit, Some(32 * MIB), |js| {
+            assert!(run(js, "globalThis.small = new ArrayBuffer(2 ** 20)").is_ok());
+            objects_until_stopped(js)
+        });
+        let generous: HeapRoomCallback<'static> = Box::new(|room, want| if want > 512 * MIB { room } else { want.max(256 * MIB) });
+        let beside = with_loop(jit, Some(32 * MIB), |js| {
+            js.set_heap_room(Some(generous));
+            assert!(run(js, "let held = []; for (let i = 0; i < 8; i++) held.push(new ArrayBuffer(16 * 2 ** 20)); held = null; globalThis.small = new ArrayBuffer(2 ** 20)").is_ok());
+            objects_until_stopped(js)
+        });
+        assert!(beside < plain * 3 / 2, "jit {jit}: objects stop at the 32 MiB limit beside 256 MiB of buffer room: {beside} made, {plain} without room");
+    }
+}
+
+#[test]
+fn room_goes_back_when_the_isolate_is_dropped() {
+    let pool = Arc::new(AtomicUsize::new(GIB));
+    for turn in 0..8 {
+        with_loop(false, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(from_pool(&pool)));
+            assert!(run(js, "globalThis.keep = new ArrayBuffer(100 * 2 ** 20)").is_ok(), "turn {turn}");
+            assert!(pool.load(Ordering::SeqCst) <= GIB - 100 * MIB, "turn {turn}: the room came from the pool");
+        });
+        assert_eq!(pool.load(Ordering::SeqCst), GIB, "turn {turn}: all room went back");
+    }
+}
+
+#[test]
+fn room_goes_back_when_the_callback_or_the_limit_goes() {
+    let first = Arc::new(AtomicUsize::new(GIB));
+    let second = Arc::new(AtomicUsize::new(GIB));
+    with_loop(false, Some(64 * MIB), |js| {
+        js.set_heap_room(Some(from_pool(&first)));
+        assert!(run(js, "globalThis.keep = new ArrayBuffer(100 * 2 ** 20)").is_ok());
+        assert!(first.load(Ordering::SeqCst) <= GIB - 100 * MIB);
+        js.set_heap_room(Some(from_pool(&second)));
+        assert_eq!(first.load(Ordering::SeqCst), GIB, "a replaced callback gets its room back");
+        assert!(second.load(Ordering::SeqCst) <= GIB - 100 * MIB, "the new callback grants room for the held buffer");
+        assert!(run(js, "globalThis.more = new ArrayBuffer(2 ** 20).byteLength").is_ok(), "the isolate goes on");
+        js.set_heap_room(None);
+        assert_eq!(second.load(Ordering::SeqCst), GIB, "a removed callback gets its room back");
+        js.set_heap_room(Some(from_pool(&first)));
+        assert!(first.load(Ordering::SeqCst) <= GIB - 100 * MIB);
+        js.set_heap_limit(None, None);
+        assert_eq!(first.load(Ordering::SeqCst), GIB, "removing the limit gives the room back");
+        js.set_heap_limit(NonZeroUsize::new(64 * MIB), None);
+        assert!(run(js, "globalThis.again = new ArrayBuffer(2 ** 20).byteLength").is_ok());
+        assert!(first.load(Ordering::SeqCst) <= GIB - 100 * MIB, "under a limit again, the kept callback grants room for the held buffers");
+    });
+}
+
+#[test]
+fn buffer_room_freed_in_the_same_script_is_not_room_for_objects() {
+    for jit in [false, true] {
+        let plain = with_loop(jit, Some(32 * MIB), |js| objects_until_stopped_after(js, "globalThis.small = new ArrayBuffer(2 ** 20)"));
+        for before in [
+            "const r = new ArrayBuffer(1, { maxByteLength: 256 * 2 ** 20 }); r.resize(200 * 2 ** 20); r.resize(1)",
+            "let t = new ArrayBuffer(200 * 2 ** 20); t = t.transfer(1)",
+            "let held = []; for (let i = 0; i < 12; i++) held.push(new ArrayBuffer(16 * 2 ** 20)); held = null",
+        ] {
+            let pool = Arc::new(AtomicUsize::new(GIB));
+            let beside = with_loop(jit, Some(32 * MIB), |js| {
+                js.set_heap_room(Some(from_pool(&pool)));
+                objects_until_stopped_after(js, before)
+            });
+            assert!(beside < plain * 3 / 2, "jit {jit}: {before}: {beside} made, {plain} without room");
+        }
+    }
 }
