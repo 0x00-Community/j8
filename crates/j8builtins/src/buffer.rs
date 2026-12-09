@@ -53,13 +53,10 @@ impl Buffers {
         if len > MAX_BYTES || max.is_some_and(|m| m > MAX_BYTES) {
             return Err(a.throw(ErrorKind::Range, "Array buffer allocation failed"));
         }
-        let bytes = if shared {
-            j8framework::SharedMemory::new(len, max).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?.into()
-        } else {
-            Backing::from(alloc::vec![0; len])
-        };
-        let data = BufferData::new(bytes, max, shared);
-        Ok(Self::buffer_object(a, proto, data))
+        let charge = a.charge_external(len)?;
+        let bytes = if shared { j8framework::SharedMemory::new(len, max).map(Backing::from) } else { Backing::zeroed(len) };
+        let bytes = bytes.ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
+        Ok(Self::buffer_object(a, proto, BufferData::new(bytes, max, shared, charge)))
     }
 
     fn buffer_object<'scope>(a: &Scope<'scope, '_>, proto: JsObject<'scope>, data: BufferData) -> JsObject<'scope> {
@@ -181,15 +178,18 @@ impl Buffers {
             return Err(a.throw(ErrorKind::Type, "Method called on a fixed-length buffer"));
         };
         let n = a.to_index(args.at(0))?;
-        let resized = match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes_mut().map(|bytes| n <= max && !(shared && n < bytes.len()) && bytes.resize(n)),
-            _ => None,
+        let Some(len) = Self::info(o).0.filter(|_| !Scope::buffer_is_immutable(o)) else {
+            return Err(a.throw(ErrorKind::Type, "Cannot resize a detached ArrayBuffer"));
         };
-        match resized {
-            None => Err(a.throw(ErrorKind::Type, "Cannot resize a detached ArrayBuffer")),
-            Some(false) => Err(a.throw(ErrorKind::Range, "Invalid length for resize")),
-            Some(true) => Ok(Value::Undefined),
+        if n > max || (shared && n < len) {
+            return Err(a.throw(ErrorKind::Range, "Invalid length for resize"));
         }
+        let more = a.charge_external(n.saturating_sub(len))?;
+        let resized = match &mut o.borrow_mut(a.mc).kind {
+            ObjectKind::ArrayBuffer(b) => b.resize(n, more),
+            _ => false,
+        };
+        if resized { Ok(Value::Undefined) } else { Err(a.throw(ErrorKind::Range, "Array buffer allocation failed")) }
     }
 
     fn resize<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -285,14 +285,19 @@ impl Buffers {
         let o = Self::this_buffer(a, this, false)?;
         let len = Scope::buffer_len(o).ok_or_else(|| a.throw(ErrorKind::Type, "Cannot slice a detached ArrayBuffer"))?;
         let (first, last) = Self::slice_bounds(a, args, len)?;
+        let charge = a.charge_external(last.saturating_sub(first))?;
         let data = o.borrow();
         let ObjectKind::ArrayBuffer(b) = &data.kind else { unreachable!("checked ArrayBuffer") };
         let src = b.bytes().ok_or_else(|| a.throw(ErrorKind::Type, "ArrayBuffer was detached"))?;
         if last > src.len() {
             return Err(a.throw(ErrorKind::Range, "ArrayBuffer shrank below the end of the slice"));
         }
-        let bytes = src.get(first..last).unwrap_or_default().to_vec();
-        Ok(Self::buffer_object(a, a.context.array_buffer_proto, BufferData::new_immutable(bytes)).into())
+        let src = src.get(first..last).unwrap_or_default();
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(src.len()).map_err(|_| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
+        bytes.extend_from_slice(src);
+        drop(data);
+        Ok(Self::buffer_object(a, a.context.array_buffer_proto, BufferData::new_immutable(bytes, charge)).into())
     }
 
     fn transfer_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], mode: Transfer) -> Result<Value<'scope>, Error> {
@@ -313,6 +318,7 @@ impl Buffers {
             return Err(a.throw(ErrorKind::Range, "Invalid ArrayBuffer transfer length"));
         }
         let data = if mode == Transfer::Immutable {
+            let charge = a.charge_external(new_len)?;
             let mut bytes = alloc::vec::Vec::new();
             bytes.try_reserve_exact(new_len).map_err(|_| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
             bytes.resize(new_len, 0);
@@ -322,15 +328,32 @@ impl Buffers {
                 bytes[..copy].copy_from_slice(&src[..copy]);
             }
             Self::take_bytes(a, o);
-            BufferData::new_immutable(bytes)
+            BufferData::new_immutable(bytes, charge)
         } else {
-            let mut bytes = Self::take_bytes(a, o).expect("checked attached mutable buffer");
-            if !bytes.resize(new_len) {
-                let mut v = bytes.into_vec();
-                v.resize(new_len, 0);
-                bytes = v.into();
+            let more = a.charge_external(new_len.saturating_sub(len))?;
+            let in_place = match &mut o.borrow_mut(a.mc).kind {
+                ObjectKind::ArrayBuffer(b) => b.reserve(new_len),
+                _ => false,
+            };
+            let fresh = if in_place { None } else { Some(Backing::zeroed(new_len).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?) };
+            let (mut bytes, mut charge) = match &mut o.borrow_mut(a.mc).kind {
+                ObjectKind::ArrayBuffer(b) => b.detach_charged().expect("checked attached mutable buffer"),
+                _ => unreachable!("checked ArrayBuffer"),
+            };
+            match fresh {
+                Some(mut fresh) => {
+                    let kept = len.min(new_len);
+                    fresh[..kept].copy_from_slice(&bytes[..kept]);
+                    bytes = fresh;
+                }
+                None => {
+                    let resized = bytes.resize(new_len);
+                    debug_assert!(resized, "room was reserved");
+                }
             }
-            BufferData::new(bytes, max, false)
+            charge.merge(more);
+            charge.release(charge.bytes().saturating_sub(new_len));
+            BufferData::new(bytes, max, false, charge)
         };
         Ok(Self::buffer_object(a, a.context.array_buffer_proto, data).into())
     }

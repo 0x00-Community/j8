@@ -715,19 +715,23 @@ pub struct BufferData {
     pub shared: bool,
     immutable: bool,
     wasm_memory: bool,
+    charge: Option<crate::ExternalCharge>,
 }
 
 impl BufferData {
-    pub fn new(bytes: Backing, max: Option<usize>, shared: bool) -> Self {
-        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false }
+    /// A buffer owning `bytes`, counted in its heap's use by `charge` (from [`crate::Scope::charge_external`] for the length of `bytes`) until the buffer is
+    /// collected or detached.
+    pub fn new(bytes: Backing, max: Option<usize>, shared: bool, charge: crate::ExternalCharge) -> Self {
+        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false, charge: Some(charge) }
     }
 
-    pub fn new_immutable(bytes: Vec<u8>) -> Self {
-        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false }
+    pub fn new_immutable(bytes: Vec<u8>, charge: crate::ExternalCharge) -> Self {
+        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false, charge: Some(charge) }
     }
 
+    /// A view of a WebAssembly memory, which counts its bytes itself.
     pub fn for_wasm_memory(bytes: Backing) -> Self {
-        Self { wasm_memory: true, ..Self::new(bytes, None, false) }
+        Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, charge: None }
     }
 
     pub fn is_detachable(&self) -> bool {
@@ -746,14 +750,47 @@ impl BufferData {
         if self.immutable { None } else { self.bytes.as_mut() }
     }
 
+    /// Take the bytes out of a detachable buffer, giving back their charge: whoever adopts them charges them again.
     pub fn detach(&mut self) -> Option<Backing> {
-        if self.is_detachable() { self.bytes.take() } else { None }
+        if !self.is_detachable() {
+            return None;
+        }
+        self.charge = None;
+        self.bytes.take()
+    }
+
+    /// As [`BufferData::detach`], keeping the charge with the bytes for a new buffer that adopts them in the same heap.
+    pub fn detach_charged(&mut self) -> Option<(Backing, crate::ExternalCharge)> {
+        if !self.is_detachable() || self.bytes.is_none() || self.charge.is_none() {
+            return None;
+        }
+        Some((self.bytes.take()?, self.charge.take()?))
+    }
+
+    /// Make room to resize the bytes to `len` (see [`Backing::reserve`]).
+    pub fn reserve(&mut self, len: usize) -> bool {
+        !self.immutable && self.bytes.as_mut().is_some_and(|b| b.reserve(len))
     }
 
     pub fn detach_wasm_memory(&mut self) {
         if self.wasm_memory {
             self.bytes = None;
         }
+    }
+
+    /// Resize the bytes to `len`. `more` is the charge for the bytes it grows by (from [`crate::Scope::charge_external`], none to shrink); shrinking gives
+    /// bytes back. False, and nothing changed, when the bytes cannot take that length (external bytes, a shared memory past its maximum, or no memory for
+    /// more bytes).
+    pub fn resize(&mut self, len: usize, more: crate::ExternalCharge) -> bool {
+        let Some(bytes) = self.bytes.as_mut().filter(|_| !self.immutable) else { return false };
+        if !bytes.resize(len) {
+            return false;
+        }
+        if let Some(charge) = &mut self.charge {
+            charge.merge(more);
+            charge.release(charge.bytes().saturating_sub(len));
+        }
+        true
     }
 }
 

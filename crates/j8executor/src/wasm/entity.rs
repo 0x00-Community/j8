@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
-use j8framework::{Collect, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
+use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::{WasmMachine, WasmTrap};
@@ -148,8 +148,10 @@ impl<'scope> WasmTable<'scope> {
     }
 }
 
+/// A linear memory's bytes, counted in its heap's use by `charge` for as long as they live (buffer views share them).
 pub struct Bytes {
     data: UnsafeCell<Vec<u8>>,
+    charge: UnsafeCell<ExternalCharge>,
 }
 
 unsafe impl Send for Bytes {}
@@ -162,8 +164,15 @@ impl Bytes {
         unsafe { &mut *self.data.get() }
     }
 
-    pub fn resize(&self, len: usize) {
-        unsafe { &mut *self.data.get() }.resize(len, 0);
+    /// Grow to `len` bytes, counting the new ones with `more`. False, and nothing changed, when there is no memory for them.
+    pub fn grow(&self, len: usize, more: ExternalCharge) -> bool {
+        let data = unsafe { &mut *self.data.get() };
+        if len > data.len() && data.try_reserve_exact(len - data.len()).is_err() {
+            return false;
+        }
+        data.resize(len, 0);
+        unsafe { &mut *self.charge.get() }.merge(more);
+        true
     }
 }
 
@@ -177,9 +186,19 @@ pub struct WasmMemory<'scope> {
 }
 
 impl WasmMemory<'_> {
-    pub fn new(ty: WasmMemoryType) -> Self {
-        let n = usize::try_from(ty.limits.min << ty.page_size_log2).unwrap_or(0);
-        Self { ty: Static(ty), bytes: Static(Arc::new(Bytes { data: UnsafeCell::new(alloc::vec![0; n]) })), buffer: WordSlot::new(0), js: WordSlot::new(0) }
+    /// The bytes a memory of type `ty` starts with (None past the address space).
+    pub fn initial_bytes(ty: WasmMemoryType) -> Option<usize> {
+        usize::try_from(ty.limits.min.checked_mul(1 << ty.page_size_log2)?).ok()
+    }
+
+    /// A memory of type `ty`, its bytes counted by `charge` (for [`WasmMemory::initial_bytes`]); None when there is no memory for them.
+    pub fn new(ty: WasmMemoryType, charge: ExternalCharge) -> Option<Self> {
+        let n = Self::initial_bytes(ty)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).ok()?;
+        data.resize(n, 0);
+        let bytes = Bytes { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) };
+        Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
     }
 
     pub fn data(&self) -> &mut [u8] {

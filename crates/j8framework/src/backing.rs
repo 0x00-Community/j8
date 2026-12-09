@@ -36,15 +36,43 @@ impl Backing {
         self.len() == 0
     }
 
+    /// Resize to `len` bytes, the new ones zero. False, and nothing changed, when it cannot: external bytes have a fixed length, a shared memory grows only
+    /// up to its maximum, and owned bytes need memory for the new length.
     pub fn resize(&mut self, len: usize) -> bool {
         match self {
             Self::Owned(v) => {
+                if len > v.len() && v.try_reserve_exact(len - v.len()).is_err() {
+                    return false;
+                }
                 v.resize(len, 0);
                 true
             }
             Self::External(e) => e.len == len,
             Self::Shared(s) => s.grow(len),
         }
+    }
+
+    /// Make room to resize to `len` bytes without failing: true when [`Backing::resize`] to `len` will succeed.
+    pub fn reserve(&mut self, len: usize) -> bool {
+        match self {
+            Self::Owned(v) => len <= v.len() || v.try_reserve_exact(len - v.len()).is_ok(),
+            Self::External(e) => e.len == len,
+            Self::Shared(s) => len >= s.len() && len <= s.cap,
+        }
+    }
+
+    /// `len` zero bytes, or None when there is no memory for them. Like `vec![0; len]` the memory comes zeroed from the allocator, so pages are taken only
+    /// when written.
+    pub fn zeroed(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::Owned(Vec::new()));
+        }
+        let layout = Layout::array::<u8>(len).ok()?;
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self::Owned(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()))
     }
 
     pub fn into_vec(self) -> Vec<u8> {

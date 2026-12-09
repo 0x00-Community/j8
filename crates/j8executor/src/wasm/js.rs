@@ -490,6 +490,10 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         })();
         r.map_err(|e| Js::catch(a, realm, &e))
     }
+
+    fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
+        self.a.try_charge_external(bytes)
+    }
 }
 
 enum Fault {
@@ -778,7 +782,11 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "customSections requires a section name"));
         }
         let name = a.to_string(Self::arg(args, 1))?.units().to_vec();
-        let items: Vec<Value<'scope>> = m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
+        let mut items: Vec<Value<'scope>> = Vec::new();
+        for c in m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())) {
+            let charge = a.charge_external(c.bytes.len())?;
+            items.push(Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false, charge)).into());
+        }
         Ok(a.array_from_slice(&items).into())
     }
 
@@ -875,6 +883,7 @@ impl Js {
             Ok(i) => i,
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
+            Err(WasmInstantiateError::Memory) => return Err(a.throw(ErrorKind::Range, "WebAssembly.Instance(): could not allocate memory")),
         };
         let exports = Self::exports_object(a, realm, inst.get());
         let proto = proto.unwrap_or_else(|| realm.proto(Kind::Instance));
@@ -1333,7 +1342,10 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
-        let mem = a.mc.alloc(WasmMemory::new(ty));
+        let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
+        let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
+        let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;
+        let mem = a.mc.alloc(WasmMemory::new(ty, charge).ok_or_else(no_room)?);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1371,7 +1383,7 @@ impl Js {
         let m = Self::memory_of(a, this)?;
         let wide = m.ty.memory64;
         let delta = Self::address(a, wide, Self::arg(args, 0), "delta")?;
-        let old = WasmStore::grow_memory(a.mc, m, delta);
+        let old = WasmStore::grow_memory(a.mc, m, delta, |bytes| a.try_charge_external(bytes));
         if old == u64::MAX {
             return Err(a.throw(ErrorKind::Range, "failed to grow memory"));
         }

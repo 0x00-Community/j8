@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{Scope, Error, ErrorKind, HeapLimitCallback, ModuleLoad, ModuleLookup, Platform, Pool, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
+use j8framework::{Scope, Error, ErrorKind, HeapGrowCallback, HeapLimitCallback, ModuleLoad, ModuleLookup, Platform, Pool, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
 
 pub trait Host {
     fn install(a: &mut Scope<'_, '_>);
@@ -189,6 +189,10 @@ impl<'p> Runtime<'p> {
 
     pub fn set_heap_limit(&self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>) {
         self.js.set_heap_limit(limit, callback);
+    }
+
+    pub fn set_heap_grow(&self, grow: Option<HeapGrowCallback<'p>>) {
+        self.js.set_heap_grow(grow);
     }
 
     pub fn heap_used(&self) -> usize {

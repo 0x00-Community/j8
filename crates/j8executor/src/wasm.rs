@@ -16,7 +16,7 @@ pub use js::WebAssembly;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
 use jit::WasmJit;
 use j8bytecode::{Constant, Insn, Op, WasmCatchKind, WasmMemArg, WasmRefType, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType, WasmTableType, WasmValType};
-use j8framework::{GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
 use types::{Hierarchy, Layout, Types};
 
@@ -179,6 +179,8 @@ pub enum WasmLinkError {
 pub enum WasmInstantiateError {
     Link(WasmLinkError),
     Trap(WasmThrow),
+    /// No memory for a memory the module defines: the host refused its bytes, or the system had none.
+    Memory,
 }
 
 impl From<WasmThrow> for WasmInstantiateError {
@@ -195,6 +197,11 @@ impl From<WasmTrap> for WasmInstantiateError {
 
 pub trait WasmHost<'scope> {
     fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow>;
+
+    /// Count `bytes` a linear memory is about to take in the heap's use, or refuse them (None) when the host's heap limit has no room for them.
+    fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
+        Some(mc.gc_scope().charge_external(bytes))
+    }
 }
 
 struct Activation<'scope> {
@@ -254,8 +261,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) })
     }
 
-    pub fn host_memory(&self, ty: WasmMemoryType) -> ScopeLocal<'scope, WasmMemory<'scope>> {
-        self.mc.alloc(WasmMemory::new(ty))
+    /// A memory of type `ty`, or None when the host refuses its bytes or there is no memory for them.
+    pub fn host_memory(&mut self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
+        let charge = self.host.charge(self.mc, WasmMemory::initial_bytes(ty)?)?;
+        Some(self.mc.alloc(WasmMemory::new(ty, charge)?))
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -369,7 +378,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             }
         }
         for (i, m) in module.memories.iter().enumerate() {
-            memories[at[2] + i] = GcSlot::from(self.host_memory(*m));
+            memories[at[2] + i] = GcSlot::from(self.host_memory(*m).ok_or(WasmInstantiateError::Memory)?);
         }
         for (i, &t) in module.tags.iter().enumerate() {
             tags[at[4] + i] = GcSlot::from(self.mc.alloc(WasmTag { canon: canon(t), js: WordSlot::new(0) }));
@@ -598,13 +607,19 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
-    pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64) -> u64 {
+    /// Grow `memory` by `delta` pages, counting the new bytes with what `charge` gives for them: the old size in pages, or `u64::MAX` (and nothing changed)
+    /// past the memory's maximum or when `charge` refuses the bytes or there is no memory for them.
+    pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
         let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
         let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
         match old.checked_add(delta) {
             Some(n) if n <= limit => {
-                memory.bytes.resize(usize::try_from(n * page).unwrap_or(0));
+                let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };
+                let Some(more) = charge(more) else { return u64::MAX };
+                if !memory.bytes.grow(len, more) {
+                    return u64::MAX;
+                }
                 js::Js::detach(mc, memory);
                 old
             }
@@ -1065,7 +1080,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 Op::MemoryGrow => {
                     let m = f.instance.memory(usize::from(w.b()));
                     let n = m.index(self.stack[a]);
-                    let old = Self::grow_memory(mc, m, n);
+                    let host = &mut *self.host;
+                    let old = Self::grow_memory(mc, m, n, |bytes| host.charge(mc, bytes));
                     self.stack[d] = m.index(old);
                 }
                 Op::LoadInt => self.stack[d] = u64::from(w.imm32()),

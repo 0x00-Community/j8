@@ -126,6 +126,10 @@ name = "big_objects"
 path = "tests/big_objects.rs"
 
 [[test]]
+name = "buffer_memory"
+path = "tests/buffer_memory.rs"
+
+[[test]]
 name = "crossheap"
 path = "tests/crossheap.rs"
 required-features = ["crossheap"]

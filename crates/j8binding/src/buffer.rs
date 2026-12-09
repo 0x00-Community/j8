@@ -13,7 +13,8 @@ impl<'scope> IntoJs<'scope> for ArrayBuffer {
         let max = self.0.shared().and_then(|s| s.max());
         let shared = self.0.shared().is_some();
         let proto = if shared { a.context.shared_array_buffer_proto } else { a.context.array_buffer_proto };
-        let data = BufferData::new(self.0, max, shared);
+        let charge = a.charge_external(self.0.len())?;
+        let data = BufferData::new(self.0, max, shared, charge);
         Ok(ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into())
     }
 }

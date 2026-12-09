@@ -16,7 +16,7 @@ use std::thread::Thread;
 use j8lockfree::{AtomicRefCell, Fifo, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
-use j8framework::{Scope, AsyncJob, TimerRequest, CreateParams, Error, ErrorKind, Intrinsics, Isolate, IsolateHandle, HeapLimitCallback, Platform, Quota, ContextBrand, ScopeGlobal, ScriptKind, Settle, Source, Value, ValueBrand};
+use j8framework::{Scope, AsyncJob, TimerRequest, CreateParams, Error, ErrorKind, Intrinsics, Isolate, IsolateHandle, HeapGrowCallback, HeapLimitCallback, Platform, Quota, ContextBrand, ScopeGlobal, ScriptKind, Settle, Source, Value, ValueBrand};
 
 use crate::interrupt::Interrupts;
 use crate::{Executor, Interrupter, Job};
@@ -941,6 +941,11 @@ impl<'p> EventLoop<'p> {
             let interrupt = move || interrupter.interrupt(|exe, a| if exe.is_running() { a.check_heap_limit() });
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
+    }
+
+    /// See [`Isolate::set_heap_grow`].
+    pub fn set_heap_grow(&self, grow: Option<HeapGrowCallback<'p>>) {
+        self.set.call(&self.bell, move |l| unsafe { l.js.state() }.isolate.set_heap_grow(grow));
     }
 
     pub fn heap_used(&self) -> usize {

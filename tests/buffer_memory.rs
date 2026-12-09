@@ -1,0 +1,206 @@
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
+
+use j8builtins::Builtins;
+use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
+use j8framework::{Error, HeapGrowCallback, ScriptKind, Source};
+use j8platform::DefaultPlatform;
+
+const MIB: usize = 1 << 20;
+const LIMIT: usize = 256 * MIB;
+
+fn with_loop<R>(jit: bool, limit: Option<usize>, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let js = set.spawn(executor, &WebAssembly::from(Builtins));
+        js.set_heap_limit(limit.and_then(NonZeroUsize::new), None);
+        f(&js)
+    })
+}
+
+fn run(js: &EventLoop<'_>, text: &str) -> Result<(), Error> {
+    js.eval(&Source { text, file: "main.js" }, ScriptKind::Classic).and_then(|_| js.run())
+}
+
+fn read(js: &EventLoop<'_>, name: &str) -> String {
+    let v = js.eval(&Source { text: name, file: "check.js" }, ScriptKind::Classic).expect("the value is there");
+    js.enter(|a| {
+        let v = a.local(&v);
+        String::from(&**a.to_string(v).expect("the value is a string"))
+    })
+}
+
+fn collections(js: &EventLoop<'_>) -> u64 {
+    js.enter(|a| a.mc.generation())
+}
+
+#[test]
+fn a_live_buffer_counts_in_the_heap() {
+    with_loop(false, None, |js| {
+        let before = js.heap_used();
+        assert!(run(js, "globalThis.keep = new ArrayBuffer(64 * 2 ** 20)").is_ok());
+        assert!(js.heap_used() >= before + 64 * MIB, "the buffer's bytes count: {} after {before}", js.heap_used());
+        assert!(run(js, "globalThis.keep = new Uint8Array(32 * 2 ** 20)").is_ok());
+        assert!(run(js, "for (let i = 0; i < 100; i++) new Array(1000).fill(0)").is_ok());
+        assert!(js.heap_used() >= before + 32 * MIB, "the view's buffer counts: {}", js.heap_used());
+    });
+}
+
+#[test]
+fn discarded_buffers_are_collected_and_given_back() {
+    for jit in [false, true] {
+        with_loop(jit, None, |js| {
+            let before = collections(js);
+            assert!(run(js, "for (let i = 0; i < 40; i++) { const b = new ArrayBuffer(32 * 2 ** 20); new Uint8Array(b)[i] = 1 }").is_ok());
+            assert!(run(js, "globalThis.after = 1").is_ok());
+            assert!(collections(js) > before, "jit {jit}: 1.25 GiB of buffers made a collection due");
+            assert!(js.heap_used() < 128 * MIB, "jit {jit}: the dropped buffers were given back: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn buffers_past_the_limit_throw_a_range_error() {
+    for jit in [false, true] {
+        with_loop(jit, Some(LIMIT), |js| {
+            let r = run(js, "globalThis.keep = []; try { for (let i = 0; i < 30; i++) keep.push(new ArrayBuffer(120 * 2 ** 20)); globalThis.result = 'ok' } catch (e) { globalThis.result = e.name + ': ' + e.message }");
+            assert!(r.is_ok(), "jit {jit}: the script goes on: {:?}", r.err());
+            assert_eq!(read(js, "result"), "RangeError: Array buffer allocation failed", "jit {jit}");
+            let kept: usize = read(js, "keep.length").parse().expect("a count");
+            assert!((1..=4).contains(&kept), "jit {jit}: {kept} buffers of 120 MiB under a 256 MiB limit");
+            assert!(js.heap_used() <= 2 * LIMIT, "jit {jit}: {}", js.heap_used());
+            assert!(run(js, "globalThis.keep = undefined; globalThis.small = new ArrayBuffer(2 ** 20).byteLength").is_ok(), "jit {jit}: the isolate goes on");
+        });
+    }
+}
+
+#[test]
+fn live_buffers_made_where_no_collection_runs_throw_and_the_isolate_goes_on() {
+    for jit in [false, true] {
+        for text in [
+            "keep.push(new ArrayBuffer(120 * 2 ** 20), new ArrayBuffer(120 * 2 ** 20), new ArrayBuffer(120 * 2 ** 20))",
+            "'aaa'.replace(/a/g, () => { keep.push(new ArrayBuffer(120 * 2 ** 20)); return 'b' })",
+            "[5, 4, 3, 2, 1].sort((x, y) => { keep.push(new ArrayBuffer(120 * 2 ** 20)); return x - y })",
+        ] {
+            with_loop(jit, Some(LIMIT), |js| {
+                let r = run(js, &format!("globalThis.keep = []; try {{ {text}; globalThis.result = 'ok' }} catch (e) {{ globalThis.result = e.name + ': ' + e.message }}"));
+                assert!(r.is_ok(), "jit {jit}: {text}: the isolate goes on: {:?}", r.err());
+                assert_eq!(read(js, "result"), "RangeError: Array buffer allocation failed", "jit {jit}: {text}");
+                assert!(js.heap_used() <= LIMIT, "jit {jit}: {text}: {}", js.heap_used());
+                assert!(run(js, "globalThis.keep = undefined; globalThis.small = new ArrayBuffer(2 ** 20).byteLength").is_ok(), "jit {jit}: {text}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_drop_loop_under_the_limit_does_not_throw() {
+    for jit in [false, true] {
+        for text in [
+            "for (let i = 0; i < 12; i++) { const b = new ArrayBuffer(100e6); new Uint8Array(b)[0] = i }",
+            "function make(i) { const b = new ArrayBuffer(100e6); new Uint8Array(b)[0] = i; return b.byteLength } let n = 0; for (let i = 0; i < 12; i++) n += make(i)",
+            "[...Array(12).keys()].forEach(i => { const b = new ArrayBuffer(100e6); new Uint8Array(b)[0] = i })",
+        ] {
+            with_loop(jit, Some(LIMIT), |js| {
+                let r = run(js, &format!("try {{ {text}; globalThis.result = 'ok' }} catch (e) {{ globalThis.result = e.name + ': ' + e.message }}"));
+                assert!(r.is_ok(), "jit {jit}: {text}: {:?}", r.err());
+                assert_eq!(read(js, "result"), "ok", "jit {jit}: {text}");
+            });
+        }
+    }
+}
+
+#[test]
+fn the_grow_callback_raises_the_limit_for_a_buffer() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let grow: HeapGrowCallback<'static> = Box::new(move |current, need| {
+        seen.lock().unwrap().push((current, need));
+        if current < 512 * MIB { current * 2 } else { current }
+    });
+    with_loop(false, Some(64 * MIB), |js| {
+        js.set_heap_grow(Some(grow));
+        let r = run(js, "globalThis.keep = []; try { for (let i = 0; i < 12; i++) keep.push(new ArrayBuffer(50 * 2 ** 20)); globalThis.result = 'ok' } catch (e) { globalThis.result = e.name }");
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(read(js, "result"), "RangeError", "the callback stops raising at 512 MiB");
+        let kept: usize = read(js, "keep.length").parse().expect("a count");
+        assert!((9..=11).contains(&kept), "{kept} buffers of 50 MiB under a limit raised up to 512 MiB");
+    });
+    let calls = calls.lock().unwrap();
+    assert!(calls.len() >= 4, "{calls:?}");
+    assert!(calls.iter().all(|&(current, need)| need > current), "{calls:?}");
+}
+
+#[test]
+fn detaching_moves_the_bytes_and_their_count() {
+    with_loop(false, None, |js| {
+        let base = js.heap_used();
+        assert!(run(js, "globalThis.a = new ArrayBuffer(64 * 2 ** 20); globalThis.b = a.transfer()").is_ok());
+        let moved = js.heap_used() - base;
+        assert!((64 * MIB..96 * MIB).contains(&moved), "counted once after transfer: {moved}");
+        assert!(run(js, "globalThis.c = b.transfer(128 * 2 ** 20)").is_ok());
+        let grown = js.heap_used() - base;
+        assert!((128 * MIB..160 * MIB).contains(&grown), "counted at the new length: {grown}");
+        assert!(run(js, "globalThis.d = c.transfer(2 ** 20)").is_ok());
+        assert!(js.heap_used() - base < 32 * MIB, "a shrunk transfer gives bytes back: {}", js.heap_used() - base);
+        assert!(run(js, "globalThis.r = new ArrayBuffer(1, { maxByteLength: 256 * 2 ** 20 }); r.resize(200 * 2 ** 20)").is_ok());
+        assert!(js.heap_used() - base >= 200 * MIB, "a resized buffer counts its new length: {}", js.heap_used() - base);
+        assert!(run(js, "r.resize(1)").is_ok());
+        assert!(js.heap_used() - base < 32 * MIB, "shrinking gives bytes back: {}", js.heap_used() - base);
+    });
+}
+
+#[test]
+fn growing_wasm_memory_counts() {
+    with_loop(false, None, |js| {
+        let base = js.heap_used();
+        assert!(run(js, "globalThis.m = new WebAssembly.Memory({ initial: 256, maximum: 4096 })").is_ok());
+        assert!(js.heap_used() - base >= 16 * MIB, "256 pages count: {}", js.heap_used() - base);
+        assert!(run(js, "m.grow(1024)").is_ok());
+        assert!(js.heap_used() - base >= 80 * MIB, "1280 pages count: {}", js.heap_used() - base);
+    });
+}
+
+/// (module (memory (export "mem") 1) (func (export "grow") (param i32) (result i32) local.get 0 memory.grow))
+const GROWS: &str = "new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127, 3,2,1,0, 5,3,1,0,1, 7,14,2,3,109,101,109,2,0,4,103,114,111,119,0,0, 10,8,1,6,0,32,0,64,0,11])";
+
+/// (module (memory 8192)): 512 MiB when it is instantiated
+const BIG_MEMORY: &str = "new Uint8Array([0,97,115,109,1,0,0,0, 5,4,1,0,128,64])";
+
+#[test]
+fn wasm_memory_past_the_limit_is_refused_and_the_isolate_goes_on() {
+    for jit in [false, true] {
+        with_loop(jit, Some(LIMIT), |js| {
+            let cases = [
+                ("new WebAssembly.Memory({ initial: 8192 })", "RangeError"),
+                ("globalThis.m = new WebAssembly.Memory({ initial: 16, maximum: 65536 }); m.grow(8192)", "RangeError"),
+                (&*format!("new WebAssembly.Instance(new WebAssembly.Module({BIG_MEMORY}))"), "RangeError"),
+                (&*format!("globalThis.g = new WebAssembly.Instance(new WebAssembly.Module({GROWS})).exports; return g.grow(8192)"), "-1"),
+            ];
+            for (text, want) in cases {
+                let r = run(js, &format!("globalThis.result = (() => {{ try {{ {text}; return 'ok' }} catch (e) {{ return e.name }} }})()"));
+                assert!(r.is_ok(), "jit {jit}: {text}: the isolate goes on: {:?}", r.err());
+                assert_eq!(read(js, "result"), want, "jit {jit}: {text}");
+                assert!(js.heap_used() <= LIMIT, "jit {jit}: {text}: {}", js.heap_used());
+            }
+            assert_eq!(read(js, "m.buffer.byteLength + ' ' + g.mem.buffer.byteLength + ' ' + g.grow(1)"), "1048576 65536 1", "jit {jit}: what was refused did not change");
+        });
+    }
+}
+
+#[test]
+fn a_steady_set_of_buffers_is_not_collected_every_turn() {
+    with_loop(false, Some(LIMIT), |js| {
+        assert!(run(js, "globalThis.keep = []; for (let i = 0; i < 4; i++) keep.push(new ArrayBuffer(40 * 2 ** 20))").is_ok());
+        for _ in 0..5 {
+            assert!(run(js, "globalThis.n = new Array(1000).fill(0).length").is_ok());
+        }
+        let before = collections(js);
+        for _ in 0..50 {
+            assert!(run(js, "globalThis.n = new Array(1000).fill(0).length").is_ok());
+        }
+        let collected = collections(js) - before;
+        assert!(collected < 10, "{collected} collections in 50 small turns");
+    });
+}

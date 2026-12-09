@@ -41,7 +41,7 @@ pub use error::Error;
 pub use lazy::Lazy;
 pub use layout::Layout;
 pub use handle::{ContextBrand, ValueBrand};
-pub use isolate::{CreateParams, HeapLimitCallback, Isolate, Parked};
+pub use isolate::{CreateParams, HeapGrowCallback, HeapLimitCallback, Isolate, Parked};
 pub(crate) use isolate::HeapLimit;
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 pub use isolate::{ErasedBrand, Shares};
@@ -57,6 +57,7 @@ pub use parallel::Par;
 pub use platform::Pool;
 pub use gc::{IsoCell, Mutable, CellExt, CellMut, CellRef, Collect, Cow, Erased, GcCell, GcQueue, GcScope, Handle, HandleSlot, Heap, Mutation, ScopeGlobal, ScopeLocal, Slot as GcSlot, Brand, Static, Tlab, Trace, Tracer, ValueCell, Weak, WordSlot, erase, gc_from_raw, rebrand, rebrand_ref};
 pub use paragc;
+pub use paragc::ExternalCharge;
 pub use j8macros::heap;
 pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
 pub use profiler::{Counter, FuncId, Profiler};

@@ -190,6 +190,32 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// Count `bytes` that an object is about to own outside the heap (a buffer's bytes) in the heap's use, or refuse them with a RangeError when they would take
+    /// the heap past its limit (see [`crate::Isolate::set_heap_limit`]). Ask before taking the memory, and keep the charge with it: dropping the charge gives
+    /// the bytes back. Under a limit, once the bytes taken since the last collection could fill the room left, the limit asks for a full collection at the
+    /// next safe point, so that the next buffer is judged on what is live rather than on garbage.
+    pub fn charge_external(&self, bytes: usize) -> Result<crate::ExternalCharge, Error> {
+        self.try_charge_external(bytes).ok_or_else(|| self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+    }
+
+    /// As [`Scope::charge_external`], refusing with None (and no exception), for an operation that reports failure itself (a WebAssembly memory's grow).
+    pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
+        let gc = self.mc.gc_scope();
+        let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
+        if !limit.admits(gc.used(), bytes) {
+            return None;
+        }
+        if !limit.pending().get() {
+            gc.set_limit(Some(limit.current()));
+        }
+        let charge = gc.charge_external(bytes);
+        if gc.taken_since_collection() >= limit.current().saturating_sub(gc.used()) {
+            limit.pending().set(true);
+            self.stop.request_collect();
+        }
+        Some(charge)
+    }
+
     pub fn heap_limit_pending(&self) -> bool {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }
@@ -219,6 +245,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         let gc = self.mc.gc_scope();
         if limit.exceeded(gc.used()) {
+            limit.stopped().set(true);
             self.stop.request();
         } else {
             gc.set_limit(Some(limit.current()));

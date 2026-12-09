@@ -176,7 +176,7 @@ impl<'p> Spec<'p> {
         self.st.types = Some(self.isolate.scope(|mc| {
             let types = WasmTypes::alloc(mc);
             let mut host = SpecHost;
-            let store = WasmStore::new(mc, types, &mut host);
+            let mut store = WasmStore::new(mc, types, &mut host);
             for (name, params) in prints {
                 let f = store.host_func(&WasmFuncType { params: params.into(), results: Box::new([]) }, 0);
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Func(f)));
@@ -189,7 +189,7 @@ impl<'p> Spec<'p> {
                 let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0);
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Table(t)));
             }
-            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 });
+            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 }).expect("a page of memory");
             spectest.insert("memory", Stashed::stash(mc, WasmExtern::Memory(m)));
             mc.stash(types)
         }));
@@ -303,7 +303,7 @@ impl<'p> Spec<'p> {
                 match self.instantiate(&m) {
                     Ok(_) => Run::Values(Vec::new()),
                     Err(WasmInstantiateError::Trap(t)) => Run::Trap(t),
-                    Err(WasmInstantiateError::Link(_)) => Run::Broken,
+                    Err(WasmInstantiateError::Link(_) | WasmInstantiateError::Memory) => Run::Broken,
                 }
             }
         }
