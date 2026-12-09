@@ -343,3 +343,18 @@ fn buffer_room_freed_in_the_same_script_is_not_room_for_objects() {
         }
     }
 }
+
+#[test]
+fn a_refused_buffer_asks_for_a_collection_that_frees_dropped_ones() {
+    for jit in [false, true] {
+        let pool = Arc::new(AtomicUsize::new(256 * MIB));
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(from_pool(&pool)));
+            assert!(run(js, "globalThis.keep = [new ArrayBuffer(100 * 2 ** 20), new ArrayBuffer(100 * 2 ** 20)]").is_ok());
+            let r = run(js, "globalThis.keep = null; globalThis.made = 0; for (let i = 0; i < 3; i++) { try { new Uint8Array(new ArrayBuffer(100 * 2 ** 20))[0] = i; made++ } catch {} }");
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            let made: usize = read(js, "String(made)").parse().expect("a count");
+            assert!(made >= 2, "jit {jit}: after a refusal the dropped buffers are collected and their room reused: {made} of 3 made");
+        });
+    }
+}

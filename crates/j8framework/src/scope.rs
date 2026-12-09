@@ -205,6 +205,8 @@ impl<'scope> Scope<'scope, '_> {
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
         let external = gc.external();
         if !limit.admits(gc.used(), external, bytes) {
+            limit.pending().set(true);
+            self.stop.request_collect();
             return None;
         }
         let bound = limit.bound(external.saturating_add(bytes));
