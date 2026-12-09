@@ -1,8 +1,9 @@
 // workerd's prelude: a minimal subset of the Fetch API (Headers / Request / Response / URL / URLSearchParams),
 // WebSockets (WebSocketPair, after workerd's api::WebSocket) and Durable Objects (KV + SQL storage, WebSocket
 // hibernation API).
-// The native parts are bound from Rust: `__j8_native.KvStore` (one KV per object), `__j8_native.SqlStorage` (one
-// SQLite database per object) and `__j8_native.Server` (the HTTP / WebSocket server on the event loop).
+// A prelude is a function expression: j8 calls it once with the native registry, which is never on the global
+// object. The native parts are bound from Rust: `native.KvStore` (one KV per object), `native.SqlStorage` (one
+// SQLite database per object) and `native.net` (the HTTP / WebSocket server on the event loop).
 (function (native) {
   'use strict';
 
@@ -477,4 +478,4 @@
       return r.status + '\n' + head + '\n' + r.body;
     },
   };
-})(globalThis.__j8_native);
+})

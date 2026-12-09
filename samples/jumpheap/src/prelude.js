@@ -72,4 +72,4 @@
     const fetch = (req, env, ctx) => (new URL(req.url).pathname === OBJECT_PATH ? receive(req) : ns.default.fetch(req, env, ctx));
     this.worker = { default: { fetch } };
   };
-})(globalThis.__j8_native);
+})
