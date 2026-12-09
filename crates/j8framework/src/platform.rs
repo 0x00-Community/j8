@@ -62,6 +62,9 @@ pub enum ModuleLoad {
     Source { path: alloc::string::String, text: alloc::string::String, fingerprint: Option<ModuleFingerprint> },
     /// Reuse the ID returned by the most recent lookup in this load request.
     Cached(u32),
+    /// A module with no source: it has the given export names, and `Platform::host_module` gives each one's value
+    /// once, when the module is created. Nothing it exports is read from script.
+    Host { path: alloc::string::String, exports: alloc::vec::Vec<alloc::string::String> },
 }
 
 impl From<(alloc::string::String, alloc::string::String)> for ModuleLoad {
@@ -90,6 +93,12 @@ pub trait Platform: Sync + Pool {
     /// rather than replacing it.
     fn load_module_with_cache(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, _cached: &ModuleLookup<'_>) -> Result<ModuleLoad, crate::Error> {
         self.load_module(scope, referrer, specifier).map(ModuleLoad::from)
+    }
+
+    /// The value of export `name` of the module that `load_module_with_cache` answered with `ModuleLoad::Host`.
+    fn host_module<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, path: &str, name: &str) -> Result<crate::Value<'scope>, crate::Error> {
+        let _ = name;
+        Err(scope.module_not_found("", path))
     }
 
     fn locale(&self) -> Option<alloc::string::String> {

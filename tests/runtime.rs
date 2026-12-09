@@ -147,6 +147,73 @@ fn runtime_layers_modules_and_preludes() {
     });
 }
 
+struct FlakyPlatform {
+    inner: DefaultPlatform,
+    fails: std::sync::atomic::AtomicUsize,
+}
+
+impl j8::frame::Pool for FlakyPlatform {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.inner.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for FlakyPlatform {
+    fn now(&self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+
+    fn load_module_with_cache(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, cached: &j8::frame::ModuleLookup<'_>) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+        match specifier {
+            "flaky:x" => Ok(j8::frame::ModuleLoad::Host { path: String::from("flaky:x"), exports: vec![String::from("default"), String::from("v")] }),
+            "flaky:bad" => Ok(j8::frame::ModuleLoad::Host { path: String::from("flaky:bad"), exports: vec![String::from("not a name")] }),
+            _ => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+
+    fn host_module<'scope>(&self, scope: &mut j8::frame::Scope<'scope, '_>, path: &str, name: &str) -> Result<j8::frame::Value<'scope>, j8::frame::Error> {
+        if self.fails.load(std::sync::atomic::Ordering::Relaxed) > 0 && name == "v" {
+            self.fails.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(scope.throw(j8::frame::ErrorKind::Error, "not yet"));
+        }
+        let _ = path;
+        Ok(j8::frame::Value::Number(if name == "v" { 7.0 } else { 1.0 }))
+    }
+}
+
+#[test]
+fn a_host_module_whose_export_fails_rolls_back_and_loads_on_retry() {
+    let platform = FlakyPlatform { inner: DefaultPlatform::default(), fails: std::sync::atomic::AtomicUsize::new(1) };
+    let mut isolate = j8::frame::Isolate::new(&platform, j8::frame::CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&j8::builtins::Builtins);
+    let first = executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { v } from 'flaky:x'; globalThis.v1 = v;", file: "first.mjs" });
+    assert!(first.is_err(), "the failed export fails the import");
+    isolate.enter(&cx, &executor, |a| {
+        let _ = a.take_exception();
+    });
+    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import d, { v } from 'flaky:x'; globalThis.v2 = [d, v].join();", file: "second.mjs" }).expect("the retry loads");
+    let bad = executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import 'flaky:bad';", file: "bad.mjs" });
+    assert!(bad.is_err(), "an export name that is not an identifier is refused");
+    isolate.enter(&cx, &executor, |a| {
+        let _ = a.take_exception();
+    });
+    let r = executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "[typeof v1, v2].join('|')", file: "check.js" }).expect("check");
+    let got = isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("str"))
+    });
+    assert_eq!(got, "undefined|1,7");
+}
+
 #[test]
 fn module_direct_eval_uses_the_callers_lexical_environment() {
     let platform = Base::platform(DefaultPlatform::default());
