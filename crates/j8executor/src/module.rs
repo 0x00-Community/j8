@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8compiler::Compile;
 
-use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
+use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
 use crate::Executor;
 
@@ -24,21 +24,43 @@ impl Drop for ResolvingGuard<'_> {
 
 impl Executor<'_> {
     pub fn load_module(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
-        self.load_module_source(a, path, text, None)
+        self.load_module_source(a, path, text, None, ModuleKind::Source)
     }
 
-    fn load_module_source(&self, a: &mut Scope<'_, '_>, path: &str, text: &str, source_fingerprint: Option<ModuleFingerprint>) -> Result<u32, Error> {
+    /// Load a host's entry module (`ScriptKind::Entry`) as a new private record, whatever is loaded at `path`.
+    pub fn load_entry(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
+        self.load_module_source(a, path, text, None, ModuleKind::Entry)
+    }
+
+    /// The record a load of `path` as `kind` shares. Entry records are never shared, and a path loaded as one kind
+    /// cannot be loaded as another: a host module cannot be replaced by source, nor source by a host module.
+    fn loaded(a: &mut Scope<'_, '_>, path: &str, kind: ModuleKind) -> Result<Option<u32>, Error> {
+        if kind == ModuleKind::Entry {
+            return Ok(None);
+        }
+        let found = a.modules().iter().enumerate().find(|(_, m)| m.kind != ModuleKind::Entry && **m.path == *path).map(|(i, m)| (i, m.kind));
+        match found {
+            None => Ok(None),
+            Some((i, existing)) if existing == kind => Ok(Some(u32::try_from(i).unwrap_or(u32::MAX))),
+            Some(_) => Err(a.throw(ErrorKind::Type, &alloc::format!("{path} is already loaded as a {} module", if kind == ModuleKind::Host { "source" } else { "host" }))),
+        }
+    }
+
+    fn load_module_source(&self, a: &mut Scope<'_, '_>, path: &str, text: &str, source_fingerprint: Option<ModuleFingerprint>, kind: ModuleKind) -> Result<u32, Error> {
         if self.resolving.get() {
             return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
         }
-        if let Some(i) = a.modules().iter().position(|m| **m.path == *path) {
-            return Ok(u32::try_from(i).unwrap_or(u32::MAX));
+        if let Some(i) = Self::loaded(a, path, kind)? {
+            return Ok(i);
         }
         let src = j8framework::Source { text, file: path };
         let (module, info) = match &self.cache {
             Some(cache) => cache.module(&src, self.debug_info())?,
             None => <j8bytecode::Module as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
+        if kind == ModuleKind::Entry && !info.requests.is_empty() {
+            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{path}: an entry module is self-contained; its static imports would be modules script can load first")));
+        }
         let main = self.load(a.mc, module, alloc::sync::Arc::from(text));
         let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
         for &s in &info.lexical {
@@ -47,6 +69,7 @@ impl Executor<'_> {
         let function = self.function_object(a, Closure::new(main, Some(env)));
         let record = j8framework::ModuleRecord {
             path: a.string(path),
+            kind,
             source_fingerprint,
             env,
             info: alloc::sync::Arc::clone(&info),
@@ -95,7 +118,7 @@ impl Executor<'_> {
                     .module_table()
                     .iter()
                     .enumerate()
-                    .find(|(_, m)| **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
+                    .find(|(_, m)| m.kind == ModuleKind::Source && **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
                     .and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
                 last_match.set(found);
                 found.map(|(id, _)| id)
@@ -123,7 +146,7 @@ impl Executor<'_> {
     fn load_request(&self, a: &mut Scope<'_, '_>, load: ModuleLoad) -> Result<u32, Error> {
         match load {
             ModuleLoad::Cached(index) => Ok(index),
-            ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint),
+            ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint, ModuleKind::Source),
             ModuleLoad::Host { path, exports } => self.load_host_module(a, &path, &exports),
         }
     }
@@ -131,8 +154,8 @@ impl Executor<'_> {
     /// A module whose exports the host binds from Rust (`ModuleLoad::Host`). Its record comes from a body that only
     /// declares the bindings and never runs; each binding gets `Platform::host_module`'s value as the record is made.
     fn load_host_module(&self, a: &mut Scope<'_, '_>, path: &str, exports: &[String]) -> Result<u32, Error> {
-        if let Some(i) = a.modules().iter().position(|m| **m.path == *path) {
-            return Ok(u32::try_from(i).unwrap_or(u32::MAX));
+        if let Some(i) = Self::loaded(a, path, ModuleKind::Host)? {
+            return Ok(i);
         }
         let mut text = String::new();
         for (i, name) in exports.iter().enumerate() {
@@ -145,7 +168,7 @@ impl Executor<'_> {
             let _ = core::fmt::Write::write_fmt(&mut text, format_args!("let ${i};export{{${i} as {name}}};"));
         }
         let mark = a.modules().len();
-        let index = self.load_module_source(a, path, &text, None)?;
+        let index = self.load_module_source(a, path, &text, None, ModuleKind::Host)?;
         if (index as usize) < mark {
             return Ok(index);
         }

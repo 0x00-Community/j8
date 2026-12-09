@@ -3148,6 +3148,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 #[collect(no_drop)]
 enum After<'scope> {
     Script,
+    Entry,
     Reaction(Option<j8framework::Capability<'scope>>),
     Await(JsObject<'scope>),
 }
@@ -3155,6 +3156,7 @@ enum After<'scope> {
 #[derive(Clone, Copy)]
 enum Held {
     Script,
+    Entry,
     Reaction(bool),
     Await,
 }
@@ -3163,6 +3165,7 @@ impl<'scope> After<'scope> {
     fn hold(self, a: &mut Scope<'scope, '_>) -> Held {
         match self {
             After::Script => Held::Script,
+            After::Entry => Held::Entry,
             After::Reaction(None) => Held::Reaction(false),
             After::Reaction(Some(c)) => {
                 a.handles.extend([c.promise, c.resolve, c.reject]);
@@ -3184,6 +3187,7 @@ impl Held {
             (Held::Await, &[co]) => After::Await(co.as_object().expect("a held coroutine")),
             (Held::Reaction(false), &[]) => After::Reaction(None),
             (Held::Script, &[]) => After::Script,
+            (Held::Entry, &[]) => After::Entry,
             _ => unreachable!("the held values match what was held"),
         }
     }
@@ -3205,6 +3209,7 @@ type Parked<'p> = j8framework::ScopeGlobal<'p, ParkedBrand>;
 enum Work {
     Script { module: Module, file: alloc::string::String, text: Arc<str> },
     Module { text: alloc::string::String, file: alloc::string::String },
+    Entry { text: alloc::string::String, file: alloc::string::String },
     Drain,
     Spent,
 }
@@ -3243,6 +3248,7 @@ impl<'p> Executor<'p> {
                 text: src.text.into(),
             },
             j8framework::ScriptKind::Module => Work::Module { text: src.text.into(), file: src.file.into() },
+            j8framework::ScriptKind::Entry => Work::Entry { text: src.text.into(), file: src.file.into() },
         }))
     }
 
@@ -3327,6 +3333,30 @@ impl<'p> Executor<'p> {
                     a.set_promise_handled(evaluation, true);
                     job.entry = Some(a.global(evaluation.into()));
                 }
+                Work::Entry { .. } => {
+                    let Work::Entry { text, file } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("an entry module") };
+                    let module = self.load_entry(a, &file, &text)?;
+                    Self::link(a, module, &mut Vec::new())?;
+                    let namespace = a.evaluate_module_sync(module)?;
+                    let entry = a.get_named(namespace.into(), "default")?;
+                    if !a.is_callable(entry) {
+                        return Err(a.throw(ErrorKind::Type, &alloc::format!("{file}: an entry module's default export is a function that takes the host object")));
+                    }
+                    let host = a.host_object();
+                    if let ValueKind::Object(o) = entry.kind()
+                        && let Some(c) = o.closure()
+                        && let l = self.code(&c)
+                        && !l.class_constructor
+                    {
+                        self.note_user();
+                        let mut regs = a.take_regs();
+                        regs.clear();
+                        let f = Self::open(a, &mut regs, l, c, entry, Value::Undefined, Args::Values(&[host.into()]), Opening::Call);
+                        return Ok(Next::Run(Execution { state: self.state(regs, f), after: After::Entry }));
+                    }
+                    let r = a.call(entry, Value::Undefined, &[host.into()]);
+                    self.finished(a, job, After::Entry, r)?;
+                }
                 Work::Drain => {
                     if *budget == Some(0) {
                         return Ok(Next::Paused);
@@ -3381,6 +3411,7 @@ impl<'p> Executor<'p> {
     fn finished<'scope>(a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         match after {
             After::Script => job.value = Some(a.global(r?)),
+            After::Entry => job.entry = Some(a.global(r?)),
             After::Reaction(capability) => a.reacted(capability, r)?,
             After::Await(co) => {
                 let promise = Self::coroutine(co, |c| c.promise);

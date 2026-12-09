@@ -31,6 +31,19 @@ pub struct ModuleInfo {
     pub top_level_await: bool,
 }
 
+/// Where a module record came from, which decides the loads that may find it by path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(require_static)]
+pub enum ModuleKind {
+    /// Source text a platform gave for a path. A later load of the same path gets this record (the ES module map).
+    Source,
+    /// A platform's `ModuleLoad::Host`. Only another host load of the same path gets this record.
+    Host,
+    /// A host's entry module (`ScriptKind::Entry`). No load finds it by path, so nothing script registers or
+    /// imports can stand in for it or reach it.
+    Entry,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
 #[collect(require_static)]
 pub enum ModuleStatus {
@@ -61,6 +74,7 @@ pub enum ResolvedBinding<'scope> {
 #[collect(no_drop)]
 pub struct ModuleRecord<'scope> {
     pub path: JsString<'scope>,
+    pub kind: ModuleKind,
     pub source_fingerprint: Option<crate::ModuleFingerprint>,
     pub env: JsEnv<'scope>,
     #[collect(require_static)]

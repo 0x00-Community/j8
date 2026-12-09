@@ -138,7 +138,9 @@ JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 
 
 序言从注册表拿到的东西，只和序言保管得一样私密：别存到用户代码读得到的地方，也别经用户代码能替换的方法去调用
 （`Function.prototype.call`、`Array.prototype.map` ……）。全部装好后，`Glue::seal(a, Glue::natives(a))` 把注册表和其中的
-普通对象的原型设为 null 并冻结。胶水是 ES 模块的宿主用 `rt.boot_module(text, file)` 启动它：同步求值，再用注册表调用缺省导出。
+普通对象的原型设为 null 并冻结。胶水是 ES 模块的宿主用 `rt.boot_module(text, file)`（`ScriptKind::Entry`）启动它：同步求值，再用注册表调用缺省导出，
+返回的 promise 被拒绝就是启动失败。入口模块不能有静态导入，它的模块记录是私有的：没有说明符解析得到它，脚本事先在同一路径
+载入的模块也不会被拿来代替它。
 
 长序言可以拆成几个文件，用 `concat!(include_str!("a.js"), include_str!("b.js"))` 拼起来（`dune/src/node/mod.rs` 就是这样）。
 

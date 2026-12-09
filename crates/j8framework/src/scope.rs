@@ -309,6 +309,17 @@ impl<'scope> Scope<'scope, '_> {
         invoke.call(self, callee, this, args)
     }
 
+    /// The realm's host object (`Context::host`), made on first use as a plain object with no prototype. Script
+    /// cannot reach it; the host passes it to code it trusts (`ScriptKind::Entry`).
+    pub fn host_object(&mut self) -> JsObject<'scope> {
+        if let Some(o) = *self.context.host.get() {
+            return o;
+        }
+        let o = crate::ObjectData { proto: None, ..crate::ObjectData::default() }.alloc(self.mc);
+        self.context.host.set(self.mc, Some(o));
+        o
+    }
+
     /// Load and evaluate an ES module synchronously, returning its namespace object.
     pub fn require_module(&mut self, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
         let invoke = self.invoke;

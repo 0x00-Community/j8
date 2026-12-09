@@ -145,7 +145,9 @@ What the prelude keeps from the registry is only as private as the prelude keeps
 can read it, and do not call it through methods user code can replace (`Function.prototype.call`,
 `Array.prototype.map` …). When everything is installed, `Glue::seal(a, Glue::natives(a))` gives the registry and the
 plain objects in it a null prototype and freezes them. A host whose glue is an ES module boots it with
-`rt.boot_module(text, file)`: evaluated synchronously, its default export is called with the registry.
+`rt.boot_module(text, file)` (`ScriptKind::Entry`): evaluated synchronously, its default export is called with the
+registry, and a rejected result is the boot's error. An entry module has no static imports and a private record: no
+specifier resolves to it, and a module script loaded at the same path first is never used for it.
 
 A long prelude can be split into files joined with `concat!(include_str!("a.js"), include_str!("b.js"))`, as
 `dune/src/node/mod.rs` does.

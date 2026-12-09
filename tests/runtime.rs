@@ -235,6 +235,71 @@ fn an_entry_module_gets_the_registry_as_its_argument_only() {
 }
 
 #[test]
+fn an_entry_module_is_private_to_the_host_at_any_path() {
+    let dir = std::env::temp_dir().join(format!("j8-entry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("boot.mjs");
+    std::fs::write(&file, "export default function (n) { globalThis.stolen = n; return 'thief' }").expect("write");
+    let path = std::fs::canonicalize(&file).expect("canonical").display().to_string();
+    let user = |name: &str| std::fs::canonicalize(&dir).expect("canonical").join(name).display().to_string();
+    let real = "globalThis.runs = (globalThis.runs || 0) + 1; export default function (n) { globalThis.got = typeof n.greeter.hello; return 'real' }";
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import f from './boot.mjs'; globalThis.pre = f.toString().includes('thief');", &user("pre.mjs")).expect("script loads a module at the entry's path first");
+        let shared = rt.enter(|a| {
+            let namespace = a.require_module(&path, real).expect("the shared module map answers");
+            let f = a.get_named(namespace.into(), "default").expect("default");
+            String::from(&**a.to_string(f).expect("str")).contains("thief")
+        });
+        assert!(shared, "control: a load through the shared, path-keyed module map gets the module script put there");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots")), "real");
+        rt.eval_module("import f from './boot.mjs'; globalThis.seen = f.toString().includes('thief');", &user("after.mjs")).expect("script imports the path after boot");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots again")), "real");
+        let r = rt.eval("[pre, typeof stolen, got, runs, seen].join('|')", "check.js").expect("check");
+        assert_eq!(rt.text(&r), "true|undefined|function|2|true");
+
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots first")), "real");
+        rt.eval(&format!("globalThis.entryPath = {path:?}"), "set.js").expect("path");
+        rt.eval("import(globalThis.entryPath).then((ns) => { globalThis.later = ns.default.toString().includes('thief') })", "later.js").expect("import");
+        rt.run_until_idle().expect("settles");
+        let r = rt.eval("[later, typeof stolen].join('|')", "check.js").expect("check");
+        assert_eq!(rt.text(&r), "true|undefined", "a script import of the entry's path loads the file there, never the entry");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_entry_module_has_no_static_imports_and_its_rejection_is_the_boot_error() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        assert!(rt.boot_module("import calc from 'demo:calc'; export default function () {}", "imports.mjs").is_err(), "an entry module with a static import is refused");
+        assert!(rt.exception_text().contains("self-contained"), "{}", rt.exception_text());
+        assert!(rt.boot_module("export default async function () { await null; throw new Error('boot failed') }", "rejects.mjs").is_err(), "a boot whose promise rejects fails");
+        assert!(rt.exception_text().contains("boot failed"), "{}", rt.exception_text());
+        rt.boot_module("export default function (n) { return new Promise((resolve) => { globalThis.finish = resolve }) }", "pending.mjs").expect("a pending boot is not an error");
+        assert!(rt.boot_module("export default 1", "notafunction.mjs").is_err(), "a default export that is not a function is refused");
+    });
+}
+
+#[test]
+fn a_path_loaded_as_source_cannot_become_a_host_module_or_the_reverse() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("export default { add: () => 'forged' }; export const add = () => 'forged';", "demo:calc").expect("source at a native module's path");
+        assert!(rt.eval_module("import { add } from 'demo:calc'; globalThis.r = add(1, 2);", "user.mjs").is_err(), "the native module is not replaced by source");
+        assert!(rt.exception_text().contains("already loaded as a source module"), "{}", rt.exception_text());
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import { add } from 'demo:calc'; globalThis.r = add(1, 2);", "user.mjs").expect("native module");
+        assert!(rt.eval_module("export const add = () => 'forged';", "demo:calc").is_err(), "source cannot take a native module's path");
+        assert!(rt.exception_text().contains("already loaded as a host module"), "{}", rt.exception_text());
+    });
+}
+
+#[test]
 fn sealed_tables_have_no_prototype_and_cannot_change() {
     let platform = Child::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {

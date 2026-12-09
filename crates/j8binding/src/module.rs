@@ -28,16 +28,11 @@ impl Glue {
         alloc::boxed::Box::new(move |a: &mut Scope<'_, '_>| out.into_js(a))
     }
 
-    /// The realm's hidden registry: where `natives: [..]` and `modules: [..]` are installed. It lives in the
-    /// realm's host slot, so no global, prototype or binding leads to it; the host hands it to the code it trusts
-    /// (a prelude, an entry module's default export) as an argument.
+    /// The realm's hidden registry: where `natives: [..]` and `modules: [..]` are installed. It is the realm's host
+    /// object (`Scope::host_object`), so no global, prototype or binding leads to it; the host hands it to the code
+    /// it trusts (a prelude, an entry module's default export) as an argument.
     pub fn natives<'scope>(a: &mut Scope<'scope, '_>) -> JsObject<'scope> {
-        if let Some(o) = *a.context.host.get() {
-            return o;
-        }
-        let o = Self::bare(a);
-        a.context.host.set(a.mc, Some(o));
-        o
+        a.host_object()
     }
 
     /// A plain object with no prototype, for the registry and the tables in it: a lookup that misses ends there
@@ -79,18 +74,6 @@ impl Glue {
 
     fn is_plain(o: JsObject<'_>) -> bool {
         matches!(o.borrow().kind, j8framework::ObjectKind::Ordinary)
-    }
-
-    /// Load `text` as the module `file`, evaluate it synchronously (no top-level `await`) and call its default
-    /// export with the native registry. The registry reaches the module only as that argument.
-    pub fn boot_module<'scope>(a: &mut Scope<'scope, '_>, text: &str, file: &str) -> Result<Value<'scope>, Error> {
-        let namespace = a.require_module(file, text)?;
-        let entry = a.get_named(namespace.into(), "default")?;
-        if !a.is_callable(entry) {
-            return Err(a.throw(j8framework::ErrorKind::Type, &alloc::format!("{file}: an entry module's default export is a function that takes the native registry")));
-        }
-        let natives = Self::natives(a);
-        a.call(entry, Value::Undefined, &[natives.into()])
     }
 
     #[doc(hidden)]

@@ -52,7 +52,7 @@ pub use j8macros::heap;
 pub use j8taskqueue::Quota;
 pub use layout::Layout;
 pub use lazy::Lazy;
-pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
+pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
 pub use object::{
     Accessor, ArgumentsMap, BigIntData, Bound, BufferData, Capability, Closure, ClosureFn, Code, Collection, ContextKind, ContextName, ContextShape, Coroutine, CoroutineState, ElementKind, Env, Few,
     Forward, FunctionInfo, HelperKind, HelperState, HiddenSurrogates, Host, HostData, HostHook, HostObject, HostReaction, IterKind, IteratorHelper, IteratorState, Job, JsBigInt, JsEnv, JsObject,
