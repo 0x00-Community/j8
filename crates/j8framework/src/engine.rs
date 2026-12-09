@@ -27,4 +27,8 @@ pub enum ScriptKind {
     Classic,
     Shared,
     Module,
+    /// A host's entry module: a self-contained module (no static imports) that is evaluated synchronously and whose
+    /// default export is then called with the realm's host object (`Scope::host_object`). Its record is private:
+    /// no specifier resolves to it. The call's result is treated like a module's evaluation promise.
+    Entry,
 }

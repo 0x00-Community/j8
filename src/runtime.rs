@@ -128,10 +128,11 @@ impl<'p> Runtime<'p> {
         })
     }
 
-    /// Load `text` as the module `file`, evaluate it synchronously and call its default export with the native
-    /// registry: how a host starts trusted glue without putting the registry anywhere script can find it.
+    /// Boot `text` as an entry module (`ScriptKind::Entry`): a self-contained module evaluated synchronously whose
+    /// default export is called with the native registry. Its record is private, so no specifier reaches it and
+    /// nothing script loads first can stand in for it. A returned promise that rejects is this call's error.
     pub fn boot_module(&self, text: &str, file: &str) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        self.enter(|a| crate::Glue::boot_module(a, text, file).map(|v| a.global(v)))
+        self.js.eval(&Source { text, file }, ScriptKind::Entry)
     }
 
     pub fn eval(&self, text: &str, file: &str) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {

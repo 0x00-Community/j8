@@ -163,8 +163,13 @@ where user code can read them, and do not call them through methods user code ca
 `Glue::seal(a, Glue::natives(a))` gives the registry and the plain objects in it a null prototype and freezes them,
 so a lookup that misses cannot reach a getter planted on `Object.prototype`.
 
-A host whose glue is an ES module (a bundle, say) boots it with `rt.boot_module(text, file)`: the module is evaluated
-synchronously (no top-level `await`) and its default export is called with the registry.
+A host whose glue is an ES module (a bundle, say) boots it with `rt.boot_module(text, file)` (an event loop:
+`ScriptKind::Entry`). The module is evaluated synchronously (no top-level `await`) and its default export is called
+with the registry; if that returns a promise, its rejection is the boot's error, as with a module's top-level `await`.
+An entry module is self-contained (no static imports) and its record is private: no specifier resolves to it, and a
+module script loaded at the same path first is neither used nor called. Module records have a kind
+(`ModuleKind::Source`, `Host`, `Entry`), and a path loaded as source cannot later be loaded as a host module, nor the
+reverse.
 
 A long prelude can be split into several files and joined with `concat!(include_str!("a.js"), include_str!("b.js"))`,
 as `dune/src/node/mod.rs` does.
