@@ -10,6 +10,7 @@ use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::{CollationCaseFirst, CollationNumericOrdering, CollationType};
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value};
+use writeable::Writeable;
 
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 
@@ -211,6 +212,16 @@ impl Collators {
 
 pub(crate) struct Cases;
 
+/// Counts the code units of text written to it and fails past [`j8framework::MAX_STRING_LENGTH`]: how long a mapping's text is, found without making it.
+struct UnitCount(usize);
+
+impl core::fmt::Write for UnitCount {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0 = self.0.saturating_add(s.encode_utf16().count());
+        if self.0 > j8framework::MAX_STRING_LENGTH { Err(core::fmt::Error) } else { Ok(()) }
+    }
+}
+
 impl Cases {
     fn transform<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], upper: bool) -> Result<Value<'scope>, Error> {
         if this.is_nullish() {
@@ -221,6 +232,13 @@ impl Cases {
         let language = requested.first().map_or_else(|| Tags::default_locale(a).id.language, |l| l.id.language);
         let id = LanguageIdentifier::from(language);
         let mapper = CaseMapper::new();
+        if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 {
+            let mut count = UnitCount(0);
+            let fits = if upper { mapper.uppercase(s.as_str(), &id).write_to(&mut count) } else { mapper.lowercase(s.as_str(), &id).write_to(&mut count) };
+            if fits.is_err() {
+                return Err(a.string_too_long());
+            }
+        }
         let out = if upper { mapper.uppercase_to_string(s.as_str(), &id) } else { mapper.lowercase_to_string(s.as_str(), &id) };
         Ok(a.try_string(&out)?.into())
     }

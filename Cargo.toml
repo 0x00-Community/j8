@@ -126,6 +126,10 @@ name = "big_objects"
 path = "tests/big_objects.rs"
 
 [[test]]
+name = "text_memory"
+path = "tests/text_memory.rs"
+
+[[test]]
 name = "buffer_memory"
 path = "tests/buffer_memory.rs"
 

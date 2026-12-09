@@ -65,7 +65,23 @@ impl Strings {
         Ok(r)
     }
 
-    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: fn(&str) -> String) -> Result<Value<'scope>, Error> {
+    /// The code units `s` takes case-mapped, counted without mapping it (a code point maps to three at most, and Σ to a final ς or σ alike).
+    fn mapped_units(s: JsString<'_>, upper: bool) -> usize {
+        char::decode_utf16(s.encode_utf16())
+            .map(|c| match c {
+                Ok(c) if upper => c.to_uppercase().map(char::len_utf16).sum(),
+                Ok(c) => c.to_lowercase().map(char::len_utf16).sum(),
+                Err(_) => 1,
+            })
+            .sum()
+    }
+
+    /// `s` case-mapped. A mapping can take a string three times longer, so a string that long is measured first and refused before it is mapped.
+    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, upper: bool) -> Result<Value<'scope>, Error> {
+        if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 && Self::mapped_units(s, upper) > j8framework::MAX_STRING_LENGTH {
+            return Err(a.string_too_long());
+        }
+        let map: fn(&str) -> String = if upper { str::to_uppercase } else { str::to_lowercase };
         let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.try_string(&map(&s))?.into()) };
         let mut out = Vec::with_capacity(w.len());
         let mut run = String::new();
@@ -238,12 +254,12 @@ impl Strings {
 
     fn to_upper_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Self::case(a, s, str::to_uppercase)
+        Self::case(a, s, true)
     }
 
     fn to_lower_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Self::case(a, s, str::to_lowercase)
+        Self::case(a, s, false)
     }
 
     fn trim<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

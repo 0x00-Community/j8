@@ -12,6 +12,9 @@ use crate::{Args, Installer};
 
 struct Texts;
 
+/// The most code points one code point normalizes to (U+FDFA under NFKD): a string this many times shorter than the string limit cannot outgrow it.
+const MOST_DECOMPOSED: usize = 18;
+
 const MAX_DIGITS: f64 = 100.0;
 
 const FIXED_LIMIT: f64 = 1e21;
@@ -175,6 +178,18 @@ impl Texts {
                 _ => return Err(a.throw(ErrorKind::Range, "The normalization form should be one of NFC, NFD, NFKC, NFKD.")),
             },
         };
+        if s.utf16_len() > j8framework::MAX_STRING_LENGTH / MOST_DECOMPOSED {
+            let units = |chars: &mut dyn Iterator<Item = char>| chars.map(char::len_utf16).sum::<usize>();
+            let n = match form {
+                Form::Nfc => units(&mut s.nfc()),
+                Form::Nfd => units(&mut s.nfd()),
+                Form::Nfkc => units(&mut s.nfkc()),
+                Form::Nfkd => units(&mut s.nfkd()),
+            };
+            if n > j8framework::MAX_STRING_LENGTH {
+                return Err(a.string_too_long());
+            }
+        }
         let out: String = match form {
             Form::Nfc => s.nfc().collect(),
             Form::Nfd => s.nfd().collect(),

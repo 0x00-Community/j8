@@ -100,9 +100,15 @@ impl ListFormats {
             return Ok(out);
         }
         let it = a.get_iterator(list)?;
+        let mut units = 0usize;
         while let Some(v) = a.iterator_step(it)? {
-            if !matches!(v.kind(), ValueKind::String(_)) {
+            let ValueKind::String(s) = v.kind() else {
                 let e = a.throw(ErrorKind::Type, "Iterable yielded a value that is not a string");
+                return Err(a.iterator_close_abrupt(it.iterator, e));
+            };
+            units = units.saturating_add(s.utf16_len());
+            if units > j8framework::MAX_STRING_LENGTH {
+                let e = a.string_too_long();
                 return Err(a.iterator_close_abrupt(it.iterator, e));
             }
             out.push(String::from(&**a.to_string(v)?));
