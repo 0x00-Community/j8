@@ -212,6 +212,24 @@ fn an_entry_module_gets_the_registry_as_its_argument_only() {
 }
 
 #[test]
+fn script_cannot_change_a_native_module_the_host_also_uses() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import calc from 'demo:calc'; let threw = false; try { calc.add = () => 'intercepted'; } catch { threw = true; } globalThis.tried = [threw, Object.isFrozen(calc), Reflect.defineProperty(calc, 'add', { value: 0 })].join();", "user.mjs").expect("module runs");
+        assert_eq!(rt.text(&rt.eval("tried", "tried.js").expect("read")), "true,true,false");
+        let host = rt.enter(|a| {
+            let natives = j8::Glue::natives(a);
+            let calc = a.get_named(natives.into(), "demo:calc").expect("module object");
+            let add = a.get_named(calc, "add").expect("add");
+            let sum = a.call(add, calc, &[j8::frame::Value::Number(1.0), j8::frame::Value::Number(2.0)]).expect("call");
+            String::from(&**a.to_string(sum).expect("str"))
+        });
+        assert_eq!(host, "3", "the host's own use of the module is not intercepted");
+    });
+}
+
+#[test]
 fn an_entry_module_is_private_to_the_host_at_any_path() {
     let dir = std::env::temp_dir().join(format!("j8-entry-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");

@@ -80,6 +80,8 @@ impl Glue {
     pub fn register_module<M: Module>(a: &mut Scope<'_, '_>) {
         let registry = Self::natives(a);
         let m = <M as Object>::install(a, registry);
+        let frozen = a.set_integrity_level(m, j8framework::Integrity::Frozen);
+        debug_assert!(matches!(frozen, Ok(true)), "a module object just made can be frozen");
         for spec in M::SPECIFIERS {
             registry.borrow_mut(a.mc).define(spec, Property::hidden(m.into()));
         }
