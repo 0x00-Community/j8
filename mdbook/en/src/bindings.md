@@ -79,7 +79,7 @@ greet::install(&mut scope, global);   // the function stays; a module of the sam
 
 Like `#[j8::object]`, but it answers one or more module specifiers (the first is canonical). In a runtime declared with
 `j8::runtime!` it is served to `import` (a default export plus a named export per member) and kept in the hidden
-registry `__j8_native["node:fs"]` for a prelude's `require`.
+registry as `native["node:fs"]` for a prelude's `require`; the import is bound from Rust, with no source text.
 
 ```rust,ignore
 #[j8::module("node:fs", "fs")]

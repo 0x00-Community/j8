@@ -64,7 +64,7 @@ How it is built:
   `web/http.rs`, `node/mod.rs`, `node/fs.rs`). Blocking work (files, sockets, sleeping) is `async fn`s that run on threads
   of their own and settle promises on the event loop (`host.rs`). Nothing touches the GC directly.
 - The APIs themselves are JavaScript, one file per family (`web/*.js`, `node/*.js`), run as the prelude.
-- Built-in modules register with `require` through `__j8_native.define(name, factory)`; `NodePlatform` serves them to
+- Built-in modules register with `require` through `native.define(name, factory)`; `NodePlatform` serves them to
   `import` (`node:fs` or `fs`, with named exports).
 - The event loop is `j8::Runtime::run_until_idle`: the process ends when no timers and no host work are left, with
   `process.exitCode`. An uncaught error prints `Uncaught …` and exits with 1, unless `process.on('uncaughtException')`

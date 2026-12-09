@@ -63,7 +63,7 @@ j8::runtime! { pub Dune: Web { globals: [Process], natives: [Fs, Os, Child], pre
   `node/mod.rs`、`node/fs.rs`）。会阻塞的活（文件、套接字、睡眠）写成 `async fn`，在单独的线程上跑，到事件循环里兑现
   promise（`host.rs`）。没有任何地方直接碰 GC。
 - 接口本身是 JavaScript，一族一个文件（`web/*.js`、`node/*.js`），作为序言运行。
-- 内置模块用 `__j8_native.define(name, factory)` 登记给 `require`，`NodePlatform` 把它们供给 `import`（`node:fs` 或 `fs`，
+- 内置模块用 `native.define(name, factory)` 登记给 `require`，`NodePlatform` 把它们供给 `import`（`node:fs` 或 `fs`，
   带具名导出）。
 - 事件循环是 `j8::Runtime::run_until_idle`：没有定时器和宿主任务时进程结束，退出码取 `process.exitCode`。没人接住的错误
   打印 `Uncaught …` 并以 1 退出，除非 `process.on('uncaughtException')` 接走了。

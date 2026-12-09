@@ -23,7 +23,7 @@ j8 = "0.4"                                          # 缺省 feature `runtime`�
 | `j8::executor::Executor` | 字节码执行器；`with_tier` 加 JIT |
 | `j8::Promise<T>` | 在 Rust 里 await 的 JS promise |
 | `j8::Glue` | `Glue::spawn` / `Glue::settle`：手工做的 promise |
-| `j8::NATIVE` | `"__j8_native"`，隐藏注册表对象的名字 |
+| `j8::Glue::natives` / `Glue::seal` | realm 的隐藏注册表（没有全局量通向它）/ 装完后把它冻结 |
 
 ## 最小的宿主
 
@@ -35,7 +35,7 @@ use j8::executor::Executor;
 use j8::frame::{Scope, Error, ErrorKind};
 use j8::platform::DefaultPlatform;
 
-/// 碰机器的部分，放在 `__j8_native.env`
+/// 碰机器的部分，放在注册表的 `env` 里
 struct Env;
 
 #[j8::object("env")]
@@ -55,7 +55,7 @@ const PRELUDE: &str = r#"
 (function (native) {
   'use strict';
   globalThis.home = () => native.env.var('HOME');
-})(globalThis.__j8_native);
+})
 "#;
 
 j8::runtime! {
@@ -117,15 +117,15 @@ fn main() -> ExitCode {
 | 段 | 收什么 | 落在哪里 |
 |---|---|---|
 | `globals: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 全局对象：`globalThis.Process` |
-| `modules: [..]` | `#[j8::module("node:x", "x")]` 类型 | `import … from "node:x"` 与 `__j8_native["node:x"]` |
-| `natives: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 隐藏注册表：`__j8_native.env`、`__j8_native.KvStore` |
-| `prelude: EXPR` | 一段 JavaScript（`&'static str`） | 全部装好之后作为脚本跑一次 |
+| `modules: [..]` | `#[j8::module("node:x", "x")]` 类型 | `import … from "node:x"` 与序言里的 `native["node:x"]` |
+| `natives: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 序言收到的隐藏注册表：`native.env`、`native.KvStore` |
+| `prelude: EXPR` | 一段 JavaScript（`&'static str`） | 全部装好之后求值一次：一个函数表达式，j8 用注册表调用它 |
 
 JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 类型名。方法名转成 camelCase（`exists_sync` ⇒ `existsSync`），
 除非 `#[js(name = "…")]` 另有指定。
 
-`__j8_native` 是全局对象上不可枚举的属性。用户代码仍然拿得到它，所以只当作「随手碰不到」，不是安全边界。惯用的序言形状是
-一个接收它的 IIFE：
+注册表放在 realm 的宿主槽里，不在全局对象上：没有属性、原型或绑定通向它，`eval`、`import()` 和从 `globalThis` 出发的遍历
+都找不到它。序言是一个函数表达式（不是调用），j8 用注册表调用它：
 
 ```js
 (function (native) {
@@ -133,8 +133,12 @@ JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 
   const { clock, Timer } = native;        // Rust 里绑定的原生对象
   globalThis.setTimeout = (f, ms) => { /* … */ };
   native.runMain = (file) => { /* … */ }; // 宿主调用的入口
-})(globalThis.__j8_native);
+})
 ```
+
+序言从注册表拿到的东西，只和序言保管得一样私密：别存到用户代码读得到的地方，也别经用户代码能替换的方法去调用
+（`Function.prototype.call`、`Array.prototype.map` ……）。全部装好后，`Glue::seal(a, Glue::natives(a))` 把注册表和其中的
+普通对象的原型设为 null 并冻结。胶水是 ES 模块的宿主用 `rt.boot_module(text, file)` 启动它：同步求值，再用注册表调用缺省导出。
 
 长序言可以拆成几个文件，用 `concat!(include_str!("a.js"), include_str!("b.js"))` 拼起来（`dune/src/node/mod.rs` 就是这样）。
 
@@ -152,11 +156,10 @@ rt.set("process.env", std::env::vars().collect::<BTreeMap<_, _>>())?; // map ⇒
 
 ### 调用序言里的入口
 
-把函数挂到 `__j8_native` 上，再 `eval` 一个对它的调用；参数要写成 JS 字符串字面量（见 dune 的 `Session::quote`）：
+把函数挂到注册表上，用 `rt.call_native` 调用它；参数经 `IntoJs` 转换：
 
 ```rust,ignore
-let call = format!("__j8_native.runMain({})", quote(file));
-rt.eval(&call, file)?;
+rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 

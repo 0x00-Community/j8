@@ -31,4 +31,4 @@
 | **Tier** | the executor's JIT hook |
 | **TDZ (temporal dead zone)** | the region before a `let` / `const` / `class` is initialized |
 | **trampoline** | one jump per function, to its machine code or the interpreter |
-| **`__j8_native`** | a runtime's hidden registry object |
+| **native registry** | a realm's hidden object of natives and native modules; held in the realm's host slot and handed to the prelude as an argument |
