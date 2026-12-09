@@ -9,6 +9,11 @@ use crate::Executor;
 pub const EVAL_FILE: &str = "[eval]";
 const SOURCE_URL: &str = "//# sourceURL=";
 
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '$' || c == '_' || c.is_alphabetic()) && chars.all(|c| c == '$' || c == '_' || c.is_alphanumeric())
+}
+
 struct ResolvingGuard<'a>(&'a core::cell::Cell<bool>);
 
 impl Drop for ResolvingGuard<'_> {
@@ -119,7 +124,47 @@ impl Executor<'_> {
         match load {
             ModuleLoad::Cached(index) => Ok(index),
             ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint),
+            ModuleLoad::Host { path, exports } => self.load_host_module(a, &path, &exports),
         }
+    }
+
+    /// A module whose exports the host binds from Rust (`ModuleLoad::Host`). Its record comes from a body that only
+    /// declares the bindings and never runs; each binding gets `Platform::host_module`'s value as the record is made.
+    fn load_host_module(&self, a: &mut Scope<'_, '_>, path: &str, exports: &[String]) -> Result<u32, Error> {
+        if let Some(i) = a.modules().iter().position(|m| **m.path == *path) {
+            return Ok(u32::try_from(i).unwrap_or(u32::MAX));
+        }
+        let mut text = String::new();
+        for (i, name) in exports.iter().enumerate() {
+            if name != "default" && !is_identifier(name) {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("{path}: '{name}' is not an export name a host module can have")));
+            }
+            if exports[..i].contains(name) {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("{path}: '{name}' is exported twice")));
+            }
+            let _ = core::fmt::Write::write_fmt(&mut text, format_args!("let ${i};export{{${i} as {name}}};"));
+        }
+        let mark = a.modules().len();
+        let index = self.load_module_source(a, path, &text, None)?;
+        if (index as usize) < mark {
+            return Ok(index);
+        }
+        let platform = a.platform;
+        let (info, env) = {
+            let record = &a.modules()[index as usize];
+            (alloc::sync::Arc::clone(&record.info), record.env)
+        };
+        for (name, slot) in &info.local_exports {
+            match platform.host_module(a, path, name) {
+                Ok(value) => Env::set(env, a.mc, usize::from(*slot), value),
+                Err(e) => {
+                    self.rollback_modules(a, mark);
+                    return Err(e);
+                }
+            }
+        }
+        a.update_module(index, |r| r.status = ModuleStatus::Evaluated);
+        Ok(index)
     }
 
     fn rollback_modules(&self, a: &mut Scope<'_, '_>, mark: usize) {
