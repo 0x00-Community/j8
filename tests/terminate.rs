@@ -14,7 +14,7 @@ const SPIN: Duration = Duration::from_millis(50);
 fn terminate_from_another_thread() {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams::default());
-    let executor = Executor::default();
+    let executor = Executor::default().with_tier(j8jit::Jit::from(0));
     let cx = isolate.create_context(&Builtins);
     let handle = isolate.handle();
     let text = "function spin() { let n = 0; for (;;) n++; } try { spin(); } catch (e) { globalThis.caught = 1; } finally { globalThis.fin = 1; }";
@@ -46,7 +46,7 @@ fn terminate_on_an_event_loop(jit: bool) {
     let platform = DefaultPlatform::default();
     for (what, text) in SPINS {
         EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-            let executor = Executor::default();
+            let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
             let js = set.spawn(executor, &Builtins);
             let handle = js.handle();
             let r = std::thread::scope(|s| {
@@ -72,4 +72,77 @@ fn terminate_on_an_event_loop_interpreted() {
 #[test]
 fn terminate_on_an_event_loop_compiled() {
     terminate_on_an_event_loop(true);
+}
+
+const BACKTRACKS: usize = 29;
+
+const NATIVE_LOOPS: [(&str, &str); 5] = [
+    ("includes on an array-like", "Array.prototype.includes.call({ length: 2 ** 53 - 1 }, 1)"),
+    ("indexOf on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.indexOf(1)"),
+    ("lastIndexOf on an array-like", "Array.prototype.lastIndexOf.call({ length: 2 ** 53 - 1 }, 1)"),
+    ("join on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.join('')"),
+    ("reverse on an array-like", "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })"),
+];
+
+/// A native loop over an array-like runs no script, but may walk up to 2^53 − 1 indices: it stops too.
+fn terminate_a_native_loop(jit: bool) {
+    stops_when_terminated(&NATIVE_LOOPS, jit);
+}
+
+fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
+    let patience = Duration::from_secs(5);
+    let mut failed = Vec::new();
+    for &(what, body) in cases {
+        let text = wrapped(body);
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let platform = DefaultPlatform::default();
+            let mut isolate = Isolate::new(&platform, CreateParams::default());
+            let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let cx = isolate.create_context(&Builtins);
+            let handle = isolate.handle();
+            let asked = std::sync::Mutex::new(None);
+            let r = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(SPIN);
+                    *asked.lock().expect("the clock") = Some(std::time::Instant::now());
+                    handle.terminate();
+                });
+                executor.eval(&mut isolate, &cx, &Source { text: &text, file: "regexp.js" })
+            });
+            let late = asked.lock().expect("the clock").map(|t| t.elapsed());
+            let after = executor.eval(&mut isolate, &cx, &Source { text: "`${typeof caught} ${1 + 1}`", file: "after.js" }).map(|v| {
+                isolate.enter(&cx, &executor, |a| {
+                    let v = a.local(&v);
+                    String::from(&**a.to_string(v).expect("ToString"))
+                })
+            });
+            _ = send.send((format!("{:?}", r.err()), late, format!("{after:?}")));
+        });
+        let Ok((error, late, after)) = recv.recv_timeout(patience) else {
+            failed.push(format!("{what}: still running {patience:?} after it started"));
+            continue;
+        };
+        let late = late.expect("termination was asked");
+        eprintln!("{} {what}: stopped {late:?} after termination was asked", if jit { "compiled" } else { "interpreted" });
+        if error != "Some(Terminated)" || late >= Duration::from_millis(500) || after != "Ok(\"undefined 2\")" {
+            failed.push(format!("{what}: {error}, stopped {late:?} after termination was asked, then {after}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+fn wrapped(body: &str) -> String {
+    let text = format!("'{}!'", "a".repeat(BACKTRACKS));
+    format!("try {{ {} }} catch (e) {{ globalThis.caught = 1 }}", body.replace("TEXT", &text))
+}
+
+#[test]
+fn terminate_a_native_loop_interpreted() {
+    terminate_a_native_loop(false);
+}
+
+#[test]
+fn terminate_a_native_loop_compiled() {
+    terminate_a_native_loop(true);
 }

@@ -1247,6 +1247,14 @@ impl<'scope> Scope<'scope, '_> {
         String::from(&*number_text(i))
     }
 
+    /// A native loop over an array-like (indexOf, join, reverse and the like) runs no script, yet may walk up to
+    /// 2^53 − 1 indices. Every index access that misses the elements comes here first: a terminating isolate stops
+    /// the loop. One relaxed load, beside the key this access formats anyway.
+    #[inline]
+    fn awake_for_index(&self) -> Result<(), Error> {
+        if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
+    }
+
     pub fn get_index(&mut self, o: Value<'scope>, i: f64) -> Result<Value<'scope>, Error> {
         if let Some(x) = o.as_object()
             && matches!(x.borrow().kind, ObjectKind::TypedArray(..))
@@ -1260,6 +1268,7 @@ impl<'scope> Scope<'scope, '_> {
         {
             return Ok(v);
         }
+        self.awake_for_index()?;
         self.get_named(o, &Self::index_key(i))
     }
 
@@ -1269,6 +1278,7 @@ impl<'scope> Scope<'scope, '_> {
         {
             return Ok(());
         }
+        self.awake_for_index()?;
         self.set_named(o, &Self::index_key(i), v)
     }
 
@@ -1279,6 +1289,7 @@ impl<'scope> Scope<'scope, '_> {
         {
             return Ok(true);
         }
+        self.awake_for_index()?;
         self.has_key(o, Key::Str(&Self::index_key(i)))
     }
 
@@ -1293,6 +1304,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn delete_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<(), Error> {
+        self.awake_for_index()?;
         let k = Self::index_key(i);
         if self.delete_property(o, Key::Str(&k))? {
             Ok(())
