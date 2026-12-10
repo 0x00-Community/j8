@@ -165,6 +165,40 @@ fn a_replacement_repeating_a_named_group_past_the_limit_is_refused() {
     refused(1024 * MIB, "'a'.repeat(2 ** 19)", "return s.replace(/(?<x>.+)/, '$<x>'.repeat(1100))");
 }
 
+/// `make` on the input `setup` keeps a list in Rust that grows with the input (its matches, the places a pattern occurs, the pieces of a split): the
+/// list is charged to the heap as it grows, so under a heap limit of `limit` it throws `error` with less than `bound` built outside the heap (the room
+/// the limit left, and any copy of the input the builtin makes).
+fn listed(limit: usize, setup: &str, make: &str, error: &str, bound: usize) {
+    with_loop(limit, |js| {
+        let (result, grown) = measured(js, setup, make);
+        assert_eq!(result, error, "{make} on {setup}");
+        assert!(grown < bound, "{make} on {setup}: {} MiB built outside the heap before it was refused", grown / MIB);
+        eprintln!("{make} on {setup}: refused with {} MiB built outside the heap", grown / MIB);
+    });
+}
+
+const TOO_MANY: &str = "RangeError: Invalid array length";
+
+#[test]
+fn a_global_replace_with_a_match_at_every_place_is_refused_at_the_heap_limit() {
+    listed(1100 * MIB, "'\\u00e9'.repeat(2 ** 28)", "return s.replace(/(?:)/g, '')", TOO_LONG, 128 * MIB);
+}
+
+#[test]
+fn a_replace_all_at_every_place_is_refused_at_the_heap_limit() {
+    listed(320 * MIB, "'\\u00e9'.repeat(2 ** 26)", "return s.replaceAll('', '$&')", TOO_LONG, 224 * MIB);
+}
+
+#[test]
+fn a_split_into_more_pieces_than_the_heap_holds_is_refused() {
+    listed(64 * MIB, "'a'.repeat(2 ** 20)", "return s.split(/(?:)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/).length", TOO_MANY, 64 * MIB);
+}
+
+#[test]
+fn a_global_match_with_more_matches_than_the_heap_holds_is_refused() {
+    listed(224 * MIB, "'a'.repeat(2 ** 27)", "return s.match(/a/g).length", TOO_MANY, 96 * MIB);
+}
+
 #[test]
 fn text_under_the_limit_is_still_made() {
     with_loop(1024 * MIB, |js| {
@@ -181,5 +215,7 @@ fn text_under_the_limit_is_still_made() {
         assert_eq!(eval(js, r"return '\u00e9a\u00e9'.replace(/\u00e9/g, '<$&>')"), "<\u{e9}>a<\u{e9}>");
         assert_eq!(eval(js, r"return 'abc'.replace(/(?<l>b)/, (m, p1, off, str, g) => m + p1 + off + g.l)"), "abb1bc");
         assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).replace(/a/g, '$&$&').length"), "131072");
+        assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).split(/(?:)/).length + 'a,b'.split(',').length + 'ab'.split('').length"), "65540");
+        assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).match(/a/g).length + '\\u00e9'.repeat(1000).replaceAll('', '-').length"), "67537");
     });
 }

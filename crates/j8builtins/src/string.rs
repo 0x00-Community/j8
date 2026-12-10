@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use j8framework::{Scope, Error, ErrorKind, JsString, Units, Value};
 
+use crate::charged::{Charged, Refused};
 use crate::{Args, Installer};
 
 #[expect(clippy::cast_precision_loss, reason = "2^29 - 24 is exact in an f64")]
@@ -292,22 +293,31 @@ impl Strings {
             ValueKind::Undefined => usize::MAX,
             v => a.to_uint32(Value::from(v))? as usize,
         };
-        let items: Vec<Value<'scope>> = match args.at(0).kind() {
-            ValueKind::Undefined if limit == 0 => Vec::new(),
-            ValueKind::Undefined => alloc::vec![s.into()],
+        let mut items = Charged::new();
+        let mut put = |a: &Scope<'scope, '_>, v: Value<'scope>| items.push(a, v, 0).map_err(|Refused| Refused::array(a));
+        match args.at(0).kind() {
+            ValueKind::Undefined if limit == 0 => {}
+            ValueKind::Undefined => put(a, s.into())?,
             sep => {
                 let sep = a.to_string(Value::from(sep))?;
                 if sep.is_empty() {
                     if s.is_ascii() {
-                        s.as_bytes().iter().take(limit).map(|&c| a.string(core::str::from_utf8(&[c]).unwrap_or_default()).into()).collect()
+                        for &c in s.as_bytes().iter().take(limit) {
+                            put(a, a.string(core::str::from_utf8(&[c]).unwrap_or_default()).into())?;
+                        }
                     } else {
-                        s.encode_utf16().take(limit).map(|c| Self::from_units(a, &[c])).collect()
+                        for c in s.encode_utf16().take(limit) {
+                            put(a, Self::from_units(a, &[c]))?;
+                        }
                     }
                 } else {
-                    s.split(&**sep).take(limit).map(|p| a.piece(s, p).into()).collect()
+                    for p in s.split(&**sep).take(limit) {
+                        put(a, a.piece(s, p).into())?;
+                    }
                 }
             }
-        };
+        }
+        let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
     }
 

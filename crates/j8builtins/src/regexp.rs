@@ -8,6 +8,7 @@ use j8framework::{ScopeLocal, Static};
 use j8framework::{Scope, Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Slot, SmallStr, StringTooLong, Termination, Units, Value};
 
 use crate::buffer::Buffers;
+use crate::charged::{Charged, Refused};
 use crate::string::Strings;
 use crate::{Args, Installer};
 
@@ -33,6 +34,15 @@ struct Found {
     range: core::ops::Range<usize>,
     groups: Vec<Option<core::ops::Range<usize>>>,
     named: Vec<(String, Option<core::ops::Range<usize>>)>,
+}
+
+impl Found {
+    /// The bytes a match owns of its own: its captures and its named groups' names.
+    fn owns(&self) -> usize {
+        let groups = self.groups.capacity() * core::mem::size_of::<Option<core::ops::Range<usize>>>();
+        let named = self.named.capacity() * core::mem::size_of::<(String, Option<core::ops::Range<usize>>)>();
+        groups + named + self.named.iter().map(|(n, _)| n.capacity()).sum::<usize>()
+    }
 }
 
 struct Compiled {
@@ -896,7 +906,7 @@ impl Regexps {
 
     fn fast_match<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
         let units = s.units();
-        let mut items = Vec::new();
+        let mut items = Charged::new();
         let stop = a.stop;
         let global = Self::with_program(o, |c| {
             if !c.global() {
@@ -911,7 +921,7 @@ impl Regexps {
                 let mut start = 0usize;
                 while let Some(rel) = text[start..].find(char::from(*b)) {
                     let i = start + rel;
-                    items.push(cached.map_or_else(|| Self::cut(a, s, units, i, i + 1), Value::from));
+                    items.push(a, cached.map_or_else(|| Self::cut(a, s, units, i, i + 1), Value::from), 0).map_err(|Refused| Refused::array(a))?;
                     start = i + 1;
                 }
                 return Ok(true);
@@ -921,7 +931,7 @@ impl Regexps {
             while start <= n {
                 let Some(range) = Self::locate(c, &s, units, start, stop)?.filter(|r| !sticky || r.start == start) else { break };
                 let next = if range.is_empty() { Self::hop(units, range.end, unicode) } else { range.end };
-                items.push(Self::cut(a, s, units, range.start, range.end));
+                items.push(a, Self::cut(a, s, units, range.start, range.end), 0).map_err(|Refused| Refused::array(a))?;
                 start = next;
             }
             Ok(true)
@@ -933,6 +943,7 @@ impl Regexps {
         if items.is_empty() {
             return Ok(Value::Null);
         }
+        let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
     }
 
@@ -959,19 +970,21 @@ impl Regexps {
             return Ok(a.array(Vec::new()).into());
         }
         let units = s.units();
-        let mut items = Vec::new();
+        let mut items = Charged::new();
         if units.is_empty() {
             let matched = Self::with_program(o, |c| Ok::<_, Error>(Self::locate(c, &s, units, 0, a.stop)?.is_some_and(|r| r.start == 0)))?;
             if !matched {
-                items.push(s.into());
+                items.push(a, s.into(), 0).map_err(|Refused| Refused::array(a))?;
             }
+            let (items, _charge) = items.into_parts();
             return Ok(a.array(items).into());
         }
         Self::with_program(o, |c| Self::split_scan(a, c, s, units, lim, &mut items))?;
+        let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
     }
 
-    fn split_scan<'scope>(a: &Scope<'scope, '_>, c: &Compiled, s: JsString<'scope>, units: Units<'_>, lim: f64, items: &mut Vec<Value<'scope>>) -> Result<(), Error> {
+    fn split_scan<'scope>(a: &Scope<'scope, '_>, c: &Compiled, s: JsString<'scope>, units: Units<'_>, lim: f64, items: &mut Charged<Value<'scope>>) -> Result<(), Error> {
         if let (Some(atom), Units::Ascii(_)) = (c.atom.as_deref(), units)
             && atom.is_ascii()
         {
@@ -982,14 +995,14 @@ impl Regexps {
             while p < n && Self::room(items.len(), lim) {
                 let Some(rel) = text[p..].find(atom) else { break };
                 let q = p + rel;
-                items.push(Self::cut(a, s, units, p, q));
+                items.push(a, Self::cut(a, s, units, p, q), 0).map_err(|Refused| Refused::array(a))?;
                 if !Self::room(items.len(), lim) {
                     return Ok(());
                 }
                 p = q + step;
             }
             if Self::room(items.len(), lim) {
-                items.push(Self::cut(a, s, units, p, n));
+                items.push(a, Self::cut(a, s, units, p, n), 0).map_err(|Refused| Refused::array(a))?;
             }
             return Ok(());
         }
@@ -1013,15 +1026,16 @@ impl Regexps {
                     q = Self::hop(units, q, unicode);
                     continue;
                 }
-                items.push(Self::cut(a, s, units, p, q));
+                items.push(a, Self::cut(a, s, units, p, q), 0).map_err(|Refused| Refused::array(a))?;
                 if !Self::room(items.len(), lim) {
                     return Ok(());
                 }
                 for g in &m.groups {
-                    items.push(match g {
+                    let piece = match g {
                         Some(r) => Self::cut(a, s, units, r.start, r.end.min(n)),
                         None => Value::Undefined,
-                    });
+                    };
+                    items.push(a, piece, 0).map_err(|Refused| Refused::array(a))?;
                     if !Self::room(items.len(), lim) {
                         return Ok(());
                     }
@@ -1046,7 +1060,7 @@ impl Regexps {
                     q = Self::hop(units, q, unicode);
                     continue;
                 }
-                items.push(Self::cut(a, s, units, p, q));
+                items.push(a, Self::cut(a, s, units, p, q), 0).map_err(|Refused| Refused::array(a))?;
                 if !Self::room(items.len(), lim) {
                     return Ok(());
                 }
@@ -1055,7 +1069,7 @@ impl Regexps {
             }
         }
         if Self::room(items.len(), lim) {
-            items.push(Self::cut(a, s, units, p, n));
+            items.push(a, Self::cut(a, s, units, p, n), 0).map_err(|Refused| Refused::array(a))?;
         }
         Ok(())
     }
@@ -1263,7 +1277,7 @@ impl Regexps {
         let units = s.units();
         let (global, unicode) = Self::with_program(o, |c| (c.global(), c.unicode()));
         let stop = a.stop;
-        let mut found = Vec::new();
+        let mut found = Charged::new();
         if global {
             let mut start = 0;
             while start <= units.len() {
@@ -1274,12 +1288,13 @@ impl Regexps {
                     #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "index is far below 2^53")]
                     (true, Units::Wide(w)) => Self::advance(w, m.range.end as f64, unicode) as usize,
                 };
-                found.push(m);
+                let owns = m.owns();
+                found.push(a, m, owns).map_err(|Refused| Refused::string(a))?;
                 start = next;
             }
             Self::set_last(a, o, 0);
-        } else {
-            found.extend(Self::quick_exec(a, o, last, &s, units)?);
+        } else if let Some(m) = Self::quick_exec(a, o, last, &s, units)? {
+            found.push(a, m, 0).map_err(|Refused| Refused::string(a))?;
         }
         if found.is_empty() {
             return Ok(Some(s.into()));
@@ -1291,7 +1306,7 @@ impl Regexps {
         let mut captures = Vec::new();
         // Nothing here can be seen by a program, so the result is measured before it is built: one past the length limit costs nothing.
         let mut total = units.len();
-        for m in &found {
+        for m in found.iter() {
             let len = match t.plain() {
                 Some(text) => text.len(),
                 None => {
@@ -1306,7 +1321,7 @@ impl Regexps {
         }
         let mut out = Spliced::with_capacity(total);
         let mut next = 0;
-        for m in &found {
+        for m in found.iter() {
             let (start, end) = (m.range.start, m.range.end);
             out.put_units(&units[next..start]).map_err(too_long)?;
             if let Some(text) = t.plain() {
@@ -1656,13 +1671,13 @@ impl Regexps {
         if global {
             a.set_named(r, "lastIndex", 0.0.into())?;
         }
-        let mut results = Vec::new();
+        let mut results = Charged::new();
         loop {
             let result = Self::regexp_exec(a, r, s)?;
             if result == Value::Null {
                 break;
             }
-            results.push(result);
+            results.push(a, result, 0).map_err(|Refused| Refused::string(a))?;
             if !global {
                 break;
             }
@@ -1672,6 +1687,7 @@ impl Regexps {
             }
         }
         let template: Vec<u16> = if functional { Vec::new() } else { a.to_string(with)?.encode_utf16().collect() };
+        let (results, _charge) = results.into_parts();
         let mut out = Spliced::with_capacity(units.len());
         let mut next = 0;
         for result in results {
@@ -2051,10 +2067,10 @@ impl Regexps {
         let units: Vec<u16> = s.encode_utf16().collect();
         let needle_units: Vec<u16> = needle.encode_utf16().collect();
         let template: Vec<u16> = if functional { Vec::new() } else { a.to_string(with)?.encode_utf16().collect() };
-        let mut positions = Vec::new();
+        let mut positions = Charged::new();
         let mut at = Strings::find(&units, &needle_units, 0);
         while let Some(p) = at {
-            positions.push(p);
+            positions.push(a, p, 0).map_err(|Refused| Refused::string(a))?;
             if !all {
                 break;
             }
@@ -2065,7 +2081,7 @@ impl Regexps {
         let mut total = units.len();
         if !functional {
             // A template's replacements are measured before any is made: one past the length limit costs nothing.
-            for &p in &positions {
+            for &p in positions.iter() {
                 let len = t.plain().map_or_else(|| filling(p).len(&t), <[u16]>::len);
                 total = total.saturating_sub(needle_units.len()).saturating_add(len);
             }
@@ -2075,7 +2091,7 @@ impl Regexps {
         }
         let mut out = Spliced::with_capacity(total);
         let mut end = 0;
-        for p in positions {
+        for &p in positions.iter() {
             out.put_units(&units[end..p]).map_err(|StringTooLong| a.string_too_long())?;
             if functional {
                 let v = a.call(with, Value::Undefined, &[needle.into(), Self::index(p), s.into()])?;

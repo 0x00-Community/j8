@@ -19,6 +19,7 @@ mod array;
 mod asyncgen;
 mod bigint;
 mod buffer;
+mod charged;
 mod collections;
 mod date;
 mod dfa;
