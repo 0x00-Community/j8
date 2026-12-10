@@ -74,6 +74,12 @@ pub trait Invoke<'scope> {
     fn source_text(&self, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
         None
     }
+
+    /// Collect the heap at once from inside the running native, keeping `held` and updating it in place, when the native was called straight from running
+    /// code at a safe point and nothing else on the stack keeps values the collector cannot see. Returns whether it collected.
+    fn collect(&self, _agent: &mut Scope<'scope, '_>, _held: &mut [Value<'scope>]) -> bool {
+        false
+    }
 }
 
 pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callback<'scope>, &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>>;
@@ -201,12 +207,35 @@ impl<'scope> Scope<'scope, '_> {
 
     /// As [`Scope::charge_external`], refusing with None (and no exception), for an operation that reports failure itself (a WebAssembly memory's grow).
     pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
+        self.charge_or_refuse(bytes, true)
+    }
+
+    /// As [`Scope::charge_external`], for a native called straight from running code whose only live values are `held`: when the bytes are refused, the
+    /// heap is collected at once, keeping `held` (updated in place, as objects move), and they are asked for again, so that buffers dropped since the last
+    /// collection do not make this one fail. Every other value the caller kept is stale once this returns. Where no collection can run (the native was
+    /// called by other Rust code, or compiled code is on the stack) it refuses as [`Scope::charge_external`] does.
+    pub fn charge_external_holding(&mut self, bytes: usize, held: &mut [Value<'scope>]) -> Result<crate::ExternalCharge, Error> {
+        if let Some(charge) = self.try_charge_external(bytes) {
+            return Ok(charge);
+        }
+        let invoke = self.invoke;
+        if invoke.collect(self, held)
+            && let Some(charge) = self.charge_or_refuse(bytes, false)
+        {
+            return Ok(charge);
+        }
+        Err(self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+    }
+
+    fn charge_or_refuse(&self, bytes: usize, collect_if_refused: bool) -> Option<crate::ExternalCharge> {
         let gc = self.mc.gc_scope();
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
         let external = gc.external();
         if !limit.admits(gc.used(), external, bytes) {
-            limit.pending().set(true);
-            self.stop.request_collect();
+            if collect_if_refused {
+                limit.pending().set(true);
+                self.stop.request_collect();
+            }
             return None;
         }
         let bound = limit.bound(external.saturating_add(bytes));

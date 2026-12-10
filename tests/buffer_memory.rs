@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{Error, HeapRoomCallback, ScriptKind, Source};
+use j8framework::{Error, HeapRoomCallback, ScriptKind, Source, Value};
 use j8platform::DefaultPlatform;
 
 const MIB: usize = 1 << 20;
@@ -357,4 +357,79 @@ fn a_refused_buffer_asks_for_a_collection_that_frees_dropped_ones() {
             assert!(made >= 2, "jit {jit}: after a refusal the dropped buffers are collected and their room reused: {made} of 3 made");
         });
     }
+}
+
+#[test]
+fn a_buffer_refused_for_dropped_ones_collects_at_once_and_is_made() {
+    for jit in [false, true] {
+        for make in ["new ArrayBuffer(100 * 2 ** 20)", "new Uint8Array(100 * 2 ** 20)", "new Float64Array(100 * 2 ** 17)"] {
+            let pool = Arc::new(AtomicUsize::new(256 * MIB));
+            with_loop(jit, Some(64 * MIB), |js| {
+                js.set_heap_room(Some(from_pool(&pool)));
+                assert!(run(js, "globalThis.keep = [new ArrayBuffer(100 * 2 ** 20), new ArrayBuffer(100 * 2 ** 20)]").is_ok());
+                assert!(run(js, "keep = null").is_ok());
+                let first = format!("try {{ globalThis.made = {make}.byteLength }} catch (e) {{ globalThis.made = e.name }}");
+                assert!(run(js, &first).is_ok());
+                assert_eq!(read(js, "String(made)"), "104857600", "jit {jit}: {make}: the first buffer after the drop is made");
+                assert!(run(js, "globalThis.keep = [new ArrayBuffer(100 * 2 ** 20)]").is_ok());
+                let same = format!("keep = null; try {{ globalThis.made = {make}.byteLength }} catch (e) {{ globalThis.made = e.name }}");
+                assert!(run(js, &same).is_ok());
+                assert_eq!(read(js, "String(made)"), "104857600", "jit {jit}: {make}: also when dropped in the same script");
+            });
+        }
+    }
+}
+
+#[test]
+fn values_live_across_a_collection_in_a_constructor_are_kept() {
+    for jit in [false, true] {
+        let pool = Arc::new(AtomicUsize::new(256 * MIB));
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(from_pool(&pool)));
+            let text = "
+                class Mine extends Uint8Array {}
+                const objects = [];
+                let made = 0, sum = 0;
+                let keep = [new ArrayBuffer(100 * 2 ** 20), new ArrayBuffer(100 * 2 ** 20)];
+                for (let i = 0; i < 12; i++) {
+                    const o = { i, s: 'x' + i, a: [i, i * 2] };
+                    objects.push(o);
+                    const proto = Object.create(Mine.prototype);
+                    const ctor = function () {}.bind();
+                    keep = null;
+                    const b = new Mine(100 * 2 ** 20);
+                    keep = [b, new ArrayBuffer(100 * 2 ** 20)];
+                    b[1] = i;
+                    sum += b[1] + o.a[1] + objects.length;
+                    if (Object.getPrototypeOf(b) === Mine.prototype && b.length === 100 * 2 ** 20 && o.s === 'x' + i && proto instanceof Mine && typeof ctor === 'function') made++;
+                }
+                globalThis.result = made + ' ' + sum + ' ' + objects.map((o) => o.s + o.a.join()).join('|').length;
+            ";
+            let r = run(js, text);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert_eq!(read(js, "result"), "12 276 82", "jit {jit}: every buffer was made, each after collecting the last, and nothing live moved under the code");
+        });
+    }
+}
+
+#[test]
+fn a_buffer_made_by_the_host_does_not_collect_under_it() {
+    let pool = Arc::new(AtomicUsize::new(256 * MIB));
+    with_loop(false, Some(64 * MIB), |js| {
+        js.set_heap_room(Some(from_pool(&pool)));
+        assert!(run(js, "globalThis.keep = [new ArrayBuffer(100 * 2 ** 20), new ArrayBuffer(100 * 2 ** 20)]").is_ok());
+        let (made, before, after) = js.enter(|a| {
+            let before = a.mc.generation();
+            let ctor = a.eval_code("keep = null; ArrayBuffer", j8framework::CodeKind::Eval).expect("the constructor");
+            let held = a.string("still here");
+            let r = a.construct(ctor, &[Value::Number(f64::from(100 * (1 << 20)))], ctor);
+            if r.is_err() {
+                _ = a.take_exception();
+            }
+            let text = String::from(&**a.to_string(held.into()).expect("a string"));
+            (r.is_ok() && text == "still here", before, a.mc.generation())
+        });
+        assert!(!made, "the host's call keeps values the collector cannot see, so the buffer is refused as before");
+        assert_eq!(before, after, "and nothing was collected under the host");
+    });
 }

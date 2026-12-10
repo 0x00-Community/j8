@@ -50,10 +50,29 @@ impl Rmw {
 
 impl Buffers {
     pub(crate) fn allocate<'scope>(a: &mut Scope<'scope, '_>, proto: JsObject<'scope>, len: usize, max: Option<usize>, shared: bool) -> Result<JsObject<'scope>, Error> {
+        Self::check_size(a, len, max)?;
+        let charge = a.charge_external(len)?;
+        Self::made(a, proto, len, max, shared, charge)
+    }
+
+    /// As [`Buffers::allocate`], for a constructor called straight from running code that keeps no value but `proto`: a refused buffer collects at once and
+    /// is asked for again (see [`Scope::charge_external_holding`]).
+    fn allocate_collecting<'scope>(a: &mut Scope<'scope, '_>, proto: JsObject<'scope>, len: usize, max: Option<usize>, shared: bool) -> Result<JsObject<'scope>, Error> {
+        Self::check_size(a, len, max)?;
+        let mut held = [Value::from(proto)];
+        let charge = a.charge_external_holding(len, &mut held)?;
+        let proto = held[0].as_object().expect("an object stays an object across a collection");
+        Self::made(a, proto, len, max, shared, charge)
+    }
+
+    pub(crate) fn check_size(a: &Scope<'_, '_>, len: usize, max: Option<usize>) -> Result<(), Error> {
         if len > MAX_BYTES || max.is_some_and(|m| m > MAX_BYTES) {
             return Err(a.throw(ErrorKind::Range, "Array buffer allocation failed"));
         }
-        let charge = a.charge_external(len)?;
+        Ok(())
+    }
+
+    pub(crate) fn made<'scope>(a: &Scope<'scope, '_>, proto: JsObject<'scope>, len: usize, max: Option<usize>, shared: bool, charge: j8framework::ExternalCharge) -> Result<JsObject<'scope>, Error> {
         let bytes = if shared { j8framework::SharedMemory::new(len, max).map(Backing::from) } else { Backing::zeroed(len) };
         let bytes = bytes.ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
         Ok(Self::buffer_object(a, proto, BufferData::new(bytes, max, shared, charge)))
@@ -94,7 +113,7 @@ impl Buffers {
         }
         let fallback = if shared { a.context.shared_array_buffer_proto } else { a.context.array_buffer_proto };
         let proto = a.proto_from_ctor(new_target, fallback)?;
-        Ok(Self::allocate(a, proto, len, max, shared)?.into())
+        Ok(Self::allocate_collecting(a, proto, len, max, shared)?.into())
     }
 
     fn array_buffer<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

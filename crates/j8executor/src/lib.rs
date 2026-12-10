@@ -622,6 +622,7 @@ pub struct Executor<'p> {
     raw: Cell<usize>,
     deferred: Cell<bool>,
     safe_next: Cell<bool>,
+    collectible: Cell<bool>,
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
@@ -716,10 +717,18 @@ impl Executor<'_> {
     }
 
     fn native_at<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
+        self.native_in(a, level, new_target, false, f)
+    }
+
+    /// Run a native; `collectible` when it is called straight from the interpreter's dispatch, which keeps nothing in Rust past the call, so that the
+    /// native may collect from inside (see [`Invoke::collect`]).
+    fn native_in<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, collectible: bool, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
         let _depth = self.at_depth(level);
         let outer = core::mem::replace(&mut a.new_target, new_target);
         a.handles.push(outer);
+        let was = self.collectible.replace(collectible);
         let r = f(a);
+        self.collectible.set(was);
         a.new_target = a.handles.pop().unwrap_or_default();
         r
     }
@@ -885,8 +894,8 @@ impl Executor<'_> {
         Ok(if v.as_object().is_some() { v } else { this })
     }
 
-    #[expect(clippy::too_many_arguments, reason = "the parts of a construction")]
-    fn prepare<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, mut callee: Value<'scope>, mut args: Vec<Value<'scope>>, mut new_target: Value<'scope>, level: usize, base: usize, ret: usize) -> Result<Prepared<'scope>, Error> {
+    #[expect(clippy::too_many_arguments, reason = "the parts of a construction, and whether it comes straight from the interpreter")]
+    fn prepare<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, mut callee: Value<'scope>, mut args: Vec<Value<'scope>>, mut new_target: Value<'scope>, level: usize, base: usize, ret: usize, dispatched: bool) -> Result<Prepared<'scope>, Error> {
         while let ValueKind::Object(o) = callee.kind() {
             let step = match &o.borrow().kind {
                 ObjectKind::Function(c) => CallStep::Closure(*c),
@@ -906,7 +915,7 @@ impl Executor<'_> {
                     Ok(Prepared::Frame(Self::open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
                 CallStep::Native(n) => {
-                    let r = self.native_at(a, level, new_target, |a| (n.f)(a, Value::Undefined, &args));
+                    let r = self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
@@ -1515,10 +1524,23 @@ impl Executor<'_> {
             a.defer_heap_limit();
             return false;
         }
-        self.collect_at_safepoint(a)
+        self.collect_at_safepoint(a, false)
     }
 
-    fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>) -> bool {
+    fn collect_in_native<'scope>(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
+        if !self.collectible.get() || self.raw.get() > 0 {
+            return false;
+        }
+        let mark = a.handles.len();
+        a.handles.extend_from_slice(held);
+        a.stop.take_collect();
+        self.collect_at_safepoint(a, true);
+        held.copy_from_slice(&a.handles[mark..mark + held.len()]);
+        a.handles.truncate(mark);
+        true
+    }
+
+    fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, full: bool) -> bool {
         let mut states: Vec<NonNull<State<'scope>>> = Vec::new();
         let mut at = self.active.0.get();
         while let Some(running) = at {
@@ -1542,7 +1564,7 @@ impl Executor<'_> {
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = a.heap_limit_pending() || answers.is_some();
+        let full = full || a.heap_limit_pending() || answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true
@@ -1632,7 +1654,7 @@ impl Executor<'_> {
     #[expect(clippy::too_many_arguments, reason = "the parts of a construction")]
     fn construct_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, args: Vec<Value<'scope>>, new_target: Value<'scope>, base: usize, ret: usize) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
-        match self.prepare(a, st, callee, args, new_target, level, base, ret)? {
+        match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
                 st.frames.push(next);
                 Ok(Flow::Frame)
@@ -2192,6 +2214,10 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         j8framework::CallSite { function: loaded.func.name.clone(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
     }
 
+    fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
+        self.collect_in_native(a, held)
+    }
+
     fn source_text(&self, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
         let range = loaded.func.source.clone()?;
@@ -2234,7 +2260,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut st = self.state(a);
-        match self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT) {
+        match self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, false) {
             Ok(Prepared::Frame(f)) => {
                 st.frames.push(f);
                 self.run_frame(a, st, level)
