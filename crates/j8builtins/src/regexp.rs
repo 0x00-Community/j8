@@ -129,6 +129,191 @@ impl Compiled {
     }
 }
 
+/// The text of a replace result, built a piece at a time. A piece that would take it past [`MAX_STRING_LENGTH`] code units is refused before it is
+/// copied, so the text never holds more than the longest string the replace may return.
+struct Spliced(Vec<u16>);
+
+impl Spliced {
+    fn with_capacity(units: usize) -> Self {
+        Self(Vec::with_capacity(units.min(MAX_STRING_LENGTH)))
+    }
+
+    /// The code units the text may still take.
+    fn room(&self) -> usize {
+        MAX_STRING_LENGTH - self.0.len()
+    }
+
+    fn put(&mut self, piece: Units<'_>) -> Result<(), StringTooLong> {
+        if piece.len() > self.room() {
+            return Err(StringTooLong);
+        }
+        match piece {
+            Units::Ascii(b) => self.0.extend(b.iter().map(|&c| u16::from(c))),
+            Units::Wide(w) => self.0.extend_from_slice(w),
+        }
+        Ok(())
+    }
+
+    fn put_units(&mut self, piece: &[u16]) -> Result<(), StringTooLong> {
+        self.put(Units::Wide(piece))
+    }
+}
+
+/// A piece of a replacement template (GetSubstitution).
+#[derive(Clone)]
+enum Piece {
+    /// Template text written as it is.
+    Text(core::ops::Range<usize>),
+    /// `$&`: the matched text.
+    Matched,
+    /// `` $` ``: the text before the match.
+    Before,
+    /// `$'`: the text after the match.
+    After,
+    /// `$n` or `$nn`: capture n, nothing when it did not take part.
+    Group(usize),
+    /// `$<name>`: the named group whose name is this range of the template.
+    Named(core::ops::Range<usize>),
+}
+
+/// A replacement template read into its pieces, once for all the matches that share how many captures they have and whether they have
+/// named groups.
+struct Template<'t> {
+    text: &'t [u16],
+    pieces: Vec<Piece>,
+    names: usize,
+}
+
+impl<'t> Template<'t> {
+    /// Reads `text` for matches with `groups` captures; `$<name>` is a piece only when the matches have named groups (`named`).
+    fn read(text: &'t [u16], groups: usize, named: bool) -> Self {
+        let dollar = u16::from(b'$');
+        let digit = |c: u16| char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10));
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut names = 0;
+        let literal = |pieces: &mut Vec<Piece>, at: core::ops::Range<usize>| match pieces.last_mut() {
+            Some(Piece::Text(r)) if r.end == at.start => r.end = at.end,
+            _ => pieces.push(Piece::Text(at)),
+        };
+        let mut i = 0;
+        while i < text.len() {
+            let Some(n) = text.get(i + 1).copied().filter(|_| text[i] == dollar) else {
+                literal(&mut pieces, i..i + 1);
+                i += 1;
+                continue;
+            };
+            match char::from_u32(u32::from(n)) {
+                Some('$') => {
+                    literal(&mut pieces, i..i + 1);
+                    i += 2;
+                }
+                Some('&') => {
+                    pieces.push(Piece::Matched);
+                    i += 2;
+                }
+                Some('`') => {
+                    pieces.push(Piece::Before);
+                    i += 2;
+                }
+                Some('\'') => {
+                    pieces.push(Piece::After);
+                    i += 2;
+                }
+                Some('<') if named => match text[i + 2..].iter().position(|&c| c == u16::from(b'>')) {
+                    Some(len) => {
+                        pieces.push(Piece::Named(i + 2..i + 2 + len));
+                        names += 1;
+                        i += len + 3;
+                    }
+                    None => {
+                        literal(&mut pieces, i..i + 1);
+                        i += 1;
+                    }
+                },
+                _ => {
+                    let d1 = digit(n);
+                    let two = d1.and_then(|d1| text.get(i + 2).copied().and_then(digit).map(|d2| (d1 * 10 + d2) as usize)).filter(|&k| k >= 1 && k <= groups);
+                    let one = d1.map(|d| d as usize).filter(|&k| k >= 1 && k <= groups);
+                    match (two, one) {
+                        (Some(k), _) => {
+                            pieces.push(Piece::Group(k));
+                            i += 3;
+                        }
+                        (None, Some(k)) => {
+                            pieces.push(Piece::Group(k));
+                            i += 2;
+                        }
+                        _ => {
+                            literal(&mut pieces, i..i + 1);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Self { text, pieces, names }
+    }
+
+    /// Whether the template is text alone, with nothing taken from the match.
+    fn plain(&self) -> Option<&'t [u16]> {
+        match self.pieces.as_slice() {
+            [] => Some(&[]),
+            [Piece::Text(r)] => Some(&self.text[r.clone()]),
+            _ => None,
+        }
+    }
+}
+
+/// Text a template takes from a match: a range of the subject, or a string (what a program's `exec` gave).
+#[derive(Clone, Copy)]
+enum Taken<'u, 'scope> {
+    Range(&'u [u16]),
+    Text(JsString<'scope>),
+}
+
+impl Taken<'_, '_> {
+    fn units(&self) -> Units<'_> {
+        match self {
+            Taken::Range(r) => Units::Wide(r),
+            Taken::Text(s) => s.units(),
+        }
+    }
+}
+
+/// What a template is filled with for one match: the subject, where the match starts, the matched text, its captures and the values of the named
+/// groups the template uses (in template order, see [`Regexps::names`]).
+struct Filling<'u, 'scope> {
+    units: &'u [u16],
+    position: usize,
+    matched: Taken<'u, 'scope>,
+    captures: &'u [Option<Taken<'u, 'scope>>],
+    names: &'u [Option<JsString<'scope>>],
+}
+
+impl Filling<'_, '_> {
+    /// How many code units template `t` makes for this match.
+    fn len(&self, t: &Template<'_>) -> usize {
+        self.texts(t).fold(0usize, |n, u| n.saturating_add(u.len()))
+    }
+
+    /// The text of each piece of `t` for this match, in order (nothing for a capture or a named group that did not take part).
+    fn texts<'t>(&'t self, t: &'t Template<'_>) -> impl Iterator<Item = Units<'t>> + 't {
+        let units = self.units;
+        let before = &units[..self.position.min(units.len())];
+        let matched = self.matched.units();
+        let after = &units[(self.position + matched.len()).min(units.len())..];
+        let mut names = self.names.iter();
+        t.pieces.iter().filter_map(move |p| match p {
+            Piece::Text(r) => Some(Units::Wide(&t.text[r.clone()])),
+            Piece::Matched => Some(matched),
+            Piece::Before => Some(Units::Wide(before)),
+            Piece::After => Some(Units::Wide(after)),
+            Piece::Group(k) => self.captures.get(k - 1).and_then(Option::as_ref).map(Taken::units),
+            Piece::Named(_) => names.next().and_then(Option::as_ref).map(|s| s.units()),
+        })
+    }
+}
+
 pub(crate) struct Regexps;
 
 impl Regexps {
@@ -1101,25 +1286,39 @@ impl Regexps {
         }
         let units = units.to_vec();
         let template: Vec<u16> = with.encode_utf16().collect();
-        let dollar = dollars != 0;
-        let mut out: Vec<u16> = Vec::with_capacity(units.len());
+        let t = Template::read(&template, found[0].groups.len(), false);
+        let too_long = |StringTooLong| a.string_too_long();
+        let mut captures = Vec::new();
+        // Nothing here can be seen by a program, so the result is measured before it is built: one past the length limit costs nothing.
+        let mut total = units.len();
+        for m in &found {
+            let len = match t.plain() {
+                Some(text) => text.len(),
+                None => {
+                    Self::captured(&units, m, &mut captures);
+                    Filling { units: &units, position: m.range.start, matched: Taken::Range(&units[m.range.clone()]), captures: &captures, names: &[] }.len(&t)
+                }
+            };
+            total = total.saturating_sub(m.range.len()).saturating_add(len);
+        }
+        if total > MAX_STRING_LENGTH {
+            return Err(a.string_too_long());
+        }
+        let mut out = Spliced::with_capacity(total);
         let mut next = 0;
-        for m in found {
+        for m in &found {
             let (start, end) = (m.range.start, m.range.end);
-            out.extend_from_slice(&units[next..start]);
-            if dollar {
-                let captures: Vec<Value<'scope>> = m.groups.iter().map(|g| Self::text(a, &units, g.clone())).collect();
-                out.extend(Self::substitution(a, &units[start..end], &units, start, &captures, Value::Undefined, &template)?);
+            out.put_units(&units[next..start]).map_err(too_long)?;
+            if let Some(text) = t.plain() {
+                out.put_units(text).map_err(too_long)?;
             } else {
-                out.extend_from_slice(&template);
-            }
-            if out.len() > MAX_STRING_LENGTH {
-                return Err(a.string_too_long());
+                Self::captured(&units, m, &mut captures);
+                Self::fill(a, &mut out, &t, &Filling { units: &units, position: start, matched: Taken::Range(&units[start..end]), captures: &captures, names: &[] })?;
             }
             next = end;
         }
-        out.extend_from_slice(&units[next..]);
-        Ok(Some(a.try_string_units(&out)?.into()))
+        out.put_units(&units[next..]).map_err(too_long)?;
+        Ok(Some(a.try_string_units(&out.0)?.into()))
     }
 
     fn regexp_exec<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
@@ -1399,75 +1598,39 @@ impl Regexps {
         Ok(a.iter_result(m, false).into())
     }
 
-    fn substitution<'scope>(a: &mut Scope<'scope, '_>, matched: &[u16], units: &[u16], position: usize, captures: &[Value<'scope>], named: Value<'scope>, template: &[u16]) -> Result<Vec<u16>, Error> {
-        let dollar = u16::from(b'$');
-        let digit = |c: u16| char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10));
-        let tail = (position + matched.len()).min(units.len());
-        let mut out = Vec::new();
-        let mut i = 0;
-        let m = captures.len();
-        while i < template.len() {
-            let c = template[i];
-            let Some(n) = template.get(i + 1).copied().filter(|_| c == dollar) else {
-                out.push(c);
-                i += 1;
-                continue;
-            };
-            match char::from_u32(u32::from(n)) {
-                Some('$') => {
-                    out.push(dollar);
-                    i += 2;
-                }
-                Some('&') => {
-                    out.extend_from_slice(matched);
-                    i += 2;
-                }
-                Some('`') => {
-                    out.extend_from_slice(&units[..position.min(units.len())]);
-                    i += 2;
-                }
-                Some('\'') => {
-                    out.extend_from_slice(&units[tail..]);
-                    i += 2;
-                }
-                Some('<') if named != Value::Undefined => match template[i + 2..].iter().position(|&c| c == u16::from(b'>')) {
-                    Some(len) => {
-                        let name = String::from_utf16_lossy(&template[i + 2..i + 2 + len]);
-                        let v = a.get_named(named, &name)?;
-                        if v != Value::Undefined {
-                            out.extend(a.to_string(v)?.encode_utf16());
-                        }
-                        i += len + 3;
-                    }
-                    None => {
-                        out.push(c);
-                        i += 1;
-                    }
-                },
-                _ => {
-                    let capture = |k: usize| -> Option<Value<'scope>> { captures.get(k.checked_sub(1)?).copied() };
-                    let d1 = digit(n);
-                    let two = d1.and_then(|d1| template.get(i + 2).copied().and_then(digit).map(|d2| (d1 * 10 + d2) as usize)).filter(|&k| k >= 1 && k <= m);
-                    let one = d1.map(|d| d as usize).filter(|&k| k >= 1 && k <= m);
-                    let (k, used) = match (two, one) {
-                        (Some(k), _) => (k, 3),
-                        (None, Some(k)) => (k, 2),
-                        _ => {
-                            out.push(c);
-                            i += 1;
-                            continue;
-                        }
-                    };
-                    if let Some(v) = capture(k)
-                        && v != Value::Undefined
-                    {
-                        out.extend(a.to_string(v)?.encode_utf16());
-                    }
-                    i += used;
-                }
+    /// The captures of match `m` of `units`, in `captures`.
+    fn captured<'u>(units: &'u [u16], m: &Found, captures: &mut Vec<Option<Taken<'u, '_>>>) {
+        captures.clear();
+        captures.extend(m.groups.iter().map(|g| g.clone().map(|r| Taken::Range(&units[r]))));
+    }
+
+    /// The values of the named groups template `t` uses, read from the match's groups object in template order (GetSubstitution reads each one when
+    /// it comes to it; nothing else it does can be seen by a program, so reading them first gives the same result).
+    fn names<'scope>(a: &mut Scope<'scope, '_>, t: &Template<'_>, groups: Value<'scope>) -> Result<Vec<Option<JsString<'scope>>>, Error> {
+        let mut names = Vec::with_capacity(t.names);
+        for p in &t.pieces {
+            if let Piece::Named(r) = p {
+                let name = String::from_utf16_lossy(&t.text[r.clone()]);
+                let v = a.get_named(groups, &name)?;
+                names.push(if v == Value::Undefined { None } else { Some(a.to_string(v)?) });
             }
         }
-        Ok(out)
+        Ok(names)
+    }
+
+    /// Writes the replacement template `t` makes for one match onto `out` (GetSubstitution). It is measured first and refused with a RangeError,
+    /// none of it written, when it would take `out` past the string length limit: a short template that repeats a long match many times costs
+    /// nothing before it is refused.
+    fn fill(a: &Scope<'_, '_>, out: &mut Spliced, t: &Template<'_>, f: &Filling<'_, '_>) -> Result<(), Error> {
+        let len = f.len(t);
+        if len > out.room() {
+            return Err(a.string_too_long());
+        }
+        out.0.reserve(len);
+        for u in f.texts(t) {
+            out.put(u).map_err(|StringTooLong| a.string_too_long())?;
+        }
+        Ok(())
     }
 
     fn replace_quick<'scope>(a: &mut Scope<'scope, '_>, rx: JsObject<'scope>, last: f64, s: JsString<'scope>, with: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
@@ -1508,55 +1671,60 @@ impl Regexps {
                 Self::step_last_index(a, r, &units, unicode)?;
             }
         }
-        let mut out: Vec<u16> = Vec::new();
+        let template: Vec<u16> = if functional { Vec::new() } else { a.to_string(with)?.encode_utf16().collect() };
+        let mut out = Spliced::with_capacity(units.len());
         let mut next = 0;
         for result in results {
             let len = a.length_of_array_like(result)?;
             let n_captures = (len - 1.0).max(0.0);
             let matched = a.get_index(result, 0.0)?;
-            let matched: Vec<u16> = a.to_string(matched)?.encode_utf16().collect();
+            let matched = a.to_string(matched)?;
             let pos = a.get_named(result, "index")?;
             let pos = a.to_integer_or_infinity(pos)?;
             #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
             let pos = pos.clamp(0.0, units.len() as f64);
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, length]")]
             let position = pos as usize;
-            let mut captures = Vec::new();
+            let mut captures: Vec<Option<JsString<'scope>>> = Vec::new();
             let mut k = 1.0;
             while k <= n_captures {
                 let c = a.get_index(result, k)?;
-                captures.push(if c == Value::Undefined { c } else { a.to_string(c)?.into() });
+                captures.push(if c == Value::Undefined { None } else { Some(a.to_string(c)?) });
                 k += 1.0;
             }
             let named = a.get_named(result, "groups")?;
-            let replacement: Vec<u16> = if functional {
-                let mut call_args = alloc::vec![a.string_units(&matched).into()];
-                call_args.extend(captures.iter().copied());
+            let replacement = if functional {
+                let mut call_args = alloc::vec![matched.into()];
+                call_args.extend(captures.iter().map(|c| c.map_or(Value::Undefined, Value::from)));
                 call_args.push(pos.into());
                 call_args.push(s.into());
                 if named != Value::Undefined {
                     call_args.push(named);
                 }
                 let v = a.call(with, Value::Undefined, &call_args)?;
-                a.to_string(v)?.encode_utf16().collect()
+                Ok(a.to_string(v)?)
             } else {
                 let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
-                let template: Vec<u16> = a.to_string(with)?.encode_utf16().collect();
-                Self::substitution(a, &matched, &units, position, &captures, named, &template)?
+                let t = Template::read(&template, captures.len(), named != Value::Undefined);
+                let names = Self::names(a, &t, named)?;
+                Err((t, names))
             };
             if position >= next {
-                out.extend_from_slice(&units[next..position]);
-                out.extend(replacement);
-                next = (position + matched.len()).min(units.len());
-                if out.len() > MAX_STRING_LENGTH {
-                    return Err(a.string_too_long());
+                out.put_units(&units[next..position]).map_err(|StringTooLong| a.string_too_long())?;
+                match replacement {
+                    Ok(r) => out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?,
+                    Err((t, names)) => {
+                        let captures: Vec<Option<Taken<'_, 'scope>>> = captures.iter().map(|c| c.map(Taken::Text)).collect();
+                        Self::fill(a, &mut out, &t, &Filling { units: &units, position, matched: Taken::Text(matched), captures: &captures, names: &names })?;
+                    }
                 }
+                next = (position + matched.utf16_len()).min(units.len());
             }
         }
         if next < units.len() {
-            out.extend_from_slice(&units[next..]);
+            out.put_units(&units[next..]).map_err(|StringTooLong| a.string_too_long())?;
         }
-        Ok(a.try_string_units(&out)?.into())
+        Ok(a.try_string_units(&out.0)?.into())
     }
 
     fn replace_symbol<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1892,24 +2060,36 @@ impl Regexps {
             }
             at = Strings::find(&units, &needle_units, p + needle_units.len().max(1));
         }
-        let mut out = Vec::new();
+        let t = Template::read(&template, 0, false);
+        let filling = |p: usize| Filling { units: &units, position: p, matched: Taken::Range(&needle_units), captures: &[], names: &[] };
+        let mut total = units.len();
+        if !functional {
+            // A template's replacements are measured before any is made: one past the length limit costs nothing.
+            for &p in &positions {
+                let len = t.plain().map_or_else(|| filling(p).len(&t), <[u16]>::len);
+                total = total.saturating_sub(needle_units.len()).saturating_add(len);
+            }
+            if total > MAX_STRING_LENGTH {
+                return Err(a.string_too_long());
+            }
+        }
+        let mut out = Spliced::with_capacity(total);
         let mut end = 0;
         for p in positions {
-            out.extend_from_slice(&units[end..p]);
-            let replacement: Vec<u16> = if functional {
+            out.put_units(&units[end..p]).map_err(|StringTooLong| a.string_too_long())?;
+            if functional {
                 let v = a.call(with, Value::Undefined, &[needle.into(), Self::index(p), s.into()])?;
-                a.to_string(v)?.encode_utf16().collect()
+                let r = a.to_string(v)?;
+                out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?;
+            } else if let Some(text) = t.plain() {
+                out.put_units(text).map_err(|StringTooLong| a.string_too_long())?;
             } else {
-                Self::substitution(a, &needle_units, &units, p, &[], Value::Undefined, &template)?
-            };
-            out.extend(replacement);
-            if out.len() > MAX_STRING_LENGTH {
-                return Err(a.string_too_long());
+                Self::fill(a, &mut out, &t, &filling(p))?;
             }
             end = p + needle_units.len();
         }
-        out.extend_from_slice(&units[end.min(units.len())..]);
-        Ok(a.try_string_units(&out)?.into())
+        out.put_units(&units[end.min(units.len())..]).map_err(|StringTooLong| a.string_too_long())?;
+        Ok(a.try_string_units(&out.0)?.into())
     }
 
     fn replace2<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, search: Value<'scope>, with: Value<'scope>) -> Option<Value<'scope>> {

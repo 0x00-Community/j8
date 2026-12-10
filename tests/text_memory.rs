@@ -141,6 +141,31 @@ fn a_list_past_the_limit_is_refused() {
 }
 
 #[test]
+fn a_replacement_repeating_the_match_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'a'.repeat(2 ** 19)", "return s.replace(/.+/, '$&'.repeat(1100))");
+}
+
+#[test]
+fn a_global_replace_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 16)", "return s.replace(/\\u00e9/g, 'b'.repeat(9000))");
+}
+
+#[test]
+fn a_replace_all_of_a_string_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 19)", "return s.replaceAll('\\u00e9', '$&'.repeat(1100))");
+}
+
+#[test]
+fn a_replacement_repeating_the_rest_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 19)", r#"return s.replace('\u00e9', "$'".repeat(1100))"#);
+}
+
+#[test]
+fn a_replacement_repeating_a_named_group_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'a'.repeat(2 ** 19)", "return s.replace(/(?<x>.+)/, '$<x>'.repeat(1100))");
+}
+
+#[test]
 fn text_under_the_limit_is_still_made() {
     with_loop(1024 * MIB, |js| {
         assert_eq!(eval(js, "return JSON.stringify(new Array(1e5).fill('ab')).length"), "500001");
@@ -150,5 +175,11 @@ fn text_under_the_limit_is_still_made() {
         assert_eq!(eval(js, "return new Intl.ListFormat('en').format(['a', 'b', 'c'])"), "a, b, and c");
         assert_eq!(eval(js, "return new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(new Set(['x', 'y'])).map((p) => p.type + ':' + p.value).join('|')"), "element:x|literal: or |element:y");
         assert_eq!(eval(js, "return new Intl.DurationFormat('en', { style: 'long' }).format({ hours: 1, minutes: 2 })"), "1 hour, 2 minutes");
+        assert_eq!(eval(js, r"return 'xaby'.replace(/(a)(b)/, '[$2$1|$&|$$|$`|$\'|$3|$<n>]')"), "x[ba|ab|$|x|y|$3|$<n>]y");
+        assert_eq!(eval(js, r"return '2026-12'.replace(/(?<y>\d+)-(?<m>\d+)/, '$<m>/$<y>$<z>')"), "12/2026");
+        assert_eq!(eval(js, r"return 'aXbXc'.replaceAll('X', '[$&$`]')"), "a[Xa]b[XaXb]c");
+        assert_eq!(eval(js, r"return '\u00e9a\u00e9'.replace(/\u00e9/g, '<$&>')"), "<\u{e9}>a<\u{e9}>");
+        assert_eq!(eval(js, r"return 'abc'.replace(/(?<l>b)/, (m, p1, off, str, g) => m + p1 + off + g.l)"), "abb1bc");
+        assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).replace(/a/g, '$&$&').length"), "131072");
     });
 }
