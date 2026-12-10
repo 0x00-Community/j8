@@ -1,8 +1,10 @@
 //! Text a builtin would make past the string length limit is refused before it is made: the bytes built outside the heap on the way stay small. Alone in its
-//! test binary, as it counts every allocation the process makes.
+//! test binary, as it counts every allocation the process makes, and one case at a time. A case that builds what it should refuse cannot take the machine
+//! down: the process aborts once the bytes allocated pass [`CEILING`].
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::num::NonZeroUsize;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use j8builtins::Builtins;
@@ -15,12 +17,25 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+/// More than any case needs (its input, at most 512 MiB, and the heap around it): past it a builtin is building what it should have refused.
+const CEILING: usize = 2 << 30;
+
+/// Count `bytes` more as live, and abort the process past [`CEILING`] (no allocation, no unwinding: it runs inside the allocator).
+fn grow(bytes: usize) {
+    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+    if live > CEILING {
+        std::process::abort();
+    }
+}
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(live, Ordering::Relaxed);
+            grow(layout.size());
         }
         p
     }
@@ -33,9 +48,8 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let q = unsafe { System.realloc(p, layout, size) };
         if !q.is_null() {
-            let live = LIVE.fetch_add(size, Ordering::Relaxed) + size - layout.size();
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            PEAK.fetch_max(live, Ordering::Relaxed);
+            grow(size);
         }
         q
     }
@@ -69,6 +83,7 @@ fn measured(js: &EventLoop<'_>, setup: &str, make: &str) -> (String, usize) {
 }
 
 fn with_loop<R>(limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let js = set.spawn(Executor::default(), &Builtins);
@@ -77,28 +92,63 @@ fn with_loop<R>(limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     })
 }
 
+/// `make` on the input `setup` makes under a heap limit of `limit` throws for a string past the length limit, with little built outside the heap.
+fn refused(limit: usize, setup: &str, make: &str) {
+    with_loop(limit, |js| {
+        let (result, grown) = measured(js, setup, make);
+        assert_eq!(result, TOO_LONG, "{make} on {setup}");
+        assert!(grown < 64 * MIB, "{make} on {setup}: {} MiB built outside the heap before it was refused", grown / MIB);
+    });
+}
+
 #[test]
-fn text_past_the_limit_is_refused_before_it_is_built() {
-    let cases = [
-        (256 * MIB, "new Array(1e6).fill('x'.repeat(1024))", "return JSON.stringify(s)"),
-        (1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify([s, s, s])"),
-        (1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify(new Array(20000).fill(s))"),
-        (2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toUpperCase()"),
-        (2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toLocaleUpperCase('de')"),
-        (2048 * MIB, "'\\ufdfa'.repeat(2 ** 25)", "return s.normalize('NFKD')"),
-    ];
-    for (limit, setup, make) in cases {
-        with_loop(limit, |js| {
-            let (result, grown) = measured(js, setup, make);
-            assert_eq!(result, TOO_LONG, "{make} on {setup}");
-            assert!(grown < 64 * MIB, "{make} on {setup}: {} MiB built outside the heap before it was refused", grown / MIB);
-        });
-    }
+fn json_of_many_short_strings_past_the_limit_is_refused() {
+    refused(256 * MIB, "new Array(1e6).fill('x'.repeat(1024))", "return JSON.stringify(s)");
+}
+
+#[test]
+fn json_of_three_long_strings_past_the_limit_is_refused() {
+    refused(1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify([s, s, s])");
+}
+
+#[test]
+fn json_of_one_long_string_many_times_is_refused() {
+    refused(1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify(new Array(20000).fill(s))");
+}
+
+#[test]
+fn upper_case_past_the_limit_is_refused() {
+    refused(2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toUpperCase()");
+}
+
+#[test]
+fn locale_upper_case_past_the_limit_is_refused() {
+    refused(2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toLocaleUpperCase('de')");
+}
+
+#[test]
+fn normalizing_past_the_limit_is_refused() {
+    refused(2048 * MIB, "'\\ufdfa'.repeat(2 ** 25)", "return s.normalize('NFKD')");
+}
+
+#[test]
+fn a_list_past_the_limit_is_refused() {
     with_loop(1024 * MIB, |js| {
-        assert_eq!(eval(js, "return new Intl.ListFormat('en').format(new Array(64).fill('a'.repeat(2 ** 24)))"), TOO_LONG);
+        let (result, grown) = measured(js, "'a'.repeat(2 ** 24)", "return new Intl.ListFormat('en').format(new Array(64).fill(s))");
+        assert_eq!(result, TOO_LONG);
+        assert!(grown < 64 * MIB, "{} MiB built outside the heap before it was refused", grown / MIB);
+    });
+}
+
+#[test]
+fn text_under_the_limit_is_still_made() {
+    with_loop(1024 * MIB, |js| {
         assert_eq!(eval(js, "return JSON.stringify(new Array(1e5).fill('ab')).length"), "500001");
         assert_eq!(eval(js, "return JSON.stringify(new Array(2e4).fill(1.5)).length"), "80001");
         assert_eq!(eval(js, "return '\\u00df'.repeat(1000).toUpperCase().length"), "2000");
         assert_eq!(eval(js, "return '\\ufdfa'.normalize('NFKD').length"), "18");
+        assert_eq!(eval(js, "return new Intl.ListFormat('en').format(['a', 'b', 'c'])"), "a, b, and c");
+        assert_eq!(eval(js, "return new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(new Set(['x', 'y'])).map((p) => p.type + ':' + p.value).join('|')"), "element:x|literal: or |element:y");
+        assert_eq!(eval(js, "return new Intl.DurationFormat('en', { style: 'long' }).format({ hours: 1, minutes: 2 })"), "1 hour, 2 minutes");
     });
 }
