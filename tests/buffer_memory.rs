@@ -387,13 +387,13 @@ fn values_live_across_a_collection_in_a_constructor_are_kept() {
         with_loop(jit, Some(64 * MIB), |js| {
             js.set_heap_room(Some(from_pool(&pool)));
             let text = "
-                class Mine extends Uint8Array {}
                 const objects = [];
                 let made = 0, sum = 0;
                 let keep = [new ArrayBuffer(100 * 2 ** 20), new ArrayBuffer(100 * 2 ** 20)];
                 for (let i = 0; i < 12; i++) {
                     const o = { i, s: 'x' + i, a: [i, i * 2] };
                     objects.push(o);
+                    class Mine extends Uint8Array { tag = 'mine' + i }
                     const proto = Object.create(Mine.prototype);
                     const ctor = function () {}.bind();
                     keep = null;
@@ -401,7 +401,7 @@ fn values_live_across_a_collection_in_a_constructor_are_kept() {
                     keep = [b, new ArrayBuffer(100 * 2 ** 20)];
                     b[1] = i;
                     sum += b[1] + o.a[1] + objects.length;
-                    if (Object.getPrototypeOf(b) === Mine.prototype && b.length === 100 * 2 ** 20 && o.s === 'x' + i && proto instanceof Mine && typeof ctor === 'function') made++;
+                    if (Object.getPrototypeOf(b) === Mine.prototype && b.tag === 'mine' + i && b.length === 100 * 2 ** 20 && o.s === 'x' + i && proto instanceof Mine && typeof ctor === 'function') made++;
                 }
                 globalThis.result = made + ' ' + sum + ' ' + objects.map((o) => o.s + o.a.join()).join('|').length;
             ";
