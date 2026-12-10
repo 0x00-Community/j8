@@ -94,22 +94,34 @@ impl Pieces {
 
 impl SmallStr {
     pub fn build(len: usize, fill: impl FnOnce(&mut Pieces)) -> Self {
+        match Self::try_build(len, |out| {
+            fill(out);
+            Ok::<(), core::convert::Infallible>(())
+        }) {
+            Ok(built) => built,
+            Err(never) => match never {},
+        }
+    }
+
+    /// As [`SmallStr::build`] for a fill that can fail part way through (a search it runs is stopped): the text
+    /// written so far is dropped and the error returned.
+    pub fn try_build<E>(len: usize, fill: impl FnOnce(&mut Pieces) -> Result<(), E>) -> Result<Self, E> {
         if let Ok(n) = u8::try_from(len)
             && len <= INLINE
         {
             let mut bytes = [0; INLINE];
             let mut pieces = Pieces { to: bytes.as_mut_ptr(), len, at: 0 };
-            fill(&mut pieces);
+            fill(&mut pieces)?;
             assert!(pieces.at == len, "the pieces add up to the announced length");
-            return Self(Repr::Inline { len: n, bytes });
+            return Ok(Self(Repr::Inline { len: n, bytes }));
         }
         let mut buf = Arc::<[u8]>::new_uninit_slice(len);
         let to = Arc::get_mut(&mut buf).expect("a fresh buffer").as_mut_ptr().cast::<u8>();
         let mut pieces = Pieces { to, len, at: 0 };
-        fill(&mut pieces);
+        fill(&mut pieces)?;
         assert!(pieces.at == len, "the pieces add up to the announced length");
         let raw = Arc::into_raw(unsafe { buf.assume_init() });
-        Self(Repr::Heap(unsafe { Arc::from_raw(raw as *const str) }))
+        Ok(Self(Repr::Heap(unsafe { Arc::from_raw(raw as *const str) })))
     }
 }
 
