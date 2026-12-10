@@ -26,7 +26,7 @@ use module::EVAL_FILE;
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
-pub use event_loop::{EventLoop, EventLoopSet, Ticket, CHECK, SLICE};
+pub use event_loop::{EventLoop, EventLoopSet, Reclaimer, Ticket, CHECK, SLICE};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 
@@ -1541,7 +1541,8 @@ impl Executor<'_> {
         let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
-        let full = a.heap_limit_pending();
+        let answers = a.stop.take_reclaim();
+        let full = a.heap_limit_pending() || answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true
@@ -1571,6 +1572,12 @@ impl Executor<'_> {
         a.context = a.mc.fetch(&context);
         drop(codes);
         a.recheck_heap_limit();
+        if collected {
+            a.settle_heap_room(answers.is_some());
+        }
+        for answer in answers.into_iter().flatten() {
+            answer();
+        }
         collected
     }
 

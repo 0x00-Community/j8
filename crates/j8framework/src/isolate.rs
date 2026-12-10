@@ -83,7 +83,8 @@ pub type HeapLimitCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + '
 /// Room for buffers beside the heap limit, from a budget the host keeps: called with the room held and the room wanted, it returns the room granted. A
 /// buffer that needs more room asks for the bytes all buffers would then hold, and is refused with a `RangeError` when the room granted is less; after a
 /// collection that left most of the room unused, the isolate asks for less, and the host takes back what is above the room it returns. Unlike
-/// [`HeapLimitCallback`] it is asked in the middle of running code, which then goes on, so it must not stop the isolate.
+/// [`HeapLimitCallback`] it is asked in the middle of running code, which then goes on, so it must not stop the isolate. When the budget is short it may
+/// wait a bounded time for other isolates to give room back (see `Reclaimer`), but never for work of this isolate's own thread.
 pub type HeapRoomCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
 
 /// Room kept for buffers past what they hold after a collection, so that a few new ones do not ask the host again at once.
@@ -152,12 +153,19 @@ impl HeapLimit<'_> {
         granted >= want
     }
 
-    /// After a collection, give back buffer room that what buffers still hold leaves mostly unused.
-    fn settle(&self, external: usize) {
+    /// After a collection, give back buffer room that what buffers still hold leaves mostly unused; when another isolate asked for the collection
+    /// (`short`), the budget is short, and all room past what buffers hold goes back.
+    pub(crate) fn settle(&self, external: usize, short: bool) {
         let mut rooms = self.rooms.borrow_mut();
         let Some(ask) = rooms.as_mut() else { return };
-        let keep = external.saturating_add(external / 2).saturating_add(ROOM_KEPT);
         let room = self.room.get();
+        if short {
+            if room > external {
+                self.room.set(ask(room, external).min(room));
+            }
+            return;
+        }
+        let keep = external.saturating_add(external / 2).saturating_add(ROOM_KEPT);
         if room > keep.saturating_mul(2) {
             self.room.set(ask(room, keep).min(room));
         }
@@ -203,6 +211,7 @@ pub struct Isolate<'p> {
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
     heap_room: Option<HeapRoomCallback<'p>>,
+    ran: bool,
     stack_size: usize,
     allow_atomics_wait: bool,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -232,6 +241,7 @@ impl<'p> Isolate<'p> {
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
             heap_room: None,
+            ran: false,
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -297,6 +307,7 @@ impl<'p> Isolate<'p> {
         let heap_limit = self.heap_limit.as_ref();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let shares = &mut self.shares;
+        self.ran = true;
         let carried = self.exception.take();
         let mut left = None;
         let mut collected = generation;
@@ -360,10 +371,36 @@ impl<'p> Isolate<'p> {
             self.generation += 1;
             self.shares.settle(&mut self.heap);
         }
+        if self.stop.wants_reclaim() {
+            self.serve_reclaim();
+            return;
+        }
         if self.heap.collect_if_needed() {
             self.generation += 1;
         }
         self.rearm_heap_limit();
+    }
+
+    /// Serve the full collections other threads asked for (see [`Termination::request_reclaim`]), outside any scope: collect, give back the buffer
+    /// room left unused, then answer. An isolate that has run nothing since it last served one has made no garbage since, and answers at once.
+    pub fn serve_reclaim(&mut self) {
+        let Some(answers) = self.stop.take_reclaim() else { return };
+        if self.ran {
+            self.stop.take_collect();
+            self.collect();
+            self.ran = false;
+            let used = self.heap_used();
+            if let Some(limit) = &self.heap_limit {
+                limit.collected_at.set(used);
+            }
+            self.rearm_heap_limit();
+        }
+        if let Some(limit) = &self.heap_limit {
+            limit.settle(self.heap.external(), true);
+        }
+        for answer in answers {
+            answer();
+        }
     }
 
     pub fn heap_used(&self) -> usize {
@@ -433,7 +470,7 @@ impl<'p> Isolate<'p> {
         }
         let external = self.heap.external();
         let bound = self.heap_limit.as_ref().map(|limit| {
-            limit.settle(external);
+            limit.settle(external, false);
             limit.bound(external)
         });
         self.heap.set_limit(bound);
@@ -442,5 +479,11 @@ impl<'p> Isolate<'p> {
     pub fn collect(&mut self) {
         self.heap.collect();
         self.generation += 1;
+    }
+}
+
+impl Drop for Isolate<'_> {
+    fn drop(&mut self) {
+        self.stop.close_reclaims();
     }
 }

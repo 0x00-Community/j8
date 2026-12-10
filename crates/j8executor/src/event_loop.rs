@@ -537,6 +537,7 @@ impl<'p> Lane<'p> {
             let tasks = &mut self.tasks;
             st.adopt(&self.js, |t| drop(tasks.add(t)));
         }
+        unsafe { self.js.state() }.isolate.serve_reclaim();
         self.take_in();
         self.tasks.set_slice(check);
         self.tasks.set_budget(budget);
@@ -874,6 +875,22 @@ impl<'p> Ticket<'p> {
     }
 }
 
+/// Asks an event loop's isolate, from any thread, for a full collection: running code collects at its next safe point, and an idle loop is woken to
+/// collect. A host whose isolates share a memory budget uses it when one of them is short, so that garbage another holds, maybe while it sits idle,
+/// goes back to the budget. Unlike an [`Interrupter`] it borrows nothing from the platform and can be kept anywhere.
+#[derive(Clone)]
+pub struct Reclaimer(Arc<Bell>);
+
+impl Reclaimer {
+    /// Ask for the collection; `answer` runs on the isolate's thread once it has collected and given back the buffer room it left unused, or is
+    /// dropped unrun when the isolate goes away first.
+    pub fn collect(&self, answer: impl FnOnce() + Send + 'static) {
+        if self.0.handle.0.request_reclaim(Box::new(answer)) {
+            self.0.ring();
+        }
+    }
+}
+
 pub struct EventLoop<'p> {
     bell: Arc<Bell>,
     submitted: Arc<Fifo<Submitted<'p>>>,
@@ -933,6 +950,11 @@ impl<'p> EventLoop<'p> {
 
     pub fn interrupter(&self) -> Interrupter<'p> {
         Interrupter::new(Arc::clone(&self.bell), Arc::clone(&self.interrupts))
+    }
+
+    /// A handle other threads use to ask this isolate for a full collection (see [`Reclaimer`]).
+    pub fn reclaimer(&self) -> Reclaimer {
+        Reclaimer(Arc::clone(&self.bell))
     }
 
     pub fn set_heap_limit(&self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>) {

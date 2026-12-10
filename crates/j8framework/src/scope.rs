@@ -225,6 +225,14 @@ impl<'scope> Scope<'scope, '_> {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }
 
+    /// After a collection at a safe point, give back the buffer room that what buffers still hold leaves mostly unused, or, when another isolate asked
+    /// for the collection (`short`), all room past what they hold, so that isolates drawing on the same budget can have it while this one runs on.
+    pub fn settle_heap_room(&self, short: bool) {
+        if let Some(limit) = self.heap_limit {
+            limit.settle(self.mc.gc_scope().external(), short);
+        }
+    }
+
     /// The collection the heap limit asked for cannot run yet: raw frames are on the stack (compiled code that called JS through a helper,
     /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the objects' limit is watched at
     /// twice its value: a heap whose objects double past the limit without a chance to collect is judged as it is (the callback may still raise

@@ -134,6 +134,10 @@ name = "buffer_memory"
 path = "tests/buffer_memory.rs"
 
 [[test]]
+name = "reclaim"
+path = "tests/reclaim.rs"
+
+[[test]]
 name = "crossheap"
 path = "tests/crossheap.rs"
 required-features = ["crossheap"]
