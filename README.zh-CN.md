@@ -7,16 +7,16 @@
 **字节码解释器 + JIT + 并行回收的堆 ([paragc](https://crates.io/crates/paragc)).**
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
-[![test262](https://img.shields.io/badge/test262-43%2C983%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#-test262)
-[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-许可证)
+[![test262](https://img.shields.io/badge/test262-43%2C983%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#test262)
+[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#许可证)
 
-[🇺🇸 English](README.md) · **🇨🇳 简体中文**
+[English](README.md) · 简体中文
 
 </div>
 
 ---
 
-## ⚡ j8 是什么
+## j8 是什么
 
 用 Rust 写的 JavaScript 引擎, 分层同 V8:
 
@@ -34,7 +34,7 @@
 | 对 V8 jitless | 耗时 **0.4×** (11 个基准几何平均) |
 | 对 V8 (带 JIT) | 耗时 **1.1×**, 见 [benchmark.md](samples/benchv8/benchmark.md) |
 
-## 📦 安装
+## 安装
 
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
@@ -63,7 +63,7 @@ isolate.enter(&cx, &executor, |scope| {
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/macros/USAGE.md](crates/macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
 
-## 🚀 快速开始
+## 快速开始
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
@@ -71,7 +71,7 @@ cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10
 cd samples/benchv8 && cargo run --release                   # 和 V8 对比的基准
 ```
 
-## 🧱 结构
+## 结构
 
 | crate | 职责 |
 |---|---|
@@ -89,7 +89,7 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 
 `samples/*` 是独立的包, 依赖已发布的 `j8`. dune（基于 j8 的 Node 兼容运行时）在独立仓库: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 
-## 📜 test262
+## test262
 
 ```sh
 git submodule update --init
@@ -100,7 +100,7 @@ J8_TEST262_VERBOSE=1  cargo test --release --test test262 -- <path>   # 列出�
 J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # 结果写回基线
 ```
 
-## 🧪 WebAssembly 规范测试
+## WebAssembly 规范测试
 
 `tests/wasm-testsuite` 是 [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) 子模块；顶层的 `.wast`
 文件就是 WebAssembly 3.0 核心（模块加断言共 65,244 条）。解释器（#70）全部通过：SIMD 与 relaxed SIMD、GC（struct、array、i31、类型转换、递归类型分组）和异常处理。
@@ -126,19 +126,19 @@ J8_WASMJSAPI_UPDATE=1  cargo test --release --test wasmjsapi   # 结果写回基
 J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
 ```
 
-## ✍️ 约定
+## 约定
 
-- 子模块私有 `mod`, 用 `pub use` 平铺导出; ⛔ `pub mod`
-- ⛔ `static` / `'static` (枚举里的 `&'static str` 除外)
+- 子模块私有 `mod`, 用 `pub use` 平铺导出; 不用 `pub mod`
+- 不用 `static` / `'static` (枚举里的 `&'static str` 除外)
 - 字符串反序列化后立即转枚举; 转换走 `From` / `TryFrom`
 - 源码不写注释; 文档在各 README 和 j8 之书里
 
-## 📄 许可证
+## 许可证
 
 MIT.
 
 <div align="center">
 
-[⬆️ 回到顶部](#top) · [🇺🇸 English](README.md)
+[回到顶部](#top) · [English](README.md)
 
 </div>
