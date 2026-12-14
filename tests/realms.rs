@@ -15,7 +15,7 @@ use j8platform::DefaultPlatform;
 /// `createRealm()`: a new realm whose global gets the same function, returned as its global object
 fn create_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let cx = a.create_realm(&Builtins);
-    a.enter_realm(cx, install)?;
+    a.enter_realm(cx, install_lifetime)?;
     Ok(cx.global.into())
 }
 
@@ -276,31 +276,134 @@ fn an_unhandled_rejection_is_reported_in_the_rejecting_realm() {
     assert_eq!(realm("inner"), Some(1), "{seen:?}");
 }
 
+/// `forgetRealm(f)`: the isolate stops rooting the realm `f` belongs to
+fn forget_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let f = args.first().and_then(|v| v.as_object()).ok_or_else(|| a.throw(j8framework::ErrorKind::Type, "forgetRealm takes a function"))?;
+    let realm = a.function_realm(f)?;
+    a.forget_realm(realm);
+    Ok(Value::Undefined)
+}
+
+/// `forgetHere()`: the isolate stops rooting the running realm
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn forget_here<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let realm = a.realm();
+    a.forget_realm(realm);
+    Ok(Value::Undefined)
+}
+
+fn install_lifetime(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+    install(a)?;
+    for (name, f) in [("forgetRealm", forget_realm as j8framework::NativeFn), ("forgetHere", forget_here)] {
+        let native = a.context.native(a.mc, f);
+        a.set_named(a.context.global.into(), name, native.into())?;
+    }
+    Ok(())
+}
+
+fn text_of<'p>(isolate: &mut Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, executor: &Executor<'_>, r: Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error>) -> String {
+    isolate.enter(cx, executor, |a| match r {
+        Ok(g) => {
+            let v = a.local(&g);
+            String::from(&**a.to_string(v).expect("ToString"))
+        }
+        Err(Error::Exception) => {
+            let v = a.take_exception();
+            format!("Uncaught {}", String::from(&**a.to_string(v).expect("ToString")))
+        }
+        Err(e) => panic!("not a completion: {e}"),
+    })
+}
+
 #[test]
-fn a_forgotten_realm_runs_its_functions_in_the_callers_realm() {
+fn a_forgotten_realm_lives_while_it_is_reachable_and_is_collected_after() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let executor = executor(jit);
+        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let cx = isolate.create_context(&Builtins);
+        isolate.enter(&cx, &executor, install_lifetime).expect("installed");
+        let r = executor.eval(&mut isolate, &cx, &Source { text: "var r = createRealm(); var f = r.eval('(function () { return [here(), []] })'); forgetRealm(f); 'ok'", file: "realms.js" });
+        assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
+        isolate.collect();
+        isolate.enter(&cx, &executor, |a| {
+            assert_eq!(a.realm_count(), 2, "jit {jit}: still reachable from the main realm's globals");
+            assert!(!a.realm_rooted(1));
+            assert!(a.realm_context(1).is_some());
+        });
+        let r = executor.eval(&mut isolate, &cx, &Source { text: "var [n, arr] = f(); [n, arr instanceof r.Array, arr instanceof Array, r.eval('[]') instanceof r.Array].join()", file: "realms.js" });
+        assert_eq!(text_of(&mut isolate, &cx, &executor, r), "1,true,false,true", "jit {jit}: a forgotten realm's functions still run in it");
+        let r = executor.eval(&mut isolate, &cx, &Source { text: "r = f = arr = n = undefined; 'dropped'", file: "realms.js" });
+        assert_eq!(text_of(&mut isolate, &cx, &executor, r), "dropped");
+        isolate.collect();
+        isolate.enter(&cx, &executor, |a| {
+            assert_eq!(a.realm_count(), 1, "jit {jit}: nothing reaches the forgotten realm any more");
+            assert!(a.realm_context(1).is_none());
+            assert_eq!(a.in_realm(1, |a| a.realm()), 0);
+        });
+    }
+}
+
+#[test]
+fn a_function_alone_keeps_its_forgotten_realm() {
     let platform = DefaultPlatform::default();
-    let executor = Executor::default();
+    let executor = executor(false);
     let mut isolate = Isolate::new(&platform, CreateParams::default());
     let cx = isolate.create_context(&Builtins);
-    isolate.enter(&cx, &executor, install).expect("installed");
-    let r = executor.eval(&mut isolate, &cx, &Source { text: "var r = createRealm(); var f = r.eval('(function () { return here() })'); [realmOf(r.here), f()].join()", file: "realms.js" });
-    let before = isolate.enter(&cx, &executor, |a| {
-        let v = a.local(&r.expect("ran"));
-        String::from(&**a.to_string(v).expect("ToString"))
-    });
-    assert_eq!(before, "1,1");
-    isolate.enter(&cx, &executor, |a| {
-        assert_eq!(a.realm_count(), 2);
-        a.forget_realm(1);
-        assert_eq!(a.realm_count(), 1);
-        assert!(a.realm_context(1).is_none());
-    });
-    let r = executor.eval(&mut isolate, &cx, &Source { text: "[realmOf(r.here), f(), r.eval('[]') instanceof r.Array].join()", file: "realms.js" });
-    let after = isolate.enter(&cx, &executor, |a| {
-        let v = a.local(&r.expect("ran"));
-        String::from(&**a.to_string(v).expect("ToString"))
-    });
-    assert_eq!(after, "0,0,false");
+    isolate.enter(&cx, &executor, install_lifetime).expect("installed");
+    let r = executor.eval(&mut isolate, &cx, &Source { text: "var f = createRealm().eval('(function () { return [here(), [] instanceof Array, typeof globalThis.createRealm].join() })'); forgetRealm(f); 'ok'", file: "realms.js" });
+    assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
+    isolate.collect();
+    let r = executor.eval(&mut isolate, &cx, &Source { text: "f()", file: "realms.js" });
+    assert_eq!(text_of(&mut isolate, &cx, &executor, r), "1,true,function");
+}
+
+#[test]
+fn forgotten_realms_do_not_pile_up() {
+    let platform = DefaultPlatform::default();
+    let executor = executor(false);
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let cx = isolate.create_context(&Builtins);
+    isolate.enter(&cx, &executor, install_lifetime).expect("installed");
+    let churn = "for (let i = 0; i < 60; i++) { const w = createRealm(); w.eval('var big = new Array(10000).fill(0).map((_, i) => ({ i }))'); forgetRealm(w.here) } 'ok'";
+    // a collection clears the weak hold on a realm nothing reaches; the context itself goes in the next one
+    let mut sizes = Vec::new();
+    for _ in 0..5 {
+        let r = executor.eval(&mut isolate, &cx, &Source { text: churn, file: "realms.js" });
+        assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
+        isolate.collect();
+        isolate.collect();
+        sizes.push(isolate.heap_used());
+    }
+    let (first, last) = (sizes[0], sizes[1..].iter().copied().max().expect("rounds"));
+    isolate.enter(&cx, &executor, |a| assert_eq!(a.realm_count(), 1));
+    // each realm holds 10000 objects (well over 100 KiB), so keeping them would grow the heap by megabytes a round;
+    // what is left is the heap's page granularity
+    assert!(last < first * 2, "the heap grew from {first} to {last} bytes over 300 forgotten realms: {sizes:?}");
+}
+
+#[test]
+fn a_realm_forgotten_while_its_code_runs_stays_until_it_returns() {
+    let platform = DefaultPlatform::default();
+    let executor = executor(false);
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(core::num::NonZeroUsize::new(256 << 10).expect("nonzero")), ..CreateParams::default() });
+    let cx = isolate.create_context(&Builtins);
+    isolate.enter(&cx, &executor, install_lifetime).expect("installed");
+    let before = isolate.gc_cycles();
+    let text = "
+        function churn() { let keep = null; for (let i = 0; i < 200000; i++) keep = { a: [i], s: 'x' + i }; return keep.a[0] }
+        createRealm().eval(`(function (cb) {
+            forgetHere();
+            const inner = cb();
+            let mine = null;
+            for (let i = 0; i < 100000; i++) mine = [i];
+            return [here(), inner, mine instanceof Array, Object.getPrototypeOf(mine) === Array.prototype].join();
+        })`)(churn)";
+    let r = executor.eval(&mut isolate, &cx, &Source { text, file: "realms.js" });
+    assert_eq!(text_of(&mut isolate, &cx, &executor, r), "1,199999,true,true");
+    assert!(isolate.gc_cycles() - before >= 3, "collections ran while the forgotten realm's code was on the stack");
+    isolate.collect();
+    isolate.enter(&cx, &executor, |a| assert_eq!(a.realm_count(), 1));
 }
 
 #[test]

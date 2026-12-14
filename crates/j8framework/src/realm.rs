@@ -1,17 +1,24 @@
 use core::cell::RefCell;
 
 use crate::context::{Context, Intrinsics, NO_REALM};
-use crate::{ContextBrand, Mutation, Scope, ScopeGlobal, ScopeLocal};
+use crate::{ContextBrand, Mutation, Scope, ScopeGlobal, ScopeLocal, Weak};
 
-/// The realms registered in an isolate, by number. A realm stays registered (and alive) until
-/// [`Scope::forget_realm`]; afterwards its functions run in their caller's realm.
+/// How the isolate holds a realm: as a root until [`Scope::forget_realm`], weakly after that, so a forgotten realm
+/// lives on (and its functions keep running in it) while its global object, its functions or running code reach it,
+/// and is collected once nothing does
+enum Hold<'i> {
+    Root(ScopeGlobal<'i, ContextBrand>),
+    Weak(Weak<'i, ContextBrand>),
+}
+
+/// The realms registered in an isolate, by number. Numbers are never reused: compiled code names its realm by number.
 #[derive(Default)]
 pub struct Realms<'i> {
-    held: RefCell<alloc::vec::Vec<Option<ScopeGlobal<'i, ContextBrand>>>>,
+    held: RefCell<alloc::vec::Vec<Option<Hold<'i>>>>,
     hook: core::cell::Cell<Option<fn(u64)>>,
 }
 
-impl<'i> Realms<'i> {
+impl Realms<'_> {
     pub(crate) fn next_id(&self) -> u32 {
         u32::try_from(self.held.borrow().len()).ok().filter(|&id| id != NO_REALM).expect("fewer than 2^32 - 1 realms in an isolate")
     }
@@ -22,25 +29,51 @@ impl<'i> Realms<'i> {
         if held.len() <= at {
             held.resize_with(at + 1, || None);
         }
-        held[at] = Some(mc.stash::<ContextBrand>(cx));
+        held[at] = Some(Hold::Root(mc.stash::<ContextBrand>(cx)));
     }
 
     fn get<'scope>(&self, mc: &Mutation<'scope>, id: u32) -> Option<ScopeLocal<'scope, Context<'scope>>> {
-        let held = self.held.borrow();
-        held.get(id as usize)?.as_ref().map(|g| mc.fetch(g))
+        let mut held = self.held.borrow_mut();
+        let slot = held.get_mut(id as usize)?;
+        let found = match slot.as_ref()? {
+            Hold::Root(g) => Some(mc.fetch(g)),
+            Hold::Weak(w) => mc.upgrade(w),
+        };
+        if found.is_none() {
+            *slot = None;
+        }
+        found
     }
 
-    fn forget(&self, id: u32) -> Option<ScopeGlobal<'i, ContextBrand>> {
-        self.held.borrow_mut().get_mut(id as usize).and_then(Option::take)
+    fn rooted(&self, id: u32) -> bool {
+        matches!(self.held.borrow().get(id as usize), Some(Some(Hold::Root(_))))
+    }
+
+    fn forget(&self, mc: &Mutation<'_>, id: u32) {
+        let mut held = self.held.borrow_mut();
+        let Some(slot) = held.get_mut(id as usize) else { return };
+        if let Some(Hold::Root(g)) = slot {
+            let weak = mc.weak::<ContextBrand>(mc.fetch(g));
+            *slot = Some(Hold::Weak(weak));
+        }
     }
 
     fn len(&self) -> usize {
-        self.held.borrow().iter().filter(|r| r.is_some()).count()
+        self.held
+            .borrow()
+            .iter()
+            .filter(|r| match r {
+                Some(Hold::Root(_)) => true,
+                Some(Hold::Weak(w)) => !w.is_cleared(),
+                None => false,
+            })
+            .count()
     }
 }
 
-/// The realm to go back to after running something in another one. A registered realm is found again by number, so
-/// a collection that moves contexts in the meantime does no harm; an unregistered one is held as a root.
+/// The realm to go back to after running something in another one. A realm the isolate roots is found again by
+/// number, so a collection that moves contexts in the meantime does no harm; any other (unregistered or forgotten) is
+/// held as a root until then.
 pub struct Outer<'i> {
     realm: u32,
     held: Option<ScopeGlobal<'i, ContextBrand>>,
@@ -53,12 +86,17 @@ impl<'scope> Scope<'scope, '_> {
         self.context.realm
     }
 
-    /// How many realms the isolate holds
+    /// How many realms of the isolate are alive: the registered ones and the forgotten ones not collected yet
     pub fn realm_count(&self) -> usize {
         self.realms.len()
     }
 
-    /// A registered realm by number
+    /// Whether the isolate holds `realm` as a root (it is registered and not forgotten)
+    pub fn realm_rooted(&self, realm: u32) -> bool {
+        realm != NO_REALM && self.realms.rooted(realm)
+    }
+
+    /// A realm by number: a registered one, or a forgotten one that is still alive
     pub fn realm_context(&self, realm: u32) -> Option<ScopeLocal<'scope, Context<'scope>>> {
         if realm == NO_REALM {
             return None;
@@ -76,10 +114,14 @@ impl<'scope> Scope<'scope, '_> {
         cx
     }
 
-    /// Drop the isolate's hold on a realm. Its objects live on while referenced; calling one of its functions after
-    /// this runs it in the caller's realm.
+    /// Stop holding a realm as a root. It stays alive, and its functions keep running in it, while its global object,
+    /// a function made by its code or code running in it reaches it; once nothing does, a collection frees it.
+    /// A native function made in it ([`Context::native`]) does not keep it alive: called after the realm is gone,
+    /// it runs in its caller's realm.
     pub fn forget_realm(&mut self, realm: u32) {
-        drop(self.realms.forget(realm));
+        if realm != NO_REALM {
+            self.realms.forget(self.mc, realm);
+        }
     }
 
     /// GetFunctionRealm (ECMA-262 §7.3.24): the realm a function object belongs to; the running realm for one that
@@ -141,8 +183,8 @@ impl<'scope> Scope<'scope, '_> {
         r
     }
 
-    /// Run `f` in the registered realm `realm`; in the running one when `realm` is [`NO_REALM`], already running, or
-    /// no longer registered
+    /// Run `f` in the realm `realm`; in the running one when `realm` is [`NO_REALM`], already running, or no longer
+    /// alive
     #[inline]
     pub fn in_realm<R>(&mut self, realm: u32, f: impl FnOnce(&mut Self) -> R) -> R {
         if realm == NO_REALM || realm == self.context.realm {
@@ -157,7 +199,7 @@ impl<'scope> Scope<'scope, '_> {
     /// Switch to `cx`, returning how to come back ([`Scope::come_back`])
     pub fn leave_for(&mut self, cx: ScopeLocal<'scope, Context<'scope>>) -> Outer<'static> {
         let realm = self.context.realm;
-        let held = (realm == NO_REALM || self.realms.get(self.mc, realm).is_none_or(|known| !ScopeLocal::ptr_eq(known, self.context))).then(|| self.mc.stash::<ContextBrand>(self.context));
+        let held = (!self.realm_rooted(realm) || self.realms.get(self.mc, realm).is_none_or(|known| !ScopeLocal::ptr_eq(known, self.context))).then(|| self.mc.stash::<ContextBrand>(self.context));
         self.set_context(cx);
         Outer { realm, held }
     }

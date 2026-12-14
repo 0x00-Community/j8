@@ -229,3 +229,38 @@ fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns(
 fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns_compiled() {
     nested_runs_to_the_end(true, true);
 }
+
+/// `makeRealm()`: a new realm's global object
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn make_realm<'scope>(a: &mut j8framework::Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(a.create_realm(&Builtins).global.into())
+}
+
+/// `forgetRealm(f)`: the isolate stops rooting the realm of function `f`
+fn forget_realm<'scope>(a: &mut j8framework::Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let Some(f) = args.first().and_then(|v| v.as_object()) else { return Ok(Value::Undefined) };
+    let realm = a.function_realm(f)?;
+    a.forget_realm(realm);
+    Ok(Value::Undefined)
+}
+
+#[test]
+fn forgotten_realms_are_collected_before_the_limit_stops_the_page() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            js.enter(|a| {
+                for (name, f) in [("makeRealm", make_realm as j8framework::NativeFn), ("forgetRealm", forget_realm)] {
+                    let native = a.context.native(a.mc, f);
+                    a.set_named(a.context.global.into(), name, native.into())?;
+                }
+                Ok::<(), Error>(())
+            })
+            .expect("installed");
+            // each realm keeps 4 MB in its global object: 400 MB of realms in all, through a 32 MB heap
+            let text = "for (let i = 0; i < 100; i++) { const w = makeRealm(); const fill = new w.Function('globalThis.keep = []; for (let i = 0; i < 4000; i++) keep.push(new Array(128).fill(i))'); fill(); forgetRealm(fill) }";
+            let r = run(js, text, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}

@@ -1186,6 +1186,9 @@ impl Executor<'_> {
     fn function_object<'scope>(&self, a: &Scope<'scope, '_>, mut closure: Closure<'scope>) -> JsObject<'scope> {
         let loaded = self.function(closure.func);
         closure.code = Some(loaded.code());
+        if closure.realm.is_none() && loaded.realm != j8framework::NO_REALM {
+            closure.realm = if a.context.realm == loaded.realm { Some(a.context) } else { a.realm_context(loaded.realm) };
+        }
         let func = &loaded.func;
         let proto = match (loaded.generator, loaded.asynchronous) {
             (true, true) => a.context.async_generator_function_proto,
@@ -1658,7 +1661,7 @@ impl Executor<'_> {
         let running = Running { state: NonNull::from(&st).cast(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
         let entry = a.realm();
-        let unregistered = (entry == j8framework::NO_REALM).then(|| a.mc.stash::<j8framework::ContextBrand>(a.context));
+        let unregistered = (!a.realm_rooted(entry)).then(|| a.mc.stash::<j8framework::ContextBrand>(a.context));
         let mut b = Budget::new(a.stop, *budget);
         let r = loop {
             match self.run(a, &mut st, &mut b) {
@@ -1767,6 +1770,10 @@ impl Executor<'_> {
         values.push(pending.unwrap_or(Value::Undefined));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
         let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
+        let mut running: Vec<u32> = codes.iter().map(|c| unsafe { c.get::<Loaded>() }.realm).filter(|&r| !a.realm_rooted(r)).collect();
+        running.sort_unstable();
+        running.dedup();
+        let running: Vec<_> = running.into_iter().filter_map(|r| a.realm_context(r)).map(|cx| a.mc.stash::<j8framework::ContextBrand>(cx)).collect();
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
         let full = a.stop.take_full_collect() | a.heap_limit_pending();
@@ -1798,6 +1805,7 @@ impl Executor<'_> {
             let _ = a.mc.raise(thrown);
         }
         a.context = a.mc.fetch(&context);
+        drop(running);
         drop(codes);
         a.recheck_heap_limit();
         collected

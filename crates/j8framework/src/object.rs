@@ -165,11 +165,14 @@ pub struct Closure<'scope> {
     pub func: FuncId,
     pub env: Option<JsEnv<'scope>>,
     pub code: Option<Code>,
+    /// The realm the function was made in, so a function keeps its realm alive (after `Scope::forget_realm`) while
+    /// it can still be called
+    pub realm: Option<ScopeLocal<'scope, crate::Context<'scope>>>,
 }
 
 impl<'scope> Closure<'scope> {
     pub fn new(func: FuncId, env: Option<JsEnv<'scope>>) -> Self {
-        Self { func, env, code: None }
+        Self { func, env, code: None, realm: None }
     }
 }
 
