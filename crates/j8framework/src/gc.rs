@@ -108,6 +108,14 @@ impl<'scope> Mutation<'scope> {
         self.generation.set(self.generation.get() + 1);
     }
 
+    /// A full collection that keeps no spare empty blocks and gives free pages back, so that `used` afterwards is what the heap holds. A plain
+    /// collection keeps as many empty blocks as were allocated since the last one; after a long stretch without a collection (raw frames on the
+    /// stack) that is most of the heap, and a heap limit judged on it would stop a script whose live data fits.
+    pub unsafe fn shrink_here(&self) {
+        unsafe { (*self.m.as_ptr()).shrink() };
+        self.generation.set(self.generation.get() + 1);
+    }
+
     pub unsafe fn collect_here(&self) -> bool {
         let collected = unsafe { (*self.m.as_ptr()).collect_if_needed() };
         if collected {

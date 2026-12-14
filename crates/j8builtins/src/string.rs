@@ -29,7 +29,7 @@ impl Strings {
         Ok(Self::this(a, this)?.encode_utf16().collect())
     }
 
-    fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
+    pub(crate) fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
         match s.units() {
             Units::Ascii(b) => {
                 let end = r.end.min(b.len());
@@ -380,7 +380,7 @@ impl Strings {
             return Ok(a.string("").into());
         }
         #[expect(clippy::cast_precision_loss, reason = "length comparison; precision is sufficient")]
-        let total = s.encode_utf16().count() as f64 * n;
+        let total = s.utf16_len() as f64 * n;
         if total > MAX_STRING_LENGTH {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }

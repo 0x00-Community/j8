@@ -245,9 +245,22 @@ impl<'scope> JsStr<'scope> {
         self.units().get(i)
     }
 
+    // A view with units of its own starts at its owner's first unit (`extend` only builds those), so its units are the
+    // owner's from 0
     #[expect(clippy::cast_ptr_alignment)]
     pub fn wide(&self) -> Option<&[u16]> {
-        (!self.unit_ascii()).then(|| unsafe { core::slice::from_raw_parts(self.tail().add(self.capacity().next_multiple_of(2)).cast::<u16>(), self.utf16_len()) })
+        if self.unit_ascii() {
+            return None;
+        }
+        let base = match self.buf {
+            Some(b) => ScopeLocal::get(b).units_base(),
+            None => self.units_base(),
+        };
+        Some(unsafe { core::slice::from_raw_parts(base.cast::<u16>(), self.utf16_len()) })
+    }
+
+    fn units_base(&self) -> *const u8 {
+        unsafe { self.tail().add(self.capacity().next_multiple_of(2)) }
     }
 
     pub fn source_text(&self) -> String {
@@ -272,9 +285,12 @@ impl<'scope> JsStr<'scope> {
         mc.gc_scope().alloc_tail(s, tail, fill)
     }
 
+    // `cap` bytes, then room for `room` units when the string is not all ASCII. A string with spare bytes has as much
+    // room for units as for bytes: no text takes more UTF-16 units than UTF-8 bytes, so bytes that fit bring units that fit
     fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, lone: bool, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).ok().filter(|x| x & Self::LONE == 0).expect("a string is shorter than 2 GiB");
-        let wide = if len == units && !lone { 0 } else { 2 * units };
+        let room = if cap > len { cap } else { units };
+        let wide = if len == units && !lone { 0 } else { 2 * room };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
         let mark = if lone { Self::LONE } else { 0 };
         let s = Self {
@@ -288,7 +304,7 @@ impl<'scope> JsStr<'scope> {
         };
         Self::place(mc, s, head + wide, |t| {
             let (bytes, rest) = t.split_at_mut(head);
-            fill(&mut bytes[..len], &mut rest[..wide]);
+            fill(&mut bytes[..len], &mut rest[..wide.min(2 * units)]);
         })
     }
 
@@ -362,6 +378,12 @@ impl<'scope> JsStr<'scope> {
         }
     }
 
+    // A long result keeps as much spare as it is long, so a string appended to again and again is copied O(log n) times:
+    // the next append writes into the spare (`extend`) when it continues the last text written there
+    fn spare(total: usize) -> usize {
+        if total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total }
+    }
+
     pub fn concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> ScopeLocal<'scope, Self> {
         if b.len == 0 {
             return a;
@@ -374,15 +396,12 @@ impl<'scope> JsStr<'scope> {
             return Self::alloc_units(mc, &units);
         }
         let total = a.byte_len() + b.byte_len();
-        let ascii = a.unit_ascii() && b.unit_ascii();
-        if ascii
-            && total >= EXTEND_MIN
-            && let Some(s) = Self::extend(mc, a, b)
+        if total >= EXTEND_MIN
+            && let Some(s) = Self::extend(mc, a, b.as_bytes(), b.units())
         {
             return s;
         }
-        let cap = if ascii && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, a.utf16_len() + b.utf16_len(), cap, false, |bytes, wide| {
+        Self::own(mc, total, a.utf16_len() + b.utf16_len(), Self::spare(total), false, |bytes, wide| {
             let at = Self::write(bytes, a.as_bytes());
             Self::write(&mut bytes[at..], b.as_bytes());
             let at = Self::write_units(wide, a.units().iter());
@@ -398,77 +417,77 @@ impl<'scope> JsStr<'scope> {
         if s.len == 0 {
             return Self::alloc_known(mc, core::str::from_utf8(extra).expect("appended text is ASCII"), true);
         }
-        if s.lone_surrogates() || !s.unit_ascii() {
-            return Self::concat_wide(mc, s, extra, extra_first);
+        if s.lone_surrogates() {
+            return Self::concat_lone(mc, s, extra, extra_first);
         }
         let total = s.byte_len() + extra.len();
         if !extra_first
             && total >= EXTEND_MIN
-            && let Some(v) = Self::extend_bytes(mc, s, extra)
+            && let Some(v) = Self::extend(mc, s, extra, Units::Ascii(extra))
         {
             return v;
         }
-        let cap = if !extra_first && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, total, cap, false, |bytes, _| {
-            let (first, second) = if extra_first { (extra, s.as_bytes()) } else { (s.as_bytes(), extra) };
+        // a prepend keeps no spare: an append could not continue it
+        let cap = if extra_first { total } else { Self::spare(total) };
+        Self::own(mc, total, s.utf16_len() + extra.len(), cap, false, |bytes, wide| {
+            let ((first, first_units), (second, second_units)) =
+                if extra_first { ((extra, Units::Ascii(extra)), (s.as_bytes(), s.units())) } else { ((s.as_bytes(), s.units()), (extra, Units::Ascii(extra))) };
             let at = Self::write(bytes, first);
             Self::write(&mut bytes[at..], second);
+            let at = Self::write_units(wide, first_units.iter());
+            Self::write_units(&mut wide[at..], second_units.iter());
         })
     }
 
     #[cold]
     #[inline(never)]
-    fn concat_wide(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
-        if s.lone_surrogates() {
-            let mut units = alloc::vec::Vec::with_capacity(s.utf16_len() + extra.len());
-            if extra_first {
-                units.extend(extra.iter().copied().map(u16::from));
-                units.extend(s.encode_utf16());
-            } else {
-                units.extend(s.encode_utf16());
-                units.extend(extra.iter().copied().map(u16::from));
-            }
-            return Self::alloc_units(mc, &units);
+    fn concat_lone(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
+        let mut units = alloc::vec::Vec::with_capacity(s.utf16_len() + extra.len());
+        if extra_first {
+            units.extend(extra.iter().copied().map(u16::from));
+            units.extend(s.encode_utf16());
+        } else {
+            units.extend(s.encode_utf16());
+            units.extend(extra.iter().copied().map(u16::from));
         }
-        let total = s.byte_len() + extra.len();
-        let units = s.utf16_len() + extra.len();
-        Self::own(mc, total, units, total, false, |bytes, wide| {
-            if extra_first {
-                let at = Self::write(bytes, extra);
-                Self::write(&mut bytes[at..], s.as_bytes());
-                let at = Self::write_units(wide, extra.iter().copied().map(u16::from));
-                Self::write_units(&mut wide[at..], s.units().iter());
-            } else {
-                let at = Self::write(bytes, s.as_bytes());
-                Self::write(&mut bytes[at..], extra);
-                let at = Self::write_units(wide, s.units().iter());
-                Self::write_units(&mut wide[at..], extra.iter().copied().map(u16::from));
-            }
-        })
+        Self::alloc_units(mc, &units)
     }
 
-    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Option<ScopeLocal<'scope, Self>> {
-        Self::extend_bytes(mc, a, b.as_str().as_bytes())
-    }
-
-    fn extend_bytes(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8]) -> Option<ScopeLocal<'scope, Self>> {
+    // Appends in place when `a` ends where the text written into its buffer ends: claims the bytes with one CAS on `used`
+    // and writes them (and their units, when the buffer keeps units) after `a`. The units of a prefix follow from its
+    // bytes, so whoever claims a byte range owns the matching unit range too. Strings with lone surrogates are not
+    // extended (a low surrogate could pair with a high one before it).
+    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8], units: Units<'_>) -> Option<ScopeLocal<'scope, Self>> {
+        debug_assert!(!a.lone_surrogates(), "a lone surrogate is never extended");
         let (own, start) = Self::backing(a);
+        let wide = !own.unit_ascii();
+        if own.lone_surrogates() || (matches!(units, Units::Wide(_)) && !wide) || (wide && start != 0) {
+            return None;
+        }
         let end = start + a.byte_len();
         if own.capacity().checked_sub(end)? < bytes.len() {
             return None;
         }
         let (from, to) = (u32::try_from(end).ok()?, u32::try_from(end + bytes.len()).ok()?);
         own.used.compare_exchange(from, to, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed).ok()?;
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), own.as_ptr().cast_mut().add(1).cast::<u8>().add(end), bytes.len()) };
-        Some(Self::view(mc, own, start, a.byte_len() + bytes.len()))
+        let tail = own.as_ptr().cast_mut().wrapping_add(1).cast::<u8>();
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), tail.add(end), bytes.len()) };
+        if wide {
+            // within the room: a.utf16_len() + units.len() <= end + bytes.len() <= capacity, the room of a buffer with spare
+            let at = own.capacity().next_multiple_of(2) + 2 * a.utf16_len();
+            let to = unsafe { core::slice::from_raw_parts_mut(tail.add(at).cast::<MaybeUninit<u8>>(), 2 * units.len()) };
+            Self::write_units(to, units.iter());
+        }
+        Some(Self::view(mc, own, start, a.byte_len() + bytes.len(), a.utf16_len() + units.len()))
     }
 
-    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize) -> ScopeLocal<'scope, Self> {
+    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize, units: usize) -> ScopeLocal<'scope, Self> {
+        debug_assert!(len == units || start == 0, "a view with units of its own starts at its owner's start");
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let view = Self {
             buf: Some(own),
             len: n(len),
-            units: n(len),
+            units: n(units),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             start: n(start),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -487,7 +506,7 @@ impl<'scope> JsStr<'scope> {
             Some(_) if piece.len() == text.len() => of,
             Some(at) if of.unit_ascii() && piece.len() >= VIEW_MIN => {
                 let (own, start) = Self::backing(of);
-                Self::view(mc, own, start + at, piece.len())
+                Self::view(mc, own, start + at, piece.len(), piece.len())
             }
             _ => Self::alloc_known(mc, piece, of.unit_ascii()),
         }
@@ -665,6 +684,71 @@ mod tests {
             let grown = JsStr::concat(mc, JsStr::concat(mc, JsStr::alloc(mc, "ab"), high), low);
             assert!(!grown.lone_surrogates(), "a high surrogate at the end of one piece joins the next low surrogate");
             assert_eq!(grown.as_str(), "ab\u{10200}", "D800 DE00 is U+10200");
+        });
+    }
+
+    fn owner<'scope>(s: crate::ScopeLocal<'scope, JsStr<'scope>>) -> *const JsStr<'scope> {
+        JsStr::backing(s).0.as_ptr()
+    }
+
+    fn same(s: &JsStr<'_>, want: &str) {
+        assert_eq!(s.as_str(), want, "the bytes");
+        assert_eq!(s.utf16_len(), want.encode_utf16().count(), "the unit count");
+        assert!(s.units().iter().eq(want.encode_utf16()), "the units");
+        assert_eq!(s.unit_ascii(), want.is_ascii(), "ASCII or not");
+    }
+
+    #[test]
+    fn non_ascii_appends_write_into_one_buffer() {
+        with_heap(|mc| {
+            let mut want = String::from("é");
+            let mut s = JsStr::alloc(mc, "é");
+            let mut owners = alloc::vec::Vec::new();
+            for i in 0..2000 {
+                let piece = match i % 4 {
+                    0 => "ab",
+                    1 => "ü€",
+                    2 => "😀",
+                    _ => "xyz-",
+                };
+                s = if i % 8 == 3 { JsStr::concat_ascii(mc, s, b"42", false) } else { JsStr::concat(mc, s, JsStr::alloc(mc, piece)) };
+                want.push_str(if i % 8 == 3 { "42" } else { piece });
+                if want.len() > super::EXTEND_MIN {
+                    owners.push(owner(s));
+                }
+                same(&s, &want);
+            }
+            owners.dedup();
+            assert!(owners.len() <= 10, "past the first long result the buffer doubles, so 2000 appends replace it a few times: {}", owners.len());
+        });
+    }
+
+    #[test]
+    fn non_ascii_forks_and_mixed_appends_stay_apart() {
+        with_heap(|mc| {
+            let base = JsStr::concat(mc, JsStr::alloc(mc, &"é".repeat(80)), JsStr::alloc(mc, "x"));
+            let one = JsStr::concat(mc, base, JsStr::alloc(mc, "ü"));
+            let other = JsStr::concat(mc, base, JsStr::alloc(mc, "ab"));
+            same(&base, &("é".repeat(80) + "x"));
+            same(&one, &("é".repeat(80) + "xü"));
+            same(&other, &("é".repeat(80) + "xab"));
+            assert_eq!(owner(one), owner(base), "the first continuation writes into the spare");
+            assert_ne!(owner(other), owner(base), "the second continuation is a copy");
+            let ascii = JsStr::concat(mc, JsStr::alloc(mc, &"a".repeat(100)), JsStr::alloc(mc, "b".repeat(40).as_str()));
+            let wide = JsStr::concat(mc, ascii, JsStr::alloc(mc, "ß"));
+            same(&wide, &("a".repeat(100) + &"b".repeat(40) + "ß"));
+            assert_ne!(owner(wide), owner(ascii), "an ASCII buffer keeps no units, so a non-ASCII append copies");
+            let more = JsStr::concat(mc, wide, JsStr::alloc(mc, "tail"));
+            same(&more, &("a".repeat(100) + &"b".repeat(40) + "ßtail"));
+            assert_eq!(owner(more), owner(wide), "then appends continue in place");
+            let cut = JsStr::piece(mc, more, &more.as_str()[10..60]);
+            let after = JsStr::concat(mc, cut, JsStr::alloc(mc, "ö"));
+            same(&after, &("a".repeat(50) + "ö"));
+            same(&more, &("a".repeat(100) + &"b".repeat(40) + "ßtail"));
+            let high = JsStr::alloc_units(mc, &[0xD83D]);
+            let lone = JsStr::concat(mc, JsStr::concat(mc, JsStr::alloc(mc, &"é".repeat(100)), high), JsStr::alloc_units(mc, &[0xDE00]));
+            assert!(!lone.lone_surrogates(), "a pair split over two appends joins");
+            assert_eq!(lone.as_str(), "é".repeat(100) + "\u{1F600}", "D83D DE00 is U+1F600");
         });
     }
 
