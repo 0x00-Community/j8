@@ -379,6 +379,7 @@ impl Executor<'_> {
         Function(self.code(c), core::marker::PhantomData)
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "the deopt frame is handed over")]
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
         let Some(c) = d.callee.as_object().and_then(|o| o.closure()) else { unreachable!("a deopt frame of a closure") };
         let l = self.code(&c);

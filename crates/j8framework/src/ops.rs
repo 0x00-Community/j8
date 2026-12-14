@@ -279,7 +279,6 @@ impl IndexText {
         let mut start = digits.len();
         loop {
             start -= 1;
-            #[expect(clippy::cast_possible_truncation, reason = "a decimal digit")]
             let d = (i % 10) as u8;
             digits[start] = b'0' + d;
             i /= 10;
@@ -1188,8 +1187,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn to_integer_or_infinity(&mut self, v: Value<'scope>) -> Result<f64, Error> {
-        let x = self.to_number(v)?;
         const I64_SAFE: f64 = 9_223_372_036_854_775_808.0;
+        let x = self.to_number(v)?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "magnitude below 2^63; dropping the fraction is intended")]
         Ok(if x.is_nan() {
             0.0

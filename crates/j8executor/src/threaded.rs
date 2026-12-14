@@ -428,7 +428,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
 
 #[inline]
 fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], fb: OperandValue) -> Option<Result<Value<'scope>, Error>> {
-    let Some(o) = callee.as_object() else { return None };
+    let o = callee.as_object()?;
     let n = o.native()?;
     Executor::record_native(cx.prepared, fb, n.f);
     if n.forward != j8framework::Forward::No || !cx.st.room() {

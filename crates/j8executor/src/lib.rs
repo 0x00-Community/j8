@@ -199,6 +199,7 @@ impl Loaded {
     }
 
     fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
+        use FunctionKind as F;
         let bc = &func.bytecode;
         let shapes = bc
             .constants
@@ -215,7 +216,6 @@ impl Loaded {
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
-        use FunctionKind as F;
         let generator = matches!(
             k,
             F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod
@@ -933,11 +933,13 @@ impl Executor<'_> {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn slot_of(f: &Frame, k: OperandValue) -> Option<usize> {
         (k > Loaded::SPECIAL_LIMIT).then(|| f.base.wrapping_add_signed(k as isize))
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn reg<'scope>(regs: &[Value<'scope>], f: &Frame, k: OperandValue) -> Value<'scope> {
         if k > Loaded::SPECIAL_LIMIT {
             return regs[f.base.wrapping_add_signed(k as isize)];
@@ -949,6 +951,7 @@ impl Executor<'_> {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn set_reg<'scope>(regs: &mut [Value<'scope>], f: &mut Frame, k: OperandValue, v: Value<'scope>) {
         if k > Loaded::SPECIAL_LIMIT {
             regs[f.base.wrapping_add_signed(k as isize)] = v;
@@ -1361,6 +1364,7 @@ impl Executor<'_> {
         Self::load_found(a, found, name, inside_typeof)
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "a lookup result, consumed by the match")]
     fn load_found<'scope>(a: &mut Scope<'scope, '_>, found: Found<'scope>, name: &str, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         match found {
             Found::Slot(c, i, _) => {
@@ -1454,7 +1458,7 @@ impl Executor<'_> {
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
+            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
             }
             _ => Ok(()),
@@ -1846,7 +1850,9 @@ impl Executor<'_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
+    #[expect(clippy::cast_precision_loss, reason = "small integer operands and lengths, below 2^53")]
     fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+        use Bytecode as B;
         let o = &d.operands;
         let State { regs, frames, acc, message, .. } = st;
         let f = frames.last_mut().expect("a running frame");
@@ -1886,7 +1892,6 @@ impl Executor<'_> {
                 _ => a.compare(op, l, r).map(Value::Bool),
             }
         };
-        use Bytecode as B;
         match d.bytecode {
             B::LdaZero => *acc = Value::Number(0.0),
             B::LdaSmi => *acc = Value::Number(o[0] as f64),
@@ -2910,7 +2915,7 @@ impl Executor<'_> {
         Ok(Resumed::Frame(regs, f, level))
     }
 
-    fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
+    fn resume_close<'scope>(a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let v = match r {
             Ok(v) => v,
@@ -3064,7 +3069,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             Resumed::Step(step) => Ok(step),
             Resumed::Frame(regs, f, level) => {
                 let r = self.run_frame(a, regs, f, level);
-                self.resume_close(a, co, r)
+                Self::resume_close(a, co, r)
             }
         }
     }
@@ -3244,8 +3249,8 @@ impl<'p> Executor<'p> {
                     job.parked = Some(a.mc.stash::<ParkedBrand>(a.mc.alloc(j8framework::GcCell::new(a.mc, Some(Execution { state: *state, after })))));
                     return Ok(false);
                 }
-                Ok(Outcome::Return(v)) => self.finished(a, job, after, Ok(v))?,
-                Err(e) => self.finished(a, job, after, Err(e))?,
+                Ok(Outcome::Return(v)) => Self::finished(a, job, after, Ok(v))?,
+                Err(e) => Self::finished(a, job, after, Err(e))?,
             }
         }
     }
@@ -3316,13 +3321,14 @@ impl<'p> Executor<'p> {
         Ok(None)
     }
 
-    fn finished<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
+    #[expect(clippy::needless_pass_by_value, reason = "a job's continuation, consumed by the match")]
+    fn finished<'scope>(a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         match after {
             After::Script => job.value = Some(a.global(r?)),
             After::Reaction(capability) => a.reacted(capability, r)?,
             After::Await(co) => {
                 let promise = Self::coroutine(co, |c| c.promise);
-                let step = self.resume_close(a, co, r);
+                let step = Self::resume_close(a, co, r);
                 a.driven(promise, step)?;
             }
         }
