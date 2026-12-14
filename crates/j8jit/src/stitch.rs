@@ -267,6 +267,7 @@ impl Tpl {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn build(&mut self, st: St) {
         match st {
             St::Int(op, checked) => self.int(op, checked),
@@ -1039,6 +1040,7 @@ impl<'g, 't> Stitch<'g, 't> {
         self.a.jmp(l);
     }
 
+    #[expect(clippy::too_many_lines, reason = "one pass over the stencil holes")]
     fn inst(&mut self, b: B, v: V) -> Stitching<()> {
         let op = self.g.op(v).clone();
         match op {

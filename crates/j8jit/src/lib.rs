@@ -51,7 +51,7 @@ use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
 use build::{Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints};
-use codegen::{RESUMED, RETURNED, Reason, THREW};
+use codegen::{RETURNED, Reason, THREW};
 use ir::{FrameState, Helper, Op, Rep, V};
 use runtime::{Arena, Ctx, Trampolines};
 
@@ -184,6 +184,7 @@ struct Prepared {
 }
 
 type EntryFn = sysv!(unsafe fn(*mut Ctx, *mut Value<'static>, *mut Value<'static>) -> i64);
+type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
 
 impl Jit {
     pub const THRESHOLD: u32 = 64;
@@ -424,6 +425,7 @@ impl Jit {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one compile, from bytecode to installed code")]
     fn compile(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Option<usize> {
         if self.debug.log {
             std::eprintln!("j8jit: compile {f:?} {kind:?}");
@@ -565,7 +567,6 @@ impl Jit {
         let callee = e.callee().bits();
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
-        type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
         let r = unsafe {
             let f: NativeFn = core::mem::transmute::<usize, NativeFn>(addr);
             f(&raw mut *ctx, callee, words[0], words[1], words[2], words[3])
@@ -601,7 +602,6 @@ impl Jit {
                 e.resume_at(usize::try_from(ctx.ret_pc).unwrap_or(0), v);
                 Tiered::Resumed
             }
-            RESUMED => Tiered::Resumed,
             THREW => Tiered::Threw(ctx.error.take().unwrap_or(j8framework::Error::Terminated)),
             _ => Tiered::Resumed,
         };
@@ -652,7 +652,6 @@ impl Tier for Jit {
         };
         let arg = |i: usize| if i < formals { args.get(i).copied().unwrap_or_default().bits() } else { j8framework::ValueBits::UNDEFINED };
         let mut ctx = Ctx::bare(exe, a, self);
-        type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
         let r = unsafe {
             let code: NativeFn = core::mem::transmute::<usize, NativeFn>(addr);
             code(&raw mut *ctx, callee.bits(), this.bits(), arg(0), arg(1), arg(2))

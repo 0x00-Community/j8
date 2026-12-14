@@ -248,11 +248,17 @@ impl Op {
             | Op::Untag(a)
             | Op::Branch(a, _, _)
             | Op::Return(a, _) => *a = f(*a),
-            Op::Call(_, args, _) => args.iter_mut().for_each(|x| *x = f(*x)),
+            Op::Call(_, args, _) => {
+                for x in args.iter_mut() {
+                    *x = f(*x);
+                }
+            }
             Op::CallJit(_, c, t, args, _) => {
                 *c = f(*c);
                 *t = f(*t);
-                args.iter_mut().for_each(|x| *x = f(*x));
+                for x in args.iter_mut() {
+                    *x = f(*x);
+                }
             }
         }
     }
@@ -283,8 +289,13 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) => true,
-            Op::UnboxInt(..)
+            Op::Call(..)
+            | Op::CallJit(..)
+            | Op::StoreCell(..)
+            | Op::Poll(_)
+            | Op::Enter(_)
+            | Op::Global(..)
+            | Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
             | Op::CheckObject(..)

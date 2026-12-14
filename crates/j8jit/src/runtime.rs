@@ -180,7 +180,7 @@ unsafe fn val<'scope>(w: u64) -> Value<'scope> {
 #[expect(clippy::cast_possible_truncation, reason = "an i32 sign-extended to 64 bits")]
 unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
     match rep {
-        Rep::I32 => Value::Number(f64::from(bits as i64 as i32)),
+        Rep::I32 => Value::Number(f64::from(bits.cast_signed() as i32)),
         Rep::F64 => Value::Number(f64::from_bits(bits)),
         Rep::Bool => Value::Bool(bits & 1 != 0),
         Rep::Ptr => unsafe { val(bits | OBJECT_TAG) },
@@ -283,6 +283,7 @@ fn direct<'scope>(a: &mut Scope<'scope, '_>, index: u32, out: j8framework::FastO
     Ok(pack(out, value))
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "64-bit targets only: JIT words hold pointers")]
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
@@ -383,6 +384,7 @@ sysv! {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "a small constant budget chunk")]
 fn poll(ctx: *mut Ctx) -> u64 {
     let ctx = unsafe { &mut *ctx };
     ctx.budget = BUDGET_CHUNK;
@@ -411,6 +413,7 @@ impl Ret {
     pub const INT: u64 = 1 << 32;
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "64-bit targets only: frame pointers are words")]
 fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
@@ -654,6 +657,7 @@ impl Trampolines {
         self.set(i, target);
     }
 
+    #[expect(clippy::cast_ptr_alignment, reason = "trampoline slots are 8-byte aligned")]
     fn set(&self, i: usize, target: usize) {
         Code::writable(|| unsafe { core::ptr::write_volatile(self.base().add(Self::PAGE + i * 8).cast::<usize>(), target) });
     }

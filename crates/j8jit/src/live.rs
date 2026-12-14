@@ -26,6 +26,7 @@ impl Interval {
         ssa.name(op) == "llvm.call" && !Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one pass over the blocks")]
     pub fn of(ssa: &SsaCfg<'_>, blocks: &[BlockId]) -> Result<Vec<Interval>, Error> {
         let mut index: HashMap<ValueId, u32> = HashMap::new();
         let mut values: Vec<ValueId> = Vec::new();

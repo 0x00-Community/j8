@@ -372,6 +372,8 @@ impl<'b, 'a> A64<'b, 'a> {
         Ok(())
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "a two's-complement branch offset, masked to its field")]
+    #[expect(clippy::cast_sign_loss, reason = "a two's-complement branch offset, masked to its field")]
     fn patch(&mut self, at: usize, to: usize, fix: Fix) {
         let words = (i64::try_from(to).unwrap_or(0) - i64::try_from(at).unwrap_or(0)) / 4;
         let mut insn = u32::from_le_bytes([self.code[at], self.code[at + 1], self.code[at + 2], self.code[at + 3]]);
@@ -382,6 +384,7 @@ impl<'b, 'a> A64<'b, 'a> {
         self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn op(&mut self, op: OpId) -> Result<(), Error> {
         let body = self.body;
         if let Some(&r) = body.results(op).first()

@@ -216,6 +216,7 @@ impl Asm {
         at
     }
 
+    #[expect(clippy::cast_possible_wrap, reason = "code offsets are far below 2^63")]
     fn patch(&mut self, at: usize, target: usize) {
         let rel = i32::try_from(target as i64 - (at as i64 + 4)).unwrap_or(i32::MAX);
         self.bytes[at..at + 4].copy_from_slice(&rel.to_le_bytes());
@@ -721,7 +722,6 @@ impl<'b, 'a> Lower<'b, 'a> {
         let pred = FCmpPredicate::at(self.body, op)?;
         let (a, b) = (self.operand(op, 0)?, self.operand(op, 1)?);
         let (swap, cc, extra) = match pred {
-            FCmpPredicate::False => (false, None, None),
             FCmpPredicate::True => (false, None, Some(true)),
             FCmpPredicate::Ogt => (false, Some(Cc::A), None),
             FCmpPredicate::Oge => (false, Some(Cc::AE), None),
@@ -735,7 +735,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             FCmpPredicate::Ueq => (false, Some(Cc::E), None),
             FCmpPredicate::Ord => (false, Some(Cc::NP), None),
             FCmpPredicate::Uno => (false, Some(Cc::P), None),
-            FCmpPredicate::Oeq | FCmpPredicate::Une => (false, None, None),
+            FCmpPredicate::False | FCmpPredicate::Oeq | FCmpPredicate::Une => (false, None, None),
         };
         if let Some(c) = extra {
             self.asm.mov_imm64(Gpr::Rax, u64::from(c));
@@ -849,6 +849,7 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn gep(&mut self, op: OpId) -> Result<(), Error> {
+        const DYNAMIC: i64 = i32::MIN as i64;
         let (_, at) = self.result(op)?;
         let elem = match Attrs::get(self.body, op, "elem_type") {
             Some(Attribute::Type(t)) => t.clone(),
@@ -862,7 +863,6 @@ impl<'b, 'a> Lower<'b, 'a> {
         let [index] = raw[..] else { return Err(Error("getelementptr with more than one index is not supported".into())) };
         let base = self.slot(self.operand(op, 0)?)?;
         self.get64(Gpr::Rax, base);
-        const DYNAMIC: i64 = i32::MIN as i64;
         if index == DYNAMIC {
             self.int(Gpr::Rcx, self.operand(op, 1)?, true)?;
             self.asm.rr(None, true, &[0x69], Gpr::Rcx as u8, Gpr::Rcx as u8);
