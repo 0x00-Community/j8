@@ -44,7 +44,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn enqueue_job(&self, job: Job<'scope>) {
-        self.context.jobs.push(self.mc, job);
+        self.context.agent.jobs.push(self.mc, job);
     }
 
     fn settle(&mut self, promise: JsObject<'scope>, value: Value<'scope>, rejected: bool) {
@@ -58,7 +58,7 @@ impl<'scope> Scope<'scope, '_> {
             (core::mem::take(reactions), *handled)
         };
         if rejected && !handled {
-            self.context.rejections.push(self.mc, promise);
+            self.context.agent.rejections.push(self.mc, crate::context::Rejection { promise, realm: self.context.realm });
         }
         for reaction in reactions {
             self.enqueue_job(Job::Reaction { reaction, value, rejected });
@@ -264,13 +264,13 @@ impl<'scope> Scope<'scope, '_> {
                 let capability = capability.map(|_| Capability { promise: held[0], resolve: held[1], reject: held[2] });
                 self.reacted_in(capability, outcome, safe)
             }
-            Job::Import { module, promise } => {
-                let held = self.global(promise.into());
-                let evaluation = self.evaluate_module(module)?;
-                let Some(promise) = self.local(&held).as_object() else { unreachable!("an import promise") };
-                self.import_evaluated(evaluation, module, promise);
+            Job::Import { module, promise, realm } => self.in_realm(realm, |a| {
+                let held = a.global(promise.into());
+                let evaluation = a.evaluate_module(module)?;
+                let Some(promise) = a.local(&held).as_object() else { unreachable!("an import promise") };
+                a.import_evaluated(evaluation, module, promise);
                 Ok(())
-            }
+            }),
             Job::Cleanup { registry, held } => {
                 let cleanup = match &registry.borrow().kind {
                     ObjectKind::FinalizationRegistry { cleanup, .. } => *cleanup,
@@ -321,7 +321,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn next_job(&mut self) -> Option<Job<'scope>> {
         loop {
-            if let Some(job) = self.context.jobs.pop(self.mc) {
+            if let Some(job) = self.context.agent.jobs.pop(self.mc) {
                 return Some(job);
             }
             if !self.report_rejections() && !self.finalization_due() {
@@ -347,9 +347,9 @@ impl<'scope> Scope<'scope, '_> {
     fn report_rejections(&mut self) -> bool {
         let mut reported = false;
         let platform = self.platform;
-        while let Some(promise) = self.context.rejections.pop(self.mc) {
+        while let Some(crate::context::Rejection { promise, realm }) = self.context.agent.rejections.pop(self.mc) {
             let ObjectKind::Promise { state: Settled::Rejected(reason), handled: false, .. } = promise.borrow().kind else { continue };
-            platform.unhandled_rejection(self, promise, reason);
+            self.in_realm(realm, |a| platform.unhandled_rejection(a, promise, reason));
             reported = true;
         }
         reported

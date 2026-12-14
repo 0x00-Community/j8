@@ -73,11 +73,11 @@ impl Typed {
         let first = args.at(0);
         let Some(src) = first.as_object() else {
             let len = a.to_index(first)?;
-            let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
+            let proto = a.proto_from_ctor(new_target, |c| c.typed_protos[K])?;
             return Ok(Self::create(a, kind, proto, len)?.into());
         };
         if matches!(src.borrow().kind, ObjectKind::ArrayBuffer(_)) {
-            let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
+            let proto = a.proto_from_ctor(new_target, |c| c.typed_protos[K])?;
             let size = kind.size();
             let offset = a.to_index(args.at(1))?;
             if offset % size != 0 {
@@ -119,7 +119,7 @@ impl Typed {
             return Ok(ObjectData { kind: ObjectKind::TypedArray(kind, view), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into());
         }
         if let Some((sk, sview)) = Scope::typed_array(src) {
-            let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
+            let proto = a.proto_from_ctor(new_target, |c| c.typed_protos[K])?;
             let Some(len) = Scope::view_length(&sview, sk.size()) else {
                 return Err(a.throw(ErrorKind::Type, "source TypedArray is detached or out of bounds"));
             };
@@ -135,7 +135,7 @@ impl Typed {
             }
             return Ok(out.into());
         }
-        let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
+        let proto = a.proto_from_ctor(new_target, |c| c.typed_protos[K])?;
         let using = a.get_symbol(first, a.context.symbols.iterator, first)?;
         let values = if using.is_nullish() {
             None
@@ -882,7 +882,7 @@ impl<'scope> Installer<'_, 'scope> {
         let r = self.context;
         let base = r.typed_array_ctor;
         let proto = r.typed_array_proto;
-        base.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Typed::abstract_ctor));
+        base.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Typed::abstract_ctor).of_realm(r.realm));
         r.name_function(self.mc, base, "TypedArray", Some(0));
         base.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", base.into());
@@ -952,7 +952,7 @@ impl<'scope> Installer<'_, 'scope> {
         for (i, (kind, f)) in ElementKind::ALL.into_iter().zip(ctors).enumerate() {
             let c = r.typed_ctors[i];
             let p = r.typed_protos[i];
-            c.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(f));
+            c.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(f).of_realm(r.realm));
             r.name_function(self.mc, c, kind.name(), Some(3));
             let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
             #[expect(clippy::cast_precision_loss, reason = "element size is 1 / 2 / 4 / 8 bytes")]

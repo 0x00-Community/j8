@@ -140,6 +140,10 @@ name = "semantics"
 path = "tests/semantics.rs"
 
 [[test]]
+name = "realms"
+path = "tests/realms.rs"
+
+[[test]]
 name = "code_gc"
 path = "tests/code_gc.rs"
 

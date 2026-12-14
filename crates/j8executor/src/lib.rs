@@ -161,6 +161,7 @@ impl ExecutionData {
 struct Loaded {
     info: FunctionInfo,
     base: u32,
+    realm: u32,
     id: FuncId,
     calls: Cell<u32>,
     tier: Cell<usize>,
@@ -199,7 +200,7 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
+    fn new(base: u32, realm: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
         use FunctionKind as F;
         let bc = &func.bytecode;
         let shapes = bc
@@ -236,6 +237,7 @@ impl Loaded {
         let normal = matches!(k, F::NormalFunction);
         Self {
             base,
+            realm,
             id,
             calls: Cell::new(0),
             tier: Cell::new(0),
@@ -616,7 +618,7 @@ enum CallStep<'scope> {
     Closure(Closure<'scope>),
     Resolver,
     Proxy,
-    NativeClosure(j8framework::ClosureFn),
+    NativeClosure(j8framework::ClosureFn, u32),
     Native(j8framework::Native),
     Forward(j8framework::Native),
     Bound(Value<'scope>, Value<'scope>, Vec<Value<'scope>>),
@@ -740,6 +742,13 @@ pub struct Executor<'p> {
     safe_next: Cell<bool>,
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
+    realms: LoadedRealms,
+}
+
+#[derive(Default)]
+struct LoadedRealms {
+    first: Cell<Option<u32>>,
+    several: Cell<bool>,
 }
 
 #[derive(Collect)]
@@ -806,8 +815,29 @@ impl Executor<'_> {
         self
     }
 
+    /// The compiled tier, while the code loaded so far belongs to one realm: compiled code keeps that realm's
+    /// pointers, so once a second realm loads code every function runs in the interpreter
+    #[inline]
+    fn tier(&self) -> Option<&(dyn Tier + Send)> {
+        if self.realms.several.get() {
+            return None;
+        }
+        self.tier.as_deref()
+    }
+
+    fn note_loaded(&self, realm: u32) {
+        if realm == j8framework::NO_REALM || self.realms.several.get() {
+            return;
+        }
+        match self.realms.first.get() {
+            None => self.realms.first.set(Some(realm)),
+            Some(first) if first != realm => self.realms.several.set(true),
+            Some(_) => {}
+        }
+    }
+
     fn note_user(&self) {
-        if let Some(t) = &self.tier {
+        if let Some(t) = self.tier() {
             t.entered();
         }
     }
@@ -832,22 +862,24 @@ impl Executor<'_> {
         f()
     }
 
-    fn native_at<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
+    fn native_at<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, realm: u32, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
         let _depth = self.at_depth(level);
         let outer = core::mem::replace(&mut a.new_target, new_target);
         a.handles.push(outer);
-        let r = f(a);
+        let r = a.in_realm(realm, f);
         a.new_target = a.handles.pop().unwrap_or_default();
         r
     }
 
-    pub fn load(&self, mc: &j8framework::Mutation<'_>, module: Module, text: Arc<str>) -> FuncId {
+    /// Load compiled code into `realm`: its functions run there whoever calls them
+    pub fn load(&self, mc: &j8framework::Mutation<'_>, module: Module, text: Arc<str>, realm: u32) -> FuncId {
+        self.note_loaded(realm);
         let m = mc.gc_scope();
         let base = u32::try_from(self.code.len()).expect("fewer than 2^32 functions");
         let mut codes = Vec::with_capacity(module.functions.len());
         for func in module.functions {
             let id = FuncId(u32::try_from(self.code.len()).expect("fewer than 2^32 functions"));
-            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes));
+            let h = m.alloc_handle(Loaded::new(base, realm, id, func, &self.context_shapes));
             h.this.set(h.id());
             codes.push(Code::new(h));
             self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
@@ -996,7 +1028,7 @@ impl Executor<'_> {
                     ObjectKind::Function(c) => CallStep::Closure(*c),
                     ObjectKind::Resolver { .. } => CallStep::Resolver,
                     ObjectKind::Proxy(p) if p.callable => CallStep::Proxy,
-                    ObjectKind::NativeClosure(c) => CallStep::NativeClosure(c.f),
+                    ObjectKind::NativeClosure(c) => CallStep::NativeClosure(c.f, c.realm),
                     ObjectKind::Native(n) if n.forward != j8framework::Forward::No => CallStep::Forward(*n),
                     ObjectKind::Native(n) => CallStep::Native(*n),
                     ObjectKind::Bound(b) => CallStep::Bound(b.target, b.this, b.args.clone()),
@@ -1029,8 +1061,8 @@ impl Executor<'_> {
                 }
                 CallStep::Resolver => self.deep(level, || a.run_resolver(o, args.slice(regs).first().copied().unwrap_or_default())),
                 CallStep::Proxy => self.deep(level, || a.proxy_call(o, this, args.slice(regs))),
-                CallStep::NativeClosure(f) => self.native_at(a, level, Value::Undefined, |a| f(a, o, this, args.slice(regs))),
-                CallStep::Native(n) | CallStep::Forward(n) => self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(regs))),
+                CallStep::NativeClosure(f, realm) => self.native_at(a, level, Value::Undefined, realm, |a| f(a, o, this, args.slice(regs))),
+                CallStep::Native(n) | CallStep::Forward(n) => self.native_at(a, level, Value::Undefined, n.realm, |a| (n.f)(a, this, args.slice(regs))),
                 CallStep::Bound(target, bound_this, mut bound_args) => {
                     bound_args.extend_from_slice(args.slice(regs));
                     (callee, this, args) = (target, bound_this, Argv::Owned(bound_args));
@@ -1044,7 +1076,7 @@ impl Executor<'_> {
     }
 
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let proto = a.proto_from_ctor(new_target, a.context.object_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.object_proto)?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
         let outer = core::mem::replace(&mut a.new_target, new_target);
         let r = f(a, o, this, args);
@@ -1066,7 +1098,7 @@ impl Executor<'_> {
             let step = match &o.borrow().kind {
                 ObjectKind::Function(c) => CallStep::Closure(*c),
                 ObjectKind::Native(n) if n.constructor => CallStep::Native(*n),
-                ObjectKind::NativeClosure(c) if c.constructor => CallStep::NativeClosure(c.f),
+                ObjectKind::NativeClosure(c) if c.constructor => CallStep::NativeClosure(c.f, c.realm),
                 ObjectKind::Bound(b) => CallStep::Bound(b.target, b.this, b.args.clone()),
                 ObjectKind::Proxy(p) if p.constructor => CallStep::Proxy,
                 _ => break,
@@ -1081,11 +1113,11 @@ impl Executor<'_> {
                     Ok(Prepared::Frame(Self::open(a, regs, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target))))
                 }
                 CallStep::Native(n) => {
-                    let r = self.native_at(a, level, new_target, |a| (n.f)(a, Value::Undefined, &args));
+                    let r = self.native_at(a, level, new_target, n.realm, |a| (n.f)(a, Value::Undefined, &args));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
-                CallStep::NativeClosure(f) => self.deep(level, || Self::construct_closure(a, o, f, &args, new_target)).map(Prepared::Done),
+                CallStep::NativeClosure(f, realm) => self.deep(level, || a.in_realm(realm, |a| Self::construct_closure(a, o, f, &args, new_target))).map(Prepared::Done),
                 CallStep::Proxy => self.deep(level, || a.proxy_construct(o, &args, new_target)).map(Prepared::Done),
                 CallStep::Bound(target, _, mut bound_args) => {
                     if matches!(new_target.kind(), ValueKind::Object(t) if ScopeLocal::ptr_eq(t, o)) {
@@ -1615,6 +1647,8 @@ impl Executor<'_> {
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
         let running = Running { state: NonNull::from(&st).cast(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
+        let entry = a.realm();
+        let unregistered = (entry == j8framework::NO_REALM).then(|| a.mc.stash::<j8framework::ContextBrand>(a.context));
         let mut b = Budget::new(a.stop, *budget);
         let r = loop {
             match self.run(a, &mut st, &mut b) {
@@ -1635,6 +1669,13 @@ impl Executor<'_> {
             }
         };
         self.active.0.set(running.outer);
+        match &unregistered {
+            Some(held) => {
+                let cx = a.mc.fetch(held);
+                a.set_context(cx);
+            }
+            None => _ = a.switch_realm(entry),
+        }
         let r = match r {
             Ok(None) => Ok(Outcome::Paused(Box::new(st))),
             r => {
@@ -1652,6 +1693,7 @@ impl Executor<'_> {
                 return Ok(None);
             }
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
+            a.switch_realm(loaded.realm);
             let generation = a.mc.generation();
             let mut cx = threaded::Cx { exe: self, a, st, loaded, prepared: loaded.prepared(), budget, generation };
             match Self::threaded(&mut cx) {
@@ -2197,7 +2239,7 @@ impl Executor<'_> {
             }
             B::JumpLoop => {
                 f.pc = d.target as usize;
-                if let Some(t) = &self.tier {
+                if let Some(t) = self.tier() {
                     let at = f.insn;
                     let raw = self.raw_frame(a.stop);
                     let r = t.osr(&mut Entry { exe: self, a, st, budget }, at);
@@ -2811,7 +2853,7 @@ impl Executor<'_> {
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),
                 };
-                let main = self.load(a.mc, module, Arc::from(&*src));
+                let main = self.load(a.mc, module, Arc::from(&*src), a.realm());
                 let closure = Closure::new(main, st.f().env(&st.regs));
                 Ok(self.function_object(a, closure).into())
             }
@@ -3020,7 +3062,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let l = self.code(&closure);
         if !safe
             && l.tier.get() != 0
-            && let Some(t) = &self.tier
+            && let Some(t) = self.tier()
             && let Some(r) = self.deep(level, || {
                 let _raw = self.raw_frame(a.stop);
                 t.call(self, a, closure.func, callee, this, Argv::Same(args).slice(&[]))
@@ -3037,7 +3079,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        if let Some(t) = &self.tier
+        if let Some(t) = self.tier()
             && let Some(c) = callee.as_object().and_then(|o| o.closure())
             && let f = self.jit_closure_function(&c)
             && !f.class_constructor()
@@ -3073,6 +3115,14 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         loaded.constructs || loaded.class_constructor
     }
 
+    fn frame_realm(&self, _: &Scope<'scope, '_>, depth: usize) -> Option<u32> {
+        self.frames().nth(depth).map(|(_, f)| unsafe { f.loaded.get() }.realm)
+    }
+
+    fn closure_realm(&self, closure: &Closure<'scope>) -> u32 {
+        closure.code.map_or(j8framework::NO_REALM, |code| unsafe { code.get::<Loaded>() }.realm)
+    }
+
     fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
         self.require_module(a, path, text)
     }
@@ -3085,7 +3135,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
             Err(e) => return Err(e),
         };
-        let main = self.load_script(a.mc, module, file, Arc::from(src));
+        let main = self.load_script(a.mc, module, file, Arc::from(src), a.realm());
         let level = self.deeper(a)?;
         self.note_user();
         self.deep(level, || self.run_script_from(a, main, safe))
@@ -3290,7 +3340,7 @@ impl<'p> Executor<'p> {
             match &mut job.work {
                 Work::Script { .. } => {
                     let Work::Script { module, file, text } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a script") };
-                    let main = self.load_script(a.mc, module, &file, text);
+                    let main = self.load_script(a.mc, module, &file, text, a.realm());
                     return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Script }));
                 }
                 Work::Module { .. } => {
@@ -3415,7 +3465,7 @@ mod tests {
             alloc::vec![Constant::Number(7.0), Constant::Scope(ScopeInfo::default()), Constant::Reserved, Constant::Scope(ScopeInfo { variables: alloc::vec![variable], ..ScopeInfo::default() }),];
 
         let shapes = SegVec::default();
-        let loaded = Loaded::new(0, FuncId(0), function, &shapes);
+        let loaded = Loaded::new(0, j8framework::NO_REALM, FuncId(0), function, &shapes);
 
         for index in [-1, 0, 2, 4] {
             assert!(loaded.scope_shape(index).is_none());
@@ -3436,7 +3486,7 @@ mod tests {
         let warm_func = compiled.functions.iter().find(|f| &*f.name == "warm").expect("warm function").clone();
 
         let shapes = SegVec::default();
-        let cold = Loaded::new(0, FuncId(0), cold_func.clone(), &shapes);
+        let cold = Loaded::new(0, j8framework::NO_REALM, FuncId(0), cold_func.clone(), &shapes);
         assert!(cold.prepared.get().is_none());
 
         let prepared = cold.prepared();
@@ -3485,7 +3535,7 @@ mod tests {
         }
         assert_eq!(named_ops, [true; 3]);
 
-        let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
+        let warm = Loaded::new(0, j8framework::NO_REALM, FuncId(1), warm_func, &shapes);
         assert!(warm.prepared.get().is_none());
         assert!(!warm.prepared().keeps_args);
 

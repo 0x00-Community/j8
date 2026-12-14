@@ -195,7 +195,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
             Error::Syntax(m) => self.scope.throw(ErrorKind::Syntax, &m),
             e => e,
         })?;
-        let main = self.exe.load(self.scope.mc, module, alloc::sync::Arc::from(source));
+        let main = self.exe.load(self.scope.mc, module, alloc::sync::Arc::from(source), self.scope.realm());
         let callee = Value::Object(self.exe.function_object(self.scope, Closure::new(main, Some(env))));
         self.scope.call(callee, this, &[])
     }

@@ -16,7 +16,7 @@ impl Objects {
     fn object<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
         if new_target != Value::Undefined && !Self::is_object_ctor(new_target) {
-            return Ok(a.create_from_ctor(new_target, a.context.object_proto, ObjectKind::Ordinary)?.into());
+            return Ok(a.create_from_ctor(new_target, |c| c.object_proto, ObjectKind::Ordinary)?.into());
         }
         Ok(match args.at(0).kind() {
             ValueKind::Undefined | ValueKind::Null | ValueKind::Uninit => a.object().into(),
@@ -537,7 +537,7 @@ impl Objects {
     fn boolean<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
         let b = a.to_boolean(args.at(0));
-        a.wrap_primitive(new_target, b.into(), a.context.boolean_proto)
+        a.wrap_primitive(new_target, b.into(), |c| c.boolean_proto)
     }
 
     fn this_boolean<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<bool, Error> {
@@ -611,7 +611,7 @@ impl Installer<'_, '_> {
 
     pub(crate) fn function(&mut self) {
         let proto = self.context.function_proto;
-        proto.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Objects::noop));
+        proto.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Objects::noop).of_realm(self.context.realm));
         self.context.name_function(self.mc, proto, "", Some(0));
         self.method(proto, "call", Objects::call, 1);
         self.method(proto, "apply", Objects::apply, 2);

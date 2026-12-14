@@ -112,7 +112,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn import_reaction(&self, f: crate::ClosureFn, slots: Vec<Value<'scope>>) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false }), proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc)
+        ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, realm: self.context.realm }), proto: Some(self.context.function_proto), ..ObjectData::default() }
+            .alloc(self.mc)
     }
 
     fn inner_module_evaluation(&mut self, m: u32, stack: &mut Vec<u32>, index: u32) -> Result<u32, Error> {

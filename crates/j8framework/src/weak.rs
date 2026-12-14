@@ -219,17 +219,17 @@ impl<'scope> WeakState<'scope> {
 
 impl<'scope> crate::Scope<'scope, '_> {
     pub fn keep_during_job(&self, v: Value<'scope>) {
-        self.context.weak.borrow_mut(self.mc).kept.push(v);
+        self.context.agent.weak.borrow_mut(self.mc).kept.push(v);
     }
 
     pub fn track_registry(&self, o: JsObject<'scope>) {
-        self.context.weak.borrow_mut(self.mc).registry(self.mc, o);
+        self.context.agent.weak.borrow_mut(self.mc).registry(self.mc, o);
     }
 
     pub(crate) fn finalization_due(&mut self) -> bool {
         let generation = self.mc.generation();
         let live: Vec<JsObject<'scope>> = {
-            let mut w = self.context.weak.borrow_mut(self.mc);
+            let mut w = self.context.agent.weak.borrow_mut(self.mc);
             w.kept.clear();
             if w.scanned == generation {
                 return false;

@@ -21,11 +21,11 @@ enum Shape {
 
 impl Collections {
     fn make<'scope>(a: &mut Scope<'scope, '_>, new_target: Value<'scope>, shape: Shape, weak: bool) -> Result<JsObject<'scope>, Error> {
-        let (kind, proto, name) = match (shape, weak) {
-            (Shape::Map, false) => (ObjectKind::Map(Box::new(Collection::new(false))), a.context.map_proto, "Map"),
-            (Shape::Map, true) => (ObjectKind::Map(Box::new(Collection::new(true))), a.context.weakmap_proto, "WeakMap"),
-            (Shape::Set, false) => (ObjectKind::Set(Box::new(Collection::new(false))), a.context.set_proto, "Set"),
-            (Shape::Set, true) => (ObjectKind::Set(Box::new(Collection::new(true))), a.context.weakset_proto, "WeakSet"),
+        let (kind, proto, name): (_, fn(&j8framework::Context<'scope>) -> JsObject<'scope>, _) = match (shape, weak) {
+            (Shape::Map, false) => (ObjectKind::Map(Box::new(Collection::new(false))), |c| c.map_proto, "Map"),
+            (Shape::Map, true) => (ObjectKind::Map(Box::new(Collection::new(true))), |c| c.weakmap_proto, "WeakMap"),
+            (Shape::Set, false) => (ObjectKind::Set(Box::new(Collection::new(false))), |c| c.set_proto, "Set"),
+            (Shape::Set, true) => (ObjectKind::Set(Box::new(Collection::new(true))), |c| c.weakset_proto, "WeakSet"),
         };
         if new_target == Value::Undefined {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("Constructor {name} requires 'new'")));

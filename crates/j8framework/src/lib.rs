@@ -24,6 +24,7 @@ mod profiler;
 mod promise;
 mod property;
 mod proxy;
+mod realm;
 mod scope;
 mod shape;
 mod stack;
@@ -36,7 +37,7 @@ mod weak;
 
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use bigint::Numeric;
-pub use context::{Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, WellKnown};
+pub use context::{Agent, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, NO_REALM, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub use gc::{
@@ -66,6 +67,7 @@ pub use platform::Pool;
 pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, Task, TimerRequest, Timers};
 pub use profiler::{Counter, FuncId, Profiler};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
+pub use realm::Outer;
 pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Visiting};
 pub use shape::{Attrs, Dict, Props, Shape, ShapeBrand, ShapeKey, ShapeRef};
 pub use stack::{CallSite, Captured};
