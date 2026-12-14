@@ -2125,6 +2125,23 @@ impl Executor<'_> {
         Ok(Resumed::Frame(st, level))
     }
 
+    #[inline(never)]
+    fn resume_held<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
+        match self.resume_open(a, co, mode, value)? {
+            Resumed::Step(step) => Ok(step),
+            Resumed::Frame(st, level) => {
+                let mut held = [Value::Object(co)];
+                let (r, _) = a.holding(&mut held, |a| {
+                    a.gc_safe.set(false);
+                    self.safe_next.set(true);
+                    self.run_frame(a, st, level)
+                });
+                let Some(co) = held[0].as_object() else { unreachable!("a coroutine") };
+                self.resume_close(a, co, r)
+            }
+        }
+    }
+
     fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let v = match r {
@@ -2267,6 +2284,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
+        if a.gc_safe.replace(false) {
+            return self.resume_held(a, co, mode, value);
+        }
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
             Resumed::Frame(st, level) => {
@@ -2547,7 +2567,7 @@ impl<'p> Executor<'p> {
             }
             _ => {}
         }
-        a.run_job(job)?;
+        a.run_job_safe(job)?;
         Ok(None)
     }
 
