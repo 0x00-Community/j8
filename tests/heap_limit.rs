@@ -324,3 +324,145 @@ fn entries_of_a_weak_map_that_nothing_else_holds_do_not_reach_the_limit() {
         }
     }
 }
+
+fn wasm(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lexes");
+    let mut module = wast::parser::parse::<wast::Wat>(&buf).expect("parses");
+    let bytes = module.encode().expect("encodes");
+    format!("new Uint8Array([{}])", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(","))
+}
+
+fn limited_wasm<R>(jit: bool, callback: Option<HeapLimitCallback<'static>>, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let wasm = j8executor::WebAssembly::from(Builtins);
+        let wasm = match executor.wasm_tier() {
+            Some(t) => wasm.with_tier(t),
+            None => wasm,
+        };
+        let js = set.spawn(executor, &wasm);
+        js.set_heap_limit(NonZeroUsize::new(LIMIT), callback);
+        f(&js)
+    })
+}
+
+fn recording(calls: &Arc<Mutex<Vec<(usize, usize)>>>) -> HeapLimitCallback<'static> {
+    let seen = Arc::clone(calls);
+    Box::new(move |current, initial| {
+        seen.lock().unwrap().push((current, initial));
+        current
+    })
+}
+
+fn grow_from_js(keep: bool) -> String {
+    let grow = "for (let i = 0; i < 8192; i++) m.grow(1);";
+    if keep { format!("globalThis.m = new WebAssembly.Memory({{ initial: 1 }}); {grow}") } else { format!("(function () {{ const m = new WebAssembly.Memory({{ initial: 1 }}); {grow} }})()") }
+}
+
+fn grow_in_wasm(pages: u32, keep: bool) -> String {
+    let module = wasm(
+        r#"(module
+            (memory (export "m") 1)
+            (func (export "fill") (param $pages i32) (result i32)
+                (loop $more
+                    (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1))
+                        (then (br_if $more (i32.lt_u (memory.size) (local.get $pages))))))
+                (memory.size)))"#,
+    );
+    let make = format!("new WebAssembly.Instance(new WebAssembly.Module({module}))");
+    if keep {
+        format!("globalThis.instance = {make}; globalThis.pages = instance.exports.fill({pages})")
+    } else {
+        format!("globalThis.pages = (function () {{ return {make}.exports.fill({pages}) }})()")
+    }
+}
+
+#[test]
+fn wasm_memory_grown_from_js_counts() {
+    for jit in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        limited_wasm(jit, Some(recording(&calls)), |js| {
+            let r = run(js, &grow_from_js(true), ScriptKind::Module);
+            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+            assert!((LIMIT / 8 * 7..=LIMIT).contains(&js.external_memory()), "jit {jit}: the memory grew up to the limit and no further: {}", js.external_memory());
+        });
+        assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)), "jit {jit}: the callback heard of it");
+    }
+}
+
+#[test]
+fn wasm_memory_grown_in_wasm_counts() {
+    for jit in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        limited_wasm(jit, Some(recording(&calls)), |js| {
+            let r = run(js, &grow_in_wasm(8192, true), ScriptKind::Module);
+            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+            assert!((LIMIT / 8 * 7..=LIMIT).contains(&js.external_memory()), "jit {jit}: the memory grew up to the limit and no further: {}", js.external_memory());
+        });
+        assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)), "jit {jit}: the callback heard of it");
+    }
+}
+
+#[test]
+fn wasm_memory_left_behind_is_collected() {
+    for jit in [false, true] {
+        for text in [grow_from_js(false), grow_in_wasm(8192, false)] {
+            limited_wasm(jit, None, |js| {
+                let r = run(js, &text, ScriptKind::Module);
+                assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+                assert!(run(js, "globalThis.after = new Array(1000).fill(1).length", ScriptKind::Classic).is_ok(), "jit {jit}: the loop stays usable");
+                assert_eq!(js.external_memory(), 0, "jit {jit}: the memory left behind is collected");
+            });
+        }
+    }
+}
+
+#[test]
+fn the_callback_raises_the_limit_for_wasm_memory() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let callback: HeapLimitCallback<'static> = Box::new(move |current, initial| {
+        seen.lock().unwrap().push((current, initial));
+        current * 4
+    });
+    limited_wasm(false, Some(callback), |js| {
+        let r = run(js, &grow_in_wasm(1024, false), ScriptKind::Module);
+        assert!(r.is_ok(), "{:?}", r.err());
+        let pages = js.eval(&Source { text: "globalThis.pages", file: "check.js" }, ScriptKind::Classic).map(|v| js.enter(|a| a.local(&v).as_number()));
+        assert!(matches!(pages, Ok(Some(1024.0))), "it grew past the first limit: {pages:?}");
+    });
+    assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)));
+}
+
+#[test]
+fn garbage_made_in_one_long_wasm_call_is_bounded() {
+    let module = wasm(
+        r#"(module
+            (type $box (struct (field i64)))
+            (func (export "churn") (param $n i32)
+                (loop $more
+                    (drop (struct.new $box (i64.extend_i32_u (local.get $n))))
+                    (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#,
+    );
+    let text = format!("const {{ churn }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports; churn(10_000_000)");
+    limited_wasm(false, None, |js| {
+        let r = run(js, &text, ScriptKind::Module);
+        assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
+        assert!(js.heap_used() < LIMIT, "the garbage left behind is collected: {}", js.heap_used());
+    });
+}
+
+#[test]
+fn garbage_memories_are_collected_before_the_limit_stops_them() {
+    let module = wasm("(module (memory 64))");
+    for jit in [false, true] {
+        limited_wasm(jit, None, |js| {
+            let made = format!(
+                "for (let i = 0; i < 100; i++) new WebAssembly.Memory({{ initial: 64 }}); const m = new WebAssembly.Module({module}); for (let i = 0; i < 100; i++) new WebAssembly.Instance(m)"
+            );
+            let r = run(js, &made, ScriptKind::Module);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+        });
+    }
+}

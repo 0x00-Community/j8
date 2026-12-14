@@ -256,7 +256,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn poll(&mut self) -> Result<(), WasmTrap> {
         self.ticks = POLL_TICKS;
         match self.limits {
-            Some(l) if l.poll() => Err(WasmTrap::Unsupported),
+            Some(l) if l.poll(self.mc) => Err(WasmTrap::Unsupported),
             _ => Ok(()),
         }
     }
@@ -289,7 +289,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn try_host_memory(&self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
-        WasmMemory::try_new(ty).map(|m| self.mc.alloc(m))
+        let memory = match &self.limits {
+            Some(limits) => WasmMemory::try_new_within(ty, self.mc, limits),
+            None => WasmMemory::try_new(ty),
+        };
+        memory.map(|m| self.mc.alloc(m))
     }
 
     pub fn out_of_memory(&self) -> bool {
@@ -612,9 +616,21 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64) -> u64 {
+        Self::grow(mc, memory, delta, None)
+    }
+
+    pub fn grow_memory_within(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, limits: &Limits<'_>) -> u64 {
+        Self::grow(mc, memory, delta, Some(limits))
+    }
+
+    fn grow(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, limits: Option<&Limits<'_>>) -> u64 {
         let old = memory.pages();
         let Some(len) = old.checked_add(delta).and_then(|n| WasmMemory::byte_len(&memory.ty, n)) else { return u64::MAX };
-        if !memory.bytes.resize(len) {
+        let grown = match limits {
+            Some(limits) => memory.bytes.resize_within(len, mc, limits),
+            None => memory.bytes.resize(len),
+        };
+        if !grown {
             return u64::MAX;
         }
         js::Js::detach(mc, memory);
@@ -1020,7 +1036,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmBytecode::MemoryGrow => {
                     let m = f.instance.memory(o[2]);
                     let n = m.index(r!(f, o[1]));
-                    let old = Self::grow_memory(mc, m, n);
+                    let old = Self::grow(mc, m, n, self.limits.as_ref());
+                    if old == u64::MAX {
+                        self.poll()?;
+                    }
                     r!(f, o[0]) = m.index(old);
                 }
                 WasmBytecode::I32Const | WasmBytecode::F32Const => r!(f, o[0]) = u32s(o[1] as u32),

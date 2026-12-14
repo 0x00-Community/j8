@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
-use j8framework::{Collect, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
+use j8framework::{Charge, Collect, GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::types::Types;
@@ -151,6 +151,7 @@ impl<'scope> WasmTable<'scope> {
 
 pub struct Bytes {
     data: UnsafeCell<Vec<u8>>,
+    charge: UnsafeCell<Option<Charge>>,
 }
 
 unsafe impl Send for Bytes {}
@@ -158,7 +159,7 @@ unsafe impl Send for Bytes {}
 unsafe impl Sync for Bytes {}
 
 impl Bytes {
-    fn zeroed(len: usize) -> Option<Self> {
+    fn zeroed(len: usize, charge: Option<Charge>) -> Option<Self> {
         let data = if len == 0 {
             Vec::new()
         } else {
@@ -169,7 +170,7 @@ impl Bytes {
             }
             unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()
         };
-        Some(Self { data: UnsafeCell::new(data) })
+        Some(Self { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) })
     }
 
     #[expect(clippy::mut_from_ref, reason = "linear memory belongs to its isolate's single thread, like IsoCell; no two slices are held at once")]
@@ -177,14 +178,50 @@ impl Bytes {
         unsafe { &mut *self.data.get() }
     }
 
-    #[must_use]
-    pub fn resize(&self, len: usize) -> bool {
+    #[expect(clippy::mut_from_ref, reason = "the charge follows the linear memory it counts, on the same single thread")]
+    fn charge(&self) -> &mut Option<Charge> {
+        unsafe { &mut *self.charge.get() }
+    }
+
+    fn reserve(&self, len: usize) -> bool {
         let data = unsafe { &mut *self.data.get() };
         if data.try_reserve_exact(len.saturating_sub(data.len())).is_err() {
             return false;
         }
         data.resize(len, 0);
         true
+    }
+
+    #[must_use]
+    pub fn resize(&self, len: usize) -> bool {
+        if !self.reserve(len) {
+            return false;
+        }
+        if let Some(charge) = self.charge() {
+            charge.resize(len);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn resize_within(&self, len: usize, mc: &Mutation<'_>, limits: &Limits<'_>) -> bool {
+        let slot = self.charge();
+        let before = slot.as_ref().map(Charge::bytes);
+        let charged = match slot {
+            Some(charge) => limits.grow(charge, mc, len),
+            None => limits.charge(mc, len).map(|charge| *slot = Some(charge)).is_some(),
+        };
+        if !charged {
+            return false;
+        }
+        if self.reserve(len) {
+            return true;
+        }
+        match (slot, before) {
+            (Some(charge), Some(bytes)) => charge.resize(bytes),
+            (slot, _) => *slot = None,
+        }
+        false
     }
 }
 
@@ -222,8 +259,18 @@ impl WasmMemory<'_> {
     }
 
     pub fn try_new(ty: WasmMemoryType) -> Option<Self> {
-        let bytes = Bytes::zeroed(Self::byte_len(&ty, ty.limits.min)?)?;
-        Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
+        let bytes = Bytes::zeroed(Self::byte_len(&ty, ty.limits.min)?, None)?;
+        Some(Self::with_bytes(ty, bytes))
+    }
+
+    pub fn try_new_within(ty: WasmMemoryType, mc: &Mutation<'_>, limits: &Limits<'_>) -> Option<Self> {
+        let len = Self::byte_len(&ty, ty.limits.min)?;
+        let bytes = Bytes::zeroed(len, Some(limits.charge(mc, len)?))?;
+        Some(Self::with_bytes(ty, bytes))
+    }
+
+    fn with_bytes(ty: WasmMemoryType, bytes: Bytes) -> Self {
+        Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) }
     }
 
     pub fn new(ty: WasmMemoryType) -> Self {
