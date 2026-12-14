@@ -169,3 +169,63 @@ fn growing_in_a_script_evaluated_safely_from_rust_stops() {
         assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
     });
 }
+
+const NESTED: &str = "function check(a, e, d) { if (a !== e) throw new Error(d) }; let n = 0; for (let i = 0; i < 2000000; i++) { check(i & 1, i & 1, `prefix length ${i % 70}, destination length ${i % 330}: byte at index ${i} modified`); n++ }; n";
+const NESTED_LIMIT: usize = 256 << 20;
+
+struct Page;
+
+#[j8::object("page")]
+impl Page {
+    #[expect(clippy::needless_pass_by_value, reason = "natives take their arguments by value, as a host's runScript does")]
+    fn run_script<'scope>(a: &mut j8framework::Scope<'scope, '_>, source: String) -> Result<Value<'scope>, Error> {
+        a.eval_code_safe(&source, CodeKind::Script)
+    }
+}
+
+j8::runtime! {
+    PageHost {
+        globals: [Page],
+    }
+}
+
+fn nested_runs_to_the_end(jit: bool, host: bool) {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let text = if host { format!("page.runScript({NESTED:?})") } else { format!("(0, eval)({NESTED:?})") };
+        let (r, used) = if host {
+            let rt = j8::Runtime::on::<PageHost>(set, executor).expect("runtime");
+            rt.set_heap_limit(NonZeroUsize::new(NESTED_LIMIT), None);
+            let r = rt.eval(&text, "nested.js").map(|g| rt.enter(|a| a.local(&g).as_number()));
+            (r, rt.enter(|a| a.mc.gc_scope().used()))
+        } else {
+            let js = set.spawn(executor, &Builtins);
+            js.set_heap_limit(NonZeroUsize::new(NESTED_LIMIT), None);
+            let r = js.eval(&Source { text: &text, file: "nested.js" }, ScriptKind::Classic).map(|g| js.enter(|a| a.local(&g).as_number()));
+            (r, js.heap_used())
+        };
+        assert_eq!(r.as_ref().ok().copied().flatten(), Some(2_000_000.0), "jit {jit}, host {host}: {:?}", r.err());
+        assert!(used < NESTED_LIMIT, "jit {jit}, host {host}: {used}");
+    });
+}
+
+#[test]
+fn garbage_in_indirect_eval_is_collected_before_it_returns() {
+    nested_runs_to_the_end(false, false);
+}
+
+#[test]
+fn garbage_in_indirect_eval_is_collected_before_it_returns_compiled() {
+    nested_runs_to_the_end(true, false);
+}
+
+#[test]
+fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns() {
+    nested_runs_to_the_end(false, true);
+}
+
+#[test]
+fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns_compiled() {
+    nested_runs_to_the_end(true, true);
+}
