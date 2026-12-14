@@ -647,12 +647,13 @@ impl<'a> Compiler<'a, '_> {
                 _ => {}
             }
         }
+        let name = Self::identifier_ref(a.span.start, &a.left);
         let t = self.target(t)?;
         match Self::assign_kind(a.operator) {
             Assign::Plain => {
-                match &t {
-                    Target::Name(n, _) => self.expr_named(&a.right, n)?,
-                    _ => self.expr(&a.right)?,
+                match name {
+                    Some(n) => self.expr_named(&a.right, n)?,
+                    None => self.expr(&a.right)?,
                 }
                 self.target_store(&t);
             }
@@ -673,9 +674,9 @@ impl<'a> Compiler<'a, '_> {
                 self.target_load(&t);
                 let mut end = Label::default();
                 self.logical_skip(op, &mut end);
-                match &t {
-                    Target::Name(n, _) => self.expr_named(&a.right, n)?,
-                    _ => self.expr(&a.right)?,
+                match name {
+                    Some(n) => self.expr_named(&a.right, n)?,
+                    None => self.expr(&a.right)?,
                 }
                 self.target_store(&t);
                 self.b().bind(&mut end);
@@ -683,6 +684,17 @@ impl<'a> Compiler<'a, '_> {
         }
         self.target_release(&t);
         Ok(())
+    }
+
+    /// The name an anonymous function takes when it is assigned to `t`, in an assignment or a destructuring default
+    /// that starts at `start`: the target's, if it is an identifier reference. A parenthesized identifier is none
+    /// (IsIdentifierRef is false for it), so `(f) = function () {}` leaves the function unnamed. oxc drops those
+    /// parentheses from assignment targets, and only the identifier's position after `start` still shows them.
+    fn identifier_ref(start: u32, t: &'a AssignmentTarget<'a>) -> Option<&'a str> {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) if id.span.start == start => Some(id.name.as_str()),
+            _ => None,
+        }
     }
 
     pub fn effect(&mut self, e: &'a Expression<'a>) -> Result<(), Error> {
@@ -1262,18 +1274,14 @@ impl<'a> Compiler<'a, '_> {
                     c.iterator_next(iter);
                     continue;
                 };
-                let (binding, default) = match e {
-                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init)),
-                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None),
+                let (binding, default, name) = match e {
+                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init), Self::identifier_ref(d.span.start, &d.binding)),
+                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None, None),
                 };
                 let pre = c.pre_target(binding)?;
                 c.iterator_next(iter);
                 let v = c.temp();
                 c.b().star(v);
-                let name = match binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
                 let v2 = match default {
                     Some(d) => c.with_default(v, d, name)?,
                     None => v,
@@ -1325,11 +1333,7 @@ impl<'a> Compiler<'a, '_> {
     fn assign_maybe_default(&mut self, e: &'a AssignmentTargetMaybeDefault<'a>, value: Register) -> Result<(), Error> {
         match e {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let name = match &d.binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
-                let v = self.with_default(value, &d.init, name)?;
+                let v = self.with_default(value, &d.init, Self::identifier_ref(d.span.start, &d.binding))?;
                 self.assign_target(&d.binding, v)?;
                 self.release(v);
                 Ok(())

@@ -21932,6 +21932,7 @@ language/expressions/assignment/fn-name-class.js
 language/expressions/assignment/fn-name-cover.js
 language/expressions/assignment/fn-name-fn.js
 language/expressions/assignment/fn-name-gen.js
+language/expressions/assignment/fn-name-lhs-cover.js
 language/expressions/assignment/fn-name-lhs-member.js
 language/expressions/assignment/id-arguments-strict.js
 language/expressions/assignment/id-eval-strict.js
@@ -43217,6 +43218,7 @@ staging/sm/Function/configurable-length.js
 staging/sm/Function/create-function-parse-before-getprototype.js
 staging/sm/Function/function-call.js
 staging/sm/Function/function-constructor-toString-arguments-before-parsing-params.js
+staging/sm/Function/function-name-assignment.js
 staging/sm/Function/function-name-binding.js
 staging/sm/Function/function-name-class.js
 staging/sm/Function/function-name.js
@@ -43880,6 +43882,7 @@ staging/sm/expressions/optional-chain-first-expression.js
 staging/sm/expressions/optional-chain-super-elem.js
 staging/sm/expressions/optional-chain-tdz.js
 staging/sm/expressions/primitive-this-boxing-behavior.js
+staging/sm/expressions/short-circuit-compound-assignment-anon-fns.js
 staging/sm/expressions/short-circuit-compound-assignment-const.js
 staging/sm/expressions/string-literal-escape-sequences.js
 staging/sm/expressions/tagged-template-constant-folding.js
