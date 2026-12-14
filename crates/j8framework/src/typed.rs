@@ -108,30 +108,38 @@ pub fn f16_to_f64(h: u16) -> f64 {
 
 impl ElementKind {
     pub fn encode(self, v: &Element) -> Vec<u8> {
+        let mut out = [0; 8];
+        let n = self.encode_into(v, &mut out);
+        out[..n].to_vec()
+    }
+
+    pub fn encode_into(self, v: &Element, out: &mut [u8; 8]) -> usize {
+        let n = self.size();
         match (self, v) {
             (ElementKind::BigInt64 | ElementKind::BigUint64, Element::BigInt(b)) => {
                 let w = Scope::wrap_bigint(b, 64, false);
-                w.to_u64().unwrap_or(0).to_le_bytes().to_vec()
+                *out = w.to_u64().unwrap_or(0).to_le_bytes();
             }
             (_, Element::Number(x)) => {
                 let x = *x;
                 match self {
                     #[expect(clippy::cast_possible_truncation, reason = "already reduced modulo")]
-                    ElementKind::Int8 | ElementKind::Uint8 => alloc::vec![modulo(x, 8) as u8],
-                    ElementKind::Uint8Clamped => alloc::vec![clamp_u8(x)],
+                    ElementKind::Int8 | ElementKind::Uint8 => out[0] = modulo(x, 8) as u8,
+                    ElementKind::Uint8Clamped => out[0] = clamp_u8(x),
                     #[expect(clippy::cast_possible_truncation, reason = "already reduced modulo")]
-                    ElementKind::Int16 | ElementKind::Uint16 => (modulo(x, 16) as u16).to_le_bytes().to_vec(),
+                    ElementKind::Int16 | ElementKind::Uint16 => out[..2].copy_from_slice(&(modulo(x, 16) as u16).to_le_bytes()),
                     #[expect(clippy::cast_possible_truncation, reason = "already reduced modulo")]
-                    ElementKind::Int32 | ElementKind::Uint32 => (modulo(x, 32) as u32).to_le_bytes().to_vec(),
-                    ElementKind::Float16 => f64_to_f16(x).to_le_bytes().to_vec(),
+                    ElementKind::Int32 | ElementKind::Uint32 => out[..4].copy_from_slice(&(modulo(x, 32) as u32).to_le_bytes()),
+                    ElementKind::Float16 => out[..2].copy_from_slice(&f64_to_f16(x).to_le_bytes()),
                     #[expect(clippy::cast_possible_truncation, reason = "Float32 is meant to round")]
-                    ElementKind::Float32 => (x as f32).to_le_bytes().to_vec(),
-                    ElementKind::Float64 => x.to_le_bytes().to_vec(),
-                    ElementKind::BigInt64 | ElementKind::BigUint64 => alloc::vec![0; 8],
+                    ElementKind::Float32 => out[..4].copy_from_slice(&(x as f32).to_le_bytes()),
+                    ElementKind::Float64 => *out = x.to_le_bytes(),
+                    ElementKind::BigInt64 | ElementKind::BigUint64 => *out = [0; 8],
                 }
             }
-            (_, Element::BigInt(_)) => alloc::vec![0; self.size()],
+            (_, Element::BigInt(_)) => out[..n].fill(0),
         }
+        n
     }
 
     pub fn decode(self, b: &[u8]) -> Element {
@@ -188,7 +196,10 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn view_length(view: &ViewData<'scope>, size: usize) -> Option<usize> {
-        let len = Self::buffer_len(view.buffer)?;
+        Self::length_in(view, size, Self::buffer_len(view.buffer)?)
+    }
+
+    fn length_in(view: &ViewData<'scope>, size: usize, len: usize) -> Option<usize> {
         if view.offset > len {
             return None;
         }
@@ -196,6 +207,16 @@ impl<'scope> Scope<'scope, '_> {
             Some(n) => (view.offset + n * size <= len).then_some(n),
             None => Some((len - view.offset) / size),
         }
+    }
+
+    fn index_in(view: &ViewData<'scope>, size: usize, len: usize, i: f64) -> Option<usize> {
+        if i != libm::trunc(i) || (i == 0.0 && i.is_sign_negative()) || i < 0.0 {
+            return None;
+        }
+        let len = Self::length_in(view, size, len)?;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be a non-negative integer")]
+        let n = i as usize;
+        (i < 9_007_199_254_740_992.0 && n < len).then_some(n)
     }
 
     pub fn typed_array(o: JsObject<'scope>) -> Option<(ElementKind, ViewData<'scope>)> {
@@ -207,13 +228,7 @@ impl<'scope> Scope<'scope, '_> {
 
     fn valid_index(o: JsObject<'scope>, i: f64) -> Option<usize> {
         let (k, v) = Self::typed_array(o)?;
-        if i != libm::trunc(i) || (i == 0.0 && i.is_sign_negative()) || i < 0.0 {
-            return None;
-        }
-        let len = Self::view_length(&v, k.size())?;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be a non-negative integer")]
-        let n = i as usize;
-        (i < 9_007_199_254_740_992.0 && n < len).then_some(n)
+        Self::index_in(&v, k.size(), Self::buffer_len(v.buffer)?, i)
     }
 
     pub fn element_value(&self, e: Element) -> Value<'scope> {
@@ -224,10 +239,38 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn typed_get(&self, o: JsObject<'scope>, i: f64) -> Option<Value<'scope>> {
-        let n = Self::valid_index(o, i)?;
         let (k, v) = Self::typed_array(o)?;
-        let e = Self::read_raw(v.buffer, v.offset + n * k.size(), k)?;
+        self.typed_load(k, &v, i)
+    }
+
+    pub(crate) fn typed_load(&self, k: ElementKind, view: &ViewData<'scope>, i: f64) -> Option<Value<'scope>> {
+        let e = {
+            let buffer = view.buffer.borrow();
+            let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
+            let bytes = b.bytes()?;
+            let at = view.offset + Self::index_in(view, k.size(), bytes.len(), i)? * k.size();
+            k.decode(bytes.get(at..at + k.size())?)
+        };
         Some(self.element_value(e))
+    }
+
+    pub(crate) fn typed_store_number(&self, k: ElementKind, view: &ViewData<'scope>, i: f64, x: f64) -> bool {
+        debug_assert!(!k.is_bigint(), "a Number goes into a typed array of numbers");
+        let mut buffer = view.buffer.borrow_mut(self.mc);
+        let ObjectKind::ArrayBuffer(b) = &mut buffer.kind else { return true };
+        if b.is_immutable() {
+            return false;
+        }
+        let Some(bytes) = b.bytes_mut() else { return true };
+        if let Some(n) = Self::index_in(view, k.size(), bytes.len(), i) {
+            let mut e = [0; 8];
+            let size = k.encode_into(&Element::Number(x), &mut e);
+            let at = view.offset + n * k.size();
+            if let Some(dst) = bytes.get_mut(at..at + size) {
+                dst.copy_from_slice(&e[..size]);
+            }
+        }
+        true
     }
 
     pub fn read_raw(buffer: JsObject<'scope>, at: usize, k: ElementKind) -> Option<Element> {
@@ -238,11 +281,12 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn write_raw(&self, buffer: JsObject<'scope>, at: usize, k: ElementKind, e: &Element) {
-        let bytes = k.encode(e);
+        let mut bytes = [0; 8];
+        let n = k.encode_into(e, &mut bytes);
         if let ObjectKind::ArrayBuffer(b) = &mut buffer.borrow_mut(self.mc).kind
-            && let Some(dst) = b.bytes_mut().and_then(|x| x.get_mut(at..at + bytes.len()))
+            && let Some(dst) = b.bytes_mut().and_then(|x| x.get_mut(at..at + n))
         {
-            dst.copy_from_slice(&bytes);
+            dst.copy_from_slice(&bytes[..n]);
         }
     }
 
