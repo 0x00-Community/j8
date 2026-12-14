@@ -169,6 +169,30 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "2000,true,true,true",
     ),
     (
+        "a sloppy function binds this in its own realm",
+        &[
+            "var r = createRealm(); var f = new r.Function('return this'); var g = r.eval('(function () { return this })'); [f() === r, f.call(undefined) === r, g.call(null) === r, f.call(true) instanceof r.Boolean, f.call(1).constructor === r.Number, f.call({}) instanceof Object].join()",
+        ],
+        "true,true,true,true,true,true",
+    ),
+    (
+        "the error for calling a class without new comes from the class's realm",
+        &["var r = createRealm(); var C = r.eval('(class {})'); try { C() } catch (e) { [e instanceof r.TypeError, e instanceof TypeError].join() }"],
+        "true,false",
+    ),
+    (
+        "apply's error for a non-object argument list comes from apply's realm",
+        &["var r = createRealm(); var f = new r.Function(); try { f.apply(null, 1) } catch (e) { [e instanceof r.TypeError, e instanceof TypeError].join() }"],
+        "true,false",
+    ),
+    (
+        "a constructor's fallback prototype comes from new.target's realm",
+        &[
+            "var r = createRealm(); var C = new r.Function(); C.prototype = null; var o = Reflect.construct(function () {}, [], C); var a = Reflect.construct(Array, [], C); var e = Reflect.construct(Error, [], C); [Object.getPrototypeOf(o) === r.Object.prototype, Object.getPrototypeOf(a) === r.Array.prototype, Object.getPrototypeOf(e) === r.Error.prototype].join()",
+        ],
+        "true,true,true",
+    ),
+    (
         "a getter from another realm runs there",
         &["var r = createRealm(); var o = r.eval('({ get g() { return globalThis } })'); var p = r.eval('new Proxy({}, { get() { return globalThis } })'); [o.g === r, p.anything === r].join()"],
         "true,true",

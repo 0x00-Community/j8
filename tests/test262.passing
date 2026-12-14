@@ -1120,6 +1120,7 @@ built-ins/Array/from/mapfn-is-not-callable-typeerror.js
 built-ins/Array/from/mapfn-is-symbol-throws.js
 built-ins/Array/from/mapfn-throws-exception.js
 built-ins/Array/from/not-a-constructor.js
+built-ins/Array/from/proto-from-ctor-realm.js
 built-ins/Array/from/source-array-boundary.js
 built-ins/Array/from/source-object-constructor.js
 built-ins/Array/from/source-object-iterator-1.js
@@ -1200,6 +1201,7 @@ built-ins/Array/of/length.js
 built-ins/Array/of/name.js
 built-ins/Array/of/not-a-constructor.js
 built-ins/Array/of/of.js
+built-ins/Array/of/proto-from-ctor-realm.js
 built-ins/Array/of/return-a-custom-instance.js
 built-ins/Array/of/return-a-new-array-object.js
 built-ins/Array/of/return-abrupt-from-contructor.js
@@ -6328,8 +6330,12 @@ built-ins/Function/S15.3_A3_T4.js
 built-ins/Function/S15.3_A3_T5.js
 built-ins/Function/S15.3_A3_T6.js
 built-ins/Function/StrictFunction_reservedwords_with.js
+built-ins/Function/call-bind-this-realm-undef.js
+built-ins/Function/call-bind-this-realm-value.js
 built-ins/Function/instance-name.js
+built-ins/Function/internals/Call/class-ctor-realm.js
 built-ins/Function/internals/Call/class-ctor.js
+built-ins/Function/internals/Construct/base-ctor-revoked-proxy-realm.js
 built-ins/Function/internals/Construct/derived-return-val.js
 built-ins/Function/internals/Construct/derived-this-uninitialized.js
 built-ins/Function/is-a-constructor.js
@@ -6414,6 +6420,7 @@ built-ins/Function/prototype/apply/S15.3.4.3_A8_T3.js
 built-ins/Function/prototype/apply/S15.3.4.3_A8_T4.js
 built-ins/Function/prototype/apply/S15.3.4.3_A8_T5.js
 built-ins/Function/prototype/apply/S15.3.4.3_A8_T6.js
+built-ins/Function/prototype/apply/argarray-not-object-realm.js
 built-ins/Function/prototype/apply/argarray-not-object.js
 built-ins/Function/prototype/apply/get-index-abrupt.js
 built-ins/Function/prototype/apply/get-length-abrupt.js
@@ -6515,6 +6522,7 @@ built-ins/Function/prototype/bind/instance-name.js
 built-ins/Function/prototype/bind/length.js
 built-ins/Function/prototype/bind/name.js
 built-ins/Function/prototype/bind/not-a-constructor.js
+built-ins/Function/prototype/bind/proto-from-ctor-realm.js
 built-ins/Function/prototype/call/15.3.4.4-1-s.js
 built-ins/Function/prototype/call/15.3.4.4-2-s.js
 built-ins/Function/prototype/call/15.3.4.4-3-s.js
@@ -12292,6 +12300,7 @@ built-ins/Proxy/construct/trap-is-null-target-is-proxy.js
 built-ins/Proxy/construct/trap-is-null.js
 built-ins/Proxy/construct/trap-is-undefined-no-property.js
 built-ins/Proxy/construct/trap-is-undefined-proto-from-cross-realm-newtarget.js
+built-ins/Proxy/construct/trap-is-undefined-proto-from-newtarget-realm.js
 built-ins/Proxy/construct/trap-is-undefined-target-is-proxy.js
 built-ins/Proxy/construct/trap-is-undefined.js
 built-ins/Proxy/constructor.js
@@ -14039,6 +14048,7 @@ built-ins/RegExp/prototype/Symbol.split/species-ctor-species-non-ctor.js
 built-ins/RegExp/prototype/Symbol.split/species-ctor-species-undef.js
 built-ins/RegExp/prototype/Symbol.split/species-ctor-y.js
 built-ins/RegExp/prototype/Symbol.split/species-ctor.js
+built-ins/RegExp/prototype/Symbol.split/splitter-proto-from-ctor-realm.js
 built-ins/RegExp/prototype/Symbol.split/str-adv-thru-empty-match.js
 built-ins/RegExp/prototype/Symbol.split/str-coerce-lastindex-err.js
 built-ins/RegExp/prototype/Symbol.split/str-coerce-lastindex.js
@@ -31838,6 +31848,7 @@ language/expressions/super/prop-expr-obj-val-from-eval.js
 language/expressions/super/prop-expr-obj-val.js
 language/expressions/super/prop-expr-uninitialized-this-getvalue.js
 language/expressions/super/prop-poisoned-underscore-proto.js
+language/expressions/super/realm.js
 language/expressions/super/super-reference-resolution.js
 language/expressions/tagged-template/cache-different-functions-same-site.js
 language/expressions/tagged-template/cache-differing-expressions-eval.js
@@ -43259,6 +43270,7 @@ staging/sm/Array/from_length_setter.js
 staging/sm/Array/from_mapping.js
 staging/sm/Array/from_primitive.js
 staging/sm/Array/from_proxy.js
+staging/sm/Array/from_realms.js
 staging/sm/Array/from_string.js
 staging/sm/Array/from_surfaces.js
 staging/sm/Array/from_this.js
@@ -43917,6 +43929,7 @@ staging/sm/TypedArray/from_constructor.js
 staging/sm/TypedArray/from_errors.js
 staging/sm/TypedArray/from_iterable.js
 staging/sm/TypedArray/from_mapping.js
+staging/sm/TypedArray/from_realms.js
 staging/sm/TypedArray/from_string.js
 staging/sm/TypedArray/from_surfaces.js
 staging/sm/TypedArray/from_this.js
@@ -44390,6 +44403,7 @@ staging/sm/regress/regress-634210-1.js
 staging/sm/regress/regress-634210-2.js
 staging/sm/regress/regress-634210-3.js
 staging/sm/regress/regress-634210-4.js
+staging/sm/regress/regress-636364.js
 staging/sm/regress/regress-642247.js
 staging/sm/regress/regress-643222.js
 staging/sm/regress/regress-646820-1.js

@@ -930,11 +930,13 @@ impl Executor<'_> {
     ) -> Frame {
         let f = &loaded.func;
         a.profiler.enter(closure.func);
+        // OrdinaryCallBindThis uses the callee's realm: its global object, its wrappers for primitives
         let receiver = match this.kind() {
             _ if !loaded.wraps_this => this,
-            ValueKind::Undefined | ValueKind::Null => Value::Object(a.context.global),
+            ValueKind::Undefined | ValueKind::Null if loaded.realm == a.realm() => Value::Object(a.context.global),
+            ValueKind::Undefined | ValueKind::Null => Value::Object(a.realm_context(loaded.realm).map_or(a.context.global, |cx| cx.global)),
             ValueKind::Object(_) | ValueKind::Uninit => this,
-            prim => a.to_object(Value::from(prim)).map_or(Value::from(prim), Value::Object),
+            prim => a.in_realm(loaded.realm, |a| a.to_object(Value::from(prim))).map_or(Value::from(prim), Value::Object),
         };
         let kept = if loaded.prepared().keeps_args { Value::Object(a.array(args.to_vec(regs))) } else { Value::Undefined };
         let params = regs.len();
@@ -1044,7 +1046,7 @@ impl Executor<'_> {
                 let list = match n.forward {
                     j8framework::Forward::Apply => match rest.next().unwrap_or_default().kind() {
                         ValueKind::Undefined | ValueKind::Null => Vec::new(),
-                        list => a.list_from_array_like(Value::from(list))?,
+                        list => a.in_realm(n.realm, |a| a.list_from_array_like(Value::from(list)))?,
                     },
                     _ => rest.collect(),
                 };
@@ -1055,7 +1057,8 @@ impl Executor<'_> {
                 CallStep::Closure(c) => {
                     let loaded = self.code(&c);
                     if loaded.class_constructor {
-                        return Err(a.throw(ErrorKind::Type, &alloc::format!("Class constructor {} cannot be invoked without 'new'", loaded.func.name)));
+                        let message = alloc::format!("Class constructor {} cannot be invoked without 'new'", loaded.func.name);
+                        return Err(a.in_realm(loaded.realm, |a| a.throw(ErrorKind::Type, &message)));
                     }
                     return Ok(Callee::Closure { closure: c, callee, this, args });
                 }
@@ -1146,7 +1149,14 @@ impl Executor<'_> {
             },
             _ => a.get_named(new_target, "prototype")?,
         };
-        let proto = proto.as_object().unwrap_or(a.context.object_proto);
+        let proto = match (proto.as_object(), new_target.as_object()) {
+            (Some(p), _) => p,
+            (None, Some(t)) => {
+                let realm = a.function_realm(t)?;
+                a.realm_context(realm).map_or(a.context.object_proto, |cx| cx.object_proto)
+            }
+            (None, None) => a.context.object_proto,
+        };
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
