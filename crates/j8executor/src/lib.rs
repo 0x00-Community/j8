@@ -2190,11 +2190,19 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let (closure, callee, this, args) = match self.resolve(a, &[], callee, this, Args::Values(args), level)? {
-            Callee::Done(v) => return Ok(v),
-            Callee::Closure { closure, callee, this, args } => (closure, callee, this, args),
+        let direct = callee.as_object().and_then(|o| o.closure()).filter(|c| !self.code(c).class_constructor);
+        let resolved;
+        let (closure, callee, this, args) = match direct {
+            Some(c) => (c, callee, this, Args::Values(args)),
+            None => {
+                resolved = self.resolve(a, &[], callee, this, Args::Values(args), level)?;
+                match &resolved {
+                    Callee::Done(v) => return Ok(*v),
+                    Callee::Closure { closure, callee, this, args } => (*closure, *callee, *this, args.args()),
+                }
+            }
         };
-        let st = self.state_for(a, self.code(&closure), closure, callee, this, args.args(), Opening::Call);
+        let st = self.state_for(a, self.code(&closure), closure, callee, this, args, Opening::Call);
         self.safe_next.set(safe);
         self.run_frame(a, st, level)
     }
