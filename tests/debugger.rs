@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use j8::frame::{CreateParams, Isolate, ScriptKind, Source, Value};
 use j8builtins::Builtins;
@@ -210,17 +210,38 @@ fn answer(js: &EventLoop<'_>, g: &j8::frame::ScopeGlobal<'_, j8::frame::ValueBra
 fn an_interrupt_pauses_a_busy_loop() {
     let platform = DefaultPlatform::default();
     let recorder = Recorder::with(&[], &["spin = false"]);
-    let result = EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+    let (result, armed, tries, state) = EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let js = set.spawn(Executor::default().with_debugger(&recorder), &Builtins);
-        let script = "var spin = true;\nvar turns = 0;\nwhile (spin) {\n  turns++;\n}\nturns > 0;\n";
+        let script = "var spin = true, end = Date.now() + 20000;\nvar turns = 0;\nwhile (spin && Date.now() < end) {\n  turns++;\n}\nturns > 0;\n";
         let ticket = js.submit(&Source { text: script, file: "spin.js" }, ScriptKind::Classic);
-        std::thread::sleep(Duration::from_millis(100));
-        js.interrupter().interrupt(|exe, _| exe.pause());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut armed = None;
+        let mut tries = Vec::new();
+        while armed.is_none() && Instant::now() < deadline {
+            let (tx, rx) = std::sync::mpsc::channel();
+            js.interrupter().interrupt(move |exe, a| {
+                let turns = a.get_named(Value::Object(a.context.global), "turns").ok().and_then(Value::as_number);
+                if turns.is_some_and(|t| t > 0.0) {
+                    exe.pause();
+                }
+                _ = tx.send(turns);
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Some(t)) if t > 0.0 => armed = Some(t),
+                Ok(t) => tries.push(format!("{t:?}")),
+                Err(_) => tries.push("lost".to_owned()),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let g = js.wait(ticket).expect("runs");
-        answer(&js, &g)
+        let result = answer(&js, &g);
+        let state = js.eval(&Source { text: "`spin=${spin} turns=${turns}`", file: "state.js" }, ScriptKind::Classic).map_or_else(|_| String::new(), |g| answer(&js, &g));
+        (result, armed, tries, state)
     });
-    assert_eq!(result, "true");
-    assert_eq!(recorder.pauses(), ["pause | :3 | 1 |  | false"]);
+    let why = format!("armed at turns={armed:?}, earlier tries={tries:?}, after: {state}, pauses={:?}", recorder.pauses());
+    assert!(armed.is_some(), "never paused the loop: {why}");
+    assert_eq!(result, "true", "{why}");
+    assert_eq!(recorder.pauses(), ["pause | :3 | 1 |  | false"], "{why}");
 }
 
 #[test]
