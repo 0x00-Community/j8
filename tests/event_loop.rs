@@ -55,6 +55,17 @@ fn until(mut ok: impl FnMut() -> bool) -> bool {
     ok()
 }
 
+fn settled(set: &EventLoopSet<'_, '_>) -> bool {
+    let (mut last, mut since) = (set.loads(), Instant::now());
+    until(|| {
+        let now = set.loads();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        since.elapsed() >= Duration::from_millis(200)
+    })
+}
+
 #[test]
 fn eight_threads_a_thousand_runtimes() {
     const THREADS: usize = 8;
@@ -103,6 +114,7 @@ fn idle_threads_pull_and_rebalance_evens_out() {
         assert_eq!(set.loads(), vec![10, 10]);
         set.split(0);
         assert!(until(|| set.loads()[1] < 10), "an idle thread pulled: {:?}", set.loads());
+        assert!(settled(set), "the idle threads stop pulling: {:?}", set.loads());
         set.rebalance();
         assert!(
             until(|| {
