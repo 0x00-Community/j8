@@ -463,6 +463,13 @@ assumed. A long-running native builtin (a big `sort`, regular expression backtra
 until it returns. A debugger that sets a breakpoint or pauses a busy loop needs exactly this. Without a request the
 checks cost what they did before. See the book's Framework chapter.
 
+WebAssembly checks too, every 1024 loop back edges and calls, interpreted or compiled, but only for termination:
+`terminate()` stops a guest spinning in wasm with `Error::Terminated`, which neither a wasm exception handler nor a JS
+`catch` sees. Its frames hold values the collector does not see, so `f` waits until the guest returns to JS, as it does
+for a native builtin. A host driving a `WasmStore` itself gets the same with `with_limits(scope.limits())`
+(`j8framework::Limits`): once the isolate terminates, the guest unwinds with a trap, which the host tells from a real
+one by `scope.stop.is_terminating()`.
+
 ### 5.8 A heap limit
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` (or `Runtime::set_heap_limit`) limits the bytes the GC heap holds

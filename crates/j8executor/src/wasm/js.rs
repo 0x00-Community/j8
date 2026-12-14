@@ -795,8 +795,9 @@ impl Js {
 
     fn store<'a, 'scope, 'x>(a: &'a mut Scope<'scope, 'x>, realm: Realm<'scope>, host: &'a mut Option<JsHost<'a, 'scope, 'x>>) -> WasmStore<'a, 'scope> {
         let mc: &'x Mutation<'scope> = a.mc;
+        let limits = a.limits();
         let h = host.insert(JsHost { a, realm });
-        let store = WasmStore::new(mc, realm.types, h);
+        let store = WasmStore::new(mc, realm.types, h).with_limits(limits);
         match realm.tier {
             Some(t) => store.with_tier(t),
             None => store,
@@ -1097,6 +1098,9 @@ impl Js {
     }
 
     fn raise<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, t: WasmThrow) -> Error {
+        if a.stop.is_terminating() {
+            return Error::Terminated;
+        }
         match t {
             WasmThrow::Trap(WasmTrap::CallStackExhausted) => a.throw(ErrorKind::Range, "Maximum call stack size exceeded"),
             WasmThrow::Trap(t) => Self::error(a, realm, ERROR_RUNTIME, t.message()),

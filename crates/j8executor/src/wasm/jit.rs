@@ -32,6 +32,7 @@ pub struct WasmCtx {
     osr: u64,
     store: usize,
     instance: usize,
+    budget: i64,
 }
 
 impl WasmCtx {
@@ -41,6 +42,7 @@ impl WasmCtx {
     pub const TRAP: i32 = 24;
     pub const DEPTH: i32 = 32;
     pub const OSR: i32 = 40;
+    pub const BUDGET: i32 = 64;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
@@ -50,7 +52,11 @@ impl WasmCtx {
     const INLINE_IO: usize = 16;
 
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, depth: 0, osr: 0, store: 0, instance: 0 }
+        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, depth: 0, osr: 0, store: 0, instance: 0, budget: i64::from(super::POLL_TICKS) }
+    }
+
+    pub fn poll() -> u64 {
+        WasmJit::poll as *const () as usize as u64
     }
 
     fn store(&self) -> &'static mut WasmStore<'static, 'static> {
@@ -150,6 +156,15 @@ impl WasmJit {
     native! {
         fn step(ctx: *mut WasmCtx, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
             unsafe { WasmJit::stepped(&mut *ctx, pc, regs, code) }
+        }
+    }
+
+    native! {
+        fn poll(ctx: *mut WasmCtx) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            ctx.budget = i64::from(super::POLL_TICKS);
+            let r = ctx.store().poll();
+            WasmJit::status(ctx, r)
         }
     }
 
