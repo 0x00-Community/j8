@@ -114,6 +114,11 @@ const CASES: &[Case] = &[
         text: "function chars() { let n = 0; let last = ''; for (let i = 0; i < 200; i++) { const s = String.fromCharCode(97 + (i % 26)); n += s.length; last = s; } return n + ':' + last + ':' + String.fromCharCode(0x10041) + ':' + String.fromCharCode(-1).charCodeAt(0); } chars()",
         want: "200:r:A:65535",
     },
+    Case {
+        what: "non-ASCII growth: appends of ASCII, non-ASCII, numbers and surrogate halves, forks of one prefix, and slices of the result",
+        text: "function wide() { let s = 'é'; for (let i = 0; i < 3000; i++) s += i % 3 === 0 ? 'ab' : i % 3 === 1 ? 'ü€' : i; const hi = '\\uD83D', lo = '\\uDE00'; let p = 'ö'.repeat(70) + hi; p += lo; const base = 'ß'.repeat(100); const one = base + 'x'; const two = base + 'y€'; let t = s; t += '!'; let u = s; u += '?'; let codes = 0; for (let i = 0; i < s.length; i += 97) codes += s.charCodeAt(i); return [s.length, s.slice(0, 7), s.slice(-6), codes, p.length, p.codePointAt(70), p.endsWith('😀'), one.endsWith('ßx'), two.endsWith('ßy€'), one.length, two.length, t.endsWith('!'), u.endsWith('?'), t.length === u.length, s.indexOf('ü€', 1000), /ü€(\\d+)ab/.exec(s.slice(4000))[1], JSON.stringify(s.slice(0, 5))].join(','); } wide()",
+        want: "7632,éabü€2a,ü€2999,98656,72,128512,true,true,true,101,102,true,true,true,1003,1640,\"éabü€\"",
+    },
     Case { what: "+= of a string and a number", text: "function plusEq() { let s = 'k'; s += 12; s += true; let n = 3; n += 'x'; return s + '|' + n; } plusEq()", want: "k12true|3x" },
     Case {
         what: "a getter and a data property added to Object.prototype under a name a string site reads",
