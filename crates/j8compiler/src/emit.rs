@@ -6,6 +6,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use std::collections::HashMap;
 
 use j8bytecode::{CatchPrediction, Code, Constant, DebugTable, HandlerEntry, Insn, LocalVariable, Op, SourcePosition, Tier};
 
@@ -54,9 +55,35 @@ pub enum Overflow {
     Limits,
 }
 
+/// A shared pool constant as a hash key, with [`Constant`]'s equality (numbers by bits).
+#[derive(PartialEq, Eq, Hash)]
+enum Shared {
+    Number(u64),
+    String(Box<str>),
+    Utf16(Box<[u16]>),
+    BigInt(Box<str>),
+    Function(u32),
+}
+
+impl Shared {
+    fn of(c: &Constant) -> Option<Self> {
+        Some(match c {
+            Constant::Number(x) => Self::Number(x.to_bits()),
+            Constant::String(s) => Self::String(s.clone()),
+            Constant::Utf16(u) => Self::Utf16(u.clone()),
+            Constant::BigInt(s) => Self::BigInt(s.clone()),
+            Constant::Function(f) => Self::Function(*f),
+            _ => return None,
+        })
+    }
+}
+
 pub struct Emitter {
     insns: Vec<Insn>,
     constants: Vec<Constant>,
+    /// Where each shared constant is in the pool: dedup without scanning it (bundles put thousands of names in one
+    /// function, and a linear scan per insert made compiling quadratic).
+    shared: HashMap<Shared, usize, rustc_hash::FxBuildHasher>,
     handlers: Vec<HandlerEntry>,
     positions: Vec<SourcePosition>,
     latent: Option<u32>,
@@ -80,7 +107,7 @@ impl Emitter {
     /// `params` declared parameters followed by `locals` local registers.
     pub fn new(params: u16, locals: u16, long: bool) -> Self {
         let first = 2 + u32::from(params) + u32::from(locals);
-        Self { insns: Vec::new(), constants: Vec::new(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), params, locals: first, next: first, max: first, unbound: 0, dead: false, joined: 0, long, overflow: None }
+        Self { insns: Vec::new(), constants: Vec::new(), shared: HashMap::default(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), params, locals: first, next: first, max: first, unbound: 0, dead: false, joined: 0, long, overflow: None }
     }
 
     /// The finished code, or why it has to be compiled again.
@@ -165,9 +192,11 @@ impl Emitter {
     }
 
     pub fn constant(&mut self, c: Constant) -> u16 {
-        let shared = matches!(c, Constant::Number(_) | Constant::String(_) | Constant::Utf16(_) | Constant::BigInt(_) | Constant::Function(_));
-        let i = match shared.then(|| self.constants.iter().position(|x| *x == c)).flatten() {
-            Some(i) => i,
+        let i = match Shared::of(&c) {
+            Some(key) => *self.shared.entry(key).or_insert_with(|| {
+                self.constants.push(c);
+                self.constants.len() - 1
+            }),
             None => {
                 self.constants.push(c);
                 self.constants.len() - 1

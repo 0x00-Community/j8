@@ -6,6 +6,7 @@
 //! whose forward branches outgrow them is compiled again in long mode, where they go through `jl`.
 
 use alloc::vec::Vec;
+use std::collections::HashMap;
 
 use j8bytecode::{Code, Constant, Insn, Op, Tier, WasmHandler};
 
@@ -20,6 +21,8 @@ pub(super) struct Label {
 pub(super) struct Emitter {
     insns: Vec<Insn>,
     constants: Vec<Constant>,
+    /// Where each `Bits` (tag 0) and `V128` (tag 1) constant is in the pool: dedup without scanning it.
+    shared: HashMap<(u8, u128), usize, rustc_hash::FxBuildHasher>,
     pub(super) handlers: Vec<WasmHandler>,
     /// One past the highest register used.
     registers: u32,
@@ -32,7 +35,7 @@ pub(super) struct Emitter {
 
 impl Emitter {
     pub(super) fn new(registers: u32, long: bool) -> Self {
-        Self { insns: Vec::new(), constants: Vec::new(), handlers: Vec::new(), registers, last: None, long, overflow: false }
+        Self { insns: Vec::new(), constants: Vec::new(), shared: HashMap::default(), handlers: Vec::new(), registers, last: None, long, overflow: false }
     }
 
     pub(super) fn finish(self, params: u16) -> Result<Code, WasmError> {
@@ -118,9 +121,16 @@ impl Emitter {
     // ---- the pool ----
 
     pub(super) fn constant(&mut self, c: Constant) -> u32 {
-        let shared = matches!(c, Constant::Bits(_) | Constant::V128(_));
-        let i = match shared.then(|| self.constants.iter().position(|x| Self::same(x, &c))).flatten() {
-            Some(i) => i,
+        let key = match c {
+            Constant::Bits(b) => Some((0, u128::from(b))),
+            Constant::V128(v) => Some((1, v)),
+            _ => None,
+        };
+        let i = match key {
+            Some(key) => *self.shared.entry(key).or_insert_with(|| {
+                self.constants.push(c);
+                self.constants.len() - 1
+            }),
             None => {
                 self.constants.push(c);
                 self.constants.len() - 1

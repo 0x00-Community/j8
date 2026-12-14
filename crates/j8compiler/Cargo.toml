@@ -19,6 +19,7 @@ oxc_semantic.workspace = true
 oxc_syntax.workspace = true
 wasmparser.workspace = true
 ryu-js.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true
