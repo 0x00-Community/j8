@@ -134,6 +134,10 @@ Untrusted modules run within these limits (`tests/wasm_memory.rs`):
   cannot give, fails as the specs allow and the process goes on: `new WebAssembly.Memory` and `Memory.prototype.grow`
   throw a `RangeError`, `memory.grow` returns -1, and instantiating a module whose memory cannot be had throws a
   `RangeError`. `WasmMemory::try_new` and `WasmStore::try_host_memory` are the fallible constructors for embedders.
+- **Termination.** The interpreter polls the isolate's termination flag every 1024 loop back edges and calls, and the
+  wasm JIT does the same at function entries and loop headers, so `terminate()` stops a guest spinning in a loop or a
+  chain of (tail) calls as it stops a JS `for (;;) {}`: with `Error::Terminated`, which no handler catches
+  (`tests/terminate.rs`).
 
 ## ✍️ Conventions
 

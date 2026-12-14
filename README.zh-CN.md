@@ -132,6 +132,9 @@ J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
   最大值是多少。超过限制或分配器给不出的内存按规范允许的方式失败，进程照常运行：`new WebAssembly.Memory` 和
   `Memory.prototype.grow` 抛 `RangeError`，`memory.grow` 返回 -1，内存拿不到的模块实例化时抛 `RangeError`。嵌入方用
   `WasmMemory::try_new` 和 `WasmStore::try_host_memory` 这两个可失败的构造。
+- **终止。** 解释器每 1024 次循环回边和调用检查一次 isolate 的终止标志，wasm JIT 在函数入口和循环头做同样的检查，
+  所以 `terminate()` 停下在循环或（尾）调用链里打转的 guest，和停下 JS 的 `for (;;) {}` 一样：返回
+  `Error::Terminated`，任何处理器都捕获不到（`tests/terminate.rs`）。
 
 ## ✍️ 约定
 
