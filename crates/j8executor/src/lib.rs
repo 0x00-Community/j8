@@ -2988,9 +2988,17 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let (closure, callee, this, args) = match self.resolve(a, &[], callee, this, Args::Values(args), level)? {
-            Callee::Done(v) => return Ok(v),
-            Callee::Closure { closure, callee, this, args } => (closure, callee, this, args),
+        let direct = callee.as_object().and_then(|o| o.closure()).filter(|c| !self.code(c).class_constructor);
+        let resolved;
+        let (closure, callee, this, args) = match direct {
+            Some(c) => (c, callee, this, Args::Values(args)),
+            None => {
+                resolved = self.resolve(a, &[], callee, this, Args::Values(args), level)?;
+                match &resolved {
+                    Callee::Done(v) => return Ok(*v),
+                    Callee::Closure { closure, callee, this, args } => (*closure, *callee, *this, args.args()),
+                }
+            }
         };
         let l = self.code(&closure);
         if !safe
@@ -2998,7 +3006,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             && let Some(t) = &self.tier
             && let Some(r) = self.deep(level, || {
                 let _raw = self.raw_frame(a.stop);
-                t.call(self, a, closure.func, callee, this, args.slice(&[]))
+                t.call(self, a, closure.func, callee, this, Argv::Same(args).slice(&[]))
             })
         {
             return r;
@@ -3006,7 +3014,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         self.note_user();
         let mut regs = a.take_regs();
         regs.clear();
-        let f = Self::open(a, &mut regs, l, closure, callee, this, args.args(), Opening::Call);
+        let f = Self::open(a, &mut regs, l, closure, callee, this, args, Opening::Call);
         self.safe_next.set(safe);
         self.run_frame(a, regs, f, level)
     }
