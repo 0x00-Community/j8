@@ -589,11 +589,11 @@ impl Regexps {
 
     fn exec_from<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, direct: bool) -> Result<Value<'scope>, Error> {
         let (global, sticky, indices) = Self::with_program(o, |c| (c.global(), c.sticky(), c.indices()));
-        let ascii = s.is_ascii();
-        let units: Vec<u16> = if ascii { Vec::new() } else { s.encode_utf16().collect() };
-        let text = |a: &Scope<'scope, '_>, r: Option<core::ops::Range<usize>>| if ascii { r.map_or(Value::Undefined, |r| a.piece(s, &s[r]).into()) } else { Self::text(a, &units, r) };
+        // the string's own units, ASCII bytes or UTF-16: nothing is copied or re-encoded per call
+        let units = s.units();
+        let text = |a: &Scope<'scope, '_>, r: Option<core::ops::Range<usize>>| r.map_or(Value::Undefined, |r| Self::cut(a, s, units, r.start, r.end));
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
-        let len = (if ascii { s.len() } else { units.len() }) as f64;
+        let len = units.len() as f64;
         let last = if global || sticky { last } else { 0.0 };
         if last > len {
             if global || sticky {
@@ -603,8 +603,7 @@ impl Regexps {
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
         let start = last as usize;
-        let view = if ascii { Units::Ascii(s.as_bytes()) } else { Units::Wide(&units) };
-        let Some(m) = Self::with_program(o, |c| Self::found(c, &s, view, start)) else {
+        let Some(m) = Self::with_program(o, |c| Self::found(c, &s, units, start)) else {
             if global || sticky {
                 Self::write_last(a, o, direct, 0)?;
             }
@@ -1133,7 +1132,7 @@ impl Regexps {
                     (false, _) => m.range.end,
                     (true, Units::Ascii(_)) => m.range.end + 1,
                     #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "index is far below 2^53")]
-                    (true, Units::Wide(w)) => Self::advance(w, m.range.end as f64, unicode) as usize,
+                    (true, Units::Wide(w)) => Self::advance(Units::Wide(w), m.range.end as f64, unicode) as usize,
                 };
                 found.push(m);
                 start = next;
@@ -1332,21 +1331,21 @@ impl Regexps {
         intact.then(|| Self::with_program(o, |c| c.flags))
     }
 
-    fn advance(units: &[u16], index: f64, unicode: bool) -> f64 {
+    fn advance(units: Units<'_>, index: f64, unicode: bool) -> f64 {
         if !unicode {
             return index + 1.0;
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "index is non-negative")]
         let i = index as usize;
-        let lead = units.get(i).copied();
-        let trail = units.get(i + 1).copied();
+        let lead = units.get(i);
+        let trail = units.get(i + 1);
         match (lead, trail) {
             (Some(l), Some(t)) if (0xd800..0xdc00).contains(&l) && (0xdc00..0xe000).contains(&t) => index + 2.0,
             _ => index + 1.0,
         }
     }
 
-    fn step_last_index<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>, units: &[u16], unicode: bool) -> Result<(), Error> {
+    fn step_last_index<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>, units: Units<'_>, unicode: bool) -> Result<(), Error> {
         let li = a.get_named(r, "lastIndex")?;
         let this_index = a.to_length(li)?;
         a.set_named(r, "lastIndex", Self::advance(units, this_index, unicode).into())
@@ -1375,7 +1374,7 @@ impl Regexps {
             return Self::regexp_exec(a, r, s);
         }
         a.set_named(r, "lastIndex", 0.0.into())?;
-        let units: Vec<u16> = s.encode_utf16().collect();
+        let units = s.units();
         let arr = a.array(Vec::new());
         let mut n = 0.0;
         loop {
@@ -1387,7 +1386,7 @@ impl Regexps {
             let m = a.to_string(m)?;
             a.create_index(arr, n, m.into())?;
             if m.is_empty() {
-                Self::step_last_index(a, r, &units, unicode)?;
+                Self::step_last_index(a, r, units, unicode)?;
             }
             n += 1.0;
         }
@@ -1436,8 +1435,7 @@ impl Regexps {
         if global {
             let text = a.get_index(m, 0.0)?;
             if a.to_string(text)?.is_empty() {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                Self::step_last_index(a, matcher.into(), &units, unicode)?;
+                Self::step_last_index(a, matcher.into(), s.units(), unicode)?;
             }
         } else {
             finish(a);
@@ -1551,7 +1549,7 @@ impl Regexps {
             }
             let m = a.get_index(result, 0.0)?;
             if a.to_string(m)?.is_empty() {
-                Self::step_last_index(a, r, &units, unicode)?;
+                Self::step_last_index(a, r, Units::Wide(&units), unicode)?;
             }
         }
         let mut out: Vec<u16> = Vec::new();
@@ -1706,13 +1704,13 @@ impl Regexps {
             a.set_named(splitter, "lastIndex", q.into())?;
             let z = Self::regexp_exec(a, splitter, s)?;
             if z == Value::Null {
-                q = Self::advance(&units, q, unicode);
+                q = Self::advance(Units::Wide(&units), q, unicode);
                 continue;
             }
             let e = a.get_named(splitter, "lastIndex")?;
             let e = a.to_length(e)?.min(size);
             if e == p {
-                q = Self::advance(&units, q, unicode);
+                q = Self::advance(Units::Wide(&units), q, unicode);
                 continue;
             }
             let t = slice(a, p, q);
