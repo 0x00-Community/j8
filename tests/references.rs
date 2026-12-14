@@ -37,6 +37,42 @@ const TAGS: &[Case] = &[
     Case { what: "m`t` inside with (o)", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; with (o) { return m`t`; } })()", want: "true" },
 ];
 
+/// A parenthesized callee or tag keeps its reference; a comma, logical or assignment expression is a value.
+const PARENTHESIZED_CALLEES: &[Case] = &[
+    Case { what: "(o.m)()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o.m)(); })()", want: "true" },
+    Case { what: "((o.m))()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return ((o.m))(); })()", want: "true" },
+    Case { what: "(o['m'])()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o['m'])(); })()", want: "true" },
+    Case { what: "(o.m)(...args)", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; var a = []; return (o.m)(...a); })()", want: "true" },
+    Case { what: "(o.m)(...args, 1)", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; var a = []; return (o.m)(...a, 1); })()", want: "true" },
+    Case { what: "(o.m)?.()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o.m)?.(); })()", want: "true" },
+    Case { what: "(o?.m)()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.m)(); })()", want: "true" },
+    Case { what: "(o?.m)?.()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.m)?.(); })()", want: "true" },
+    Case { what: "(o?.p.m)()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.p.m)(); })()", want: "true" },
+    Case { what: "(o?.['m'])()", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.['m'])(); })()", want: "true" },
+    Case { what: "(n?.m)() with n null", text: "(function () { var n = null; try { (n?.m)(); return 'no'; } catch (e) { return e.name; } })()", want: "TypeError" },
+    Case { what: "(n?.m)?.() with n null", text: "(function () { var n = null; return String((n?.m)?.()); })()", want: "undefined" },
+    Case { what: "(this.#m)()", text: "(function () { class C { #m() { return this; } t() { return (this.#m)() === this; } } return new C().t(); })()", want: "true" },
+    Case { what: "(o?.#m)()", text: "(function () { class C { #m() { return this; } t() { var o = this; return (o?.#m)() === this; } } return new C().t(); })()", want: "true" },
+    Case { what: "(super.m)()", text: "(function () { class A { m() { return this; } } class B extends A { t() { return (super.m)() === this; } } return new B().t(); })()", want: "true" },
+    Case { what: "(super['m'])()", text: "(function () { class A { m() { return this; } } class B extends A { t() { return (super['m'])() === this; } } return new B().t(); })()", want: "true" },
+    Case { what: "(m)() inside with (o)", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; with (o) { return (m)(); } })()", want: "true" },
+    Case { what: "(eval)(src) is a direct eval", text: "(function () { var local = 'inner'; return (eval)('local'); })()", want: "inner" },
+    Case { what: "((eval))(src) is a direct eval", text: "(function () { var local = 'inner'; return ((eval))('local'); })()", want: "inner" },
+    Case { what: "(0, eval)(src) is an indirect eval", text: "(function () { var localOnly = 1; return (0, eval)('typeof localOnly'); })()", want: "undefined" },
+    Case { what: "(0, o.m)() loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((0, o.m)()); })()", want: "undefined" },
+    Case { what: "(o.m, o.m)() loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((o.m, o.m)()); })()", want: "undefined" },
+    Case { what: "(o.m || 0)() loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((o.m || 0)()); })()", want: "undefined" },
+    Case { what: "(o.m = o.m)() loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((o.m = o.m)()); })()", want: "undefined" },
+    Case { what: "(o?.m ?? 0)() loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((o?.m ?? 0)()); })()", want: "undefined" },
+    Case { what: "(o.m)`t`", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o.m)`t`; })()", want: "true" },
+    Case { what: "((o['m']))`t`", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return ((o['m']))`t`; })()", want: "true" },
+    Case { what: "(o?.m)`t`", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.m)`t`; })()", want: "true" },
+    Case { what: "(o?.p.m)`t`", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; return (o?.p.m)`t`; })()", want: "true" },
+    Case { what: "(this.#m)`t`", text: "(function () { class C { #m() { return this; } t() { return (this.#m)`t` === this; } } return new C().t(); })()", want: "true" },
+    Case { what: "(super.m)`t`", text: "(function () { class A { m() { return this; } } class B extends A { t() { return (super.m)`t` === this; } } return new B().t(); })()", want: "true" },
+    Case { what: "(0, o.m)`t` loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((0, o.m)`t`); })()", want: "undefined" },
+];
+
 #[derive(Clone, Copy, Debug)]
 enum Tier {
     Interpreter,
@@ -94,4 +130,9 @@ fn typeof_and_delete_see_through_parentheses() {
 #[test]
 fn a_tag_keeps_this() {
     check(TAGS);
+}
+
+#[test]
+fn a_parenthesized_callee_keeps_this() {
+    check(PARENTHESIZED_CALLEES);
 }

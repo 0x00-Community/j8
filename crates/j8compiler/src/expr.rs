@@ -350,12 +350,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     ChainElement::TSNonNullExpression(e) => return Err(self.unsupported(e.span, "optional chain element")),
                 }
-                let mut nullish = self.chains.pop().expect("this chain");
-                let mut end = Label::default();
-                self.b().jump(Bytecode::Jump, &mut end);
-                self.b().bind(&mut nullish);
-                self.b().load_undefined();
-                self.b().bind(&mut end);
+                self.close_chain(None);
             }
             Expression::ObjectExpression(o) => self.object(o)?,
             Expression::ArrayExpression(a) => self.array(&a.elements, a.span)?,
@@ -846,53 +841,18 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// Evaluates a callee or tag into the accumulator. For a property reference, or a name found through `with`, returns
-    /// the register that holds the reference's this value, as the last register allocated.
+    /// the register that holds the reference's this value, as the last register allocated. Parentheses keep the
+    /// reference, so `(o.m)()` and `(o?.m)()` call with `o` as this; a comma, logical or assignment expression is a value.
     fn callee(&mut self, callee: &'a Expression<'a>) -> Result<Option<Register>, Error> {
+        let callee = callee.without_parentheses();
+        if let Some(m) = callee.as_member_expression() {
+            return self.member_callee(m).map(Some);
+        }
         Ok(match callee {
-            Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                let r = self.temp();
-                self.expr(&m.object)?;
-                self.b().star(r);
-                self.optional(m.optional, m.span)?;
-                self.b().at(m.property.span.start);
-                self.b().get_named(r, m.property.name.as_str());
-                Some(r)
-            }
-            Expression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                let r = self.temp();
-                self.expr(&m.object)?;
-                self.b().star(r);
-                self.optional(m.optional, m.span)?;
-                self.expr(&m.expression)?;
-                self.b().at(m.expression.span().start);
-                self.b().get_keyed(r);
-                Some(r)
-            }
-            Expression::StaticMemberExpression(m) => {
-                let r = self.temp();
-                self.load(THIS);
-                self.b().star(r);
-                self.load_home();
-                self.b().get_named_from_super(r, m.property.name.as_str());
-                Some(r)
-            }
-            Expression::ComputedMemberExpression(m) => {
-                let r = self.temp();
-                self.load(THIS);
-                self.b().star(r);
-                self.expr(&m.expression)?;
-                let key = self.temp();
-                self.b().star(key);
-                self.super_keyed_get(r, key);
-                self.release(key);
-                Some(r)
-            }
-            Expression::PrivateFieldExpression(p) => {
-                let r = self.temp();
-                self.expr(&p.object)?;
-                self.b().star(r);
-                self.optional(p.optional, p.span)?;
-                self.private_get(r, Hidden::private(self.alloc, &p.field));
+            Expression::ChainExpression(c) if let Some(m) = c.expression.as_member_expression() => {
+                self.chains.push(Label::default());
+                let r = self.member_callee(m)?;
+                self.close_chain(Some(r));
                 Some(r)
             }
             Expression::Identifier(id) if id.name != "eval" && matches!(self.resolve(id.name.as_str()).place, Place::Lookup(_)) => {
@@ -904,11 +864,76 @@ impl<'a> Compiler<'a, '_> {
                 self.b().ldar(pair.first);
                 Some(pair.at(1))
             }
-            f => {
-                self.expr(f)?;
+            e => {
+                self.expr(e)?;
                 None
             }
         })
+    }
+
+    fn member_callee(&mut self, m: &'a MemberExpression<'a>) -> Result<Register, Error> {
+        Ok(match m {
+            MemberExpression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
+                let r = self.temp();
+                self.expr(&m.object)?;
+                self.b().star(r);
+                self.optional(m.optional, m.span)?;
+                self.b().at(m.property.span.start);
+                self.b().get_named(r, m.property.name.as_str());
+                r
+            }
+            MemberExpression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
+                let r = self.temp();
+                self.expr(&m.object)?;
+                self.b().star(r);
+                self.optional(m.optional, m.span)?;
+                self.expr(&m.expression)?;
+                self.b().at(m.expression.span().start);
+                self.b().get_keyed(r);
+                r
+            }
+            MemberExpression::StaticMemberExpression(m) => {
+                let r = self.temp();
+                self.load(THIS);
+                self.b().star(r);
+                self.load_home();
+                self.b().get_named_from_super(r, m.property.name.as_str());
+                r
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                let r = self.temp();
+                self.load(THIS);
+                self.b().star(r);
+                self.expr(&m.expression)?;
+                let key = self.temp();
+                self.b().star(key);
+                self.super_keyed_get(r, key);
+                self.release(key);
+                r
+            }
+            MemberExpression::PrivateFieldExpression(p) => {
+                let r = self.temp();
+                self.expr(&p.object)?;
+                self.b().star(r);
+                self.optional(p.optional, p.span)?;
+                self.private_get(r, Hidden::private(self.alloc, &p.field));
+                r
+            }
+        })
+    }
+
+    /// Ends the optional chain whose label is on top of `chains`. Where it short-circuits, the value is `undefined`, and
+    /// so is `receiver`.
+    fn close_chain(&mut self, receiver: Option<Register>) {
+        let mut nullish = self.chains.pop().expect("this chain");
+        let mut end = Label::default();
+        self.b().jump(Bytecode::Jump, &mut end);
+        self.b().bind(&mut nullish);
+        self.b().load_undefined();
+        if let Some(r) = receiver {
+            self.b().star(r);
+        }
+        self.b().bind(&mut end);
     }
 
     fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
