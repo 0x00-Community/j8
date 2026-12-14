@@ -633,7 +633,30 @@ let rt = MyHost::runtime(set, executor)?;
 Hot functions and loops are compiled to machine code. The test262 baseline also passes with the JIT on
 (`J8_TEST262_JIT=1`).
 
-## 9. Sharing objects across processes (Linux, feature `crossheap`)
+## 9. Several realms
+
+A page with frames, or `vm.createContext`, needs more than one global object in an isolate. `a.create_realm(&Builtins)`
+makes a realm next to the running one: a global object and intrinsics of its own, and the job queue, the well-known
+symbols and the `Symbol.for` registry shared. A function always runs in the realm it was made in, whoever calls it.
+
+```rust,ignore
+let frame = a.create_realm(&j8builtins::Builtins);
+a.enter_realm(frame, |a| install(a))?;                  // your bindings, on the new global object
+a.set_named(a.context.global.into(), "frame", frame.global.into())?;
+```
+
+- **State of yours by realm**: `set_realm_host(word)` gives the running realm a word, `realm_host()` reads it, and a
+  `set_realm_hook` is called with the word of the realm that goes on at each change.
+- **Who called**: in a native, `frame_realm(1)` is the realm of the code that called the function calling it.
+- **Letting go**: the isolate keeps a realm until `forget_realm(number)`. From then on it lives while a function made by
+  its code, or a call into it, is reachable.
+- **A difference from the specification**: there every function keeps its realm, and here a built-in one does not. If a
+  built-in function (`frame.Array`, or a native of yours) is all that is left of a forgotten realm, the realm goes, and
+  the function runs in its caller's realm: its errors and results are of that one. Hold a function of the realm's code
+  as long as that would matter.
+- **Speed**: machine code is of one realm, so the JIT stops for the executor once a second realm made this way runs code.
+
+## 10. Sharing objects across processes (Linux, feature `crossheap`)
 
 An isolate can take a paragc cross-heap (a heap in shared memory, reserved at the same fixed address in every process)
 as its old generation. Objects allocated with `alloc_shared` (types that are both `Trace` and paragc's `Shared`) move
@@ -663,7 +686,7 @@ from a shared object to private ones (its prototype, a function in a property) s
 keeps alive; other processes read them as empty. `J8_TEST262_CROSSHEAP=1` runs test262 with the harness promoted into a
 cross-heap before each test.
 
-## 10. Where to look in the samples
+## 11. Where to look in the samples
 
 | You want to … | Look at |
 |---|---|
