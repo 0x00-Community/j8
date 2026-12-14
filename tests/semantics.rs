@@ -126,6 +126,35 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
         })()",
         "0|1,2|TypeError|3|1,2,0,0,0",
     ),
+    // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
+    // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
+    (
+        "(() => { const c = new Uint8ClampedArray(3), f = new Float32Array(2), u = new Uint16Array(2), i = new Int8Array(1); \
+         c[0] = 300; c[1] = 1.5; c[2] = -4; f[0] = 0.1; f[1] = 1e40; u[0] = 65537; u[1] = -1; i[0] = 200; \
+         return [c.join(), f[0] === Math.fround(0.1), f[1], u.join(), i[0]].join('|'); })()",
+        "255,2,0|true|Infinity|1,65535|-56",
+    ),
+    (
+        "(() => { const t = new Uint8Array(2); t[2] = 7; t[-0] = 5; t[1.5] = 9; t[-1] = 3; \
+         return [t.join(), t[2], t[1.5], t[-0], Object.keys(t).join()].map(String).join('|'); })()",
+        "5,0|undefined|undefined|5|0,1",
+    ),
+    (
+        "(() => { const b = new ArrayBuffer(4); const t = new Uint8Array(b); t[0] = 1; b.transfer(); t[0] = 2; \
+         return [t.length, t[0], b.detached].map(String).join('|'); })()",
+        "0|undefined|true",
+    ),
+    (
+        "(() => { const t = new Uint8Array(new ArrayBuffer(2).transferToImmutable()); t[0] = 9; \
+         let name; (function () { 'use strict'; try { t[1] = 9; } catch (e) { name = e.name; } })(); \
+         return [t.join(), name].join('|'); })()",
+        "0,0|TypeError",
+    ),
+    (
+        "(() => { const t = new BigInt64Array(1); let name; try { t[0] = 1; } catch (e) { name = e.name; } t[0] = 5n; \
+         return [name, t[0]].map(String).join('|'); })()",
+        "TypeError|5",
+    ),
 ];
 
 struct Host {

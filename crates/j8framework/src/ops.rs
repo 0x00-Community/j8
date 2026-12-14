@@ -981,9 +981,9 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(v);
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
-            && matches!(o.borrow().kind, ObjectKind::TypedArray(..))
+            && let Some((k, view)) = Self::typed_array(o)
         {
-            return Ok(self.typed_get(o, x + 0.0).unwrap_or_default());
+            return Ok(self.typed_load(k, &view, x + 0.0).unwrap_or_default());
         }
         if let (ValueKind::String(s), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(u) = index_of_number(x).and_then(|i| s.code_unit(i as usize))
@@ -1029,8 +1029,13 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(true);
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
-            && matches!(o.borrow().kind, ObjectKind::TypedArray(..))
+            && let Some((k, view)) = Self::typed_array(o)
         {
+            if let ValueKind::Number(v) = value.kind()
+                && !k.is_bigint()
+            {
+                return Ok(self.typed_store_number(k, &view, x + 0.0, v));
+            }
             if Self::typed_is_immutable(o) {
                 return Ok(false);
             }
