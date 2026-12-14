@@ -233,7 +233,6 @@ dunce = "1"
 j8macros = { version = "=0.6.4", path = "crates/macros" }
 j8binding = { version = "=0.6.4", path = "crates/j8binding" }
 j8napi = { version = "=0.6.4", path = "crates/j8napi" }
-j8 = { version = "=0.6.4", path = "." }
 moremath = { version = "=0.2.4", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
