@@ -1,6 +1,7 @@
 #![allow(clippy::cast_possible_wrap, reason = "constant pool and feedback indices are far below i64::MAX")]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use std::collections::HashMap;
 
 use j8bytecode::{Bytecode, BytecodeArray, CatchPrediction, Constant, DebugTable, Encoder, FeedbackSlotKind, HandlerEntry, Intrinsic, LocalVariable, NativeContextIndex, OperandScale, OperandValue, Register, Runtime, SourcePosition};
 use j8framework::{BinaryOp, CompareOp};
@@ -37,9 +38,37 @@ struct Slice {
     reserved: usize,
 }
 
+/// A shared constant as a hash key, with [`Constant`]'s equality (numbers by bits).
+#[derive(PartialEq, Eq, Hash)]
+enum Shared {
+    Number(u64),
+    String(Box<str>),
+    Utf16(Box<[u16]>),
+    BigInt(Box<str>),
+    Function(u32),
+    Offset(u32),
+}
+
+impl Shared {
+    fn of(c: &Constant) -> Option<Self> {
+        Some(match c {
+            Constant::Number(x) => Self::Number(x.to_bits()),
+            Constant::String(s) => Self::String(s.clone()),
+            Constant::Utf16(u) => Self::Utf16(u.clone()),
+            Constant::BigInt(s) => Self::BigInt(s.clone()),
+            Constant::Function(f) => Self::Function(*f),
+            Constant::Offset(o) => Self::Offset(*o),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     slices: [Slice; 3],
+    /// The lowest index holding each shared constant: dedup without scanning the pool (bundles put
+    /// thousands of names in one function, and a linear scan per insert made compiling quadratic)
+    index: HashMap<Shared, usize, rustc_hash::FxBuildHasher>,
 }
 
 impl Pool {
@@ -51,8 +80,14 @@ impl Pool {
         SLICE_CAPACITIES[i] - self.slices[i].items.len() - self.slices[i].reserved
     }
 
-    fn position(&self, f: impl Fn(&Constant) -> bool) -> Option<usize> {
-        self.slices.iter().enumerate().find_map(|(i, s)| s.items.iter().position(&f).map(|k| Self::start(i) + k))
+    fn position(&self, c: &Constant) -> Option<usize> {
+        self.index.get(&Shared::of(c)?).copied()
+    }
+
+    fn note(&mut self, c: &Constant, at: usize) {
+        if let Some(key) = Shared::of(c) {
+            self.index.entry(key).and_modify(|i| *i = (*i).min(at)).or_insert(at);
+        }
     }
 
     fn allocate(&mut self, c: Constant, n: usize) -> usize {
@@ -62,6 +97,9 @@ impl Pool {
 
     fn push(&mut self, i: usize, c: Constant, n: usize) -> usize {
         let at = Self::start(i) + self.slices[i].items.len();
+        if n > 0 {
+            self.note(&c, at);
+        }
         self.slices[i].items.extend(core::iter::repeat_n(c, n));
         at
     }
@@ -75,13 +113,14 @@ impl Pool {
     fn commit(&mut self, i: usize, delta: u32) -> usize {
         self.slices[i].reserved -= 1;
         let fits = |at: usize| OperandScale::for_unsigned(u32::try_from(at).unwrap_or(u32::MAX)) <= SLICE_SCALES[i];
-        if let Some(at) = self.position(|x| *x == Constant::Offset(delta)).filter(|&at| fits(at)) {
+        if let Some(at) = self.position(&Constant::Offset(delta)).filter(|&at| fits(at)) {
             return at;
         }
         self.push(i, Constant::Offset(delta), 1)
     }
 
     fn set(&mut self, at: usize, c: Constant) {
+        self.note(&c, at);
         let mut at = at;
         for (i, s) in self.slices.iter_mut().enumerate() {
             if at < SLICE_CAPACITIES[i] {
@@ -248,7 +287,7 @@ impl Builder {
 
     pub fn constant(&mut self, c: Constant) -> usize {
         let shared = matches!(c, Constant::Number(_) | Constant::String(_) | Constant::Utf16(_) | Constant::BigInt(_) | Constant::Function(_));
-        if shared && let Some(i) = self.constants.position(|x| *x == c) {
+        if shared && let Some(i) = self.constants.position(&c) {
             return i;
         }
         self.constants.allocate(c, 1)

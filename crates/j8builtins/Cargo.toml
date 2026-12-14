@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 j8framework.workspace = true
 libm.workspace = true
+memchr.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 regress.workspace = true
