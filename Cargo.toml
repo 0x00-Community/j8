@@ -127,6 +127,10 @@ name = "heap_limit"
 path = "tests/heap_limit.rs"
 
 [[test]]
+name = "layout"
+path = "tests/layout.rs"
+
+[[test]]
 name = "crossheap"
 path = "tests/crossheap.rs"
 required-features = ["crossheap"]

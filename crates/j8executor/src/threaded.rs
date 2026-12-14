@@ -790,7 +790,64 @@ ops! {
     ShiftRightLogicalSmi => shift_right_logical_smi,
 }
 
+// Executor::threaded is the interpreter's dispatch loop. Its speed depends on where it sits within a memory page:
+// two builds with byte-identical machine code for it, 384 bytes apart within a 16 KB page, ran the same tight loop 8 %
+// apart in cycles with the same number of instructions. Any unrelated change elsewhere in a binary moves it, so it is
+// pinned to the start of a page, the same place in every build:
+// - #[link_section] puts threaded in a section of its own (on Linux a name outside .text.*, so that the linker keeps
+//   it as an output section of its own instead of merging it into .text);
+// - global_asm! puts an anchor in the same section: PIN bytes of padding aligned to PIN. The linker aligns a section
+//   to the largest alignment of its pieces, so the section starts on a PIN boundary; whichever of the two the linker
+//   places first, threaded starts on a PIN boundary (right at the start, or right after the anchor's PIN bytes).
+//   Nothing refers to the anchor, so it is marked to be kept: .no_dead_strip (Mach-O), the R flag (ELF
+//   SHF_GNU_RETAIN, against --gc-sections).
+// PIN is 16 KB (Apple silicon's page; Linux keeps the alignment at load time, as the load segment's p_align follows
+// its sections). macOS on x86_64 aligns sections and slides the binary at load time in 4 KB pages, so it gets 4 KB.
+// On Windows COFF aligns pieces relative to the start of .text, which is itself only 4 KB aligned, so it gets 4 KB:
+// the anchor is .text$j8a and threaded .text$j8b, as the linker sorts the pieces of .text by the name after `$`.
+// 4 KB still fixes the low 12 bits of every address in it, which are what branch predictors and instruction fetch
+// index by.
+// Stable Rust has no attribute for the alignment of a function. Other targets are not pinned. tests/layout.rs checks
+// the pin.
+#[cfg(target_vendor = "apple")]
+const PIN: usize = if cfg!(target_arch = "aarch64") { 16 << 10 } else { 4 << 10 };
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(
+    ".section __TEXT,__j8hot,regular,pure_instructions",
+    ".p2align {shift}",
+    "j8_hot_anchor:",
+    ".space {pin}",
+    ".no_dead_strip j8_hot_anchor",
+    ".text",
+    shift = const PIN.trailing_zeros(),
+    pin = const PIN,
+);
+#[cfg(target_os = "linux")]
+const PIN: usize = 16 << 10;
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(
+    ".section j8hot,\"axR\",%progbits",
+    ".p2align {shift}",
+    ".space {pin}",
+    ".text",
+    shift = const PIN.trailing_zeros(),
+    pin = const PIN,
+);
+#[cfg(target_os = "windows")]
+const PIN: usize = 4 << 10;
+#[cfg(target_os = "windows")]
+core::arch::global_asm!(
+    ".section .text$j8a,\"xr\"",
+    ".p2align {shift}",
+    ".space {pin}",
+    ".text",
+    shift = const PIN.trailing_zeros(),
+    pin = const PIN,
+);
 impl Executor<'_> {
+    #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__TEXT,__j8hot,regular,pure_instructions"))]
+    #[cfg_attr(target_os = "linux", unsafe(link_section = "j8hot"))]
+    #[cfg_attr(target_os = "windows", unsafe(link_section = ".text$j8b"))]
     pub fn threaded<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Exit<'scope> {
         if cx.exe.tier.is_some() {
             if cx.st.f().pc == 0 {
