@@ -1,14 +1,19 @@
 use j8framework::ValueKind;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use j8framework::{Scope, Error, ErrorKind, JsString, Units, Value};
+use memchr::memmem;
 
 use crate::charged::{Charged, Refused};
 use crate::{Args, Installer};
 
 #[expect(clippy::cast_precision_loss, reason = "2^29 - 24 is exact in an f64")]
 const MAX_STRING_LENGTH: f64 = j8framework::MAX_STRING_LENGTH as f64;
+
+// haystacks shorter than this (in bytes) are searched without building a memmem::Finder
+const SHORT: usize = 64;
 
 pub(crate) struct Strings;
 
@@ -112,8 +117,63 @@ impl Strings {
         (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
     }
 
+    // UTF-16 code units as native-endian bytes: a byte match at an even offset is a match of whole units
+    fn unit_bytes(w: &[u16]) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(w.as_ptr().cast::<u8>(), core::mem::size_of_val(w)) }
+    }
+
+    fn widened(n: Units<'_>) -> Cow<'_, [u16]> {
+        match n {
+            Units::Ascii(b) => Cow::Owned(b.iter().map(|&c| u16::from(c)).collect()),
+            Units::Wide(w) => Cow::Borrowed(w),
+        }
+    }
+
     pub(crate) fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
-        (from..=hay.len().checked_sub(needle.len())?).find(|&i| hay[i..].starts_with(needle))
+        let hay = hay.get(from..)?;
+        if needle.is_empty() {
+            return Some(from);
+        }
+        let (bytes, nb) = (Self::unit_bytes(hay), Self::unit_bytes(needle));
+        // below memmem's short-haystack cutoff its free function skips building a full searcher
+        let finder = (bytes.len() >= SHORT).then(|| memmem::Finder::new(nb));
+        let mut at = 0;
+        while let Some(i) = finder.as_ref().map_or_else(|| memmem::find(&bytes[at..], nb), |f| f.find(&bytes[at..])) {
+            let p = at + i;
+            if p.is_multiple_of(2) {
+                return Some(from + p / 2);
+            }
+            at = p + 1;
+        }
+        None
+    }
+
+    // the last match starting at or before unit `last`
+    fn rfind(hay: &[u16], needle: &[u16], last: usize) -> Option<usize> {
+        let hay = hay.get(..last.checked_add(needle.len())?)?;
+        if needle.is_empty() {
+            return Some(last);
+        }
+        let (bytes, nb) = (Self::unit_bytes(hay), Self::unit_bytes(needle));
+        let finder = (bytes.len() >= SHORT).then(|| memmem::FinderRev::new(nb));
+        let mut end = bytes.len();
+        while let Some(p) = finder.as_ref().map_or_else(|| memmem::rfind(&bytes[..end], nb), |f| f.rfind(&bytes[..end])) {
+            if p.is_multiple_of(2) {
+                return Some(p / 2);
+            }
+            end = p + nb.len() - 1;
+        }
+        None
+    }
+
+    // the first match of `n` in `s` at or after unit `from` (at most the length)
+    fn search<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, n: JsString<'scope>, from: usize) -> Option<usize> {
+        match (s.units(), n.units()) {
+            (Units::Ascii(_), Units::Ascii(_)) => a.par().find_str(&s[from..], &n).map(|i| from + i),
+            // a needle with a non-ASCII unit never occurs in an ASCII string
+            (Units::Ascii(_), Units::Wide(_)) => None,
+            (Units::Wide(h), n) => Self::find(h, &Self::widened(n), from),
+        }
     }
 
     fn string<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -148,20 +208,14 @@ impl Strings {
     fn index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
         let n = a.to_string(args.at(0))?;
-        if s.is_ascii() {
-            let from = Self::clamp(a, args.at(1), s.len(), 0)?;
-            return Ok(a.par().find_str(&s[from..], &n).map_or(Value::Number(-1.0), |i| Self::count(from + i)));
-        }
-        let u: Vec<u16> = s.encode_utf16().collect();
-        let n: Vec<u16> = n.encode_utf16().collect();
-        let from = Self::clamp(a, args.at(1), u.len(), 0)?;
-        Ok(Self::find(&u, &n, from).map_or(Value::Number(-1.0), Self::count))
+        let from = Self::clamp(a, args.at(1), s.utf16_len(), 0)?;
+        Ok(Self::search(a, s, n, from).map_or(Value::Number(-1.0), Self::count))
     }
 
     fn last_index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let u = Self::units(a, this)?;
-        let n: Vec<u16> = a.to_string(args.at(0))?.encode_utf16().collect();
-        let len = u.len();
+        let s = Self::this(a, this)?;
+        let n = a.to_string(args.at(0))?;
+        let len = s.utf16_len();
         let num_pos = a.to_number(args.at(1))?;
         let start = if num_pos.is_nan() {
             len
@@ -172,10 +226,15 @@ impl Strings {
             let r = if x <= 0.0 { 0 } else { x.min(len_f) as usize };
             r
         };
-        let Some(from) = len.checked_sub(n.len()).map(|last| start.min(last)) else {
+        let Some(from) = len.checked_sub(n.utf16_len()).map(|last| start.min(last)) else {
             return Ok(Value::Number(-1.0));
         };
-        Ok((0..=from).rev().find(|&i| u[i..].starts_with(&n)).map_or(Value::Number(-1.0), Self::count))
+        let found = match (s.units(), n.units()) {
+            (Units::Ascii(h), Units::Ascii(n)) => memmem::rfind(&h[..from + n.len()], n),
+            (Units::Ascii(_), Units::Wide(_)) => None,
+            (Units::Wide(h), n) => Self::rfind(h, &Self::widened(n), from),
+        };
+        Ok(found.map_or(Value::Number(-1.0), Self::count))
     }
 
     fn needle<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<(JsString<'scope>, JsString<'scope>), Error> {
@@ -191,19 +250,14 @@ impl Strings {
         let (s, n) = Self::needle(a, this, args, "includes")?;
         let len = s.utf16_len();
         let from = Self::clamp(a, args.at(1), len, 0)?;
-        if s.is_ascii() {
-            return Ok(a.par().find_str(&s[from..], &n).is_some().into());
-        }
-        let u = s.units().to_vec();
-        let n: Vec<u16> = n.encode_utf16().collect();
-        Ok(Self::find(&u, &n, from).is_some().into())
+        Ok(Self::search(a, s, n, from).is_some().into())
     }
 
     fn starts_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (s, n) = Self::needle(a, this, args, "startsWith")?;
         let len = s.utf16_len();
         let from = Self::clamp(a, args.at(1), len, 0)?;
-        if s.is_ascii() {
+        if s.unit_ascii() {
             return Ok(s[from..].starts_with(&**n).into());
         }
         let u = s.units();
@@ -215,7 +269,7 @@ impl Strings {
         let (s, n) = Self::needle(a, this, args, "endsWith")?;
         let len = s.utf16_len();
         let end = Self::clamp(a, args.at(1), len, len)?;
-        if s.is_ascii() {
+        if s.unit_ascii() {
             return Ok(s[..end].ends_with(&**n).into());
         }
         let u = s.units();
@@ -301,7 +355,7 @@ impl Strings {
             sep => {
                 let sep = a.to_string(Value::from(sep))?;
                 if sep.is_empty() {
-                    if s.is_ascii() {
+                    if s.unit_ascii() {
                         for &c in s.as_bytes().iter().take(limit) {
                             put(a, a.string(core::str::from_utf8(&[c]).unwrap_or_default()).into())?;
                         }
@@ -311,14 +365,34 @@ impl Strings {
                         }
                     }
                 } else {
-                    for p in s.split(&**sep).take(limit) {
-                        put(a, a.piece(s, p).into())?;
-                    }
+                    Self::split_by(a, s, &sep, limit, &mut put)?;
                 }
             }
         }
         let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
+    }
+
+    // UTF-8 on both sides: every byte match starts and ends on a char boundary, as str::split finds them
+    fn split_by<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, sep: &str, limit: usize, put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>) -> Result<(), Error> {
+        let text: &str = &s;
+        let (bytes, nb) = (text.as_bytes(), sep.as_bytes());
+        // one searcher for every occurrence
+        let finder = (bytes.len() >= SHORT).then(|| memmem::Finder::new(nb));
+        let mut n = 0;
+        let mut at = 0;
+        while let Some(i) = finder.as_ref().map_or_else(|| memmem::find(&bytes[at..], nb), |f| f.find(&bytes[at..])) {
+            if n == limit {
+                return Ok(());
+            }
+            put(a, a.piece(s, &text[at..at + i]).into())?;
+            n += 1;
+            at += i + nb.len();
+        }
+        if n < limit {
+            put(a, a.piece(s, &text[at..]).into())?;
+        }
+        Ok(())
     }
 
     fn repeat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

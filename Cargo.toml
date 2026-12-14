@@ -257,6 +257,7 @@ j8napi = { version = "0.6.3", path = "crates/j8napi" }
 j8 = { version = "0.6.3", path = "." }
 moremath = { version = "=0.2.4", default-features = false }
 libm = "0.2"
+memchr = { version = "2", default-features = false }
 paragc = "0.7.5"
 j8lockfree = { version = "0.6.3", path = "crates/j8lockfree" }
 j8taskqueue = { version = "0.6.3", path = "crates/j8taskqueue" }
