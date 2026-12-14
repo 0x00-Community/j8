@@ -295,3 +295,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[[test]]
+name = "jobs_safe"
+path = "tests/jobs_safe.rs"
