@@ -31308,6 +31308,7 @@ language/expressions/optional-chaining/member-expression-async-literal.js
 language/expressions/optional-chaining/member-expression-async-this.js
 language/expressions/optional-chaining/member-expression.js
 language/expressions/optional-chaining/new-target-optional-call.js
+language/expressions/optional-chaining/optional-call-preserves-this.js
 language/expressions/optional-chaining/optional-chain-async-optional-chain-square-brackets.js
 language/expressions/optional-chaining/optional-chain-async-square-brackets.js
 language/expressions/optional-chaining/optional-chain-expression-optional-expression.js
