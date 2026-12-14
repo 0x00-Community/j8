@@ -46,7 +46,21 @@ struct Broadcast {
 }
 
 pub(super) fn params(allow_atomics_wait: bool) -> CreateParams {
-    CreateParams { allow_atomics_wait, collector_threads: Some(std::num::NonZeroUsize::MIN), ..CreateParams::default() }
+    // J8_TEST262_COLLECT_THRESHOLD=<bytes>: collect after every so many bytes allocated, to stress the collector
+    let collect_threshold = std::env::var(super::COLLECT_THRESHOLD_ENV).ok().and_then(|v| v.parse().ok()).and_then(std::num::NonZeroUsize::new);
+    CreateParams { allow_atomics_wait, collector_threads: Some(std::num::NonZeroUsize::MIN), collect_threshold, ..CreateParams::default() }
+}
+
+// $262.gc: a full collection at the script's next safepoint (a native cannot collect itself: its caller's frame is raw)
+#[expect(clippy::unnecessary_wraps, reason = "a native function's signature")]
+fn gc<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    a.stop.request_full_collect();
+    Ok(Value::Undefined)
+}
+
+pub(super) fn install_gc(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+    let function = a.context.native(a.mc, gc);
+    a.set_named(a.context.global.into(), "__j8Test262Gc", function.into())
 }
 
 fn error(a: &mut Scope<'_, '_>, message: &str) -> Error {

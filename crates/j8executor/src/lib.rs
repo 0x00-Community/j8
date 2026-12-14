@@ -1570,7 +1570,7 @@ impl Executor<'_> {
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = full || a.heap_limit_pending() || answers.is_some();
+        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true

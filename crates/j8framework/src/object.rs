@@ -456,6 +456,10 @@ pub enum Job<'scope> {
         module: u32,
         promise: JsObject<'scope>,
     },
+    Cleanup {
+        registry: JsObject<'scope>,
+        held: Value<'scope>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -491,14 +495,21 @@ pub struct Collection<'scope> {
     index: crate::Static<hashbrown::HashMap<MapKey, usize, core::hash::BuildHasherDefault<rustc_hash::FxHasher>>>,
     pub size: usize,
     pub weak: bool,
+    table: Option<Box<crate::WeakTable<'scope>>>,
 }
 
 unsafe impl crate::Trace for Collection<'_> {
     fn trace(&self, t: &mut crate::Tracer<'_>) {
         self.entries.trace(t);
+        if let Some(w) = &self.table {
+            w.trace(t);
+        }
     }
 
     fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        if let Some(w) = &mut self.table {
+            w.relocate(t);
+        }
         for (i, entry) in self.entries.iter_mut().enumerate() {
             let Some((k, v)) = entry else { continue };
             let old = matches!(k.kind(), ValueKind::Object(_) | ValueKind::Symbol(_)).then(|| MapKey::from(*k));
@@ -517,7 +528,11 @@ unsafe impl crate::Trace for Collection<'_> {
 
 impl<'scope> Collection<'scope> {
     pub fn new(weak: bool) -> Self {
-        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak }
+        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default) }
+    }
+
+    pub fn weak_table(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
+        self.table.as_deref_mut()
     }
 
     pub fn entries(&self) -> &[Option<(Value<'scope>, Value<'scope>)>] {
@@ -883,8 +898,8 @@ pub enum ObjectKind<'scope> {
     Date(f64),
     Host(HostData<'scope>),
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
-    WeakRef(Value<'scope>),
-    FinalizationRegistry { cleanup: Value<'scope>, cells: Vec<(Value<'scope>, Value<'scope>, Value<'scope>)> },
+    WeakRef(crate::WeakTarget<'scope>),
+    FinalizationRegistry { cleanup: Value<'scope>, cells: Vec<crate::RegistryCell<'scope>> },
     RegExpStringIterator { matcher: JsObject<'scope>, string: JsString<'scope>, global: bool, unicode: bool, done: bool },
     TypedArray(ElementKind, ViewData<'scope>),
     DataView(ViewData<'scope>),

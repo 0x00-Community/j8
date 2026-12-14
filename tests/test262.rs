@@ -35,6 +35,8 @@ fn executor<'p>() -> Executor<'p> {
     }
 }
 
+const COLLECT_THRESHOLD_ENV: &str = "J8_TEST262_COLLECT_THRESHOLD";
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const POLL: Duration = Duration::from_millis(2);
@@ -286,6 +288,9 @@ impl Case {
         if uses_agents && let Err(e) = isolate.enter(&cx, &executor, |a| agent::install_main(a, false)) {
             return (Outcome::Fail, format!("install main agent: {e:?}"));
         }
+        if let Err(e) = isolate.enter(&cx, &executor, agent::install_gc) {
+            return (Outcome::Fail, format!("install $262.gc: {e:?}"));
+        }
         if !self.has(Flag::Raw) {
             let harness = match self.harness() {
                 Ok(source) => source,
@@ -348,6 +353,7 @@ impl Case {
             let executor = executor();
             let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
             loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
+            loop_.enter(agent::install_gc).map_err(|e| format!("install $262.gc: {e:?}"))?;
             let execute = || {
                 agent::eval(&loop_, &Source { text: agent::TIMERS, file: "[agent timers]" }, ScriptKind::Classic)?;
                 let file = self.path.display().to_string();
@@ -380,10 +386,10 @@ impl Case {
     }
 }
 
-const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: function () {}, evalScript: function (s) { return (0, eval)(s); }, \
+const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: (function (collect) { return collect ? function () { collect(); } : function () {}; })(globalThis.__j8Test262Gc), evalScript: function (s) { return (0, eval)(s); }, \
 createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
 detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply);\n\
-delete globalThis.__j8Test262Agent;\n";
+delete globalThis.__j8Test262Agent;\ndelete globalThis.__j8Test262Gc;\n";
 
 struct Ran {
     rel: String,

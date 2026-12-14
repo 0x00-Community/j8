@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::backing::waiters::BlockedWait;
@@ -40,6 +40,7 @@ impl core::fmt::Debug for Wakes {
 #[derive(Debug, Default)]
 pub struct Termination {
     state: AtomicU8,
+    full: AtomicBool,
     blocked: Mutex<Option<BlockedWait>>,
     reclaims: Mutex<Reclaims>,
     wakes: Mutex<Wakes>,
@@ -118,6 +119,15 @@ impl Termination {
 
     pub fn request_collect(&self) {
         self.state.fetch_or(COLLECT, Ordering::SeqCst);
+    }
+
+    pub fn request_full_collect(&self) {
+        self.full.store(true, Ordering::SeqCst);
+        self.request_collect();
+    }
+
+    pub fn take_full_collect(&self) -> bool {
+        self.full.swap(false, Ordering::SeqCst)
     }
 
     pub fn take_collect(&self) -> bool {

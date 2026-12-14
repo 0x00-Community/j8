@@ -32,6 +32,7 @@ mod store;
 mod terminate;
 mod text;
 mod value;
+mod weak;
 
 pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Visiting};
 pub use stack::{CallSite, Captured};
@@ -65,3 +66,4 @@ pub use typed::{Element, canonical_numeric, f16_to_f64, f64_to_f16};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
 pub use context::{Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, WellKnown};
 pub use value::{Value, ValueBits, ValueKind, ValueTag};
+pub use weak::{ObjectBrand, RegistryCell, SymbolBrand, WeakState, WeakTable, WeakTarget};
