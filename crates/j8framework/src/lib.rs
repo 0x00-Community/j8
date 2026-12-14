@@ -32,6 +32,7 @@ mod terminate;
 mod text;
 mod typed;
 mod value;
+mod weak;
 
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use bigint::Numeric;
@@ -72,3 +73,4 @@ pub use store::{ElementRun, Store, StorePath, ValueArray, indexed_stamp_addr};
 pub use terminate::{IsolateHandle, Termination};
 pub use typed::{Element, canonical_numeric, f16_to_f64, f64_to_f16};
 pub use value::{Value, ValueBits, ValueKind, ValueTag};
+pub use weak::{ObjectBrand, RegistryCell, SymbolBrand, WeakState, WeakTable, WeakTarget};

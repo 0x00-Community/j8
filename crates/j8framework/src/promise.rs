@@ -271,6 +271,13 @@ impl<'scope> Scope<'scope, '_> {
                 self.import_evaluated(evaluation, module, promise);
                 Ok(())
             }
+            Job::Cleanup { registry, held } => {
+                let cleanup = match &registry.borrow().kind {
+                    ObjectKind::FinalizationRegistry { cleanup, .. } => *cleanup,
+                    _ => return Ok(()),
+                };
+                self.reenter(safe, &mut [], |a| a.call(cleanup, Value::Undefined, &[held])).map(drop)
+            }
             Job::Thenable { promise, thenable, then } => {
                 let (resolve, reject) = self.promise_resolvers(promise);
                 let mut held = [Value::Object(reject)];
@@ -317,7 +324,7 @@ impl<'scope> Scope<'scope, '_> {
             if let Some(job) = self.context.jobs.pop(self.mc) {
                 return Some(job);
             }
-            if !self.report_rejections() {
+            if !self.report_rejections() && !self.finalization_due() {
                 return None;
             }
         }
