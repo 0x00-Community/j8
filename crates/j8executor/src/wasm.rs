@@ -211,7 +211,6 @@ struct Activation<'scope> {
 }
 
 const MAX_DEPTH: usize = 50_000;
-const MAX_PAGES: u64 = 65_536;
 const MAX_TABLE: u64 = 10_000_000;
 const FLAG_TO_NULLABLE: OperandValue = 0b10;
 
@@ -228,13 +227,14 @@ pub struct WasmStore<'a, 'scope> {
     stack: Vec<u64>,
     vstack: Vec<u128>,
     thrown: u64,
+    oom: bool,
     tier: Option<&'a dyn WasmTier>,
     ctx: alloc::boxed::Box<WasmCtx>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), vstack: Vec::new(), thrown: 0, tier: None, ctx: alloc::boxed::Box::default() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), vstack: Vec::new(), thrown: 0, oom: false, tier: None, ctx: alloc::boxed::Box::default() }
     }
 
     fn registry(&self) -> j8lockfree::AtomicRef<'_, Types> {
@@ -262,6 +262,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     pub fn host_memory(&self, ty: WasmMemoryType) -> ScopeLocal<'scope, WasmMemory<'scope>> {
         self.mc.alloc(WasmMemory::new(ty))
+    }
+
+    pub fn try_host_memory(&self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
+        WasmMemory::try_new(ty).map(|m| self.mc.alloc(m))
+    }
+
+    pub fn out_of_memory(&self) -> bool {
+        self.oom
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -355,6 +363,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         if ok { Ok(()) } else { Err(WasmLinkError::IncompatibleImport) }
     }
 
+    fn define_memories(&mut self, types: &[WasmMemoryType], slots: &mut [GcSlot<'scope, WasmMemory<'scope>>]) -> Result<(), WasmInstantiateError> {
+        self.oom = false;
+        for (slot, &ty) in slots.iter_mut().zip(types) {
+            let Some(memory) = self.try_host_memory(ty) else {
+                self.oom = true;
+                return Err(WasmInstantiateError::Trap(WasmThrow::Trap(WasmTrap::Unsupported)));
+            };
+            *slot = GcSlot::from(memory);
+        }
+        Ok(())
+    }
+
     pub fn instantiate(&mut self, compiled: &Arc<WasmCompiled>, imports: &[WasmExtern<'scope>]) -> Result<ScopeLocal<'scope, WasmInstance<'scope>>, WasmInstantiateError> {
         let module = &compiled.module;
         if imports.len() != module.imports.len() {
@@ -383,9 +403,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmExtern::Tag(t) => (tags[at[4]], at[4]) = (GcSlot::from(t), at[4] + 1),
             }
         }
-        for (i, m) in module.memories.iter().enumerate() {
-            memories[at[2] + i] = GcSlot::from(self.host_memory(*m));
-        }
+        self.define_memories(&module.memories, &mut memories[at[2]..])?;
         for (i, &t) in module.tags.iter().enumerate() {
             tags[at[4] + i] = GcSlot::from(self.mc.alloc(WasmTag { canon: canon(t), js: WordSlot::new(0) }));
         }
@@ -570,17 +588,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64) -> u64 {
-        let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
-        match old.checked_add(delta) {
-            Some(n) if n <= limit => {
-                memory.bytes.resize(usize::try_from(n * page).unwrap_or(0));
-                js::Js::detach(mc, memory);
-                old
-            }
-            _ => u64::MAX,
+        let Some(len) = old.checked_add(delta).and_then(|n| WasmMemory::byte_len(&memory.ty, n)) else { return u64::MAX };
+        if !memory.bytes.resize(len) {
+            return u64::MAX;
         }
+        js::Js::detach(mc, memory);
+        old
     }
 
     pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64) -> u64 {

@@ -126,6 +126,13 @@ J8_WASMJSAPI_UPDATE=1  cargo test --release --test wasmjsapi   # 结果写回基
 J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
 ```
 
+不可信模块在这些限制内运行（`tests/wasm_memory.rs`）：
+
+- **内存大小。** 一块内存最多到 JS API 的实现限制：32 位 65,536 页（4 GiB），64 位 262,144 页（16 GiB），不管模块声明的
+  最大值是多少。超过限制或分配器给不出的内存按规范允许的方式失败，进程照常运行：`new WebAssembly.Memory` 和
+  `Memory.prototype.grow` 抛 `RangeError`，`memory.grow` 返回 -1，内存拿不到的模块实例化时抛 `RangeError`。嵌入方用
+  `WasmMemory::try_new` 和 `WasmStore::try_host_memory` 这两个可失败的构造。
+
 ## ✍️ 约定
 
 - 子模块私有 `mod`, 用 `pub use` 平铺导出; ⛔ `pub mod`
