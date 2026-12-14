@@ -1,7 +1,7 @@
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-const BENCHES: [(&str, &str); 13] = [
+const BENCHES: [(&str, &str); 14] = [
     ("fib", include_str!("../bench/fib.js")),
     ("loop", include_str!("../bench/loop.js")),
     ("objects", include_str!("../bench/objects.js")),
@@ -15,6 +15,7 @@ const BENCHES: [(&str, &str); 13] = [
     ("regexp", include_str!("../bench/regexp.js")),
     ("string_build", include_str!("../bench/string_build.js")),
     ("substr", include_str!("../bench/substr.js")),
+    ("regexp_sticky", include_str!("../bench/regexp_sticky.js")),
 ];
 
 const DEFAULT_RUNS: usize = 5;
