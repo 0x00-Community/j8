@@ -656,11 +656,12 @@ struct LoopState<'p> {
     holes: Vec<usize>,
     ready: VecDeque<Arc<Bell>>,
     early: Vec<Msg<'p>>,
+    moved: bool,
 }
 
 impl<'p> LoopState<'p> {
     fn new(me: usize, set: Arc<Set<'p>>) -> Self {
-        Self { me, set, lanes: Vec::new(), holes: Vec::new(), ready: VecDeque::new(), early: Vec::new() }
+        Self { me, set, lanes: Vec::new(), holes: Vec::new(), ready: VecDeque::new(), early: Vec::new(), moved: false }
     }
 
     fn door(&self) -> &Door {
@@ -764,8 +765,12 @@ impl<'p> LoopState<'p> {
             }
             Msg::Arrive(lane) => {
                 self.insert(lane);
+                self.moved = true;
             }
-            Msg::Give { n, to } => self.give(n, to),
+            Msg::Give { n, to } => {
+                self.give(n, to);
+                self.moved = true;
+            }
             Msg::Remove(bell) => {
                 self.take(&bell);
             }
@@ -776,6 +781,9 @@ impl<'p> LoopState<'p> {
         let port = Arc::clone(self.set.port(self.me));
         while let Some(m) = port.inbox.pop() {
             self.handle(m);
+        }
+        if core::mem::take(&mut self.moved) {
+            self.wake_others();
         }
         while let Some(bell) = port.door.wakes.pop() {
             let home = bell.home.load(Ordering::Acquire);
@@ -823,6 +831,12 @@ impl<'p> LoopState<'p> {
             self.schedule(&bell);
         }
         next
+    }
+
+    fn wake_others(&self) {
+        for i in (0..self.set.threads()).filter(|&i| i != self.me) {
+            self.set.doors.get(i).unpark();
+        }
     }
 
     fn pull(&self) {

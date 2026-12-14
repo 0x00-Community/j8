@@ -353,3 +353,25 @@ fn atomics_wait_async_drops_waiters_with_their_agent() {
     });
     assert_eq!(memory.notify(0, usize::MAX), 0);
 }
+
+fn even(set: &EventLoopSet<'_, '_>, total: usize) -> bool {
+    let l = set.loads();
+    l.iter().max().unwrap_or(&0) - l.iter().min().unwrap_or(&0) <= 1 && l.iter().sum::<usize>() == total
+}
+
+#[test]
+fn rebalances_racing_with_pulls_still_even_out() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::new(2).expect("threads"), |set| {
+        let loops: Vec<EventLoop<'_>> = (0..60).map(|_| set.spawn(Executor::default(), &Builtins)).collect();
+        for round in 0..6 {
+            let busiest = set.loads().iter().enumerate().max_by_key(|&(_, l)| *l).map_or(0, |(i, _)| i);
+            set.split(busiest);
+            std::thread::scope(|s| {
+                s.spawn(|| set.rebalance());
+                s.spawn(|| set.rebalance());
+            });
+            assert!(until(|| even(set, loops.len())), "round {round}: evened out: {:?}", set.loads());
+        }
+    });
+}
