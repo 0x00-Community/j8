@@ -21027,6 +21027,7 @@ language/eval-code/direct/var-env-func-init-local-update.js
 language/eval-code/direct/var-env-func-init-multi.js
 language/eval-code/direct/var-env-func-non-strict.js
 language/eval-code/direct/var-env-func-strict-caller-2.js
+language/eval-code/direct/var-env-func-strict-caller.js
 language/eval-code/direct/var-env-func-strict-source.js
 language/eval-code/direct/var-env-gloabl-lex-strict-caller.js
 language/eval-code/direct/var-env-global-lex-non-strict.js
@@ -29617,10 +29618,12 @@ language/expressions/greater-than/bigint-and-number.js
 language/expressions/greater-than/bigint-and-string.js
 language/expressions/greater-than/bigint-and-symbol.js
 language/expressions/grouping/S11.1.6_A1.js
+language/expressions/grouping/S11.1.6_A2_T1.js
 language/expressions/grouping/S11.1.6_A3_T1.js
 language/expressions/grouping/S11.1.6_A3_T2.js
 language/expressions/grouping/S11.1.6_A3_T3.js
 language/expressions/grouping/S11.1.6_A3_T4.js
+language/expressions/grouping/S11.1.6_A3_T7.js
 language/expressions/import.meta/distinct-for-each-module.js
 language/expressions/import.meta/import-meta-is-an-ordinary-object.js
 language/expressions/import.meta/not-accessible-from-direct-eval.js
@@ -38807,6 +38810,7 @@ language/statements/continue/static-init-without-label.js
 language/statements/debugger/expression.js
 language/statements/debugger/statement.js
 language/statements/do-while/S12.6.1_A1.js
+language/statements/do-while/S12.6.1_A10.js
 language/statements/do-while/S12.6.1_A11.js
 language/statements/do-while/S12.6.1_A12.js
 language/statements/do-while/S12.6.1_A14_T1.js
@@ -42696,6 +42700,7 @@ language/statements/variable/id-eval-strict.js
 language/statements/variable/static-init-await-binding-invalid.js
 language/statements/variable/static-init-await-binding-valid.js
 language/statements/while/S12.6.2_A1.js
+language/statements/while/S12.6.2_A10.js
 language/statements/while/S12.6.2_A11.js
 language/statements/while/S12.6.2_A14_T1.js
 language/statements/while/S12.6.2_A14_T2.js
@@ -42948,6 +42953,7 @@ language/types/reference/S8.7_A2.js
 language/types/reference/S8.7_A3.js
 language/types/reference/S8.7_A4.js
 language/types/reference/S8.7_A5_T1.js
+language/types/reference/S8.7_A5_T2.js
 language/types/reference/S8.7_A6.js
 language/types/reference/S8.7_A7.js
 language/types/reference/get-value-prop-base-primitive.js
