@@ -119,6 +119,11 @@ const CASES: &[Case] = &[
         text: "function wide() { let s = 'é'; for (let i = 0; i < 3000; i++) s += i % 3 === 0 ? 'ab' : i % 3 === 1 ? 'ü€' : i; const hi = '\\uD83D', lo = '\\uDE00'; let p = 'ö'.repeat(70) + hi; p += lo; const base = 'ß'.repeat(100); const one = base + 'x'; const two = base + 'y€'; let t = s; t += '!'; let u = s; u += '?'; let codes = 0; for (let i = 0; i < s.length; i += 97) codes += s.charCodeAt(i); return [s.length, s.slice(0, 7), s.slice(-6), codes, p.length, p.codePointAt(70), p.endsWith('😀'), one.endsWith('ßx'), two.endsWith('ßy€'), one.length, two.length, t.endsWith('!'), u.endsWith('?'), t.length === u.length, s.indexOf('ü€', 1000), /ü€(\\d+)ab/.exec(s.slice(4000))[1], JSON.stringify(s.slice(0, 5))].join(','); } wide()",
         want: "7632,éabü€2a,ü€2999,98656,72,128512,true,true,true,101,102,true,true,true,1003,1640,\"éabü€\"",
     },
+    Case {
+        what: "substr and codePointAt read the units in place: negative, NaN, infinite and object arguments, ASCII, non-ASCII and lone surrogates",
+        text: "function sub() { const w = 'aé😀b' + 'x'.repeat(50) + 'ü'; const s = 'y'.repeat(100); const lone = 'q\\uD800r'; const o = { valueOf() { return 2; } }; const parts = [w.substr(1, 3), w.substr(-3), w.substr(2), w.substr(-100, 2), w.substr(3, -1), w.substr(NaN, 2), w.substr(1, Infinity).length, s.substr(10, 40).length, s.substr(90), lone.substr(1, 1).charCodeAt(0), lone.substr(1).length, w.substr(o, o), 'abc'.substr(), String.prototype.substr.call(12345, 1, 2), w.codePointAt(2), w.codePointAt(3), w.codePointAt(-1), w.codePointAt(w.length), w.codePointAt(o), lone.codePointAt(1), 'ab'.codePointAt(), s.codePointAt(99)]; let acc = 0; for (let i = 0; i < 3000; i++) acc += w.substr(i % w.length, 2).length + (w.codePointAt(i % w.length) & 7); return parts.join(',') + '|' + acc; } sub()",
+        want: "é😀,xxü,😀bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxü,aé,,aé,55,40,yyyyyyyyyy,55296,2,😀,abc,23,128512,56832,,,128512,55296,97,121|6375",
+    },
     Case { what: "+= of a string and a number", text: "function plusEq() { let s = 'k'; s += 12; s += true; let n = 3; n += 'x'; return s + '|' + n; } plusEq()", want: "k12true|3x" },
     Case {
         what: "a getter and a data property added to Object.prototype under a name a string site reads",
