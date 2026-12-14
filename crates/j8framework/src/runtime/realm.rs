@@ -11,8 +11,8 @@ pub const NO_REALM: u32 = u32::MAX;
 
 struct Known<'i> {
     context: Weak<'i, ContextBrand>,
-    /// Holds a realm that code made, which no embedder does.
-    _root: Option<ScopeGlobal<'i, ContextBrand>>,
+    /// Holds a realm that code made, which no embedder does, until it is forgotten.
+    root: Option<ScopeGlobal<'i, ContextBrand>>,
 }
 
 /// The realms of an isolate, by number. A number is never used again: natives and code name their realm by it.
@@ -20,6 +20,8 @@ struct Known<'i> {
 pub(crate) struct Realms<'i> {
     known: RefCell<Vec<Known<'i>>>,
     hook: Cell<Option<fn(u64)>>,
+    /// A realm was forgotten since the last full collection.
+    forgotten: Cell<bool>,
 }
 
 impl Realms<'_> {
@@ -27,7 +29,7 @@ impl Realms<'_> {
     pub(crate) fn create<'scope>(&self, mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics, like: Option<&Context<'scope>>) -> ScopeLocal<'scope, Context<'scope>> {
         let number = u32::try_from(self.known.borrow().len()).ok().filter(|&n| n != NO_REALM).expect("fewer than 2^32 - 1 realms in an isolate");
         let context = Context::create(mc, intrinsics, number, like.map(|c| c.agent));
-        self.known.borrow_mut().push(Known { context: mc.weak::<ContextBrand>(context), _root: like.map(|_| mc.stash::<ContextBrand>(context)) });
+        self.known.borrow_mut().push(Known { context: mc.weak::<ContextBrand>(context), root: like.map(|_| mc.stash::<ContextBrand>(context)) });
         context
     }
 
@@ -37,6 +39,12 @@ impl Realms<'_> {
 
     pub(crate) fn are_several(&self) -> bool {
         self.known.borrow().len() > 1
+    }
+
+    /// Whether the collection about to run should be a full one: what a forgotten realm leaves has mostly lived long enough to be old, and only a full
+    /// collection frees that. Asking clears it.
+    pub(crate) fn wants_full_collection(&self) -> bool {
+        self.forgotten.take()
     }
 }
 
@@ -63,6 +71,21 @@ impl<'scope> Scope<'scope, '_> {
     pub fn create_realm(&mut self, intrinsics: &dyn Intrinsics) -> ScopeLocal<'scope, Context<'scope>> {
         self.several_realms = true;
         self.realms.create(self.mc, intrinsics, Some(&self.context))
+    }
+
+    /// Stops holding a realm [`Scope::create_realm`] made. It lives on, and its functions run in it, while code of it can still run: while one of its
+    /// functions, or a call in progress, is reachable. Its natives do not keep it: once it is gone they run in their caller's realm.
+    pub fn forget_realm(&self, realm: u32) {
+        if let Some(known) = self.realms.known.borrow_mut().get_mut(realm as usize)
+            && known.root.take().is_some()
+        {
+            self.realms.forgotten.set(true);
+        }
+    }
+
+    /// See `Realms::wants_full_collection`; for the executor.
+    pub fn forgot_realm(&self) -> bool {
+        self.realms.wants_full_collection()
     }
 
     /// `GetFunctionRealm` (ECMA-262 §7.3.24); the running realm for an object that has none.

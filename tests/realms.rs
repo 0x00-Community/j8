@@ -459,3 +459,158 @@ fn no_machine_code_is_entered_once_a_second_realm_of_an_agent_has_code() {
     js.eval("r.eval('0')");
     assert_eq!([&first, &second].map(|cx| tier.offered_by(&mut js, cx)), [0, 0]);
 }
+
+/// `forgetRealm(f)`: the isolate stops holding the realm of `f`.
+fn forget_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let realm = a.function_realm(args[0].as_object().expect("a function"))?;
+    a.forget_realm(realm);
+    Ok(Value::Undefined)
+}
+
+/// `collections()`: how many collections the heap has run.
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn collections<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(Value::Number(f64::from(u32::try_from(a.mc.generation()).unwrap_or(u32::MAX))))
+}
+
+/// With `forgetRealm` and `collections`, collecting on its own each `threshold` bytes.
+fn forgetful(platform: &dyn Platform, jit: bool, threshold: Option<usize>) -> Js<'_> {
+    let mut js = Js::new(platform, executor(jit), CreateParams { collect_threshold: threshold.and_then(core::num::NonZeroUsize::new), ..CreateParams::default() });
+    js.enter(|a| {
+        for (name, f) in [("forgetRealm", forget_realm as NativeFn), ("collections", collections)] {
+            let native = a.context.native(a.mc, f);
+            a.set_named(a.context.global.into(), name, native.into())?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("installed");
+    js
+}
+
+impl Js<'_> {
+    fn lives(&mut self, realm: u32) -> bool {
+        self.enter(|a| a.realm_context(realm).is_some())
+    }
+}
+
+#[test]
+fn a_forgotten_realm_lives_while_it_is_reachable_and_is_collected_after() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, None);
+        js.eval("var r = createRealm(); var f = r.eval('(function () { return [here(), []] })'); 0");
+        js.isolate.collect();
+        js.eval("forgetRealm(f)");
+        js.isolate.collect();
+        assert_eq!(js.eval("var [n, arr] = f(); [n, arr instanceof r.Array, arr instanceof Array, r.eval('[]') instanceof r.Array].join()"), "1,true,false,true", "jit {jit}");
+        js.eval("r = f = arr = undefined");
+        js.isolate.collect();
+        assert!(!js.lives(1), "jit {jit}");
+        js.enter(|a| assert_eq!(a.in_realm(1, |a| a.realm()), 0));
+        assert_eq!(js.eval("createRealm().here()"), "2", "a number is not used again");
+    }
+}
+
+#[test]
+fn a_realm_nobody_forgot_is_kept() {
+    let platform = DefaultPlatform::default();
+    let mut js = forgetful(&platform, false, None);
+    js.eval("createRealm(); 0");
+    js.isolate.collect();
+    assert!(js.lives(1));
+}
+
+/// A function made by code of a realm keeps it, whatever else of it is gone; a native runs in its caller's when its own is.
+#[test]
+fn code_keeps_its_realm_and_a_native_does_not() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, None);
+        js.eval(
+            "var f = createRealm().eval('(function () { return [here(), [] instanceof Array, typeof globalThis.createRealm].join() })'); forgetRealm(f); var n = createRealm().here; forgetRealm(n); 0",
+        );
+        js.isolate.collect();
+        js.isolate.collect();
+        assert_eq!((js.lives(1), js.lives(2)), (true, false), "jit {jit}");
+        assert_eq!(js.eval("[f(), n()].join()"), "1,true,function,0", "jit {jit}");
+    }
+}
+
+#[test]
+fn a_realm_forgotten_while_its_code_runs_stays_until_it_returns() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, Some(256 << 10));
+        let before = js.isolate.gc_cycles();
+        let text = "function churn() { let keep = null; for (let i = 0; i < 50000; i++) keep = { a: [i], s: 'x' + i }; return keep.a[0] }
+            createRealm().eval(`(function (forget, churn) {
+                forget(here);
+                const inner = churn();
+                let mine = null;
+                for (let i = 0; i < 50000; i++) mine = [i];
+                return [here(), inner, mine instanceof Array].join();
+            })`)(forgetRealm, churn)";
+        assert_eq!(js.eval(text), "1,49999,true", "jit {jit}");
+        assert!(js.isolate.gc_cycles() - before >= 3, "jit {jit}: collected while the realm's code was on the stack");
+        js.isolate.collect();
+        assert!(!js.lives(1), "jit {jit}");
+    }
+}
+
+/// A native on the stack is of a realm too: `next` of a forgotten one makes its result there after the generator, of this realm, ran and collected.
+#[test]
+fn a_realm_left_for_a_callback_is_there_to_come_back_to() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, Some(64 << 10));
+        js.eval("var r = createRealm(); var code = r.eval('(function* () {})'), next = code.prototype.next, theirs = r.Object; forgetRealm(next)");
+        js.eval("var g = (function* () { code = r = undefined; const before = collections(); let k; while (collections() < before + 3) k = [k && 1]; return 7 })()");
+        assert_eq!(js.eval("var out = next.call(g); [out.value, out instanceof theirs, out instanceof Object].join()"), "7,true,false", "jit {jit}");
+        js.isolate.collect();
+        assert!(!js.lives(1), "jit {jit}");
+    }
+}
+
+#[test]
+fn forgotten_realms_do_not_pile_up() {
+    let platform = DefaultPlatform::default();
+    let mut js = forgetful(&platform, false, None);
+    let sizes: Vec<usize> = (0..4)
+        .map(|_| {
+            js.eval("for (let i = 0; i < 40; i++) { const w = createRealm(); w.eval('var big = new Array(10000).fill(0).map((_, i) => ({ i }))'); forgetRealm(w.here) }");
+            // the first clears what holds the contexts weakly
+            js.isolate.collect();
+            js.isolate.collect();
+            js.isolate.heap_used()
+        })
+        .collect();
+    assert!(sizes[1..].iter().all(|&s| s < sizes[0] * 2), "{sizes:?}");
+    assert!((1..=160).all(|realm| !js.lives(realm)));
+}
+
+/// The realm's objects are old by then, and only a full collection frees those.
+#[test]
+fn the_first_collection_after_a_realm_is_forgotten_frees_it() {
+    let platform = DefaultPlatform::default();
+    let mut js = forgetful(&platform, false, Some(1 << 20));
+    js.eval("var w = createRealm(); var fill = new w.Function('globalThis.keep = []; for (let i = 0; i < 20000; i++) keep.push({ i })'); fill()");
+    js.isolate.collect();
+    js.eval("forgetRealm(fill); w = fill = undefined");
+    js.eval("const before = collections(); while (collections() === before) ({ at: before });");
+    assert!(!js.lives(1));
+}
+
+/// `WeakRef` targets kept to the end of the job and what a `FinalizationRegistry` calls are the agent's (§9.9, §9.12), not a realm's.
+#[test]
+fn weak_references_and_finalization_are_the_agents() {
+    for jit in [false, true] {
+        let steps = [
+            "var r = createRealm(); var seen = []; var fr = r.eval('(function (push) { return new FinalizationRegistry(h => push([h, here(), [] instanceof Array].join())) })')(x => seen.push(x)); \
+             (function () { fr.register(new r.Object(), 'gone') })(); var wr = new r.WeakRef(new r.Object()); wr.deref() !== undefined",
+            "0",
+            "0",
+            "[seen.join(';'), wr.deref() === undefined].join('|')",
+        ];
+        assert_eq!(run(&DefaultPlatform::default(), jit, &steps), "gone,1,true|true", "jit {jit}");
+    }
+}

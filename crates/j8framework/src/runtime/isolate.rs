@@ -397,7 +397,9 @@ impl<'p> Isolate<'p> {
             self.serve_reclaim();
             return;
         }
-        if self.heap.collect_if_needed() {
+        if self.heap.stats().allocated >= self.heap.collect_threshold() && self.realms.wants_full_collection() {
+            self.collect();
+        } else if self.heap.collect_if_needed() {
             self.generation += 1;
         }
         self.rearm_heap_limit();

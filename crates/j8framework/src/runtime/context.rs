@@ -103,6 +103,8 @@ pub struct Context<'scope> {
     /// Its number in its isolate.
     #[collect(require_static)]
     pub realm: u32,
+    /// Its own handle's id.
+    this: core::sync::atomic::AtomicUsize,
     pub agent: ScopeLocal<'scope, Agent<'scope>>,
     pub global: JsObject<'scope>,
     pub object_proto: JsObject<'scope>,
@@ -356,6 +358,7 @@ impl<'scope> Context<'scope> {
             script_scope: Self::wide(ObjectData::default().alloc(mc)),
             symbols: agent.symbols,
             realm,
+            this: core::sync::atomic::AtomicUsize::new(0),
             agent,
             regexp_cache: core::array::from_fn(|_| Slot::default()),
             regexp_literals: core::array::from_fn(|_| Slot::default()),
@@ -401,6 +404,12 @@ impl<'scope> Context<'scope> {
 
     pub fn error_proto(&self, kind: ErrorKind) -> JsObject<'scope> {
         self.error_protos[kind as usize]
+    }
+
+    /// A handle that keeps it alive, for the code loaded in it.
+    pub fn handle(&self) -> crate::Code {
+        // SAFETY: `create` stores the id of this object's handle
+        unsafe { crate::Code::from_id(self.this.load(Ordering::Relaxed)) }
     }
 
     pub fn native(&self, mc: &Mutation<'scope>, f: NativeFn) -> JsObject<'scope> {
@@ -485,7 +494,9 @@ pub trait Intrinsics {
 impl<'scope> Context<'scope> {
     /// The context of number `realm`, of `agent` or else of a new one.
     pub(super) fn create(mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics, realm: u32, agent: Option<ScopeLocal<'scope, Agent<'scope>>>) -> ScopeLocal<'scope, Self> {
-        let context = mc.alloc(Self::new(mc, realm, agent.unwrap_or_else(|| Agent::new(mc, realm))));
+        let handle = mc.gc_scope().alloc_handle(Self::new(mc, realm, agent.unwrap_or_else(|| Agent::new(mc, realm))));
+        let context = handle.get();
+        context.this.store(handle.id(), Ordering::Relaxed);
         intrinsics.install(mc, context.get());
         context
     }

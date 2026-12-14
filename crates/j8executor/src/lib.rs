@@ -464,12 +464,14 @@ unsafe impl j8framework::Trace for Loaded {
 
 struct Unit {
     codes: Box<[Code]>,
+    /// The realm it was loaded in lives as long as any of its functions.
+    realm: Code,
     script: source::Script,
 }
 
 unsafe impl j8framework::Trace for Unit {
     fn trace(&self, t: &mut j8framework::Tracer<'_>) {
-        self.codes.iter().for_each(|c| c.trace(t));
+        self.codes.iter().chain([&self.realm]).for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut j8framework::Tracer<'_>) {
@@ -743,6 +745,8 @@ impl<'s> Budget<'s> {
 
 struct Running {
     state: NonNull<()>,
+    /// The realm to go back to.
+    realm: Code,
     outer: Option<NonNull<Running>>,
 }
 
@@ -923,7 +927,7 @@ impl Executor<'_> {
             codes.push(Code::new(h));
             self.code.push((a.mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
         }
-        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), script: source::Script::new(text) }));
+        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), realm: a.context.handle(), script: source::Script::new(text) }));
         for c in &codes {
             unsafe { c.get::<Loaded>() }.unit.set(Some(unit));
         }
@@ -1657,7 +1661,7 @@ impl Executor<'_> {
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
-        let running = Running { state: NonNull::from(&*st).cast(), outer: self.active.0.get() };
+        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
         let realm = a.realm();
         let mut b = Budget::new(a.stop, *budget);
@@ -1835,10 +1839,12 @@ impl Executor<'_> {
 
     fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, full: bool) -> bool {
         let mut states: Vec<NonNull<State<'scope>>> = Vec::new();
+        let mut codes = Vec::new();
         let mut at = self.active.0.get();
         while let Some(running) = at {
             let running = unsafe { running.as_ref() };
             states.push(running.state.cast());
+            codes.push(running.realm);
             at = running.outer;
         }
         let pending = a.mc.take_exception();
@@ -1853,11 +1859,11 @@ impl Executor<'_> {
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
-        let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
-        let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
+        codes.extend(states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)));
+        let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes.into())));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | answers.is_some();
+        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | a.forgot_realm() | answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true
