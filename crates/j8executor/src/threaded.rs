@@ -28,7 +28,7 @@ pub enum Exit<'scope> {
     Done(Outcome<'scope>),
     Throw(Error),
     #[cfg(not(tail_calls))]
-    Next(*const Insn, Value<'scope>),
+    Next(*const Insn, *mut Value<'scope>, Value<'scope>),
 }
 
 pub type Handler = for<'r, 'scope, 'x, 'b, 'p> fn(&mut Cx<'r, 'scope, 'x, 'b, 'p>, *const Insn, *mut Value<'scope>, Value<'scope>) -> Exit<'scope>;
@@ -45,13 +45,14 @@ macro_rules! next {
 macro_rules! next {
     ($cx:ident, $pc:expr, $regs:ident, $acc:expr) => {{
         let pc: *const Insn = $pc;
-        return Exit::Next(pc, $acc);
+        return Exit::Next(pc, $regs, $acc);
     }};
 }
 
 macro_rules! handlers {
     ($($name:ident($cx:ident, $pc:ident, $regs:ident, $acc:ident, $o:ident) $body:block)*) => {$(
         #[allow(unused_mut, unused_variables, clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "operands are in range")]
+        #[cfg_attr(not(tail_calls), inline(always))]
         fn $name<'scope>($cx: &mut Cx<'_, 'scope, '_, '_, '_>, $pc: *const Insn, $regs: *mut Value<'scope>, mut $acc: Value<'scope>) -> Exit<'scope> {
             let $o = unsafe { &(*$pc).operands };
             $body
@@ -639,7 +640,6 @@ fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Va
     match cx.exe.step(cx.a, st, cx.loaded, cx.prepared, d, cx.budget) {
         Ok(Flow::Next) if cx.a.mc.generation() != cx.generation => Exit::Frame,
         Ok(Flow::Next) => {
-            #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop reloads the registers"))]
             let regs = st.regs.as_mut_ptr().wrapping_add(st.f().base);
             let acc = st.acc;
             next!(cx, unsafe { base.add(cx.st.f().pc) }, regs, acc)
@@ -671,7 +671,6 @@ pub fn brk<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut
 fn statement<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
     let level = hold(cx, pc, acc);
     cx.exe.debug_break(cx.a, cx.st, level, true);
-    #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop reloads the registers"))]
     let regs = cx.st.regs.as_mut_ptr().wrapping_add(cx.st.f().base);
     let acc = cx.st.acc;
     next!(cx, step!(pc), regs, acc)
@@ -681,83 +680,114 @@ fn illegal<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, _: *const Insn, _: *mut 
     Exit::Throw(cx.a.throw(ErrorKind::Syntax, "ran past the end of the bytecode"))
 }
 
-impl Insn {
-    pub fn handler(bytecode: Bytecode) -> Handler {
-        use Bytecode as B;
-        match bytecode {
-            B::Ldar => ldar,
-            B::Star => star,
-            B::Mov => mov,
-            B::LdaZero => lda_zero,
-            B::LdaSmi => lda_smi,
-            B::LdaUndefined => lda_undefined,
-            B::LdaNull => lda_null,
-            B::LdaTheHole => lda_the_hole,
-            B::LdaTrue => lda_true,
-            B::LdaFalse => lda_false,
-            B::LdaConstant => lda_constant,
-            B::Add => add,
-            B::Sub => sub,
-            B::Mul => mul,
-            B::Div => div,
-            B::AddSmi => add_smi,
-            B::SubSmi => sub_smi,
-            B::MulSmi => mul_smi,
-            B::DivSmi => div_smi,
-            B::Inc => inc,
-            B::Dec => dec,
-            B::TestLessThan => test_less_than,
-            B::TestGreaterThan => test_greater_than,
-            B::TestLessThanOrEqual => test_less_than_or_equal,
-            B::TestGreaterThanOrEqual => test_greater_than_or_equal,
-            B::TestEqualStrict => test_equal_strict,
-            B::Jump | B::JumpConstant => jump,
-            B::JumpIfTrue | B::JumpIfTrueConstant => jump_if_true,
-            B::JumpIfFalse | B::JumpIfFalseConstant => jump_if_false,
-            B::JumpIfToBooleanTrue | B::JumpIfToBooleanTrueConstant => jump_if_to_boolean_true,
-            B::JumpIfToBooleanFalse | B::JumpIfToBooleanFalseConstant => jump_if_to_boolean_false,
-            B::JumpLoop => jump_loop,
-            B::LdaCurrentContextSlot | B::LdaCurrentContextSlotNoCell | B::LdaImmutableCurrentContextSlot => lda_current_context_slot,
-            B::StaCurrentContextSlot | B::StaCurrentContextSlotNoCell => sta_current_context_slot,
-            B::ThrowReferenceErrorIfHole => throw_reference_error_if_hole,
-            B::PushContext => push_context,
-            B::PopContext => pop_context,
-            B::CreateBlockContext => create_block_context,
-            B::CreateClosure => create_closure,
-            B::GetNamedProperty => get_named_property,
-            B::LdaGlobal => lda_global,
-            B::CallUndefinedReceiver0 => call_undefined_receiver0,
-            B::CallUndefinedReceiver1 => call_undefined_receiver1,
-            B::CallUndefinedReceiver2 => call_undefined_receiver2,
-            B::CallProperty0 => call_property0,
-            B::CallProperty1 => call_property1,
-            B::CallProperty2 => call_property2,
-            B::Return => return_,
-            B::Construct => construct,
-            B::CreateObjectLiteral => create_object_literal,
-            B::SetNamedProperty => set_named_property,
-            B::DefineNamedOwnProperty => define_named_own_property,
-            B::GetKeyedProperty => get_keyed_property,
-            B::SetKeyedProperty => set_keyed_property,
-            B::Mod => mod_,
-            B::ModSmi => mod_smi,
-            B::BitwiseAnd => bitwise_and,
-            B::BitwiseOr => bitwise_or,
-            B::BitwiseXor => bitwise_xor,
-            B::ShiftLeft => shift_left,
-            B::ShiftRight => shift_right,
-            B::ShiftRightLogical => shift_right_logical,
-            B::BitwiseAndSmi => bitwise_and_smi,
-            B::BitwiseOrSmi => bitwise_or_smi,
-            B::BitwiseXorSmi => bitwise_xor_smi,
-            B::ShiftLeftSmi => shift_left_smi,
-            B::ShiftRightSmi => shift_right_smi,
-            B::ShiftRightLogicalSmi => shift_right_logical_smi,
-            B::Illegal => illegal,
-            B::Debugger => statement,
-            _ => slow,
+macro_rules! ops {
+    ($($first:ident $(| $rest:ident)* => $h:ident,)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Op {
+            $($first,)*
+            Indirect,
         }
-    }
+
+        impl Insn {
+            pub fn handler(bytecode: Bytecode) -> Handler {
+                use Bytecode as B;
+                match bytecode {
+                    $(B::$first $(| B::$rest)* => $h,)*
+                    B::Illegal => illegal,
+                    B::Debugger => statement,
+                    _ => slow,
+                }
+            }
+
+            pub fn op(bytecode: Bytecode) -> Op {
+                use Bytecode as B;
+                match bytecode {
+                    $(B::$first $(| B::$rest)* => Op::$first,)*
+                    _ => Op::Indirect,
+                }
+            }
+        }
+
+        #[cfg(not(tail_calls))]
+        #[inline(always)]
+        fn dispatch<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Exit<'scope> {
+            match unsafe { (*pc).op.get() } {
+                $(Op::$first => $h(cx, pc, regs, acc),)*
+                Op::Indirect => (unsafe { (*pc).handler.get() })(cx, pc, regs, acc),
+            }
+        }
+    };
+}
+
+ops! {
+    Ldar => ldar,
+    Star => star,
+    Mov => mov,
+    LdaZero => lda_zero,
+    LdaSmi => lda_smi,
+    LdaUndefined => lda_undefined,
+    LdaNull => lda_null,
+    LdaTheHole => lda_the_hole,
+    LdaTrue => lda_true,
+    LdaFalse => lda_false,
+    LdaConstant => lda_constant,
+    Add => add,
+    Sub => sub,
+    Mul => mul,
+    Div => div,
+    AddSmi => add_smi,
+    SubSmi => sub_smi,
+    MulSmi => mul_smi,
+    DivSmi => div_smi,
+    Inc => inc,
+    Dec => dec,
+    TestLessThan => test_less_than,
+    TestGreaterThan => test_greater_than,
+    TestLessThanOrEqual => test_less_than_or_equal,
+    TestGreaterThanOrEqual => test_greater_than_or_equal,
+    TestEqualStrict => test_equal_strict,
+    Jump | JumpConstant => jump,
+    JumpIfTrue | JumpIfTrueConstant => jump_if_true,
+    JumpIfFalse | JumpIfFalseConstant => jump_if_false,
+    JumpIfToBooleanTrue | JumpIfToBooleanTrueConstant => jump_if_to_boolean_true,
+    JumpIfToBooleanFalse | JumpIfToBooleanFalseConstant => jump_if_to_boolean_false,
+    JumpLoop => jump_loop,
+    LdaCurrentContextSlot | LdaCurrentContextSlotNoCell | LdaImmutableCurrentContextSlot => lda_current_context_slot,
+    StaCurrentContextSlot | StaCurrentContextSlotNoCell => sta_current_context_slot,
+    ThrowReferenceErrorIfHole => throw_reference_error_if_hole,
+    PushContext => push_context,
+    PopContext => pop_context,
+    CreateBlockContext => create_block_context,
+    CreateClosure => create_closure,
+    GetNamedProperty => get_named_property,
+    LdaGlobal => lda_global,
+    CallUndefinedReceiver0 => call_undefined_receiver0,
+    CallUndefinedReceiver1 => call_undefined_receiver1,
+    CallUndefinedReceiver2 => call_undefined_receiver2,
+    CallProperty0 => call_property0,
+    CallProperty1 => call_property1,
+    CallProperty2 => call_property2,
+    Return => return_,
+    Construct => construct,
+    CreateObjectLiteral => create_object_literal,
+    SetNamedProperty => set_named_property,
+    DefineNamedOwnProperty => define_named_own_property,
+    GetKeyedProperty => get_keyed_property,
+    SetKeyedProperty => set_keyed_property,
+    Mod => mod_,
+    ModSmi => mod_smi,
+    BitwiseAnd => bitwise_and,
+    BitwiseOr => bitwise_or,
+    BitwiseXor => bitwise_xor,
+    ShiftLeft => shift_left,
+    ShiftRight => shift_right,
+    ShiftRightLogical => shift_right_logical,
+    BitwiseAndSmi => bitwise_and_smi,
+    BitwiseOrSmi => bitwise_or_smi,
+    BitwiseXorSmi => bitwise_xor_smi,
+    ShiftLeftSmi => shift_left_smi,
+    ShiftRightSmi => shift_right_smi,
+    ShiftRightLogicalSmi => shift_right_logical_smi,
 }
 
 impl Executor<'_> {
@@ -788,22 +818,16 @@ impl Executor<'_> {
         let pc = &raw const cx.prepared.insns[st.f().pc];
         let regs = st.regs.as_mut_ptr().wrapping_add(st.f().base);
         let acc = st.acc;
-        let h = unsafe { (*pc).handler.get() };
         #[cfg(tail_calls)]
         {
-            h(cx, pc, regs, acc)
+            (unsafe { (*pc).handler.get() })(cx, pc, regs, acc)
         }
         #[cfg(not(tail_calls))]
         {
-            let (mut h, mut pc, mut acc, mut regs) = (h, pc, acc, regs);
+            let (mut pc, mut regs, mut acc) = (pc, regs, acc);
             loop {
-                match h(cx, pc, regs, acc) {
-                    Exit::Next(p, a) => {
-                        pc = p;
-                        acc = a;
-                        regs = cx.st.regs.as_mut_ptr().wrapping_add(cx.st.f().base);
-                        h = unsafe { (*pc).handler.get() };
-                    }
+                match dispatch(cx, pc, regs, acc) {
+                    Exit::Next(p, r, a) => (pc, regs, acc) = (p, r, a),
                     e => return e,
                 }
             }

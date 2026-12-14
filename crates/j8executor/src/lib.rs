@@ -72,6 +72,7 @@ const TIER_CALLS: u32 = 64;
 
 struct Insn {
     handler: Cell<threaded::Handler>,
+    op: Cell<threaded::Op>,
     bytecode: Bytecode,
     operands: [OperandValue; Operands::MAX],
     start: u32,
@@ -301,10 +302,11 @@ impl Loaded {
                 } else {
                     u32::MAX
                 };
-                Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
+                Insn { handler: Cell::new(Insn::handler(bytecode)), op: Cell::new(Insn::op(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
             })
             .chain(core::iter::once(Insn {
                 handler: Cell::new(Insn::handler(Bytecode::Illegal)),
+                op: Cell::new(threaded::Op::Indirect),
                 bytecode: Bytecode::Illegal,
                 operands: [0; Operands::MAX],
                 start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX),
