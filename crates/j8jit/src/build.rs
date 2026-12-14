@@ -652,7 +652,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let flush = header && self.widen.flush.contains_key(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
-        let remap: Vec<(V, V)> = phis.iter().filter_map(|(k, phi)| matches!(k, Key::Ctx | Key::Reg(_)).then(|| (slot_val(&edges[0].1, *k), *phi))).collect();
+        let remap: Vec<(V, V)> = phis.iter().filter(|&(k, _phi)| matches!(k, Key::Ctx | Key::Reg(_))).map(|(k, phi)| (slot_val(&edges[0].1, *k), *phi)).collect();
         let rekey = |c: V| remap.iter().find(|(from, _)| *from == c).map_or(c, |(_, to)| *to);
         if !flush {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
@@ -1455,10 +1455,10 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn strict_equals(&mut self, act: &Act<'e>, st: &mut St, l: V, r: V, pc: usize) -> R<V> {
         let (lr, rr) = (self.g.rep(l), self.g.rep(r));
-        if matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64) {
-            if let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)? {
-                return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
-            }
+        if (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
+            && let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)?
+        {
+            return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
         }
         if Self::is_virtual(st, l) || Self::is_virtual(st, r) {
             return Ok(self.emit(Op::I32(i32::from(l == r)), Rep::Bool));

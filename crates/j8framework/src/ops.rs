@@ -1095,9 +1095,9 @@ impl<'scope> Scope<'scope, '_> {
             _ => (None, None),
         };
         if setter {
-            set = Some(f)
+            set = Some(f);
         } else {
-            get = Some(f)
+            get = Some(f);
         }
         o.borrow_mut(self.mc).store(key, Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
     }

@@ -719,7 +719,7 @@ impl<'b, 'a> A64<'b, 'a> {
     }
 
     fn call(&mut self, op: OpId) -> Result<(), Error> {
-        let callee = Template::callee(self.body, op).ok_or_else(|| Error("an indirect call is not supported".into()))?.to_owned();
+        let callee = Template::callee(self.body, op).ok_or_else(|| Error("an indirect call is not supported".into()))?.clone();
         if callee.starts_with(Template::SLOT) {
             return Ok(());
         }

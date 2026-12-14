@@ -310,7 +310,7 @@ impl Jit {
         self.st.borrow().deopts[usize::try_from(id).unwrap_or(0)].clone()
     }
 
-    fn func<'s>(st: &'s mut State, f: FuncId) -> &'s mut Func {
+    fn func(st: &mut State, f: FuncId) -> &mut Func {
         let i = f.0 as usize;
         if st.funcs.len() <= i {
             st.funcs.resize_with(i + 1, Func::default);
@@ -389,11 +389,11 @@ impl Jit {
         }
         let interp = runtime::j8_interp as *const () as usize;
         let mut s = st.tramps.last_mut().and_then(|t| t.take(interp));
-        if s.is_none() {
-            if let Some(mut t) = Trampolines::new() {
-                s = t.take(interp);
-                st.tramps.push(t);
-            }
+        if s.is_none()
+            && let Some(mut t) = Trampolines::new()
+        {
+            s = t.take(interp);
+            st.tramps.push(t);
         }
         let s = s.unwrap_or(0);
         Self::func(st, f).stub = s;

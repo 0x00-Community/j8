@@ -293,7 +293,7 @@ impl Locales {
 
     pub(crate) fn get_hour_cycles<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getHourCycles")?;
-        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map(|c| alloc::vec![String::from(c)]).unwrap_or_default());
+        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map_or_default(|c| alloc::vec![String::from(c)]));
         Ok(Self::list(a, &items))
     }
 

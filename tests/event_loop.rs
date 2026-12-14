@@ -274,7 +274,7 @@ fn atomics_wait_async_resolves_in_fifo_order_across_agents() {
         notifier.set("shared", shared).unwrap();
         let result = waiter
             .eval(
-                r#"
+                r"
             const values = new Int32Array(shared, 8);
             const first = Atomics.waitAsync(values, 0, 0, 60_000);
             const second = Atomics.waitAsync(values, 0, 0);
@@ -282,7 +282,7 @@ fn atomics_wait_async_resolves_in_fifo_order_across_agents() {
             first.value.then(x => outcomes.push('first:' + x));
             second.value.then(x => outcomes.push('second:' + x));
             [Object.keys(first).join(','), first.async, first.value instanceof Promise].join('|')
-        "#,
+        ",
                 "wait.js",
             )
             .unwrap();
@@ -308,7 +308,7 @@ fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
         let start = Instant::now();
         assert_eq!(
             eval(
-                r#"
+                r"
             const words = new BigInt64Array(new SharedArrayBuffer(16));
             const miss = Atomics.waitAsync(words, 0, 1n, 0);
             const zero = Atomics.waitAsync(words, 0, 0n, 0);
@@ -319,7 +319,7 @@ fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
             Promise.resolve().then(() => outcomes.push('microtask'));
             const tiny = Atomics.waitAsync(words, 0, 0n, Number.MIN_VALUE);
                 [miss.async, miss.value, zero.async, zero.value, tiny.async].join(',')
-        "#
+        "
             ),
             "false,not-equal,false,timed-out,true"
         );

@@ -351,7 +351,7 @@ impl Vector<'_, '_, '_> {
             WasmBytecode::S128Or => v!(0) = v!(1) | v!(2),
             WasmBytecode::S128Xor => v!(0) = v!(1) ^ v!(2),
             WasmBytecode::S128Select | WasmBytecode::I8x16RelaxedLaneSelect | WasmBytecode::I16x8RelaxedLaneSelect | WasmBytecode::I32x4RelaxedLaneSelect | WasmBytecode::I64x2RelaxedLaneSelect => {
-                v!(0) = pick(v!(1), v!(2), v!(3))
+                v!(0) = pick(v!(1), v!(2), v!(3));
             }
             WasmBytecode::V128AnyTrue => s!(0) = u64::from(v!(1) != 0),
             WasmBytecode::I8x16Abs => map1!(i8, 16, |x| x.wrapping_abs()),

@@ -600,7 +600,7 @@ impl Js {
         let ObjectKind::ArrayBuffer(data) = &b.kind else { return None };
         let bytes = data.bytes().map_or(&[][..], |bytes| bytes);
         let len = len.unwrap_or_else(|| bytes.len().saturating_sub(view.offset));
-        Some(bytes.get(view.offset..view.offset + len).map(<[u8]>::to_vec).unwrap_or_default())
+        Some(bytes.get(view.offset..view.offset + len).map_or_default(<[u8]>::to_vec))
     }
 
     fn options<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Options, Error> {
@@ -1548,7 +1548,7 @@ impl Js {
     }
 
     fn tag_params(realm: Realm<'_>, tag: &WasmTag<'_>) -> Vec<WasmValType> {
-        realm.types.get().0.borrow().get(tag.canon).sub.func().map(|f| f.params.to_vec()).unwrap_or_default()
+        realm.types.get().0.borrow().get(tag.canon).sub.func().map_or_default(|f| f.params.to_vec())
     }
 
     fn new_exception<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

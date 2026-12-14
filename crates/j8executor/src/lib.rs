@@ -1541,7 +1541,7 @@ impl Executor<'_> {
         if shape.kind != ContextKind::Script {
             return Ok(None);
         }
-        for n in shape.names.iter() {
+        for n in &shape.names {
             let name = &*n.name;
             let restricted = a.context.global.borrow().get_own(a.mc, name).is_some_and(|p| !p.configurable);
             if self.script_slot(a, name).is_some() || restricted {
@@ -1554,7 +1554,7 @@ impl Executor<'_> {
             v.push(env);
             v
         });
-        for n in shape.names.iter() {
+        for n in &shape.names {
             a.context.script_scope.borrow_mut(a.mc).define(&n.name, Property::data(Value::Undefined));
         }
         Ok(Some(env))
@@ -1719,7 +1719,7 @@ impl Executor<'_> {
             unsafe { a.mc.collect_here() }
         };
         let cells = self.root_cells(a);
-        let mut back = cells.0.iter().map(|c| c.get());
+        let mut back = cells.0.iter().map(j8framework::ValueCell::get);
         for st in &mut states {
             let st = unsafe { st.as_mut() };
             for (r, v) in st.regs.iter_mut().zip(&mut back) {

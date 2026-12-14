@@ -3091,9 +3091,9 @@ impl<'a> Compiler<'a, '_> {
                 f.b.jump(Bytecode::Jump, &mut l);
                 let Control::Jump(j) = &mut f.controls[i] else { unreachable!("a jump target") };
                 if cont {
-                    j.continues = l
+                    j.continues = l;
                 } else {
-                    j.breaks = l
+                    j.breaks = l;
                 }
                 Ok(())
             }
@@ -3408,11 +3408,11 @@ impl<'a> Compiler<'a, '_> {
                 let init_text = match &f.init {
                     Some(ForStatementInit::VariableDeclaration(d)) => {
                         let inits: Vec<&str> = d.declarations.iter().filter_map(|v| v.init.as_ref()).map(|e| &self.src.text[e.span().start as usize..e.span().end as usize]).collect();
-                        Some(self.alloc.alloc_str(&inits.join(" ")))
+                        Some(&*self.alloc.alloc_str(&inits.join(" ")))
                     }
                     _ => None,
                 };
-                self.for_init_text = init_text.map(|t| &*t);
+                self.for_init_text = init_text;
                 let decls = Decls::for_init(f.init.as_ref());
                 self.enter(&decls, ScopeType::BlockScope)?;
                 self.for_init_text = None;

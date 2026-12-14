@@ -407,7 +407,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
     let l = cx.loaded;
     let n = l.calls.get().wrapping_add(1);
     l.calls.set(n);
-    if l.tier.get() == 0 && n % crate::TIER_CALLS != 0 && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
+    if l.tier.get() == 0 && !n.is_multiple_of(crate::TIER_CALLS) && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
         let base = cx.st.f().base;
         return Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined);
     }

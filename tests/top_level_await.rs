@@ -112,5 +112,5 @@ fn a_module_that_throws_is_reported_once_as_the_evaluation_error() {
         assert!(rt.eval_module("import './failing.mjs';", "sync-wait.mjs").is_ok(), "an awaiting module starts");
         rt.run_until_idle().expect("loop runs");
     });
-    assert_eq!(*platform.inner().1.lock().expect("rejection log"), ["Error: dependency failed"], "only the rejection after await reaches the platform, once",);
+    assert_eq!(*platform.inner().1.lock().expect("rejection log"), ["Error: dependency failed"], "only the rejection after await reaches the platform, once");
 }

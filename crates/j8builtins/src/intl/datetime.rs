@@ -410,7 +410,7 @@ impl DateTimeFormat {
     }
 
     fn pattern(&self) -> String {
-        self.input(0.0).map(|i| self.formatter.format(&i).pattern().write_to_string().into_owned()).unwrap_or_default()
+        self.input(0.0).map_or_default(|i| self.formatter.format(&i).pattern().write_to_string().into_owned())
     }
 
     fn part(parts: &[&Part]) -> &'static str {
@@ -426,7 +426,7 @@ impl DateTimeFormat {
     }
 
     pub(crate) fn pieces(&self, t: f64) -> Pieces {
-        self.input(t).map(|i| Pieces::collect(&self.formatter.format(&i), Self::part)).unwrap_or_default()
+        self.input(t).map_or_default(|i| Pieces::collect(&self.formatter.format(&i), Self::part))
     }
 
     pub(crate) fn format(&self, t: f64) -> String {

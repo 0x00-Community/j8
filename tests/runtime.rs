@@ -1128,7 +1128,7 @@ mod atomics_wait {
                     assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
                     waiting.send(()).unwrap();
                     assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
-                })
+                });
             });
             start.recv_timeout(Duration::from_secs(2)).unwrap();
             with_agent(other, false, |eval| assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0"));
@@ -1157,37 +1157,37 @@ mod atomics_wait {
         with_agent(shared, false, |eval| {
             assert_eq!(
                 eval(
-                    r#"{
+                    r"{
                 const ta = new Int32Array(shared);
                 const order = [];
                 const item = (name, value) => ({valueOf() {order.push(name); return value;}});
                 try { Atomics.wait(ta, item('index', 0), item('value', 1), item('timeout', 0)); }
                 catch (e) { [e.name, ...order].join(','); }
-            }"#
+            }"
                 ),
                 "TypeError,index,value,timeout"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.wait(new Int32Array(1), {valueOf() { throw new Error('index'); }}, 0, 0);
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "TypeError"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.notify(new Int32Array(1), 1, {valueOf() { throw new Error('count'); }});
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "RangeError"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.notify(new Int32Array(1), 0, {valueOf() { throw new SyntaxError('count'); }});
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "SyntaxError"
             );

@@ -166,7 +166,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         let mut env = f.env(&st.regs);
         while let Some(e) = env {
             let shape = e.shape.map(|s| self.exe.context_shape(s));
-            let variables: Vec<(Box<str>, Value<'scope>)> = shape.map(|s| s.names.iter().enumerate().map(|(i, n)| (Box::from(&*n.name), e.load(i))).collect()).unwrap_or_default();
+            let variables: Vec<(Box<str>, Value<'scope>)> = shape.map_or_default(|s| s.names.iter().enumerate().map(|(i, n)| (Box::from(&*n.name), e.load(i))).collect());
             if e.shape.is_some() && e.shape == loaded.scope && shape.is_some_and(|s| s.kind == ContextKind::Function) {
                 views[0].variables.extend(variables);
             } else if !variables.is_empty() || e.extension.is_some() {

@@ -950,9 +950,9 @@ impl<'p> EventLoop<'p> {
             let interrupt = move || {
                 interrupter.interrupt(|exe, a| {
                     if exe.is_running() {
-                        a.check_heap_limit()
+                        a.check_heap_limit();
                     }
-                })
+                });
             };
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
