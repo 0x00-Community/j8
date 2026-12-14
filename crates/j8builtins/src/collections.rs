@@ -196,7 +196,7 @@ impl Collections {
 
     fn map_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, false)?;
-        Ok(Self::with(a, o, |c| c.delete(args.at(0))).into())
+        Ok(Self::with(a, o, |c| c.delete(a.mc, args.at(0))).into())
     }
 
     fn set_add<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -212,7 +212,7 @@ impl Collections {
 
     fn set_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, false)?;
-        Ok(Self::with(a, o, |c| c.delete(args.at(0))).into())
+        Ok(Self::with(a, o, |c| c.delete(a.mc, args.at(0))).into())
     }
 
     fn shape(set: bool) -> Shape {
@@ -221,7 +221,7 @@ impl Collections {
 
     fn clear<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Self::shape(SET), false)?;
-        Self::with(a, o, Collection::clear);
+        Self::with(a, o, |c| c.clear(a.mc));
         Ok(Value::Undefined)
     }
 
@@ -245,9 +245,12 @@ impl Collections {
             return Err(a.throw(ErrorKind::Type, "callback is not a function"));
         }
         let cb = a.callback(f, args.at(1));
+        let mut era = Self::with(a, o, |c| c.era(a.mc));
         let mut i = 0;
         let mut quiet = false;
-        while let Some((j, k, v)) = Self::entry_from(a, o, i) {
+        loop {
+            (era, i) = Collection::catch_up(era, i);
+            let Some((j, k, v)) = Self::entry_from(a, o, i) else { break };
             let all = [v, k, this];
             let args = &all[..cb.passed().map_or(3, |n| n.min(3))];
             if quiet {
@@ -263,7 +266,8 @@ impl Collections {
 
     fn iterator<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, kind: IterKind, set: bool) -> Value<'scope> {
         let proto = if set { a.context.set_iterator_proto } else { a.context.collection_iterator_proto };
-        ObjectData { kind: ObjectKind::CollectionIterator { target: Some(o), index: 0, kind, set }, proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into()
+        let era = Self::with(a, o, |c| c.era(a.mc));
+        ObjectData { kind: ObjectKind::CollectionIterator { target: Some(o), era: Some(era), index: 0, kind, set }, proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into()
     }
 
     fn entries<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -284,19 +288,32 @@ impl Collections {
     fn next<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let state = match this.kind() {
             ValueKind::Object(it) => match it.borrow().kind {
-                ObjectKind::CollectionIterator { target, index, kind, set } if set == SET => Some((it, target, index, kind)),
+                ObjectKind::CollectionIterator { target, era, index, kind, set } if set == SET => Some((it, target, era, index, kind)),
                 _ => None,
             },
             _ => None,
         };
-        let Some((it, target, index, kind)) = state else {
+        let Some((it, target, era, index, kind)) = state else {
             return Err(a.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
         };
+        let (era, index) = match era {
+            Some(era) => {
+                let (era, index) = Collection::catch_up(era, index);
+                (Some(era), index)
+            }
+            None => (None, index),
+        };
         let found = target.and_then(|o| Self::entry_from(a, o, index));
-        if let ObjectKind::CollectionIterator { target, index, .. } = &mut it.borrow_mut(a.mc).kind {
+        if let ObjectKind::CollectionIterator { target, era: held, index: at, .. } = &mut it.borrow_mut(a.mc).kind {
             match found {
-                Some((j, ..)) => *index = j + 1,
-                None => *target = None,
+                Some((j, ..)) => {
+                    *at = j + 1;
+                    *held = era;
+                }
+                None => {
+                    *target = None;
+                    *held = None;
+                }
             }
         }
         let Some((_, k, v)) = found else { return Ok(a.iter_result(Value::Undefined, true).into()) };
