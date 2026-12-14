@@ -235,7 +235,8 @@ impl<'a> Compiler<'a, '_> {
             Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::Delete => return self.delete(&u.argument),
                 UnaryOperator::Typeof => {
-                    match &u.argument {
+                    // `typeof (x)` reads the same reference as `typeof x`, so an unresolvable name gives "undefined"
+                    match u.argument.without_parentheses() {
                         Expression::Identifier(id) => self.load_typeof(id.name.as_str()),
                         a => self.expr(a)?,
                     }
