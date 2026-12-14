@@ -77,6 +77,7 @@ struct Parser<'s, 'a, 'scope, 'x> {
     shapes: Vec<(Vec<String>, ShapeRef<'scope>)>,
     spare_pairs: Vec<Vec<(Cow<'s, str>, Value<'scope>)>>,
     spare_items: Vec<Vec<Value<'scope>>>,
+    scratch: String,
 }
 
 impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
@@ -95,8 +96,8 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         self.text.as_bytes().get(self.pos).copied()
     }
 
-    fn eat(&mut self, lit: &str) -> bool {
-        if self.text[self.pos..].starts_with(lit) {
+    fn eat(&mut self, lit: &[u8]) -> bool {
+        if self.text.as_bytes()[self.pos..].starts_with(lit) {
             self.pos += lit.len();
             true
         } else {
@@ -118,14 +119,11 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         let v = match self.peek() {
             Some(b'{') => self.object()?,
             Some(b'[') => self.array()?,
-            Some(b'"') => {
-                let s = self.string()?;
-                self.a.string(&s).into()
-            }
+            Some(b'"') => self.string_value()?,
             Some(b'-' | b'0'..=b'9') => self.number()?,
-            _ if self.eat("true") => true.into(),
-            _ if self.eat("false") => false.into(),
-            _ if self.eat("null") => Value::Null,
+            Some(b't') if self.eat(b"true") => true.into(),
+            Some(b'f') if self.eat(b"false") => false.into(),
+            Some(b'n') if self.eat(b"null") => Value::Null,
             _ => return Err(self.error("expected a value")),
         };
         self.skip_ws();
@@ -230,24 +228,45 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             return Ok(Cow::Borrowed(&text[start..end]));
         }
         self.pos = end;
-        self.escaped(String::from(&text[start..end])).map(Cow::Owned)
+        let mut out = String::from(&text[start..end]);
+        self.escaped(&mut out)?;
+        Ok(Cow::Owned(out))
     }
 
-    fn escaped(&mut self, mut out: String) -> Result<String, Error> {
+    /// Like `string`, but makes the JS string directly: escaped text is
+    /// decoded into a reused buffer instead of a fresh `String`.
+    fn string_value(&mut self) -> Result<Value<'scope>, Error> {
+        let start = self.pos + 1;
+        let text: &'s str = self.text;
+        let end = start + unescaped_prefix(&text.as_bytes()[start..]);
+        if text.as_bytes().get(end) == Some(&b'"') {
+            self.pos = end + 1;
+            return Ok(self.a.string(&text[start..end]).into());
+        }
+        self.pos = end;
+        let mut out = core::mem::take(&mut self.scratch);
+        out.clear();
+        out.push_str(&text[start..end]);
+        let v = self.escaped(&mut out).map(|()| self.a.string(&out).into());
+        self.scratch = out;
+        v
+    }
+
+    fn escaped(&mut self, out: &mut String) -> Result<(), Error> {
         let mut units: Vec<u16> = Vec::new();
         loop {
-            let c = self.text[self.pos..].chars().next().ok_or_else(|| self.error("unterminated string"))?;
-            if c != '\\' && !units.is_empty() {
+            let b = self.peek().ok_or_else(|| self.error("unterminated string"))?;
+            if b != b'\\' && !units.is_empty() {
                 out.push_str(&String::from_utf16_lossy(&units));
                 units.clear();
             }
-            match c {
-                '"' => {
+            match b {
+                b'"' => {
                     self.pos += 1;
-                    return Ok(out);
+                    return Ok(());
                 }
-                '\u{0}'..='\u{1f}' => return Err(self.error("bad control character in string")),
-                '\\' => {
+                0..=0x1f => return Err(self.error("bad control character in string")),
+                b'\\' => {
                     self.pos += 1;
                     let e = self.peek().ok_or_else(|| self.error("unterminated string"))?;
                     self.pos += 1;
@@ -277,9 +296,11 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                         None => units.push(self.hex4()?),
                     }
                 }
-                c => {
-                    out.push(c);
-                    self.pos += c.len_utf8();
+                _ => {
+                    // The run ends at an ASCII special byte, so it ends on a char boundary.
+                    let run = unescaped_prefix(&self.text.as_bytes()[self.pos..]);
+                    out.push_str(&self.text[self.pos..self.pos + run]);
+                    self.pos += run;
                 }
             }
         }
@@ -822,7 +843,7 @@ struct Json;
 impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new() };
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
