@@ -127,6 +127,14 @@ J8_WASMJSAPI_UPDATE=1  cargo test --release --test wasmjsapi   # write results b
 J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # with the wasm JIT
 ```
 
+Untrusted modules run within these limits (`tests/wasm_memory.rs`):
+
+- **Memory size.** A memory holds at most the JS API's implementation limits, 65,536 pages (4 GiB) when 32-bit and
+  262,144 pages (16 GiB) when 64-bit, whatever maximum the module declares. A memory past them, or one the allocator
+  cannot give, fails as the specs allow and the process goes on: `new WebAssembly.Memory` and `Memory.prototype.grow`
+  throw a `RangeError`, `memory.grow` returns -1, and instantiating a module whose memory cannot be had throws a
+  `RangeError`. `WasmMemory::try_new` and `WasmStore::try_host_memory` are the fallible constructors for embedders.
+
 ## ✍️ Conventions
 
 - Private `mod`s, flat `pub use` exports; ⛔ `pub mod`

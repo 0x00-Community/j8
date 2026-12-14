@@ -1,3 +1,4 @@
+use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -157,13 +158,33 @@ unsafe impl Send for Bytes {}
 unsafe impl Sync for Bytes {}
 
 impl Bytes {
+    fn zeroed(len: usize) -> Option<Self> {
+        let data = if len == 0 {
+            Vec::new()
+        } else {
+            let layout = Layout::array::<u8>(len).ok()?;
+            let ptr = unsafe { alloc_zeroed(layout) };
+            if ptr.is_null() {
+                return None;
+            }
+            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()
+        };
+        Some(Self { data: UnsafeCell::new(data) })
+    }
+
     #[expect(clippy::mut_from_ref, reason = "linear memory belongs to its isolate's single thread, like IsoCell; no two slices are held at once")]
     pub fn slice(&self) -> &mut [u8] {
         unsafe { &mut *self.data.get() }
     }
 
-    pub fn resize(&self, len: usize) {
-        unsafe { &mut *self.data.get() }.resize(len, 0);
+    #[must_use]
+    pub fn resize(&self, len: usize) -> bool {
+        let data = unsafe { &mut *self.data.get() };
+        if data.try_reserve_exact(len.saturating_sub(data.len())).is_err() {
+            return false;
+        }
+        data.resize(len, 0);
+        true
     }
 }
 
@@ -176,10 +197,40 @@ pub struct WasmMemory<'scope> {
     pub js: WordSlot<'scope>,
 }
 
+pub const MAX_MEMORY64_BYTES: u64 = 1 << 34;
+
+const MAX_MEMORY32_PAGES: u64 = 65_536;
+
 impl WasmMemory<'_> {
+    pub fn max_pages(ty: &WasmMemoryType) -> u64 {
+        let spec = ty.limits.max.unwrap_or(u64::MAX);
+        let limit = if ty.memory64 {
+            MAX_MEMORY64_BYTES >> ty.page_size_log2
+        } else if ty.page_size_log2 == 16 {
+            MAX_MEMORY32_PAGES
+        } else {
+            u64::from(u32::MAX)
+        };
+        spec.min(limit)
+    }
+
+    pub fn byte_len(ty: &WasmMemoryType, pages: u64) -> Option<usize> {
+        if pages > Self::max_pages(ty) {
+            return None;
+        }
+        usize::try_from(pages << ty.page_size_log2).ok()
+    }
+
+    pub fn try_new(ty: WasmMemoryType) -> Option<Self> {
+        let bytes = Bytes::zeroed(Self::byte_len(&ty, ty.limits.min)?)?;
+        Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
+    }
+
     pub fn new(ty: WasmMemoryType) -> Self {
-        let n = usize::try_from(ty.limits.min << ty.page_size_log2).unwrap_or(0);
-        Self { ty: Static(ty), bytes: Static(Arc::new(Bytes { data: UnsafeCell::new(alloc::vec![0; n]) })), buffer: WordSlot::new(0), js: WordSlot::new(0) }
+        Self::try_new(ty).unwrap_or_else(|| {
+            let len = usize::try_from(ty.limits.min.saturating_mul(1 << ty.page_size_log2)).unwrap_or(usize::MAX);
+            alloc::alloc::handle_alloc_error(Layout::array::<u8>(len).unwrap_or(Layout::new::<u8>()))
+        })
     }
 
     pub fn data(&self) -> &mut [u8] {

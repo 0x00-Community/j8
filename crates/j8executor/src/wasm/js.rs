@@ -877,13 +877,15 @@ impl Js {
 
     fn instance_object<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, m: &Compiled, imports: Value<'scope>, proto: Option<JsObject<'scope>>) -> Result<JsObject<'scope>, Error> {
         let externs = Self::read_imports(a, realm, m, imports)?;
-        let r = {
+        let (r, oom) = {
             let mut host = None;
             let mut store = Self::store(a, realm, &mut host);
-            store.instantiate(&m.code, &externs)
+            let r = store.instantiate(&m.code, &externs);
+            (r, store.out_of_memory())
         };
         let inst = match r {
             Ok(i) => i,
+            Err(_) if oom => return Err(a.throw(ErrorKind::Range, "could not allocate the module's memory")),
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
         };
@@ -1349,7 +1351,8 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
-        let mem = a.mc.alloc(WasmMemory::new(ty));
+        let Some(mem) = WasmMemory::try_new(ty) else { return Err(a.throw(ErrorKind::Range, "could not allocate memory")) };
+        let mem = a.mc.alloc(mem);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
