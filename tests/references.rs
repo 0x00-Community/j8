@@ -73,6 +73,40 @@ const PARENTHESIZED_CALLEES: &[Case] = &[
     Case { what: "(0, o.m)`t` loses this", text: "(function () { 'use strict'; var o = { m() { return this; } }; return String((0, o.m)`t`); })()", want: "undefined" },
 ];
 
+/// An anonymous function takes the name of an identifier reference it is assigned to; a parenthesized identifier is not one.
+const NAMES: &[Case] = &[
+    Case { what: "(f) = function () {} is not named", text: "(function () { var f; (f) = function () {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "f = function () {} is named", text: "(function () { var f; f = function () {}; return f.name; })()", want: "f" },
+    Case { what: "f = (function () {}) is named", text: "(function () { var f; f = (function () {}); return f.name; })()", want: "f" },
+    Case { what: "(f) = () => {} is not named", text: "(function () { var f; (f) = () => {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "(f) = class {} is not named", text: "(function () { var f; (f) = class {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "(f) ??= function () {} is not named", text: "(function () { var f; (f) ??= function () {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "f ??= function () {} is named", text: "(function () { var f; f ??= function () {}; return f.name; })()", want: "f" },
+    Case { what: "(f) ||= function () {} is not named", text: "(function () { var f; (f) ||= function () {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "(f) &&= function () {} is not named", text: "(function () { var f = 1; (f) &&= function () {}; return JSON.stringify(f.name); })()", want: "\"\"" },
+    Case { what: "[(g) = function () {}] = [] is not named", text: "(function () { var g; [(g) = function () {}] = []; return JSON.stringify(g.name); })()", want: "\"\"" },
+    Case { what: "[g = function () {}] = [] is named", text: "(function () { var g; [g = function () {}] = []; return g.name; })()", want: "g" },
+    Case { what: "[g = (function () {})] = [] is named", text: "(function () { var g; [g = (function () {})] = []; return g.name; })()", want: "g" },
+    Case { what: "({ x: (h) = function () {} } = {}) is not named", text: "(function () { var h; ({ x: (h) = function () {} } = {}); return JSON.stringify(h.name); })()", want: "\"\"" },
+    Case { what: "({ x: h = function () {} } = {}) is named", text: "(function () { var h; ({ x: h = function () {} } = {}); return h.name; })()", want: "h" },
+    Case { what: "({ h = function () {} } = {}) is named", text: "(function () { var h; ({ h = function () {} } = {}); return h.name; })()", want: "h" },
+];
+
+/// Parenthesized assignment targets are the same targets.
+const TARGETS: &[Case] = &[
+    Case { what: "(a) = 1, ((a)) += 2, (a)++, ++(a)", text: "(function () { var a; (a) = 1; ((a)) += 2; (a)++; ++(a); return a; })()", want: "5" },
+    Case { what: "(o.p) = 2, (o['p']) *= 3, (o.p)--", text: "(function () { var o = { p: 1 }; (o.p) = 2; (o['p']) *= 3; (o.p)--; return o.p; })()", want: "5" },
+    Case { what: "(o.p) ??= 7", text: "(function () { var o = {}; (o.p) ??= 7; return o.p; })()", want: "7" },
+    Case {
+        what: "for ((o.p) of ...), for ((o['q']) in ...)",
+        text: "(function () { var o = {}, out = []; for ((o.p) of [1, 2]) out.push(o.p); for ((o['q']) in { a: 1 }) out.push(o.q); return out.join(); })()",
+        want: "1,2,a",
+    },
+    Case { what: "[(o.p)] = [5], ({ x: (o.q) } = { x: 6 })", text: "(function () { var o = {}; [(o.p)] = [5]; ({ x: (o.q) } = { x: 6 }); return o.p + o.q; })()", want: "11" },
+    Case { what: "(this.#p) = 4, (this.#p)++", text: "(function () { class C { #p = 1; t() { (this.#p) = 4; (this.#p)++; return this.#p; } } return new C().t(); })()", want: "5" },
+    Case { what: "(undeclared) = 1 in strict code", text: "(function () { 'use strict'; try { (notDeclared) = 1; return 'no'; } catch (e) { return e.name; } })()", want: "ReferenceError" },
+];
+
 #[derive(Clone, Copy, Debug)]
 enum Tier {
     Interpreter,
@@ -135,4 +169,14 @@ fn a_tag_keeps_this() {
 #[test]
 fn a_parenthesized_callee_keeps_this() {
     check(PARENTHESIZED_CALLEES);
+}
+
+#[test]
+fn a_parenthesized_target_does_not_name_the_function() {
+    check(NAMES);
+}
+
+#[test]
+fn parenthesized_assignment_targets() {
+    check(TARGETS);
 }
