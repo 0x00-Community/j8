@@ -30,6 +30,13 @@ const TYPEOF_AND_DELETE: &[Case] = &[
     Case { what: "delete ((o['p']))", text: "(function () { var o = { p: 1 }; return [delete ((o['p'])), 'p' in o].join(); })()", want: "true,false" },
 ];
 
+/// A tag is called with the this value of its reference, as a callee is.
+const TAGS: &[Case] = &[
+    Case { what: "this.#m`t`", text: "(function () { class C { #m() { return this; } t() { return this.#m`t` === this; } } return new C().t(); })()", want: "true" },
+    Case { what: "super.m`t`", text: "(function () { class A { m() { return this; } } class B extends A { t() { return super.m`t` === this; } } return new B().t(); })()", want: "true" },
+    Case { what: "m`t` inside with (o)", text: "(function () { var o = { m() { return this === o; }, p: { m() { return this === o.p; } } }; with (o) { return m`t`; } })()", want: "true" },
+];
+
 #[derive(Clone, Copy, Debug)]
 enum Tier {
     Interpreter,
@@ -82,4 +89,9 @@ fn check(cases: &[Case]) {
 #[test]
 fn typeof_and_delete_see_through_parentheses() {
     check(TYPEOF_AND_DELETE);
+}
+
+#[test]
+fn a_tag_keeps_this() {
+    check(TAGS);
 }

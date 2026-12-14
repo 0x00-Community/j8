@@ -412,32 +412,9 @@ impl<'a> Compiler<'a, '_> {
         let subs = &t.quasi.expressions;
         let argc = u32::try_from(subs.len() + 1).map_err(|_| self.unsupported(t.span, "too many substitutions"))?;
         let callee = self.temp();
-        let receiver = match &t.tag {
-            Expression::StaticMemberExpression(m) => {
-                let list = self.b().new_register_list(1 + argc);
-                self.expr(&m.object)?;
-                self.b().star(list.first);
-                self.b().get_named(list.first, m.property.name.as_str());
-                Some(list)
-            }
-            Expression::ComputedMemberExpression(m) => {
-                let list = self.b().new_register_list(1 + argc);
-                self.expr(&m.object)?;
-                self.b().star(list.first);
-                self.expr(&m.expression)?;
-                self.b().get_keyed(list.first);
-                Some(list)
-            }
-            tag => {
-                self.expr(tag)?;
-                None
-            }
-        };
+        let receiver = self.callee(&t.tag)?;
         self.b().star(callee);
-        let args = match receiver {
-            Some(l) => RegisterList { first: l.at(1), count: argc },
-            None => self.b().new_register_list(argc),
-        };
+        let args = self.b().new_register_list(argc);
         let mut cooked = Vec::new();
         let mut raw = Vec::new();
         for q in &t.quasi.quasis {
@@ -452,7 +429,7 @@ impl<'a> Compiler<'a, '_> {
             self.b().star(args.at(i));
         }
         match receiver {
-            Some(l) => self.b().call_property(callee, RegisterList { first: l.first, count: argc + 1 }),
+            Some(r) => self.b().call_property(callee, RegisterList { first: r, count: argc + 1 }),
             None => self.b().call_undefined_receiver(callee, args),
         }
         self.release(callee);
@@ -868,13 +845,10 @@ impl<'a> Compiler<'a, '_> {
         Ok((out, if spread_at.is_some() { Spread::Last } else { Spread::None }))
     }
 
-    #[expect(clippy::too_many_lines, reason = "one match over the callee forms")]
-    fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
-        if let Expression::Super(_) = &c.callee {
-            return self.super_call(c);
-        }
-        let callee = self.temp();
-        let receiver = match &c.callee {
+    /// Evaluates a callee or tag into the accumulator. For a property reference, or a name found through `with`, returns
+    /// the register that holds the reference's this value, as the last register allocated.
+    fn callee(&mut self, callee: &'a Expression<'a>) -> Result<Option<Register>, Error> {
+        Ok(match callee {
             Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
                 let r = self.temp();
                 self.expr(&m.object)?;
@@ -934,7 +908,15 @@ impl<'a> Compiler<'a, '_> {
                 self.expr(f)?;
                 None
             }
-        };
+        })
+    }
+
+    fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
+        if let Expression::Super(_) = &c.callee {
+            return self.super_call(c);
+        }
+        let callee = self.temp();
+        let receiver = self.callee(&c.callee)?;
         self.optional(c.optional, c.span)?;
         self.b().star(callee);
         let receiver = match receiver {
