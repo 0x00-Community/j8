@@ -9,8 +9,8 @@ use core::ptr::NonNull;
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8compiler::{CompileWasm, WasmError};
 use j8framework::{
-    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace,
-    Tracer, Value, ValueCell, ValueKind, WordSlot,
+    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace, Tracer, Value,
+    ValueCell, ValueKind, WordSlot,
 };
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -321,8 +321,7 @@ natives! {
 
 impl<'scope> Api<'_, 'scope> {
     fn closure(&self, f: j8framework::ClosureFn, realm: Value<'scope>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o =
-            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
+        let o = self.cx.native_closure(self.mc, f, alloc::vec![realm], constructor);
         self.cx.name_function(self.mc, o, name, Some(length));
         o
     }
@@ -543,7 +542,7 @@ impl Js {
     }
 
     fn create<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, kind: Kind, word: u64, module: Option<Compiled>, values: &[Value<'scope>]) -> Result<JsObject<'scope>, Error> {
-        let proto = a.proto_from_ctor(a.new_target, realm.proto(kind))?;
+        let proto = a.proto_from_ctor(a.new_target, |_| realm.proto(kind))?;
         Ok(Self::wrap(a.mc, kind, word, module, values, Some(proto)))
     }
 
@@ -554,7 +553,7 @@ impl Js {
     }
 
     fn construct_error<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, which: usize, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let proto = a.proto_from_ctor(a.new_target, realm.error_proto(which))?;
+        let proto = a.proto_from_ctor(a.new_target, |_| realm.error_proto(which))?;
         let e = a.error(ErrorKind::Error, "");
         e.set_proto(a.mc, Some(proto));
         e.remove(a.mc, "message");
@@ -701,12 +700,7 @@ impl Js {
             Ok(Self::module_object(a, realm, m).into())
         })();
         let compiled = Self::settle(a, r)?;
-        let later = ObjectData {
-            kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false }),
-            proto: Some(a.context.function_proto),
-            ..ObjectData::default()
-        }
-        .alloc(a.mc);
+        let later = a.context.native_closure(a.mc, Natives::instantiate_later, alloc::vec![realm.object.into(), imports], false);
         if Self::seen(source, Kind::Module).is_some() {
             return Ok(compiled);
         }
@@ -938,12 +932,7 @@ impl Js {
         let name = format!("{}", f.get().index);
         Self::cached(a, &f.get().js, || {
             let target = Self::wrap(mc, Kind::Func, Ptr::of(f), None, &[], None);
-            let o = ObjectData {
-                kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false }),
-                proto: Some(cx.function_proto),
-                ..ObjectData::default()
-            }
-            .alloc(mc);
+            let o = cx.native_closure(mc, Natives::exported, alloc::vec![realm.object.into(), target.into()], false);
             cx.name_function(mc, o, &name, Some(u32::try_from(params).unwrap_or(0)));
             o
         })
@@ -1631,7 +1620,7 @@ impl Js {
     fn new_instance<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::require_new(a, Kind::Instance)?;
         let m = Self::module_arg(a, Self::arg(args, 0))?;
-        let proto = a.proto_from_ctor(a.new_target, realm.proto(Kind::Instance))?;
+        let proto = a.proto_from_ctor(a.new_target, |_| realm.proto(Kind::Instance))?;
         Ok(Self::instance_object(a, realm, &m, Self::arg(args, 1), Some(proto))?.into())
     }
 

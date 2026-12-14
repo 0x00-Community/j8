@@ -12,6 +12,8 @@ pub struct AsyncJob<'i> {
     pub reject: crate::ScopeGlobal<'i, crate::ValueBrand>,
     pub future: core::pin::Pin<Box<dyn core::future::Future<Output = Settle> + Send>>,
     pub keep_alive: bool,
+    /// The realm that spawned it, where it is settled: [`crate::Scope::spawn`] notes it.
+    pub realm: u32,
 }
 
 impl<'i> AsyncJob<'i> {
@@ -20,7 +22,7 @@ impl<'i> AsyncJob<'i> {
         reject: crate::ScopeGlobal<'i, crate::ValueBrand>,
         future: core::pin::Pin<Box<dyn core::future::Future<Output = Settle> + Send>>,
     ) -> Self {
-        Self { resolve, reject, future, keep_alive: true }
+        Self { resolve, reject, future, keep_alive: true, realm: crate::NO_REALM }
     }
 
     #[must_use]

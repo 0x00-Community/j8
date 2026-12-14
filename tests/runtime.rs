@@ -958,16 +958,16 @@ impl j8::frame::Platform for CachedPlatform {
                 Ok(j8::frame::ModuleLoad::Cached(9999))
             }
             "./switch_source.mjs" => {
-                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                scope.context = scope.create_realm(&j8::builtins::Builtins);
                 Ok(j8::frame::ModuleLoad::Source { path: String::from("other_realm.mjs"), text: String::from("export const z = 1;"), fingerprint: None })
             }
             "./switch_cached.mjs" => {
                 let hit = cached("dep.mjs", &fp1).expect("dep.mjs cached");
-                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                scope.context = scope.create_realm(&j8::builtins::Builtins);
                 Ok(j8::frame::ModuleLoad::Cached(hit))
             }
             "./switch_err.mjs" => {
-                scope.context = j8::frame::Context::create(scope.mc, &j8::builtins::Builtins);
+                scope.context = scope.create_realm(&j8::builtins::Builtins);
                 Err(scope.module_not_found(referrer, specifier))
             }
             "./other.mjs" => Ok(j8::frame::ModuleLoad::Source { path: String::from("other.mjs"), text: String::from("export const value = 2;"), fingerprint: Some(fp2) }),

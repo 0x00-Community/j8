@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use j8framework::{Error, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, Value};
+use j8framework::{Error, JsObject, ObjectKind, Scope, Value};
 
 use crate::{Env, Handle};
 
@@ -34,12 +34,7 @@ pub enum HookBrand {}
 impl Env<'_> {
     pub fn function<'scope>(&self, a: &Scope<'scope, '_>, name: &str, cb: unsafe extern "C" fn(*mut Env<'_>, *mut CallbackInfo) -> Handle, data: *mut c_void, constructor: bool) -> JsObject<'scope> {
         let hook = Self::host(a, Hook { env: NonNull::from(self).cast::<Env<'scope>>(), cb, data });
-        let f = ObjectData {
-            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::trampoline, slots: alloc::vec![hook.into()], constructor }),
-            proto: Some(a.context.function_proto),
-            ..ObjectData::default()
-        }
-        .alloc(a.mc);
+        let f = a.context.native_closure(a.mc, Self::trampoline, alloc::vec![hook.into()], constructor);
         a.context.name_function(a.mc, f, name, Some(0));
         f
     }

@@ -5,7 +5,7 @@ use core::any::TypeId;
 use core::fmt;
 use core::ptr::NonNull;
 
-use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, ScopeLocal, Trace, Tracer, Value, ValueKind};
+use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, ObjectData, ObjectKind, Scope, ScopeLocal, Trace, Tracer, Value, ValueKind};
 use writeable::{Part, PartsWrite, Writeable};
 
 use super::collator::Collation;
@@ -95,7 +95,7 @@ impl<'scope> Hosted<'scope> {
     }
 
     pub(crate) fn closure(a: &Scope<'scope, '_>, f: ClosureFn, slots: alloc::vec::Vec<Value<'scope>>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let o = a.context.native_closure(a.mc, f, slots, constructor);
         a.context.name_function(a.mc, o, name, Some(length));
         o
     }

@@ -5,7 +5,7 @@ use core::num::NonZeroUsize;
 use j8lockfree::Fifo;
 use paragc::{BYTES_PER_SU, SuEdge, SuMeasure, SuTrigger, SuUsage};
 
-use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
+use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Realms, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 use crate::{Erased, ScopeLocal, erase};
 
@@ -228,6 +228,7 @@ pub struct Isolate<'p> {
     ran: bool,
     stack_size: usize,
     allow_atomics_wait: bool,
+    realms: Realms<'p>,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     shares: Shares<'p>,
 }
@@ -258,6 +259,7 @@ impl<'p> Isolate<'p> {
             ran: false,
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
+            realms: Realms::default(),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             shares: Shares::default(),
         }
@@ -300,12 +302,15 @@ impl<'p> Isolate<'p> {
         self.spawned.as_ref().map_or_default(|q| core::iter::from_fn(|| q.pop()).collect())
     }
 
+    /// A realm of a new agent. [`Scope::create_realm`] makes the others of that agent.
     pub fn create_context(&mut self, intrinsics: &dyn crate::Intrinsics) -> ScopeGlobal<'p, crate::ContextBrand> {
         let generation = self.generation;
+        let realms = &self.realms;
         let cx = self.heap.scope(|s| {
             let s: &paragc::Scope<'_, '_> = s;
             let mc = unsafe { Mutation::new(rebrand_ref(s), generation) };
-            mc.stash::<crate::ContextBrand>(crate::Context::create(&mc, intrinsics))
+            let realms: &Realms<'_> = unsafe { rebrand_ref(realms) };
+            mc.stash::<crate::ContextBrand>(realms.create(&mc, intrinsics, None))
         });
         self.after_enter();
         cx
@@ -319,6 +324,7 @@ impl<'p> Isolate<'p> {
         let parked = &self.parked;
         let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
+        let realms = &self.realms;
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let shares = &mut self.shares;
         self.ran = true;
@@ -351,6 +357,8 @@ impl<'p> Isolate<'p> {
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
                 handles: Vec::new(),
+                several_realms: realms.are_several(),
+                realms: unsafe { rebrand_ref(realms) },
                 #[cfg(all(target_os = "linux", feature = "crossheap"))]
                 shares: unsafe { &mut *core::ptr::from_mut(shares).cast() },
             });

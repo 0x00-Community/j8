@@ -27,7 +27,7 @@ impl Helpers {
         if new_target == Value::Undefined || Self::is_iterator_ctor(new_target) {
             return Err(a.throw(ErrorKind::Type, "Abstract class Iterator not directly constructable"));
         }
-        Ok(a.create_from_ctor(new_target, a.context.iterator_proto, ObjectKind::Ordinary)?.into())
+        Ok(a.create_from_ctor(new_target, |c| c.iterator_proto, ObjectKind::Ordinary)?.into())
     }
 
     fn direct<'scope>(a: &mut Scope<'scope, '_>, o: Value<'scope>) -> Result<IterRecord<'scope>, Error> {

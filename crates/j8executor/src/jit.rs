@@ -545,7 +545,7 @@ impl Executor<'_> {
     /// The running frame was just entered: lets the tier run it once its function is hot.
     #[inline(never)]
     pub(crate) fn tier_enter<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<bool, Error> {
-        let Some(t) = &self.tier else { return Ok(false) };
+        let Some(t) = self.tier() else { return Ok(false) };
         let l: &Loaded = unsafe { st.f().loaded.get() };
         // The top level of a script, module or eval stays interpreted, as it did when only calls entered the tier: a
         // native it calls (eval, a host's runScript) would otherwise run under the tier's raw frame for as long as it
@@ -577,7 +577,7 @@ impl Executor<'_> {
     /// hot.
     #[inline(never)]
     pub(crate) fn tier_osr<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>, count: u32, at: usize) -> Result<bool, Error> {
-        let Some(t) = &self.tier else { return Ok(false) };
+        let Some(t) = self.tier() else { return Ok(false) };
         if count < t.threshold() {
             return Ok(false);
         }

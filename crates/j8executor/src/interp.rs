@@ -211,7 +211,7 @@ impl Executor<'_> {
             Op::JumpLoop => {
                 let n = Self::count_loop(prepared, f.insn);
                 jump(st, i64::from(w.off()));
-                if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                if self.tiering.get() && self.tier_osr(a, st, budget, n, f.insn)? {
                     return Ok(Some(Flow::Frame));
                 }
                 return Ok(Some(self.back_edge(a, budget)));
@@ -222,7 +222,7 @@ impl Executor<'_> {
                 if Self::compare(a, CompareOp::Lt, v, st.regs[y])? {
                     let n = Self::count_loop(prepared, f.insn);
                     jump(st, i64::from(w.off()));
-                    if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                    if self.tiering.get() && self.tier_osr(a, st, budget, n, f.insn)? {
                         return Ok(Some(Flow::Frame));
                     }
                     return Ok(Some(self.back_edge(a, budget)));
@@ -993,15 +993,19 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
     #[cfg(tail_calls)]
     if matches!(flow, Flow::Switched) && a.mc.generation() == generation && exe.debug.is_none() && exe.owed.get() == 0 && budget.runs_on() {
         // What `run` does for a frame when no check is due
-        if exe.tier.is_some() && st.f().pc == 0 && exe.tier_enter(a, st, budget)? {
-            return Ok(Flow::Frame);
-        }
-        let f = st.f();
         // SAFETY: a running frame's code is alive, and stays where it is until the next collection
-        let loaded: &Loaded = unsafe { f.loaded.get() };
+        let mut loaded: &Loaded = unsafe { st.f().loaded.get() };
+        a.switch_realm(loaded.realm);
+        if exe.tiering.get() && st.f().pc == 0 {
+            if exe.tier_enter(a, st, budget)? {
+                return Ok(Flow::Frame);
+            }
+            // SAFETY: as above; it may have collected
+            loaded = unsafe { st.f().loaded.get() };
+        }
         let prepared = loaded.prepared();
         prepared.set_mode(exe.mode());
-        let at = f.pc;
+        let at = st.f().pc;
         if at < prepared.steps.len() {
             budget.tick -= 1;
             let (pc, regs) = (prepared.step(at), st.window());

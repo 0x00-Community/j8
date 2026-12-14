@@ -59,6 +59,13 @@ impl Arrays {
             return Ok((Self::create(a, len, None)?, true));
         }
         let mut c = a.get_named(original.into(), "constructor")?;
+        let array = |c: Value<'scope>| c.as_object().filter(|o| o.native().is_some_and(|n| core::ptr::fn_addr_eq(n.f, Self::array as j8framework::NativeFn)));
+        // Another realm's %Array% stands for this one's.
+        if let Some(o) = array(c)
+            && a.function_realm(o)? != a.realm()
+        {
+            c = Value::Undefined;
+        }
         if c.as_object().is_some() {
             c = a.get_symbol(c, a.context.symbols.species, c)?;
             if c == Value::Null {
@@ -71,7 +78,7 @@ impl Arrays {
         if !a.is_constructor(c) {
             return Err(a.throw(ErrorKind::Type, "object.constructor[Symbol.species] is not a constructor"));
         }
-        let intrinsic = c.as_object().and_then(|o| o.native()).is_some_and(|n| core::ptr::fn_addr_eq(n.f, Self::array as j8framework::NativeFn));
+        let intrinsic = array(c).is_some();
         match (a.construct(c, &[len.into()], c)?).kind() {
             ValueKind::Object(o) => Ok((o, intrinsic && o.is_array() && !o.non_extensible() && !o.length_readonly())),
             _ => Err(a.throw(ErrorKind::Type, "species constructor returned a non-object")),
@@ -101,7 +108,7 @@ impl Arrays {
 
     fn array<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
-        let proto = a.proto_from_ctor(new_target, a.context.array_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.array_proto)?;
         match *args {
             [] => Ok(Self::create(a, 0.0, Some(proto))?.into()),
             [v] if let Some(n) = v.as_number() => {

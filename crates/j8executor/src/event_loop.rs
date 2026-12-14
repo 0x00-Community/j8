@@ -273,6 +273,7 @@ struct Pending<'p> {
     future: Pin<Box<dyn Future<Output = Settle> + Send>>,
     waker: Waker,
     keep_alive: bool,
+    realm: u32,
 }
 
 struct JsState<'p> {
@@ -341,17 +342,17 @@ impl<'p> JsState<'p> {
         {
             self.due.pop_first();
             if let Some((_, resolve, keep_alive)) = self.armed.remove(&id) {
-                self.chain(js, &mut add, Start::Job(Job::settle(Box::new(|_| Ok(Value::Bool(true))), resolve, None)), None, keep_alive);
+                self.chain(js, &mut add, Start::Job(Job::settle(Box::new(|_| Ok(Value::Bool(true))), resolve, None, j8framework::NO_REALM)), None, keep_alive);
             }
         }
     }
 
     fn adopt(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>)) {
         self.take_timers();
-        for AsyncJob { resolve, reject, future, keep_alive } in self.isolate.take_spawned() {
+        for AsyncJob { resolve, reject, future, keep_alive, realm } in self.isolate.take_spawned() {
             let job = self.holes.pop().unwrap_or(self.pending.len());
             let waker = Waker::from(Arc::new(JobWaker { job, bell: Arc::clone(&self.bell) }));
-            let p = Some(Pending { resolve, reject, future, waker, keep_alive });
+            let p = Some(Pending { resolve, reject, future, waker, keep_alive, realm });
             match self.pending.get_mut(job) {
                 Some(hole) => *hole = p,
                 None => self.pending.push(p),
@@ -470,10 +471,10 @@ impl<'p> ITask<'p> for PollTask<'p> {
         let Some(Some(p)) = st.pending.get_mut(self.job) else { return Flow::Done };
         let ready = p.future.as_mut().poll(&mut Context::from_waker(&p.waker));
         if let Poll::Ready(settle) = ready
-            && let Some(Pending { resolve, reject, keep_alive, .. }) = st.pending[self.job].take()
+            && let Some(Pending { resolve, reject, keep_alive, realm, .. }) = st.pending[self.job].take()
         {
             st.holes.push(self.job);
-            st.chain(&self.js, add_to(poll), Start::Job(Job::settle(settle, resolve, Some(reject))), None, keep_alive);
+            st.chain(&self.js, add_to(poll), Start::Job(Job::settle(settle, resolve, Some(reject), realm)), None, keep_alive);
         }
         Flow::Done
     }

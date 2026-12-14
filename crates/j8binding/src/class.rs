@@ -1,7 +1,7 @@
 use core::any::TypeId;
 use core::ptr::NonNull;
 
-use j8framework::{CellMut, CellRef, Error, ErrorKind, GcCell, Host, HostData, HostObject, JsObject, Native, NativeFn, ObjectData, ObjectKind, Property, Scope, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{CellMut, CellRef, Error, ErrorKind, GcCell, Host, HostData, HostObject, JsObject, NativeFn, ObjectData, ObjectKind, Property, Scope, Slot, Trace, Tracer, Value, ValueKind};
 
 #[derive(Clone, Copy)]
 pub enum Member {
@@ -33,7 +33,7 @@ pub unsafe trait Class<'scope>: Trace + Send + Sync + Sized + 'scope {
         let (f, length) = Self::CONSTRUCTOR.unwrap_or((Glue::illegal_constructor, 0));
         let ctor = a.context.named_native(a.mc, f, Self::NAME, length);
         if let ObjectKind::Native(n) = &mut ctor.borrow_mut(a.mc).kind {
-            *n = Native::constructor(f);
+            n.constructor = true;
         }
         let proto = a.object();
         ctor.define(a.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
@@ -151,7 +151,7 @@ impl Glue {
     #[doc(hidden)]
     pub fn construct<'scope, T: Class<'scope>>(a: &mut Scope<'scope, '_>, value: Result<T, Error>) -> Result<Value<'scope>, Error> {
         let value = value?;
-        let proto = a.proto_from_ctor(a.new_target, a.context.object_proto)?;
+        let proto = a.proto_from_ctor(a.new_target, |c| c.object_proto)?;
         Ok(Self::wrap(a, value, proto).into())
     }
 

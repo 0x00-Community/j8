@@ -1,0 +1,461 @@
+//! Several realms in one isolate (ECMA-262 §9.3): each has a global object and intrinsics of its own, they share one agent (the job queue, the well-known
+//! symbols and the `Symbol.for` registry), and a function runs in the realm it was made in whoever calls it.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use j8builtins::Builtins;
+use j8executor::Executor;
+use j8framework::{ContextBrand, CreateParams, Error, Isolate, NativeFn, Platform, Pool, Scope, ScopeGlobal, Source, Task, Value};
+use j8platform::DefaultPlatform;
+
+/// `createRealm()`: the global object of a new realm that has the natives below too.
+fn create_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let cx = a.create_realm(&Builtins);
+    a.enter_realm(cx, install)?;
+    Ok(cx.global.into())
+}
+
+/// `realmOf(f)`: what `f` returns, called from this native.
+fn realm_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    a.call(args[0], Value::Undefined, &[])
+}
+
+/// `here()`: the number of the running realm.
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn here<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(Value::Number(f64::from(a.realm())))
+}
+
+/// `caller()`: the realm of the code that called the function calling this.
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn caller<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(Value::Number(a.frame_realm(1).map_or(-1.0, f64::from)))
+}
+
+fn install(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+    for (name, f) in [("createRealm", create_realm as NativeFn), ("realmOf", realm_of), ("here", here), ("caller", caller)] {
+        let native = a.context.native(a.mc, f);
+        a.set_named(a.context.global.into(), name, native.into())?;
+    }
+    Ok(())
+}
+
+fn executor<'p>(jit: bool) -> Executor<'p> {
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    if jit {
+        return Executor::default().with_tier(j8jit::Jit::from(0));
+    }
+    let _ = jit;
+    Executor::default()
+}
+
+struct Js<'p> {
+    executor: Executor<'p>,
+    isolate: Isolate<'p>,
+    cx: ScopeGlobal<'p, ContextBrand>,
+}
+
+impl<'p> Js<'p> {
+    fn new(platform: &'p dyn Platform, executor: Executor<'p>, params: CreateParams) -> Self {
+        let mut isolate = Isolate::new(platform, params);
+        let cx = isolate.create_context(&Builtins);
+        isolate.enter(&cx, &executor, install).expect("installed");
+        Self { executor, isolate, cx }
+    }
+
+    /// What `text` gives, as a string.
+    fn eval(&mut self, text: &str) -> String {
+        let r = self.executor.eval(&mut self.isolate, &self.cx, &Source { text, file: "realms.js" });
+        self.isolate.enter(&self.cx, &self.executor, |a| {
+            let (prefix, v) = match r {
+                Ok(g) => ("", a.local(&g)),
+                Err(Error::Exception) => ("Uncaught ", a.take_exception()),
+                Err(e) => panic!("not a completion: {e}"),
+            };
+            format!("{prefix}{}", &**a.to_string(v).expect("ToString"))
+        })
+    }
+
+    fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
+        self.isolate.enter(&self.cx, &self.executor, f)
+    }
+}
+
+/// What the last of `steps` gives; the heap is collected after each.
+fn run(platform: &dyn Platform, jit: bool, steps: &[&str]) -> String {
+    let mut js = Js::new(platform, executor(jit), CreateParams::default());
+    let mut last = String::new();
+    for text in steps {
+        last = js.eval(text);
+        js.isolate.collect();
+    }
+    last
+}
+
+/// Down to the mark, the expected values are what Chrome 158 gave for the same code with `createRealm()` replaced by the `contentWindow` of an iframe of
+/// the same origin.
+const CASES: &[(&str, &[&str], &str)] = &[
+    ("each realm has its own global", &["var r = createRealm(); r.eval('var x = 1'); [typeof x, r.x, r.globalThis === r, globalThis === r].join()"], "undefined,1,true,false"),
+    (
+        "each realm has its own intrinsics",
+        &["var r = createRealm(); var a = r.eval('[]'); [r.Array === Array, a instanceof Array, a instanceof r.Array, Array.isArray(a), Object.getPrototypeOf(a) === r.Array.prototype].join()"],
+        "false,false,true,true,true",
+    ),
+    (
+        "a function runs in its own realm whoever calls it",
+        &["var r = createRealm(); var f = r.eval('(function () { return [globalThis, []] })'); var [g, a] = f(); [g === r, a instanceof r.Array, a instanceof Array].join()"],
+        "true,true,false",
+    ),
+    (
+        "a Function made by another realm's constructor belongs to it",
+        &["var r = createRealm(); [new r.Function('return globalThis')() === r, r.Function('return []')() instanceof r.Array].join()"],
+        "true,true",
+    ),
+    ("indirect eval evaluates in the eval function's realm", &["var r = createRealm(); [(0, r.eval)('this') === r, (0, eval)('this') === globalThis].join()"], "true,true"),
+    (
+        "a built-in creates objects in its own realm",
+        &[
+            "var r = createRealm(); [r.JSON.parse('[]') instanceof r.Array, r.Array.prototype.map.call([1], x => x) instanceof r.Array, r.Object.keys({}) instanceof r.Array, r.Promise.resolve(1) instanceof r.Promise].join()",
+        ],
+        "true,true,true,true",
+    ),
+    (
+        "an Array species from another realm is not used (ArraySpeciesCreate)",
+        &["var r = createRealm(); var a = new r.Array(1, 2); [a.map(x => x) instanceof r.Array, Array.prototype.map.call(a, x => x) instanceof Array].join()"],
+        "true,true",
+    ),
+    (
+        "errors come from the realm that throws them",
+        &[
+            "var r = createRealm(); var out = []; try { r.eval('null.x') } catch (e) { out.push(e instanceof r.TypeError, e instanceof TypeError) } try { r.eval('(function () { null.x })')() } catch (e) { out.push(e instanceof r.TypeError) } try { null.x } catch (e) { out.push(e instanceof TypeError) } out.join()",
+        ],
+        "true,false,true,true",
+    ),
+    (
+        "a callback runs in its own realm and the caller's realm comes back",
+        &[
+            "var r = createRealm(); var call = r.eval('(function (cb) { var inner = cb(); return [inner, globalThis] })'); var [inner, outer] = call(function () { return globalThis }); [inner === globalThis, outer === r, [] instanceof Array].join()",
+        ],
+        "true,true,true",
+    ),
+    (
+        "throwing across realms restores the caller's realm",
+        &[
+            "var r = createRealm(); var thrower = r.eval('(function () { throw new Error(\"x\") })'); var n = 0; for (var i = 0; i < 50; i++) { try { thrower() } catch (e) { if (e instanceof r.Error && [] instanceof Array && globalThis.r === r) n++ } } n",
+        ],
+        "50",
+    ),
+    (
+        "well-known symbols and the registry are shared",
+        &["var r = createRealm(); [r.Symbol.iterator === Symbol.iterator, r.Symbol.for('k') === Symbol.for('k'), r.Symbol.keyFor(Symbol.for('k'))].join()"],
+        "true,true,k",
+    ),
+    (
+        "every realm feeds one job queue, in order",
+        &[
+            "var r = createRealm(); var log = []; Promise.resolve().then(() => log.push(1)); r.Promise.resolve().then(() => log.push(2)); r.eval('Promise.resolve()').then(() => log.push(3)); Promise.resolve().then(() => log.push(4)); 0",
+            "log.join()",
+        ],
+        "1,2,3,4",
+    ),
+    (
+        "a reaction job runs in its handler's realm",
+        &["var r = createRealm(); var seen; r.eval('(function (p, set) { p.then(function () { set(globalThis) }) })')(Promise.resolve(), g => seen = g); 0", "seen === r"],
+        "true",
+    ),
+    (
+        "nested realms and a realm's own createRealm",
+        &[
+            "var r = createRealm(); var s = r.createRealm(); var t = r.eval('createRealm()'); [s === r, s === t, s.Array === r.Array, s.eval('[]') instanceof s.Array, t.eval('globalThis') === t].join()",
+        ],
+        "false,false,false,true,true",
+    ),
+    (
+        "natives run in the realm that made them",
+        &["var r = createRealm(); var mine = realmOf(here), theirs = realmOf(r.here), viaTheirs = r.realmOf(here); [mine === here(), theirs !== mine, viaTheirs === mine].join()"],
+        "true,true,true",
+    ),
+    (
+        "objects of a realm survive collections",
+        &[
+            "var r = createRealm(); var keep = []; for (var i = 0; i < 2000; i++) keep.push(r.eval('[' + i + ']')); 0",
+            "var junk = []; for (var i = 0; i < 20000; i++) junk.push({ i }); 0",
+            "[keep.length, keep.every((a, i) => a instanceof r.Array && a[0] === i), r.eval('[]') instanceof r.Array, [] instanceof Array].join()",
+        ],
+        "2000,true,true,true",
+    ),
+    (
+        "a sloppy function binds this in its own realm",
+        &[
+            "var r = createRealm(); var f = new r.Function('return this'); var g = r.eval('(function () { return this })'); [f() === r, f.call(undefined) === r, g.call(null) === r, f.call(true) instanceof r.Boolean, f.call(1).constructor === r.Number, f.call({}) instanceof Object].join()",
+        ],
+        "true,true,true,true,true,true",
+    ),
+    (
+        "the error for calling a class without new comes from the class's realm",
+        &["var r = createRealm(); var C = r.eval('(class {})'); try { C() } catch (e) { [e instanceof r.TypeError, e instanceof TypeError].join() }"],
+        "true,false",
+    ),
+    (
+        "apply's error for a non-object argument list comes from apply's realm",
+        &["var r = createRealm(); var f = new r.Function(); try { f.apply(null, 1) } catch (e) { [e instanceof r.TypeError, e instanceof TypeError].join() }"],
+        "true,false",
+    ),
+    (
+        "a constructor's fallback prototype comes from new.target's realm",
+        &[
+            "var r = createRealm(); var C = new r.Function(); C.prototype = null; var o = Reflect.construct(function () {}, [], C); var a = Reflect.construct(Array, [], C); var e = Reflect.construct(Error, [], C); [Object.getPrototypeOf(o) === r.Object.prototype, Object.getPrototypeOf(a) === r.Array.prototype, Object.getPrototypeOf(e) === r.Error.prototype].join()",
+        ],
+        "true,true,true",
+    ),
+    (
+        "a getter from another realm runs there",
+        &["var r = createRealm(); var o = r.eval('({ get g() { return globalThis } })'); var p = r.eval('new Proxy({}, { get() { return globalThis } })'); [o.g === r, p.anything === r].join()"],
+        "true,true",
+    ),
+    (
+        "generators and async functions resume in their realm",
+        &[
+            "var r = createRealm(); var gen = r.eval('(function* () { yield globalThis; yield [] })')(); var a = gen.next().value, b = gen.next().value; var seen; r.eval('(async function (set) { await 0; set(globalThis, []) })')((g, x) => seen = [g, x]); [a === r, b instanceof r.Array].join()",
+            "[seen[0] === r, seen[1] instanceof r.Array].join()",
+        ],
+        "true,true",
+    ),
+    // From here on they are the specification's, not checked in a browser
+    (
+        "a native of another realm calls back into this one",
+        &[
+            "var r = createRealm(); var g = []; var cmp = function (a, b) { g.push(this === globalThis, [] instanceof Array); return a - b }; var s = r.Array.prototype.sort.call([3, 1, 2], cmp); [s, g.every(x => x)].join()",
+        ],
+        "1,2,3,true",
+    ),
+    (
+        "compiled code calls the natives of a realm that has no code yet",
+        &[
+            "var r = createRealm(); function get(o, k) { try { return o.get(k) } catch (e) { return e } } function push(o, x) { try { return o.push(x) } catch (e) { return e } } function test(x, s) { try { return x.test(s) } catch (e) { return e } }
+             var m = new r.Map([[1, 2]]), l = new r.Array(), x = new r.RegExp('a'); for (var i = 0; i < 200; i++) { get(m, 1); push(l, i); test(x, 'a') } 0",
+            "var bad = { get: r.Map.prototype.get }, full = Object.freeze(r.Array.of(1)), odd = { test: r.RegExp.prototype.test, exec: 1 }; [get(bad, 1), push(full, 1), test(odd, 'a')].map(e => [e instanceof r.TypeError, e instanceof TypeError]).join(';')",
+        ],
+        "true,false;true,false;true,false",
+    ),
+    (
+        "code compiled before the second realm runs on in its own",
+        &[
+            "function hot(o) { return o.make() } function own() { return [] } var o = { make: own }; for (var i = 0; i < 100; i++) hot(o); var r = createRealm(); 0",
+            "o.make = r.eval('(function () { return [] })'); var a = hot(o); var theirs = r.eval('(function (f) { return f() })'); [a instanceof r.Array, theirs(own) instanceof Array, hot({ make: own }) instanceof Array].join()",
+        ],
+        "true,true,true",
+    ),
+    (
+        "a realm made and used by a function on the stack",
+        &["function f(n) { var out = 0; for (var i = 0; i < n; i++) { var r = createRealm(); if (r.eval('[]') instanceof r.Array && [] instanceof Array && here() === 0) out++ } return out } f(5)"],
+        "5",
+    ),
+    (
+        "a function called through apply, bind and a proxy runs in its realm",
+        &[
+            "var r = createRealm(); var f = r.eval('(function () { return this === globalThis && [] })'); [f.apply(), f.bind()(), new Proxy(f, {})(), Function.prototype.call.call(f)].every(x => x instanceof r.Array)",
+        ],
+        "true",
+    ),
+    (
+        "the caller of a function is found from a native",
+        &["function post() { return caller() } var r = createRealm(); var fromChild = r.eval('(function (p) { return p() })')(post); [fromChild, post(), (() => post())()].join()"],
+        "1,0,0",
+    ),
+];
+
+fn check(jit: bool, label: &str) {
+    let bad: Vec<String> = CASES
+        .iter()
+        .filter_map(|(what, steps, want)| {
+            let got = run(&DefaultPlatform::default(), jit, steps);
+            (got != *want).then(|| format!("[{label}] {what}\n  want: {want}\n  got:  {got}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn realms_in_the_interpreter() {
+    check(false, "interpreter");
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn realms_with_the_jit_at_threshold_zero() {
+    check(true, "jit");
+}
+
+/// Answers every import with a module that exports what it sees, and notes the realm a rejection is reported in.
+#[derive(Default)]
+struct Host {
+    inner: DefaultPlatform,
+    rejected: RefCell<Vec<(u32, String)>>,
+}
+
+// SAFETY: these tests use it from the isolate's thread only.
+unsafe impl Sync for Host {}
+
+impl Pool for Host {
+    fn threads(&self) -> usize {
+        1
+    }
+
+    fn run(&self, tasks: Vec<Task<'_>>) {
+        self.inner.run(tasks);
+    }
+}
+
+impl Platform for Host {
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn wall_clock(&self) -> Duration {
+        self.inner.wall_clock()
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+
+    fn load_module(&self, a: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), Error> {
+        let text = match specifier {
+            "sees" => "export const list = []; export const global = globalThis;",
+            "waits" => "import { list, global } from 'sees'; await 0; export { list, global }; export const later = [];",
+            "imports" => "import * as waits from 'waits'; export const after = []; export { waits };",
+            _ => return Err(a.module_not_found(referrer, specifier)),
+        };
+        Ok((specifier.into(), text.into()))
+    }
+
+    fn unhandled_rejection<'scope>(&self, a: &mut Scope<'scope, '_>, _: j8framework::JsObject<'scope>, reason: Value<'scope>) {
+        let text = a.to_string(reason).map_or_else(|_| "?".into(), |s| String::from(&**s));
+        self.rejected.borrow_mut().push((a.realm(), text));
+    }
+}
+
+#[test]
+fn an_unhandled_rejection_is_reported_in_the_rejecting_realm() {
+    let host = Host::default();
+    run(&host, false, &["var r = createRealm(); Promise.reject('outer'); r.eval(\"Promise.reject('inner')\"); 0"]);
+    assert_eq!(*host.rejected.borrow(), [(0, "outer".into()), (1, "inner".into())]);
+}
+
+/// Each realm has a module map; what waits for a module goes on in the module's realm.
+#[test]
+fn modules_are_of_the_realm_that_imports_them() {
+    for jit in [false, true] {
+        let import = "import('imports').then(ns => { seen.push(ns.waits, ns.after) }); 0";
+        let got = run(
+            &Host::default(),
+            jit,
+            &[
+                &format!("var seen = []; var r = createRealm(); r.seen = seen; r.eval(\"{import}\"); {import}"),
+                "seen.map(x => Array.isArray(x) ? [x instanceof Array, x instanceof r.Array] : [x.global === globalThis, x.global === r, x.list instanceof r.Array, x.later instanceof r.Array]).join(';')",
+            ],
+        );
+        assert_eq!(got, "false,true,true,true;false,true;true,false,false,false;true,false", "jit {jit}");
+    }
+}
+
+/// What an embedder keeps by realm: the word it gives each points at one.
+struct Page {
+    name: &'static str,
+    log: Rc<RefCell<Vec<&'static str>>>,
+}
+
+fn note(word: u64) {
+    // SAFETY: the word of every realm in these tests is the address of a page that outlives the isolate
+    let page = unsafe { &*core::ptr::with_exposed_provenance::<Page>(usize::try_from(word).expect("an address")) };
+    page.log.borrow_mut().push(page.name);
+}
+
+#[test]
+fn an_embedder_hears_of_every_change_of_the_running_realm() {
+    let log = Rc::<RefCell<Vec<&'static str>>>::default();
+    let pages = ["outer", "inner"].map(|name| Page { name, log: Rc::clone(&log) });
+    let word = |i: usize| core::ptr::from_ref(&pages[i]).expose_provenance() as u64;
+    let platform = DefaultPlatform::default();
+    let mut js = Js::new(&platform, executor(false), CreateParams::default());
+    js.enter(|a| {
+        assert_eq!((a.realm(), a.realm_host()), (0, 0));
+        a.set_realm_host(word(0));
+        let other = a.create_realm(&Builtins);
+        a.enter_realm(other, |a| {
+            assert_eq!((a.realm(), a.realm_host()), (1, 0));
+            a.set_realm_host(word(1));
+            install(a)
+        })?;
+        assert_eq!(a.realm_host(), word(0));
+        assert_eq!(a.in_realm(1, |a| a.realm_host()), word(1));
+        assert_eq!([j8framework::NO_REALM, 2].map(|none| a.in_realm(none, |a| a.realm())), [0, 0], "no such realm: the running one");
+        a.set_realm_hook(Some(note));
+        a.set_named(a.context.global.into(), "r", other.global.into())
+    })
+    .expect("set up");
+    assert_eq!(js.eval("var f = r.eval('(function (cb) { return cb() })'); [f(() => r.here()), here()].join()"), "1,0");
+    // `r.eval` and the script it runs; `f`, the callback, `r.here`, and back through each
+    assert_eq!(*log.borrow(), ["inner", "outer", "inner", "outer", "inner", "outer", "inner", "outer"]);
+}
+
+/// Compiles nothing and counts what it is offered: functions entered, loops, callbacks of natives.
+#[derive(Clone, Default)]
+struct Counting(Arc<AtomicUsize>);
+
+impl Counting {
+    fn offered(&self) -> j8executor::Tiered {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        j8executor::Tiered::Interpret
+    }
+
+    /// How much running a hot script in `cx` offers it.
+    fn offered_by<'p>(&self, js: &mut Js<'p>, cx: &ScopeGlobal<'p, ContextBrand>) -> usize {
+        let hot = "(function () { function f(x) { return x + 1 } let s = 0; for (let i = 0; i < 10; i++) s = f(s); return [s, 2].sort((a, b) => a - b).join() })()";
+        let before = self.0.load(Ordering::Relaxed);
+        let ran = js.isolate.enter(cx, &js.executor, |a| a.eval_code(hot, j8framework::CodeKind::Script).and_then(|v| a.to_string(v)).is_ok_and(|s| &**s == "2,10"));
+        assert!(ran);
+        self.0.load(Ordering::Relaxed) - before
+    }
+}
+
+impl j8executor::Tier for Counting {
+    fn threshold(&self) -> u32 {
+        0
+    }
+
+    fn enter(&self, _: &mut j8executor::Entry<'_, '_, '_, '_, '_>) -> j8executor::Tiered {
+        self.offered()
+    }
+
+    fn osr(&self, _: &mut j8executor::Entry<'_, '_, '_, '_, '_>, _: usize) -> j8executor::Tiered {
+        self.offered()
+    }
+
+    fn callback<'scope>(&self, _: &Executor<'_>, _: &mut Scope<'scope, '_>, _: Value<'scope>, _: Value<'scope>) -> Option<j8framework::Callback<'scope>> {
+        self.offered();
+        None
+    }
+}
+
+/// Machine code is of one realm, and all of it is entered through the tier.
+#[test]
+fn no_machine_code_is_entered_once_a_second_realm_of_an_agent_has_code() {
+    let platform = DefaultPlatform::default();
+    let tier = Counting::default();
+    let mut js = Js::new(&platform, Executor::default().with_tier(tier.clone()), CreateParams::default());
+    let first = js.isolate.enter(&js.cx, &js.executor, |a| a.mc.stash::<ContextBrand>(a.context));
+    let second = js.isolate.create_context(&Builtins);
+    let compiled = tier.offered_by(&mut js, &first);
+    assert!(compiled > 20, "{compiled}");
+    assert_eq!(tier.offered_by(&mut js, &second), compiled, "a context of an agent of its own");
+    js.eval("var r = createRealm(); 0");
+    assert_eq!(tier.offered_by(&mut js, &first), compiled, "no code in it yet");
+    js.eval("r.eval('0')");
+    assert_eq!([&first, &second].map(|cx| tier.offered_by(&mut js, cx)), [0, 0]);
+}

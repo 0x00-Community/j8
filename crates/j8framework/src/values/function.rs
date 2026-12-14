@@ -76,6 +76,8 @@ pub struct Native {
     pub f: NativeFn,
     pub constructor: bool,
     pub forward: Forward,
+    /// The realm it runs in ([`crate::NO_REALM`]: its caller's). It does not keep that realm alive.
+    pub realm: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,11 +90,16 @@ pub enum Forward {
 
 impl Native {
     pub fn function(f: NativeFn) -> Self {
-        Self { f, constructor: false, forward: Forward::No }
+        Self { f, constructor: false, forward: Forward::No, realm: crate::NO_REALM }
     }
 
     pub fn constructor(f: NativeFn) -> Self {
-        Self { f, constructor: true, forward: Forward::No }
+        Self { f, constructor: true, forward: Forward::No, realm: crate::NO_REALM }
+    }
+
+    #[must_use]
+    pub fn of_realm(self, realm: u32) -> Self {
+        Self { realm, ..self }
     }
 }
 
@@ -156,6 +163,9 @@ pub struct NativeClosure<'scope> {
     pub slots: Vec<Value<'scope>>,
     #[collect(require_static)]
     pub constructor: bool,
+    /// As [`Native::realm`].
+    #[collect(require_static)]
+    pub realm: u32,
 }
 
 impl fmt::Debug for NativeClosure<'_> {

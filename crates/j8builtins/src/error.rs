@@ -17,7 +17,7 @@ impl Errors {
         let kind = ErrorKind::ALL[K];
         let all = args;
         let args = if kind == ErrorKind::Aggregate { all.get(1..).unwrap_or(&[]) } else { all };
-        let proto = a.proto_from_ctor(new_target, a.context.error_proto(kind))?;
+        let proto = a.proto_from_ctor(new_target, |c| c.error_proto(kind))?;
         let e = a.error(kind, "");
         e.set_proto(a.mc, Some(proto));
         e.remove(a.mc, "message");
