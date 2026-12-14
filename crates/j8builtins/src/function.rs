@@ -61,7 +61,9 @@ impl Functions {
         match args.at(0).kind() {
             ValueKind::String(s) => {
                 let src = s.source_text();
-                a.eval_text(&src, CodeKind::Eval, s.lone_surrogates())
+                let hidden = s.lone_surrogates();
+                a.gc_safe.set(true);
+                a.eval_text(&src, CodeKind::Eval, hidden)
             }
             v => Ok(Value::from(v)),
         }
