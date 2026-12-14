@@ -231,3 +231,101 @@ fn integer_keys_of_an_ordinary_object_are_read_and_written_without_garbage() {
     assert_eq!(found, "20000");
     assert!(collections < MIN_COLLECTIONS, "2 M keyed reads made garbage: {collections} collections");
 }
+
+/// A native like an embedder's `<script>` runner: it evaluates a classic script with `eval_code_safe`, which is sound
+/// only when every Rust frame beneath it keeps nothing across the call.
+fn script_runner<'s>(a: &mut j8framework::Scope<'s, '_>, _: j8framework::Value<'s>, args: &[j8framework::Value<'s>]) -> Result<j8framework::Value<'s>, j8framework::Error> {
+    let source = args.first().copied().unwrap_or_default();
+    let source = String::from(&**a.to_string(source)?);
+    a.eval_code_safe(&source, CodeKind::Script)
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "the shape of a native function")]
+fn generation<'s>(a: &mut j8framework::Scope<'s, '_>, _: j8framework::Value<'s>, _: &[j8framework::Value<'s>]) -> Result<j8framework::Value<'s>, j8framework::Error> {
+    #[expect(clippy::cast_precision_loss, reason = "a test counter")]
+    Ok(j8framework::Value::Number(a.mc.generation() as f64))
+}
+
+/// Garbage enough to cross the threshold several times, and the script's own result.
+const CHURN: &str = "(() => { let t = []; for (let i = 0; i < 20000; i++) { t.push({ i, s: 'x' + i }); if (t.length > 500) t = []; } return 0; })()";
+
+/// Every way JS can reach a native: from bytecode or from a built-in that makes the call a safe one (Array iteration),
+/// where a collection may run; and through built-ins whose Rust frames keep values across a plain call, where it must
+/// wait (a collection there would leave them pointing at moved objects). Each case checks what it keeps.
+const REACH: &str = r"
+const rows = (n = 48) => Array.from({ length: n }, (_, i) => ({ i, s: 'v' + i }));
+const intact = (list, n = 48) => list.length === n && list.every((o, i) => o && o.i === i && o.s === 'v' + i);
+const checks = {};
+const run = (name, f) => {
+    const g0 = generation();
+    const ok = f();
+    checks[name] = ok + ':' + (generation() - g0 > 2 ? 'collected' : 'held');
+};
+const churn = runScript.bind(null, CHURN);
+run('direct', () => { const r = rows(); runScript(CHURN); return intact(r); });
+run('call', () => { const r = rows(); runScript.call(null, CHURN); return intact(r); });
+run('apply', () => { const r = rows(); runScript.apply(null, [CHURN]); return intact(r); });
+run('bound', () => { const r = rows(); churn(); return intact(r); });
+run('map', () => { const r = rows(8); const out = r.map(() => churn()); return intact(r, 8) && out.length === 8; });
+run('map-native', () => { const r = rows(8); const out = r.map(churn); return intact(r, 8) && out.length === 8 && out.every((v) => v === 0); });
+run('forEach-native', () => { const r = rows(8); r.forEach(churn); return intact(r, 8); });
+run('filter-native', () => { const r = rows(8); return r.filter(churn).length === 0 && intact(r, 8); });
+run('some-native', () => { const r = rows(8); return r.some(churn) === false && intact(r, 8); });
+run('every-native', () => { const r = rows(8); return r.every(churn) === false && intact(r, 8); });
+run('Reflect.apply', () => { const r = rows(); Reflect.apply(runScript, null, [CHURN]); return intact(r); });
+run('Reflect.apply-map', () => { const r = rows(8); const out = Reflect.apply(Array.prototype.map, r, [churn]); return intact(r, 8) && out.length === 8; });
+run('sort', () => { const r = rows(8); r.sort(churn); return intact(r, 8); });
+run('sort-forEach', () => { const r = rows(); const many = Array.from({ length: 200 }, (_, i) => i); r.sort(Array.prototype.forEach.bind(many, () => { const t = []; for (let j = 0; j < 200; j++) t.push({ j }); })); return intact(r); });
+run('reviver', () => { const text = JSON.stringify({ a: rows(4), b: { c: rows(4) } }); const back = JSON.parse(text, function (k, v) { churn(); return v; }); return intact(back.a, 4) && intact(back.b.c, 4); });
+run('reviver-native', () => { const parsed = JSON.parse(JSON.stringify(rows(4)), runScript.bind(null, CHURN + '; undefined')); return parsed === undefined; });
+run('replace', () => { const r = rows(); const s = 'abcdefgh'.replace(/./g, churn); return intact(r) && s === '0'.repeat(8); });
+run('getter', () => { const r = rows(); const o = {}; Object.defineProperty(o, 'x', { get: churn }); return o.x === 0 && intact(r); });
+run('proxy', () => { const r = rows(); const p = new Proxy({}, { get: churn }); return p.anything === 0 && intact(r); });
+globalThis.promised = rows();
+globalThis.promiseG0 = generation();
+Promise.resolve().then(churn).then((v) => { globalThis.promiseCheck = (v === 0 && intact(promised)) + ':' + (generation() - promiseG0 > 2 ? 'collected' : 'held'); });
+Object.entries(checks).map(([name, seen]) => name + '=' + seen).join(';')
+";
+
+#[test]
+fn a_native_that_collects_does_so_only_when_bytecode_calls_it() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
+        let cx = isolate.create_context(&Builtins);
+        isolate.enter(&cx, &executor, |a| {
+            let global = a.context.global;
+            for (name, f, length) in [("runScript", script_runner as j8framework::NativeFn, 1), ("generation", generation, 0)] {
+                let native = a.context.named_native(a.mc, f, name, length);
+                a.set_named(global.into(), name, native.into()).expect("the native is set");
+            }
+            let churn = a.string(CHURN);
+            a.set_named(global.into(), "CHURN", churn.into()).expect("CHURN is set");
+        });
+        let mut text = String::new();
+        for script in [REACH, "'promise=' + promiseCheck"] {
+            let r = executor.eval(&mut isolate, &cx, &Source { text: script, file: "reach.js" }).expect("the checks run");
+            let part = isolate.enter(&cx, &executor, |a| {
+                let v = a.local(&r);
+                String::from(&**a.to_string(v).expect("ToString"))
+            });
+            text = if text.is_empty() { part } else { format!("{text};{part}") };
+        }
+        let checks: std::collections::BTreeMap<&str, &str> = text.split(';').filter_map(|pair| pair.split_once('=')).collect();
+        let seen = |name: &str| checks.get(name).copied().unwrap_or("missing");
+        for (name, seen) in &checks {
+            assert!(seen.starts_with("true:"), "jit {jit}: {name} lost a value it kept ({text})");
+        }
+        assert_eq!(checks.len(), 20, "jit {jit}: every check ran ({text})");
+        if jit {
+            continue;
+        }
+        for name in ["direct", "call", "apply", "bound", "map", "map-native", "forEach-native", "filter-native"] {
+            assert_eq!(seen(name), "true:collected", "{name}: called from bytecode or as a safe call, so a collection may run ({text})");
+        }
+        for name in ["Reflect.apply", "Reflect.apply-map", "sort", "sort-forEach", "reviver", "reviver-native", "replace", "getter", "proxy"] {
+            assert_eq!(seen(name), "true:held", "{name}: a built-in's plain call holds collection off ({text})");
+        }
+    }
+}
