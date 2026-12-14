@@ -489,6 +489,11 @@ impl From<Value<'_>> for MapKey {
     }
 }
 
+/// Entries are kept in insertion order with deleted ones left as holes, so positions stay put for iterators; once holes are
+/// at least half of them (and more than [`COMPACT_MIN`]) they are compacted. Iterators keep up through eras: an iterator
+/// (or a running forEach) holds the era current when it last looked, and a compaction or clear closes the current era with
+/// the [`Shift`] it made and links it to the next one. An iterator then walks the chain on its next step, shifting its position.
+/// Eras nobody holds any more are garbage: only iterators point at old ones.
 #[derive(Debug)]
 pub struct Collection<'scope> {
     entries: Vec<Option<(Value<'scope>, Value<'scope>)>>,
@@ -496,17 +501,46 @@ pub struct Collection<'scope> {
     pub size: usize,
     pub weak: bool,
     table: Option<Box<crate::WeakTable<'scope>>>,
+    era: Option<JsObject<'scope>>,
+}
+
+/// Fewer holes than this are never compacted (small collections churn without moving anything).
+const COMPACT_MIN: usize = 16;
+
+/// What closing an era did to entry positions.
+#[derive(Debug, Default)]
+pub enum Shift {
+    /// The era is still current
+    #[default]
+    Open,
+    /// Every entry was removed
+    Cleared,
+    /// The holes at these positions (ascending) were compacted away
+    Removed(Box<[u32]>),
+}
+
+impl Shift {
+    /// Where position `i` (the next one to look at) is after this shift.
+    fn apply(&self, i: usize) -> usize {
+        match self {
+            Shift::Open => i,
+            Shift::Cleared => 0,
+            Shift::Removed(gone) => i - gone.partition_point(|&g| (g as usize) < i),
+        }
+    }
 }
 
 unsafe impl crate::Trace for Collection<'_> {
     fn trace(&self, t: &mut crate::Tracer<'_>) {
         self.entries.trace(t);
+        self.era.trace(t);
         if let Some(w) = &self.table {
             w.trace(t);
         }
     }
 
     fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        crate::Trace::relocate(&mut self.era, t);
         if let Some(w) = &mut self.table {
             w.relocate(t);
         }
@@ -528,7 +562,7 @@ unsafe impl crate::Trace for Collection<'_> {
 
 impl<'scope> Collection<'scope> {
     pub fn new(weak: bool) -> Self {
-        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default) }
+        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default), era: None }
     }
 
     pub fn weak_table(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
@@ -566,21 +600,69 @@ impl<'scope> Collection<'scope> {
         }
     }
 
-    pub fn delete(&mut self, key: Value<'scope>) -> bool {
-        match self.index.0.remove(&MapKey::from(key)) {
-            Some(i) => {
-                self.entries[i] = None;
-                self.size -= 1;
-                true
+    pub fn delete(&mut self, mc: &Mutation<'scope>, key: Value<'scope>) -> bool {
+        let Some(i) = self.index.0.remove(&MapKey::from(key)) else { return false };
+        self.entries[i] = None;
+        self.size -= 1;
+        let holes = self.entries.len() - self.size;
+        if holes > COMPACT_MIN && holes * 2 >= self.entries.len() {
+            self.compact(mc);
+        }
+        true
+    }
+
+    pub fn clear(&mut self, mc: &Mutation<'scope>) {
+        self.close_era(mc, Shift::Cleared);
+        self.entries = Vec::new();
+        self.index.0.clear();
+        self.size = 0;
+    }
+
+    fn compact(&mut self, mc: &Mutation<'scope>) {
+        if self.era.is_some() {
+            let gone = self.entries.iter().enumerate().filter(|(_, e)| e.is_none()).map(|(i, _)| u32::try_from(i).unwrap_or(u32::MAX)).collect();
+            self.close_era(mc, Shift::Removed(gone));
+        }
+        self.entries.retain(Option::is_some);
+        if self.entries.capacity() > 4 * self.entries.len().max(COMPACT_MIN) {
+            self.entries.shrink_to(2 * self.entries.len());
+        }
+        for (i, (k, _)) in self.entries.iter().flatten().enumerate() {
+            if let Some(at) = self.index.0.get_mut(&MapKey::from(*k)) {
+                *at = i;
             }
-            None => false,
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.iter_mut().for_each(|e| *e = None);
-        self.index.0.clear();
-        self.size = 0;
+    /// Close the current era (if an iterator ever took one) with `shift` and open the next.
+    fn close_era(&mut self, mc: &Mutation<'scope>, shift: Shift) {
+        let Some(era) = self.era else { return };
+        let next = Self::new_era(mc);
+        era.borrow_mut(mc).kind = ObjectKind::CollectionEra { shift, next: Some(next) };
+        self.era = Some(next);
+    }
+
+    fn new_era(mc: &Mutation<'scope>) -> JsObject<'scope> {
+        ObjectData { kind: ObjectKind::CollectionEra { shift: Shift::Open, next: None }, ..ObjectData::default() }.alloc(mc)
+    }
+
+    /// The current era, for an iterator or forEach starting now.
+    pub fn era(&mut self, mc: &Mutation<'scope>) -> JsObject<'scope> {
+        *self.era.get_or_insert_with(|| Self::new_era(mc))
+    }
+
+    /// Follow `era` to the current one, shifting position `i` (the next one to look at) through every compaction or clear since.
+    pub fn catch_up(mut era: JsObject<'scope>, mut i: usize) -> (JsObject<'scope>, usize) {
+        loop {
+            let next = match &era.borrow().kind {
+                ObjectKind::CollectionEra { shift, next: Some(next) } => {
+                    i = shift.apply(i);
+                    *next
+                }
+                _ => return (era, i),
+            };
+            era = next;
+        }
     }
 }
 
@@ -887,7 +969,19 @@ pub enum ObjectKind<'scope> {
     Primitive(Value<'scope>),
     Map(Box<Collection<'scope>>),
     Set(Box<Collection<'scope>>),
-    CollectionIterator { target: Option<JsObject<'scope>>, index: usize, kind: IterKind, set: bool },
+    CollectionIterator {
+        target: Option<JsObject<'scope>>,
+        era: Option<JsObject<'scope>>,
+        index: usize,
+        kind: IterKind,
+        set: bool,
+    },
+    /// See [`Collection`]: what a compaction or clear did to positions, and the era after it
+    CollectionEra {
+        #[collect(require_static)]
+        shift: Shift,
+        next: Option<JsObject<'scope>>,
+    },
     NativeClosure(NativeClosure<'scope>),
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
@@ -1053,7 +1147,7 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",

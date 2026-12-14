@@ -333,3 +333,7 @@ path = "tests/jobs_safe.rs"
 [[test]]
 name = "weak"
 path = "tests/weak.rs"
+
+[[test]]
+name = "collections"
+path = "tests/collections.rs"
