@@ -10,6 +10,11 @@ const LIMIT: usize = 32 << 20;
 const GROW_IN_A_MODULE: &str = "(function () { const keep = []; for (let i = 0; i < 65536; i++) keep.push(new Array(1000).fill(0)) })()";
 const GROW_IN_A_CALLBACK: &str = "Promise.resolve().then(() => { const keep = []; for (let i = 0; i < 65536; i++) keep.push(new Array(1000).fill(0)) })";
 const GARBAGE_IN_ONE_MODULE: &str = "let n = 0; for (let i = 0; i < 20000; i++) n += new Array(1000).fill(0).length; globalThis.made = n;";
+// About 1.5 times the limit of garbage made inside a sort comparator, which runs with no collection until it returns; the loop after it reaches a safe point.
+const GARBAGE_WHILE_COLLECTION_WAITS: &str =
+    "[2, 1].sort(() => { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
+// The same with small objects, keeping one in 64: the little live data is spread over every block the garbage filled.
+const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; [2, 1].sort(() => { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
 const GARBAGE: &str = "(function () { let n = 0; for (let i = 0; i < 500; i++) n += new Array(1000).fill(0).length })()";
 
 fn limited<R>(jit: bool, callback: Option<HeapLimitCallback<'static>>, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
@@ -168,4 +173,28 @@ fn growing_in_a_script_evaluated_safely_from_rust_stops() {
         let r = js.enter(|a| a.eval_code_safe("const keep = []; for (;;) keep.push(new Array(1000).fill(0))", CodeKind::Script).map(drop));
         assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
     });
+}
+
+#[test]
+fn garbage_made_while_collection_waits_does_not_stop_the_script() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, GARBAGE_WHILE_COLLECTION_WAITS, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn live_data_spread_over_garbage_made_while_collection_waits_does_not_stop_the_script() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, SPREAD_WHILE_COLLECTION_WAITS, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+            let kept = js.eval(&Source { text: "keep.length", file: "check.js" }, ScriptKind::Classic).expect("the comparator kept its objects");
+            assert_eq!(js.enter(|a| a.local(&kept).as_number()), Some(3438.0), "jit {jit}");
+        });
+    }
 }

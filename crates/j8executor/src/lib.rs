@@ -1719,7 +1719,7 @@ impl Executor<'_> {
         let used = self.hold_roots(a, &values);
         let full = a.heap_limit_pending();
         let collected = if full {
-            unsafe { a.mc.collect_full_here() };
+            unsafe { a.collect_for_heap_limit() };
             true
         } else {
             unsafe { a.mc.collect_here() }
