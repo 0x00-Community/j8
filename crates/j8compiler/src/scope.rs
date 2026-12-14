@@ -896,6 +896,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over the statement kinds")]
     fn statement(&mut self, s: &'a Statement<'a>) {
         match s {
             Statement::ExpressionStatement(e) => self.expr(&e.expression),

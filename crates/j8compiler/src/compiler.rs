@@ -128,6 +128,7 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent flags of a function")]
 pub struct Flavor {
     pub kind: Kind,
     pub generator: bool,
@@ -302,7 +303,7 @@ struct Rewriter {
 impl Rewriter {
     fn process<'a>(&mut self, stmts: impl DoubleEndedIterator<Item = &'a Statement<'a>>) {
         for s in stmts.rev() {
-            if !(self.breakable || !self.is_set) {
+            if !self.breakable && self.is_set {
                 break;
             }
             self.visit(s);
@@ -881,7 +882,7 @@ impl<'a> Compiler<'a, '_> {
             None
         };
         let bindings: Vec<Binding> = names.iter().map(|n| n.binding).collect();
-        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !(matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) && !self.used.contains(&d.key))).collect();
+        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.used.contains(&d.key)).collect();
         let locals = self.open_locals(&decls, &bindings);
         self.levels.push(Level { func, names, context, scope, dynamic: false, mark, switch: false, cells: false, locals });
         for (d, &b) in decls.iter().zip(&bindings) {
@@ -3058,7 +3059,7 @@ impl<'a> Compiler<'a, '_> {
         self.release(saved);
     }
 
-    fn enter_finally(&mut self, i: usize, token: i32) -> Result<(), Error> {
+    fn enter_finally(&mut self, i: usize, token: i32) {
         let Control::Finally(fin) = &self.frame().controls[i] else { unreachable!("a finally") };
         let (contexts, token_reg) = (fin.contexts.clone(), fin.token);
         self.leave_controls(i + 1);
@@ -3075,7 +3076,6 @@ impl<'a> Compiler<'a, '_> {
         f.b.jump(Bytecode::Jump, &mut l);
         let Control::Finally(fin) = &mut f.controls[i] else { unreachable!("a finally") };
         fin.entry = l;
-        Ok(())
     }
 
     fn exit(&mut self, span: Span, label: Option<&'a str>, cont: bool) -> Result<(), Error> {
@@ -3101,7 +3101,8 @@ impl<'a> Compiler<'a, '_> {
                 let Control::Finally(fin) = &mut self.frame().controls[i] else { unreachable!("a finally") };
                 let n = fin.routes.len();
                 fin.routes.push(Route { span, label, cont });
-                self.enter_finally(i, COMPLETION_ROUTE + i32::try_from(n).expect("fewer than 2^31 routes"))
+                self.enter_finally(i, COMPLETION_ROUTE + i32::try_from(n).expect("fewer than 2^31 routes"));
+                Ok(())
             }
             Exit::Function => Err(self.unsupported(span, "a jump with no target")),
         }
@@ -3113,7 +3114,7 @@ impl<'a> Compiler<'a, '_> {
                 let Control::Finally(fin) = &self.frame().controls[i] else { unreachable!("a finally") };
                 let value = fin.value;
                 self.b().star(value);
-                let _ = self.enter_finally(i, COMPLETION_RETURN);
+                self.enter_finally(i, COMPLETION_RETURN);
             }
             _ => {
                 self.leave_controls(0);
@@ -3408,7 +3409,7 @@ impl<'a> Compiler<'a, '_> {
                 let init_text = match &f.init {
                     Some(ForStatementInit::VariableDeclaration(d)) => {
                         let inits: Vec<&str> = d.declarations.iter().filter_map(|v| v.init.as_ref()).map(|e| &self.src.text[e.span().start as usize..e.span().end as usize]).collect();
-                        Some(&*self.alloc.alloc_str(&inits.join(" ")))
+                        Some(self.alloc.alloc_str(&inits.join(" ")))
                     }
                     _ => None,
                 };

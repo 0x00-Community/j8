@@ -643,16 +643,19 @@ impl Builder {
         self.out(b, &[]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToNumeric")]
     pub fn to_numeric(&mut self) {
         let s = self.slot(FeedbackSlotKind::BinaryOp);
         self.out(Bytecode::ToNumeric, &[s as OperandValue]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToNumber")]
     pub fn to_number(&mut self) {
         let s = self.slot(FeedbackSlotKind::BinaryOp);
         self.out(Bytecode::ToNumber, &[s as OperandValue]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToObject")]
     pub fn to_object(&mut self, out: Register) {
         self.out(Bytecode::ToObject, &[i32::from(out).into()]);
     }

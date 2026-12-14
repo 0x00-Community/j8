@@ -867,6 +867,7 @@ impl<'a> Compiler<'a, '_> {
         Ok((out, if spread_at.is_some() { Spread::Last } else { Spread::None }))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over the callee forms")]
     fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c);
