@@ -795,8 +795,9 @@ impl Js {
 
     fn store<'a, 'scope, 'x>(a: &'a mut Scope<'scope, 'x>, realm: Realm<'scope>, host: &'a mut Option<JsHost<'a, 'scope, 'x>>) -> WasmStore<'a, 'scope> {
         let mc: &'x Mutation<'scope> = a.mc;
+        let limits = a.limits();
         let h = host.insert(JsHost { a, realm });
-        let store = WasmStore::new(mc, realm.types, h);
+        let store = WasmStore::new(mc, realm.types, h).with_limits(limits);
         match realm.tier {
             Some(t) => store.with_tier(t),
             None => store,
@@ -877,13 +878,15 @@ impl Js {
 
     fn instance_object<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, m: &Compiled, imports: Value<'scope>, proto: Option<JsObject<'scope>>) -> Result<JsObject<'scope>, Error> {
         let externs = Self::read_imports(a, realm, m, imports)?;
-        let r = {
+        let (r, oom) = {
             let mut host = None;
             let mut store = Self::store(a, realm, &mut host);
-            store.instantiate(&m.code, &externs)
+            let r = store.instantiate(&m.code, &externs);
+            (r, store.out_of_memory())
         };
         let inst = match r {
             Ok(i) => i,
+            Err(_) if oom => return Err(Self::out_of_memory(a, "could not allocate the module's memory")),
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
         };
@@ -1094,7 +1097,14 @@ impl Js {
         }
     }
 
+    fn out_of_memory(a: &Scope<'_, '_>, message: &str) -> Error {
+        if a.stop.observe() { Error::Terminated } else { a.throw(ErrorKind::Range, message) }
+    }
+
     fn raise<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, t: WasmThrow) -> Error {
+        if a.stop.is_terminating() {
+            return Error::Terminated;
+        }
         match t {
             WasmThrow::Trap(WasmTrap::CallStackExhausted) => a.throw(ErrorKind::Range, "Maximum call stack size exceeded"),
             WasmThrow::Trap(t) => Self::error(a, realm, ERROR_RUNTIME, t.message()),
@@ -1349,7 +1359,8 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
-        let mem = a.mc.alloc(WasmMemory::new(ty));
+        let Some(mem) = WasmMemory::try_new_within(ty, a.mc, &a.limits()) else { return Err(Self::out_of_memory(a, "could not allocate memory")) };
+        let mem = a.mc.alloc(mem);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1387,9 +1398,9 @@ impl Js {
         let m = Self::memory_of(a, this)?;
         let wide = m.ty.memory64;
         let delta = Self::address(a, wide, Self::arg(args, 0), "delta")?;
-        let old = WasmStore::grow_memory(a.mc, m, delta);
+        let old = WasmStore::grow_memory_within(a.mc, m, delta, &a.limits());
         if old == u64::MAX {
-            return Err(a.throw(ErrorKind::Range, "failed to grow memory"));
+            return Err(Self::out_of_memory(a, "failed to grow memory"));
         }
         Ok(Self::address_value(a, wide, old))
     }

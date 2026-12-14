@@ -961,6 +961,10 @@ impl<'p> EventLoop<'p> {
     pub fn heap_used(&self) -> usize {
         self.set.call(&self.bell, |l| unsafe { l.js.state() }.isolate.heap_used())
     }
+
+    pub fn external_memory(&self) -> usize {
+        self.set.call(&self.bell, |l| unsafe { l.js.state() }.isolate.external_memory())
+    }
 }
 
 impl Drop for EventLoop<'_> {

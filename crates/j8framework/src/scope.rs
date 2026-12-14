@@ -1,5 +1,6 @@
 use crate::ScopeLocal;
 use crate::ValueKind;
+use crate::limits::Judge;
 use alloc::vec::Vec;
 
 use crate::{Collect, Mutation};
@@ -147,6 +148,7 @@ pub struct Scope<'scope, 'x> {
     pub(crate) async_waits: &'x crate::backing::wait_async::AsyncWaits<'x>,
     pub spare_regs: Vec<Vec<Value<'scope>>>,
     pub(crate) heap_limit: Option<&'x crate::HeapLimit<'x>>,
+    pub(crate) external: &'x alloc::sync::Arc<crate::ExternalMemory>,
     pub(crate) stack_limit: usize,
     pub(crate) allow_atomics_wait: bool,
     pub(crate) joining: Visiting<'scope>,
@@ -179,14 +181,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn check_heap_limit(&self) {
-        let Some(limit) = self.heap_limit else { return };
-        let gc = self.mc.gc_scope();
-        if gc.used() > limit.current() {
-            limit.pending().set(true);
-            self.stop.request_collect();
-        } else {
-            gc.set_limit(Some(limit.current()));
-        }
+        self.limits().check(self.mc.gc_scope());
     }
 
     pub fn heap_limit_pending(&self) -> bool {
@@ -198,30 +193,11 @@ impl<'scope> Scope<'scope, '_> {
     /// its value: a heap that doubles past the limit without a chance to collect is judged as it is (the callback may still raise it),
     /// instead of growing without bound. Garbage made in the meantime gets the other half as room.
     pub fn defer_heap_limit(&self) {
-        let Some(limit) = self.heap_limit else { return };
-        if !limit.pending().get() {
-            return;
-        }
-        let gc = self.mc.gc_scope();
-        let doubled = limit.current().saturating_mul(2);
-        if gc.used() > doubled {
-            self.recheck_heap_limit();
-        } else {
-            gc.set_limit(Some(doubled));
-        }
+        self.limits().defer(self.mc.gc_scope());
     }
 
     pub fn recheck_heap_limit(&self) {
-        let Some(limit) = self.heap_limit else { return };
-        if !limit.pending().replace(false) {
-            return;
-        }
-        let gc = self.mc.gc_scope();
-        if limit.exceeded(gc.used()) {
-            self.stop.request();
-        } else {
-            gc.set_limit(Some(limit.current()));
-        }
+        self.limits().recheck(self.mc.gc_scope());
     }
 
     const SPARE_REGS: usize = 8;

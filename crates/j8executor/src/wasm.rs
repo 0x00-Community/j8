@@ -19,7 +19,7 @@ use j8bytecode::{
     Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
-use j8framework::{GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
+use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
@@ -211,7 +211,7 @@ struct Activation<'scope> {
 }
 
 const MAX_DEPTH: usize = 50_000;
-const MAX_PAGES: u64 = 65_536;
+const POLL_TICKS: u32 = 1024;
 const MAX_TABLE: u64 = 10_000_000;
 const FLAG_TO_NULLABLE: OperandValue = 0b10;
 
@@ -228,13 +228,37 @@ pub struct WasmStore<'a, 'scope> {
     stack: Vec<u64>,
     vstack: Vec<u128>,
     thrown: u64,
+    oom: bool,
+    limits: Option<Limits<'a>>,
+    ticks: u32,
     tier: Option<&'a dyn WasmTier>,
     ctx: alloc::boxed::Box<WasmCtx>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), vstack: Vec::new(), thrown: 0, tier: None, ctx: alloc::boxed::Box::default() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), vstack: Vec::new(), thrown: 0, oom: false, limits: None, ticks: POLL_TICKS, tier: None, ctx: alloc::boxed::Box::default() }
+    }
+
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits<'a>) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    #[inline]
+    fn tick(&mut self) -> Result<(), WasmTrap> {
+        self.ticks -= 1;
+        if self.ticks == 0 { self.poll() } else { Ok(()) }
+    }
+
+    #[cold]
+    fn poll(&mut self) -> Result<(), WasmTrap> {
+        self.ticks = POLL_TICKS;
+        match self.limits {
+            Some(l) if l.poll(self.mc) => Err(WasmTrap::Unsupported),
+            _ => Ok(()),
+        }
     }
 
     fn registry(&self) -> j8lockfree::AtomicRef<'_, Types> {
@@ -262,6 +286,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     pub fn host_memory(&self, ty: WasmMemoryType) -> ScopeLocal<'scope, WasmMemory<'scope>> {
         self.mc.alloc(WasmMemory::new(ty))
+    }
+
+    pub fn try_host_memory(&self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
+        let memory = match &self.limits {
+            Some(limits) => WasmMemory::try_new_within(ty, self.mc, limits),
+            None => WasmMemory::try_new(ty),
+        };
+        memory.map(|m| self.mc.alloc(m))
+    }
+
+    pub fn out_of_memory(&self) -> bool {
+        self.oom
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -355,6 +391,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         if ok { Ok(()) } else { Err(WasmLinkError::IncompatibleImport) }
     }
 
+    fn define_memories(&mut self, types: &[WasmMemoryType], slots: &mut [GcSlot<'scope, WasmMemory<'scope>>]) -> Result<(), WasmInstantiateError> {
+        self.oom = false;
+        for (slot, &ty) in slots.iter_mut().zip(types) {
+            let Some(memory) = self.try_host_memory(ty) else {
+                self.oom = true;
+                return Err(WasmInstantiateError::Trap(WasmThrow::Trap(WasmTrap::Unsupported)));
+            };
+            *slot = GcSlot::from(memory);
+        }
+        Ok(())
+    }
+
     pub fn instantiate(&mut self, compiled: &Arc<WasmCompiled>, imports: &[WasmExtern<'scope>]) -> Result<ScopeLocal<'scope, WasmInstance<'scope>>, WasmInstantiateError> {
         let module = &compiled.module;
         if imports.len() != module.imports.len() {
@@ -383,9 +431,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmExtern::Tag(t) => (tags[at[4]], at[4]) = (GcSlot::from(t), at[4] + 1),
             }
         }
-        for (i, m) in module.memories.iter().enumerate() {
-            memories[at[2] + i] = GcSlot::from(self.host_memory(*m));
-        }
+        self.define_memories(&module.memories, &mut memories[at[2]..])?;
         for (i, &t) in module.tags.iter().enumerate() {
             tags[at[4] + i] = GcSlot::from(self.mc.alloc(WasmTag { canon: canon(t), js: WordSlot::new(0) }));
         }
@@ -570,17 +616,25 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64) -> u64 {
-        let page = 1u64 << memory.ty.page_size_log2;
+        Self::grow(mc, memory, delta, None)
+    }
+
+    pub fn grow_memory_within(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, limits: &Limits<'_>) -> u64 {
+        Self::grow(mc, memory, delta, Some(limits))
+    }
+
+    fn grow(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, limits: Option<&Limits<'_>>) -> u64 {
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
-        match old.checked_add(delta) {
-            Some(n) if n <= limit => {
-                memory.bytes.resize(usize::try_from(n * page).unwrap_or(0));
-                js::Js::detach(mc, memory);
-                old
-            }
-            _ => u64::MAX,
+        let Some(len) = old.checked_add(delta).and_then(|n| WasmMemory::byte_len(&memory.ty, n)) else { return u64::MAX };
+        let grown = match limits {
+            Some(limits) => memory.bytes.resize_within(len, mc, limits),
+            None => memory.bytes.resize(len),
+        };
+        if !grown {
+            return u64::MAX;
         }
+        js::Js::detach(mc, memory);
+        old
     }
 
     pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64) -> u64 {
@@ -787,26 +841,30 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     };
                     if taken {
                         f.pc = f.code.target(d, if d.bytecode == WasmBytecode::Jump { o[0] } else { o[1] });
-                        if f.pc <= at && single.is_none() && self.tier.is_some() {
-                            WasmJit::osr(self, frames)?;
+                        if f.pc <= at {
+                            self.tick()?;
+                            if single.is_none() && self.tier.is_some() {
+                                WasmJit::osr(self, frames)?;
+                            }
                         }
                     }
                 }
-                WasmBytecode::BrOnNull => {
-                    if r!(f, o[0]) == 0 {
+                WasmBytecode::BrOnNull | WasmBytecode::BrOnNonNull => {
+                    if (r!(f, o[0]) == 0) == (d.bytecode == WasmBytecode::BrOnNull) {
                         f.pc = f.code.target(d, o[1]);
-                    }
-                }
-                WasmBytecode::BrOnNonNull => {
-                    if r!(f, o[0]) != 0 {
-                        f.pc = f.code.target(d, o[1]);
+                        if f.pc <= at {
+                            self.tick()?;
+                        }
                     }
                 }
                 WasmBytecode::BrTable => {
                     let idx = Slot(r!(f, o[0])).u32() as usize;
                     let table = &f.code.tables[usize::try_from(o[1]).unwrap_or(0)];
-                    let at = table[idx.min(table.len() - 1)] as usize;
-                    f.pc = f.code.at[at] as usize;
+                    let byte = table[idx.min(table.len() - 1)] as usize;
+                    f.pc = f.code.at[byte] as usize;
+                    if f.pc <= at {
+                        self.tick()?;
+                    }
                 }
                 WasmBytecode::Mov => self.copy(f.fp + o[1] as usize, f.fp + o[0] as usize, 1),
                 WasmBytecode::Unreachable => return Err(WasmTrap::Unreachable),
@@ -816,6 +874,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     frames.pop();
                 }
                 WasmBytecode::CallFunction | WasmBytecode::ReturnCall | WasmBytecode::CallIndirect | WasmBytecode::ReturnCallIndirect | WasmBytecode::CallRef | WasmBytecode::ReturnCallRef => {
+                    self.tick()?;
                     let inst = f.instance;
                     let (target, base) = match d.bytecode {
                         WasmBytecode::CallFunction | WasmBytecode::ReturnCall => (inst.func(o[0]), o[1]),
@@ -936,6 +995,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let ok = self.test(f.instance, r!(f, o[0]), o[3], o[1] & FLAG_TO_NULLABLE != 0);
                     if ok == (d.bytecode == WasmBytecode::BrOnCast) {
                         f.pc = f.code.target(d, o[4]);
+                        if f.pc <= at {
+                            self.tick()?;
+                        }
                     }
                 }
                 WasmBytecode::MemoryInit => {
@@ -974,7 +1036,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmBytecode::MemoryGrow => {
                     let m = f.instance.memory(o[2]);
                     let n = m.index(r!(f, o[1]));
-                    let old = Self::grow_memory(mc, m, n);
+                    let old = Self::grow(mc, m, n, self.limits.as_ref());
+                    if old == u64::MAX {
+                        self.poll()?;
+                    }
                     r!(f, o[0]) = m.index(old);
                 }
                 WasmBytecode::I32Const | WasmBytecode::F32Const => r!(f, o[0]) = u32s(o[1] as u32),

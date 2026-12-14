@@ -436,7 +436,11 @@ fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: 
         return None;
     }
     sync(cx, pc);
-    Some(cx.exe.native_at(cx.a, cx.st.level() + 1, Value::Undefined, |a| (n.f)(a, this, args)))
+    let r = cx.exe.native_at(cx.a, cx.st.level() + 1, Value::Undefined, |a| (n.f)(a, this, args));
+    if cx.a.stop.is_set() {
+        cx.budget.expire();
+    }
+    Some(r)
 }
 
 #[inline]
@@ -637,7 +641,11 @@ fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Va
     f.pc = at + 1;
     st.acc = acc;
     let d = unsafe { &*pc };
-    match cx.exe.step(cx.a, st, cx.loaded, cx.prepared, d, cx.budget) {
+    let r = cx.exe.step(cx.a, st, cx.loaded, cx.prepared, d, cx.budget);
+    if cx.a.stop.is_set() {
+        cx.budget.expire();
+    }
+    match r {
         Ok(Flow::Next) if cx.a.mc.generation() != cx.generation => Exit::Frame,
         Ok(Flow::Next) => {
             let regs = st.regs.as_mut_ptr().wrapping_add(st.f().base);

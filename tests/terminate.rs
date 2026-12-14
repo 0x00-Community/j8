@@ -73,3 +73,67 @@ fn terminate_on_an_event_loop_interpreted() {
 fn terminate_on_an_event_loop_compiled() {
     terminate_on_an_event_loop(true);
 }
+
+fn wasm(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lexes");
+    let mut module = wast::parser::parse::<wast::Wat>(&buf).expect("parses");
+    let bytes = module.encode().expect("encodes");
+    format!("new Uint8Array([{}])", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(","))
+}
+
+const WASM_SPINS: [(&str, &str); 5] = [
+    ("a loop", r#"(module (func (export "spin") (loop br 0)))"#),
+    ("a loop with br_if", r#"(module (func (export "spin") (loop (br_if 0 (i32.const 1)))))"#),
+    ("a loop with br_table", r#"(module (func (export "spin") (loop (br_table 0 0 (i32.const 0)))))"#),
+    ("a loop of calls", r#"(module (func $f) (func (export "spin") (loop (call $f) (br 0))))"#),
+    ("a tail call to itself", r#"(module (func $spin (export "spin") (return_call $spin)))"#),
+];
+
+fn terminate_wasm(jit: bool) {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    for (what, wat) in WASM_SPINS {
+        let text = format!("const {{ spin }} = new WebAssembly.Instance(new WebAssembly.Module({})).exports; try {{ spin() }} catch (e) {{ globalThis.caught = String(e) }}", wasm(wat));
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let platform = DefaultPlatform::default();
+            EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+                let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+                let wasm = j8executor::WebAssembly::from(Builtins);
+                let wasm = match executor.wasm_tier() {
+                    Some(t) => wasm.with_tier(t),
+                    None => wasm,
+                };
+                let js = set.spawn(executor, &wasm);
+                let handle = js.handle();
+                let started = std::time::Instant::now();
+                let r = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(SPIN);
+                        handle.terminate();
+                    });
+                    js.eval(&Source { text: &text, file: "spin.js" }, ScriptKind::Classic).and_then(|_| js.run())
+                });
+                let took = started.elapsed();
+                let terminated = matches!(r, Err(Error::Terminated));
+                let reset = !handle.is_terminating();
+                let caught = js.eval(&Source { text: "typeof caught", file: "after.js" }, ScriptKind::Classic).map(|v| js.enter(|a| a.local(&v).as_string().map(|s| String::from(&**s))));
+                let _ = done.send((terminated, format!("{r:?}"), took, reset, caught.ok().flatten()));
+            });
+        });
+        let (terminated, r, took, reset, caught) = wait.recv_timeout(DEADLINE).unwrap_or_else(|_| panic!("jit {jit}, {what}: still running {DEADLINE:?} after terminate()"));
+        assert!(terminated, "jit {jit}, {what}: {r}");
+        assert!(took < Duration::from_secs(2), "jit {jit}, {what}: stopped after {took:?}");
+        assert!(reset, "jit {jit}, {what}: reset when the loop gives up the turn");
+        assert_eq!(caught.as_deref(), Some("undefined"), "jit {jit}, {what}: termination is not a catchable trap");
+    }
+}
+
+#[test]
+fn terminate_wasm_interpreted() {
+    terminate_wasm(false);
+}
+
+#[test]
+fn terminate_wasm_compiled() {
+    terminate_wasm(true);
+}

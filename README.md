@@ -127,6 +127,24 @@ J8_WASMJSAPI_UPDATE=1  cargo test --release --test wasmjsapi   # write results b
 J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # with the wasm JIT
 ```
 
+Untrusted modules run within these limits (`tests/wasm_memory.rs`):
+
+- **Memory size.** A memory holds at most the JS API's implementation limits, 65,536 pages (4 GiB) when 32-bit and
+  262,144 pages (16 GiB) when 64-bit, whatever maximum the module declares. A memory past them, or one the allocator
+  cannot give, fails as the specs allow and the process goes on: `new WebAssembly.Memory` and `Memory.prototype.grow`
+  throw a `RangeError`, `memory.grow` returns -1, and instantiating a module whose memory cannot be had throws a
+  `RangeError`. `WasmMemory::try_new` and `WasmStore::try_host_memory` are the fallible constructors for embedders.
+- **Termination.** The interpreter polls the isolate's termination flag every 1024 loop back edges and calls, and the
+  wasm JIT does the same at function entries and loop headers, so `terminate()` stops a guest spinning in a loop or a
+  chain of (tail) calls as it stops a JS `for (;;) {}`: with `Error::Terminated`, which no handler catches
+  (`tests/terminate.rs`).
+- **Heap limit.** A memory's bytes count against the isolate's heap limit (`EventLoop::set_heap_limit`) together with
+  the GC heap, whether the memory is created or grown from JS or by `memory.grow`. A memory that alone would be
+  larger than the limit, or that would take the total past twice the limit, asks the limit callback first; if the
+  callback does not raise the limit, the allocation fails and the isolate is terminated, as it is when the GC heap goes
+  over. Below that the total is judged like the GC heap: garbage memories are collected first, and inside a wasm
+  call, where nothing can be collected, the limit is held at twice its value (`tests/heap_limit.rs`).
+
 ## ✍️ Conventions
 
 - Private `mod`s, flat `pub use` exports; ⛔ `pub mod`

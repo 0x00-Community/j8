@@ -97,6 +97,7 @@ enum St {
     Global { set: bool },
     Indirect,
     CallRef,
+    Poll,
 }
 
 const IBS: [Ib; 9] = [Ib::Add, Ib::Sub, Ib::Mul, Ib::And, Ib::Or, Ib::Xor, Ib::Shl, Ib::ShrS, Ib::ShrU];
@@ -111,6 +112,7 @@ const CALL: &str = "j8_wasm_call";
 const GLOBAL: &str = "j8_wasm_global";
 const INDIRECT: &str = "j8_wasm_indirect";
 const CALL_REF: &str = "j8_wasm_call_ref";
+const POLL: &str = "j8_wasm_poll";
 
 impl Ib {
     fn llvm(self) -> &'static str {
@@ -180,7 +182,7 @@ impl St {
         out.extend([St::Eqz32, St::Eqz64]);
         out.extend(FBS.map(St::FBin));
         out.extend(FCS.map(St::FCmp));
-        out.extend([St::Const, St::Select, St::BrEq, St::Scalar, St::Step, St::Call, St::Global { set: false }, St::Global { set: true }, St::Indirect, St::CallRef]);
+        out.extend([St::Const, St::Select, St::BrEq, St::Scalar, St::Step, St::Call, St::Global { set: false }, St::Global { set: true }, St::Indirect, St::CallRef, St::Poll]);
         for nonzero in [false, true] {
             for wide in [false, true] {
                 out.push(St::BrIf { nonzero, wide });
@@ -496,6 +498,10 @@ impl Tpl {
                 let bad = self.icmp("ne", &r, &z, "i64");
                 self.jump_if(&bad, 0);
             }
+            St::Poll => {
+                let r = self.line(&Template::call(POLL, &["%ctx"], &["i64"], Some("i64")));
+                self.check(&r);
+            }
         }
     }
 }
@@ -508,6 +514,7 @@ enum Sym {
     Global,
     Indirect,
     CallRef,
+    Poll,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -551,6 +558,8 @@ impl TryFrom<&Stencil> for Piece {
                 Fill::Sym(Sym::Indirect)
             } else if h.name == CALL_REF {
                 Fill::Sym(Sym::CallRef)
+            } else if h.name == POLL {
+                Fill::Sym(Sym::Poll)
             } else {
                 return Err(format!("a wasm stencil refers to unknown @{}", h.name));
             };
@@ -598,6 +607,7 @@ struct Stitch<'t, 'f> {
     labels: Vec<Label>,
     jumps: Vec<(usize, Label, HoleKind)>,
     relocs: Vec<(usize, Sym)>,
+    polls: Vec<(Label, Label)>,
     oob: Label,
     exit: Label,
     epilogue: Label,
@@ -649,11 +659,16 @@ impl<'t, 'f> Stitch<'t, 'f> {
             .filter_map(|(pc, d)| {
                 let rel = match d.bytecode {
                     B::Jump => d.operands[0],
-                    B::JumpIfZero | B::JumpIfNonZero => d.operands[1],
+                    B::JumpIfZero | B::JumpIfNonZero | B::BrOnNull | B::BrOnNonNull => d.operands[1],
+                    B::BrTable => {
+                        let table = self.f.tables.get(usize::try_from(d.operands[1]).ok()?)?;
+                        return Some(table.iter().filter_map(|&byte| Some(*self.f.at.get(byte as usize)? as usize)).filter(|&t| t <= pc).collect::<Vec<_>>());
+                    }
                     _ => return None,
                 };
-                self.index(d, rel).filter(|&t| t <= pc)
+                self.index(d, rel).filter(|&t| t <= pc).map(|t| alloc::vec![t])
             })
+            .flatten()
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -718,6 +733,27 @@ impl<'t, 'f> Stitch<'t, 'f> {
         }
         self.a.mov_ri(RAX, WasmCtx::RETURNED);
         self.a.jmp(self.epilogue);
+    }
+
+    fn poll(&mut self) {
+        let (slow, done) = (self.a.label(), self.a.label());
+        self.a.load(RCX, R15, WasmCtx::BUDGET);
+        self.a.alu_ri(Alu::Sub, true, RCX, 1);
+        self.a.store(R15, WasmCtx::BUDGET, RCX);
+        self.a.test_rr(true, RCX, RCX);
+        self.a.jcc(Cc::E, slow);
+        self.a.bind(done);
+        self.polls.push((slow, done));
+    }
+
+    fn polled(&mut self) -> Option<()> {
+        let exit = self.exit;
+        for (slow, done) in core::mem::take(&mut self.polls) {
+            self.a.bind(slow);
+            self.emit(St::Poll, &[], None, Vec::new(), Some(exit))?;
+            self.a.jmp(done);
+        }
+        Some(())
     }
 
     fn step(&mut self, pc: usize) -> Option<()> {
@@ -937,11 +973,17 @@ impl<'t, 'f> Stitch<'t, 'f> {
         let n = Template::SPILL_WORDS + 2 + regs;
         let frame = (n * 8 + 15) / 16 * 16 + 8;
         self.prologue(frame, f.params)?;
+        self.poll();
+        let headers = self.headers();
         for (pc, d) in f.ops.iter().enumerate() {
             let l = self.labels[pc];
             self.a.bind(l);
+            if headers.binary_search(&pc).is_ok() {
+                self.poll();
+            }
             self.op(pc, d)?;
         }
+        self.polled()?;
         self.a.bind(self.oob);
         self.a.mov_ri(RAX, WasmCtx::OUT_OF_BOUNDS);
         self.a.store(R15, WasmCtx::TRAP, RAX);
@@ -971,7 +1013,7 @@ impl<'t, 'f> Stitch<'t, 'f> {
         let labels = (0..f.ops.len()).map(|_| a.label()).collect();
         let (oob, exit, epilogue, osr) = (a.label(), a.label(), a.label(), a.label());
         let base = Self::FIRST_SLOT - 8 * (regs - 1).max(0);
-        let mut me = Stitch { table, f, a, base, labels, jumps: Vec::new(), relocs: Vec::new(), oob, exit, epilogue, osr };
+        let mut me = Stitch { table, f, a, base, labels, jumps: Vec::new(), relocs: Vec::new(), polls: Vec::new(), oob, exit, epilogue, osr };
         me.run()?;
         let _ = me.a.finish();
         for &(at, l, kind) in &me.jumps {
@@ -1046,6 +1088,7 @@ impl WasmTier for WasmJit {
             Sym::Global => f.global,
             Sym::Indirect => f.indirect,
             Sym::CallRef => f.call_ref,
+            Sym::Poll => WasmCtx::poll(),
         };
         let addr = self.code.try_borrow_mut()?.0.place(&bytes, |buf, _| {
             for &(off, s) in &relocs {
