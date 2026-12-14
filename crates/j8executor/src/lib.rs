@@ -1717,7 +1717,7 @@ impl Executor<'_> {
         let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
-        let full = a.heap_limit_pending();
+        let full = a.stop.take_full_collect() | a.heap_limit_pending();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true

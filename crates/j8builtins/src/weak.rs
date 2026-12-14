@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Error, ErrorKind, JsObject, ObjectKind, Scope, Value};
+use j8framework::{Error, ErrorKind, JsObject, ObjectKind, RegistryCell, Scope, Value, WeakTarget};
 
 use crate::{Args, Installer};
 
@@ -15,15 +15,24 @@ impl Weaks {
         if !a.can_be_held_weakly(target) {
             return Err(a.throw(ErrorKind::Type, "WeakRef: target must be an object or a non-registered symbol"));
         }
-        Ok(a.create_from_ctor(new_target, a.context.weak_ref_proto, ObjectKind::WeakRef(target))?.into())
+        let Some(weak) = WeakTarget::new(a.mc, target) else { unreachable!("checked to be held weakly") };
+        let o = a.create_from_ctor(new_target, a.context.weak_ref_proto, ObjectKind::WeakRef(weak))?;
+        a.keep_during_job(target);
+        Ok(o.into())
     }
 
     fn deref<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         match this.kind() {
-            ValueKind::Object(o) => match o.borrow().kind {
-                ObjectKind::WeakRef(t) => Ok(t),
-                _ => Err(a.throw(ErrorKind::Type, "WeakRef.prototype.deref called on an incompatible receiver")),
-            },
+            ValueKind::Object(o) => {
+                let target = match &o.borrow().kind {
+                    ObjectKind::WeakRef(t) => t.get(a.mc),
+                    _ => return Err(a.throw(ErrorKind::Type, "WeakRef.prototype.deref called on an incompatible receiver")),
+                };
+                Ok(target.map_or(Value::Undefined, |t| {
+                    a.keep_during_job(t);
+                    t
+                }))
+            }
             _ => Err(a.throw(ErrorKind::Type, "WeakRef.prototype.deref called on an incompatible receiver")),
         }
     }
@@ -37,7 +46,9 @@ impl Weaks {
         if !a.is_callable(cleanup) {
             return Err(a.throw(ErrorKind::Type, "FinalizationRegistry: cleanup must be callable"));
         }
-        Ok(a.create_from_ctor(new_target, a.context.finalization_registry_proto, ObjectKind::FinalizationRegistry { cleanup, cells: alloc::vec::Vec::new() })?.into())
+        let o = a.create_from_ctor(new_target, a.context.finalization_registry_proto, ObjectKind::FinalizationRegistry { cleanup, cells: alloc::vec::Vec::new() })?;
+        a.track_registry(o);
+        Ok(o.into())
     }
 
     fn this_registry<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<JsObject<'scope>, Error> {
@@ -59,8 +70,9 @@ impl Weaks {
         if token != Value::Undefined && !a.can_be_held_weakly(token) {
             return Err(a.throw(ErrorKind::Type, "FinalizationRegistry.prototype.register: invalid unregister token"));
         }
+        let (Some(target), token) = (WeakTarget::new(a.mc, target), WeakTarget::new(a.mc, token)) else { unreachable!("checked to be held weakly") };
         if let ObjectKind::FinalizationRegistry { cells, .. } = &mut o.borrow_mut(a.mc).kind {
-            cells.push((target, held, token));
+            cells.push(RegistryCell { target, held, token });
         }
         Ok(Value::Undefined)
     }
@@ -74,7 +86,7 @@ impl Weaks {
         let mut removed = false;
         if let ObjectKind::FinalizationRegistry { cells, .. } = &mut o.borrow_mut(a.mc).kind {
             let before = cells.len();
-            cells.retain(|(_, _, t)| !t.same_value(token));
+            cells.retain(|c| c.token.as_ref().and_then(|t| t.get(a.mc)).is_none_or(|t| !t.same_value(token)));
             removed = cells.len() != before;
         }
         Ok(removed.into())
