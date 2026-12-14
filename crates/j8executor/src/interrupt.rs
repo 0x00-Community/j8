@@ -4,8 +4,8 @@ use alloc::sync::Arc;
 use j8framework::Scope;
 use j8lockfree::Fifo;
 
-use crate::event_loop::Bell;
 use crate::Executor;
+use crate::event_loop::Bell;
 
 pub(crate) type Interrupt<'p> = Box<dyn for<'e, 'scope, 'x> FnOnce(&Executor<'e>, &mut Scope<'scope, 'x>) + Send + 'p>;
 

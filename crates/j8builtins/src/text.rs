@@ -1,11 +1,11 @@
-use j8framework::ValueKind;
 use alloc::string::String;
-use core::fmt::Write;
 use alloc::vec::Vec;
+use core::fmt::Write;
+use j8framework::ValueKind;
 
+use j8framework::{Error, ErrorKind, JsSymbol, Scope, SymbolData, Value};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use j8framework::{Scope, Error, ErrorKind, JsSymbol, SymbolData, Value};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{Args, Installer};
@@ -188,7 +188,13 @@ impl Texts {
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
         let size = units.len() as f64;
         let start = a.to_integer_or_infinity(args.at(0))?;
-        let start = if start == f64::NEG_INFINITY { 0.0 } else if start < 0.0 { (size + start).max(0.0) } else { start.min(size) };
+        let start = if start == f64::NEG_INFINITY {
+            0.0
+        } else if start < 0.0 {
+            (size + start).max(0.0)
+        } else {
+            start.min(size)
+        };
         let len = match args.at(1).kind() {
             ValueKind::Undefined => size,
             v => a.to_integer_or_infinity(Value::from(v))?,
@@ -784,7 +790,9 @@ impl<'scope> Installer<'_, 'scope> {
             self.method(ctor, "keyFor", Texts::key_for, 1);
         }
         let tp = r.named_native(self.mc, Texts::symbol_to_primitive, "[Symbol.toPrimitive]", 1);
-        r.symbol_proto.borrow_mut(self.mc).define_symbol(r.symbols.to_primitive, j8framework::Property { slot: j8framework::Slot::Data(tp.into()), enumerable: false, writable: false, configurable: true });
+        r.symbol_proto
+            .borrow_mut(self.mc)
+            .define_symbol(r.symbols.to_primitive, j8framework::Property { slot: j8framework::Slot::Data(tp.into()), enumerable: false, writable: false, configurable: true });
         if let Some(ctor) = self.global_fn("BigInt").as_object() {
             self.method(ctor, "asIntN", Texts::as_int_n, 2);
             self.method(ctor, "asUintN", Texts::as_uint_n, 2);

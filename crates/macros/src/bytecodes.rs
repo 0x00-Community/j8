@@ -42,10 +42,12 @@ fn camel(name: &str) -> String {
     if !name.contains('_') && name.chars().any(char::is_lowercase) {
         return name.to_owned();
     }
-    name.split('_').map(|w| {
-        let mut c = w.chars();
-        c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect())
-    }).collect()
+    name.split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect())
+        })
+        .collect()
 }
 
 fn simple_enum(name: &str, doc: &str, variants: &[String]) -> TokenStream {
@@ -308,17 +310,30 @@ impl WasmTables {
             let p = proc_macro2::Literal::u8_unsuffixed(u8::try_from(p).unwrap_or(u8::MAX));
             Some(quote! { WasmBytecode::#name => Some(#p), })
         });
-        let pages: Vec<_> = self.pages.iter().map(|page| page.prefix.as_ref().map_or_else(|| quote! { None }, |n| {
-            let n = format_ident!("{n}");
-            quote! { Some(WasmBytecode::#n) }
-        })).collect();
+        let pages: Vec<_> = self
+            .pages
+            .iter()
+            .map(|page| {
+                page.prefix.as_ref().map_or_else(
+                    || quote! { None },
+                    |n| {
+                        let n = format_ident!("{n}");
+                        quote! { Some(WasmBytecode::#n) }
+                    },
+                )
+            })
+            .collect();
         let page_count = pages.len();
         let page_sizes: Vec<_> = self.pages.iter().map(|page| page.bytecodes.len()).collect();
-        let page_firsts: Vec<_> = self.pages.iter().scan(0usize, |n, page| {
-            let first = *n;
-            *n += page.bytecodes.len();
-            Some(first)
-        }).collect();
+        let page_firsts: Vec<_> = self
+            .pages
+            .iter()
+            .scan(0usize, |n, page| {
+                let first = *n;
+                *n += page.bytecodes.len();
+                Some(first)
+            })
+            .collect();
         let (wasm_names, wasm_codes): (Vec<_>, Vec<_>) = wasm.into_iter().unzip();
         let count = codes.len();
         let ops: Vec<_> = self.operand_types.iter().map(|o| format_ident!("{}", o.name)).collect();

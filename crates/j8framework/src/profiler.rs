@@ -1,6 +1,6 @@
 use alloc::collections::BTreeMap;
 
-use crate::{Collect};
+use crate::Collect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Collect)]
 #[collect(require_static)]

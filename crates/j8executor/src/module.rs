@@ -1,6 +1,6 @@
 use alloc::string::String;
-use j8compiler::Compile;
 use alloc::vec::Vec;
+use j8compiler::Compile;
 
 use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
@@ -104,12 +104,9 @@ impl Executor<'_> {
         }
         match result? {
             ModuleLoad::Cached(index) => {
-                let valid = last_match.get().is_some_and(|(matched_id, matched_main)| {
-                    matched_id == index
-                        && usize::try_from(index)
-                            .ok()
-                            .is_some_and(|i| a.modules().get(i).is_some_and(|r| r.main == matched_main))
-                });
+                let valid = last_match
+                    .get()
+                    .is_some_and(|(matched_id, matched_main)| matched_id == index && usize::try_from(index).ok().is_some_and(|i| a.modules().get(i).is_some_and(|r| r.main == matched_main)));
                 if !valid {
                     return Err(a.module_not_found(referrer, specifier));
                 }

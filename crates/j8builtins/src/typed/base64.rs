@@ -1,9 +1,6 @@
 use alloc::{string::String, vec::Vec};
 
-use j8framework::{
-    Backing, ElementKind, Error, ErrorKind, JsString, ObjectKind, Property, Scope, Value,
-    ValueKind, ViewData,
-};
+use j8framework::{Backing, ElementKind, Error, ErrorKind, JsString, ObjectKind, Property, Scope, Value, ValueKind, ViewData};
 
 use super::Typed;
 use crate::Args;
@@ -62,11 +59,7 @@ impl Tail {
     }
 }
 
-fn option<'scope>(
-    a: &mut Scope<'scope, '_>,
-    options: Value<'scope>,
-    key: &str,
-) -> Result<Value<'scope>, Error> {
+fn option<'scope>(a: &mut Scope<'scope, '_>, options: Value<'scope>, key: &str) -> Result<Value<'scope>, Error> {
     match options.kind() {
         ValueKind::Undefined => Ok(Value::Undefined),
         ValueKind::Object(_) => a.get_named(options, key),
@@ -89,8 +82,7 @@ fn view<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<ViewData<'
 }
 
 fn length(a: &Scope<'_, '_>, view: &ViewData<'_>) -> Result<usize, Error> {
-    Scope::view_length(view, 1)
-        .ok_or_else(|| a.throw(ErrorKind::Type, "Uint8Array is detached or out of bounds"))
+    Scope::view_length(view, 1).ok_or_else(|| a.throw(ErrorKind::Type, "Uint8Array is detached or out of bounds"))
 }
 
 fn space(byte: u8) -> bool {
@@ -113,15 +105,7 @@ fn append_chunk(bytes: &mut Vec<u8>, word: u32, count: usize, strict: bool) -> R
     Ok(())
 }
 
-fn finish(
-    input: &[u8],
-    after_padding: usize,
-    bytes: &mut Vec<u8>,
-    word: u32,
-    count: usize,
-    tail: Tail,
-    read: usize,
-) -> Result<usize, ()> {
+fn finish(input: &[u8], after_padding: usize, bytes: &mut Vec<u8>, word: u32, count: usize, tail: Tail, read: usize) -> Result<usize, ()> {
     if count < 2 {
         return Err(());
     }
@@ -142,13 +126,7 @@ fn finish(
     Ok(end)
 }
 
-fn decode(
-    input: &[u8],
-    alphabet: Alphabet,
-    tail: Tail,
-    limit: usize,
-    bytes: &mut Vec<u8>,
-) -> Result<usize, ()> {
+fn decode(input: &[u8], alphabet: Alphabet, tail: Tail, limit: usize, bytes: &mut Vec<u8>) -> Result<usize, ()> {
     if limit == 0 {
         return Ok(0);
     }
@@ -187,12 +165,7 @@ fn decode(
     }
 }
 
-fn encode(
-    len: usize,
-    mut byte_at: impl FnMut(usize) -> u8,
-    alphabet: Alphabet,
-    omit_padding: bool,
-) -> String {
+fn encode(len: usize, mut byte_at: impl FnMut(usize) -> u8, alphabet: Alphabet, omit_padding: bool) -> String {
     let digits = alphabet.digits();
     let mut out = String::with_capacity(len.div_ceil(3) * 4);
     for base in (0..len).step_by(3) {
@@ -230,18 +203,13 @@ fn write<'scope>(a: &Scope<'scope, '_>, view: ViewData<'scope>, bytes: &[u8]) {
     }
 }
 
-pub(super) fn from_base64<'scope>(
-    a: &mut Scope<'scope, '_>,
-    _: Value<'scope>,
-    args: &[Value<'scope>],
-) -> Result<Value<'scope>, Error> {
+pub(super) fn from_base64<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let input = input(a, args.at(0))?;
     let options = args.at(1);
     let alphabet = Alphabet::option(a, options)?;
     let tail = Tail::option(a, options)?;
     let mut bytes = Vec::new();
-    decode(input.as_str().as_bytes(), alphabet, tail, usize::MAX, &mut bytes)
-        .map_err(|()| a.throw(ErrorKind::Syntax, "Invalid base64 input"))?;
+    decode(input.as_str().as_bytes(), alphabet, tail, usize::MAX, &mut bytes).map_err(|()| a.throw(ErrorKind::Syntax, "Invalid base64 input"))?;
     let kind = ElementKind::Uint8;
     let result = Typed::create(a, kind, a.context.typed_protos[Typed::index_of_kind(kind)], bytes.len())?;
     let (_, view) = Scope::typed_array(result).expect("new Uint8Array");
@@ -249,11 +217,7 @@ pub(super) fn from_base64<'scope>(
     Ok(result.into())
 }
 
-pub(super) fn set_from_base64<'scope>(
-    a: &mut Scope<'scope, '_>,
-    this: Value<'scope>,
-    args: &[Value<'scope>],
-) -> Result<Value<'scope>, Error> {
+pub(super) fn set_from_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let view = view(a, this)?;
     a.require_mutable_buffer(view.buffer)?;
     let input = input(a, args.at(0))?;
@@ -275,11 +239,7 @@ fn written<'scope>(a: &Scope<'scope, '_>, read: usize, written: usize) -> Value<
     result.into()
 }
 
-pub(super) fn set_from_hex<'scope>(
-    a: &mut Scope<'scope, '_>,
-    this: Value<'scope>,
-    args: &[Value<'scope>],
-) -> Result<Value<'scope>, Error> {
+pub(super) fn set_from_hex<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let view = view(a, this)?;
     a.require_mutable_buffer(view.buffer)?;
     let input = input(a, args.at(0))?;
@@ -304,11 +264,7 @@ pub(super) fn set_from_hex<'scope>(
     Ok(written(a, bytes.len() * 2, bytes.len()))
 }
 
-pub(super) fn to_base64<'scope>(
-    a: &mut Scope<'scope, '_>,
-    this: Value<'scope>,
-    args: &[Value<'scope>],
-) -> Result<Value<'scope>, Error> {
+pub(super) fn to_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let view = view(a, this)?;
     let options = args.at(0);
     let alphabet = Alphabet::option(a, options)?;
@@ -320,12 +276,7 @@ pub(super) fn to_base64<'scope>(
             unreachable!("typed array backing");
         };
         if let Some(backing @ Backing::Shared(_)) = buffer.bytes_mut() {
-            encode(
-                len,
-                |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"),
-                alphabet,
-                omit_padding,
-            )
+            encode(len, |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"), alphabet, omit_padding)
         } else {
             let backing = buffer.bytes().expect("validated attached buffer");
             encode(len, |i| backing[view.offset + i], alphabet, omit_padding)

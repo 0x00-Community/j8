@@ -114,11 +114,7 @@ const CASES: &[Case] = &[
         text: "function chars() { let n = 0; let last = ''; for (let i = 0; i < 200; i++) { const s = String.fromCharCode(97 + (i % 26)); n += s.length; last = s; } return n + ':' + last + ':' + String.fromCharCode(0x10041) + ':' + String.fromCharCode(-1).charCodeAt(0); } chars()",
         want: "200:r:A:65535",
     },
-    Case {
-        what: "+= of a string and a number",
-        text: "function plusEq() { let s = 'k'; s += 12; s += true; let n = 3; n += 'x'; return s + '|' + n; } plusEq()",
-        want: "k12true|3x",
-    },
+    Case { what: "+= of a string and a number", text: "function plusEq() { let s = 'k'; s += 12; s += true; let n = 3; n += 'x'; return s + '|' + n; } plusEq()", want: "k12true|3x" },
     Case {
         what: "a getter and a data property added to Object.prototype under a name a string site reads",
         text: "function objproto() { function read(x) { 'use strict'; return x.added; } let out = ''; for (let i = 0; i < 60; i++) { if (i === 15) Object.defineProperty(Object.prototype, 'added', { configurable: true, get() { 'use strict'; return 'O' + typeof this + this; } }); out = String(read('xy')); } delete Object.prototype.added; function data(x) { return x.flag; } let flag = ''; for (let i = 0; i < 60; i++) { if (i === 15) Object.prototype.flag = 'P'; flag = String(data('xy')); } delete Object.prototype.flag; return out + ':' + flag; } objproto()",
@@ -213,7 +209,8 @@ fn the_same_constant_in_two_realms() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let a = Bare::runtime(set, Executor::default()).expect("realm a");
         let b = Bare::runtime(set, Executor::default()).expect("realm b");
-        let script = "function word() { return 'hello-world'; } const m = new Map(); m.set(word(), 1); const s = '\\uD800'; [word() === 'hello-world', m.get(word()), s.length, s.charCodeAt(0)].join(':')";
+        let script =
+            "function word() { return 'hello-world'; } const m = new Map(); m.set(word(), 1); const s = '\\uD800'; [word() === 'hello-world', m.get(word()), s.length, s.charCodeAt(0)].join(':')";
         let va = a.eval(script, "a.js").expect("realm a script");
         let vb = b.eval(script, "b.js").expect("realm b script");
         assert_eq!(a.text(&va), "true:1:1:55296");

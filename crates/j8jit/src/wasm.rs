@@ -4,15 +4,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use crate::stencil::{HoleKind, Stencil, Stencils};
 use j8bytecode::{Decoded, OperandValue, WasmBytecode};
 use j8executor::{WasmCtx, WasmJitFunction, WasmMachine, WasmScalar, WasmTier};
 use j8lockfree::{AtomicRefCell, OnceBox};
-use crate::stencil::{HoleKind, Stencil, Stencils};
 
-use crate::asm::{Alu, Asm, Cc, Label, RAX, RCX, RBP, RDI, RSI, R15};
+use crate::Compiler;
+use crate::asm::{Alu, Asm, Cc, Label, R15, RAX, RBP, RCX, RDI, RSI};
 use crate::live::Template;
 use crate::runtime::Arena;
-use crate::Compiler;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ib {

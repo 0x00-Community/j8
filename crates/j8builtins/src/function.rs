@@ -1,8 +1,8 @@
-use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, CodeKind, Error, Native, ObjectKind, Property, Slot, Value};
+use j8framework::{CodeKind, Error, Native, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 

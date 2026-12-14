@@ -6,8 +6,8 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Part, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 use crate::stencil::{Hole, HoleKind, Stencil, StencilEmit};
@@ -253,8 +253,6 @@ impl Pool {
     const SCRATCH: [Gpr; 2] = [Gpr::R10, Gpr::R11];
     const XMM: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 }
-
-
 
 struct Lower<'b, 'a> {
     body: &'b SsaCfg<'a>,

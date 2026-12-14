@@ -37,13 +37,41 @@ unsafe extern "C" {
     fn napi_create_async_work(env: *mut Env, resource: Handle, name: Handle, execute: Execute, complete: Complete, data: *mut c_void, result: *mut *mut c_void) -> Status;
     fn napi_queue_async_work(env: *mut Env, work: *mut c_void) -> Status;
     fn napi_delete_async_work(env: *mut Env, work: *mut c_void) -> Status;
-    fn napi_create_threadsafe_function(env: *mut Env, f: Handle, resource: Handle, name: Handle, max: usize, threads: usize, fin_data: *mut c_void, fin: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>, context: *mut c_void, call_js: CallJs, result: *mut *mut c_void) -> Status;
+    fn napi_create_threadsafe_function(
+        env: *mut Env,
+        f: Handle,
+        resource: Handle,
+        name: Handle,
+        max: usize,
+        threads: usize,
+        fin_data: *mut c_void,
+        fin: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>,
+        context: *mut c_void,
+        call_js: CallJs,
+        result: *mut *mut c_void,
+    ) -> Status;
     fn napi_call_threadsafe_function(f: *mut c_void, data: *mut c_void, blocking: i32) -> Status;
     fn napi_release_threadsafe_function(f: *mut c_void, mode: i32) -> Status;
     fn napi_ref_threadsafe_function(env: *mut Env, f: *mut c_void) -> Status;
     fn napi_unref_threadsafe_function(env: *mut Env, f: *mut c_void) -> Status;
-    fn node_api_create_external_string_latin1(env: *mut Env, str: *const c_char, length: usize, cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>, hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Status;
-    fn node_api_create_external_string_utf16(env: *mut Env, str: *const u16, length: usize, cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>, hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Status;
+    fn node_api_create_external_string_latin1(
+        env: *mut Env,
+        str: *const c_char,
+        length: usize,
+        cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>,
+        hint: *mut c_void,
+        result: *mut Handle,
+        copied: *mut bool,
+    ) -> Status;
+    fn node_api_create_external_string_utf16(
+        env: *mut Env,
+        str: *const u16,
+        length: usize,
+        cb: Option<unsafe extern "C" fn(*mut Env, *mut c_void, *mut c_void)>,
+        hint: *mut c_void,
+        result: *mut Handle,
+        copied: *mut bool,
+    ) -> Status;
 }
 
 const SUM_TO: u32 = 1000;
@@ -112,10 +140,7 @@ unsafe fn bounded(env: *mut Env, callback: Handle, threads: usize) -> *mut c_voi
     let mut name = Handle::default();
     let resource = c"bounded-tsfn";
     assert_eq!(unsafe { napi_create_string_utf8(env, resource.as_ptr(), resource.to_bytes().len(), &raw mut name) }, Status::Ok);
-    assert_eq!(
-        unsafe { napi_create_threadsafe_function(env, callback, Handle::default(), name, 1, threads, null_mut(), None, null_mut(), Some(call_js), &raw mut function) },
-        Status::Ok,
-    );
+    assert_eq!(unsafe { napi_create_threadsafe_function(env, callback, Handle::default(), name, 1, threads, null_mut(), None, null_mut(), Some(call_js), &raw mut function) }, Status::Ok,);
     function
 }
 

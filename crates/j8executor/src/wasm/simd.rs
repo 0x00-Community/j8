@@ -84,7 +84,16 @@ pub struct Vector<'a, 'b, 'scope> {
 }
 
 impl Vector<'_, '_, '_> {
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::float_cmp, clippy::cast_lossless, reason = "one arm per SIMD bytecode, lane-wise with WebAssembly's wrapping semantics")]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        clippy::cast_lossless,
+        reason = "one arm per SIMD bytecode, lane-wise with WebAssembly's wrapping semantics"
+    )]
     pub fn run(self, d: &Decoded<WasmBytecode>, bits: &[u64]) -> Result<(), WasmTrap> {
         let (fp, instance) = (self.fp, self.instance);
         let o = d.operands;
@@ -341,7 +350,9 @@ impl Vector<'_, '_, '_> {
             WasmBytecode::S128AndNot => v!(0) = v!(1) & !v!(2),
             WasmBytecode::S128Or => v!(0) = v!(1) | v!(2),
             WasmBytecode::S128Xor => v!(0) = v!(1) ^ v!(2),
-            WasmBytecode::S128Select | WasmBytecode::I8x16RelaxedLaneSelect | WasmBytecode::I16x8RelaxedLaneSelect | WasmBytecode::I32x4RelaxedLaneSelect | WasmBytecode::I64x2RelaxedLaneSelect => v!(0) = pick(v!(1), v!(2), v!(3)),
+            WasmBytecode::S128Select | WasmBytecode::I8x16RelaxedLaneSelect | WasmBytecode::I16x8RelaxedLaneSelect | WasmBytecode::I32x4RelaxedLaneSelect | WasmBytecode::I64x2RelaxedLaneSelect => {
+                v!(0) = pick(v!(1), v!(2), v!(3))
+            }
             WasmBytecode::V128AnyTrue => s!(0) = u64::from(v!(1) != 0),
             WasmBytecode::I8x16Abs => map1!(i8, 16, |x| x.wrapping_abs()),
             WasmBytecode::I8x16Neg => map1!(i8, 16, |x| x.wrapping_neg()),

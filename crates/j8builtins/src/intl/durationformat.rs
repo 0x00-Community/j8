@@ -394,12 +394,15 @@ impl Record {
 
     fn decimal(&self, unit: Unit) -> Decimal {
         let x = self.0[unit.index()];
-        Self::exact(x).and_then(|i| Decimal::try_from_str(&format!("{}", i.abs())).ok()).map_or_else(|| Decimal::from(0u8), |mut d| {
-            if x < 0.0 {
-                d.sign = fixed_decimal::Sign::Negative;
-            }
-            d
-        })
+        Self::exact(x).and_then(|i| Decimal::try_from_str(&format!("{}", i.abs())).ok()).map_or_else(
+            || Decimal::from(0u8),
+            |mut d| {
+                if x < 0.0 {
+                    d.sign = fixed_decimal::Sign::Negative;
+                }
+                d
+            },
+        )
     }
 
     fn fraction(&self, unit: Unit) -> Decimal {
@@ -468,11 +471,8 @@ impl DurationFormats {
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let d = Self::settings(a, this, "Intl.DurationFormat.prototype.resolvedOptions")?;
         let o = a.object();
-        let mut fields: Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", a.string(&d.locale).into()),
-            ("numberingSystem", a.string(&d.numbering_system).into()),
-            ("style", a.string(d.style.name()).into()),
-        ];
+        let mut fields: Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", a.string(&d.locale).into()), ("numberingSystem", a.string(&d.numbering_system).into()), ("style", a.string(d.style.name()).into()),];
         for unit in Unit::ALL {
             let (style, display) = d.units[unit.index()];
             let style = if style == UnitStyle::Fractional { UnitStyle::Numeric } else { style };

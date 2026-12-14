@@ -43,27 +43,27 @@ pub(crate) struct Names;
 
 impl Names {
     pub(crate) fn last_segment(ty: &Type) -> Option<String> {
-    match ty {
-        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
-        Type::Reference(r) => Self::last_segment(&r.elem),
-        _ => None,
-    }
+        match ty {
+            Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+            Type::Reference(r) => Self::last_segment(&r.elem),
+            _ => None,
+        }
     }
 
     pub(crate) fn camel(name: &str) -> String {
-    let mut out = String::new();
-    let mut up = false;
-    for c in name.trim_start_matches("r#").chars() {
-        if c == '_' {
-            up = !out.is_empty();
-        } else if up {
-            out.extend(c.to_uppercase());
-            up = false;
-        } else {
-            out.push(c);
+        let mut out = String::new();
+        let mut up = false;
+        for c in name.trim_start_matches("r#").chars() {
+            if c == '_' {
+                up = !out.is_empty();
+            } else if up {
+                out.extend(c.to_uppercase());
+                up = false;
+            } else {
+                out.push(c);
+            }
         }
-    }
-    out
+        out
     }
 }
 

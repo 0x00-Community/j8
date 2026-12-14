@@ -238,5 +238,4 @@ impl Asm {
     fn ret(&mut self) {
         self.b(0xc3);
     }
-
 }

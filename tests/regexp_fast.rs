@@ -21,14 +21,8 @@ const CASES: &[(&str, &str)] = &[
         "let out = []; for (let i = 0; i < 3; i++) { let r = /ab/g; r.lastIndex = i; out.push(r.lastIndex); } let x = /ab/g; let y = /ab/i; x.lastIndex = 8; out.push(x !== y, x.lastIndex, y.lastIndex, x.flags, y.flags, x.source); function f() { return /ab/g; } function g() { return /ab/g; } let p = f(), q = g(); p.lastIndex = 4; out.push(p !== q, q.lastIndex, f() !== p); out.join('|')",
         "0|1|2|true|8|0|g|i|ab|true|0|true",
     ),
-    (
-        "[/a/.source, /bb/.test('xbb'), /c/i.test('C'), /d/g.flags, /e/m.flags, /f/s.flags, /g/y.flags, /h/u.flags, /i/d.flags, /j/v.flags].join('|')",
-        "a|true|true|g|m|s|y|u|d|v",
-    ),
-    (
-        "let n = 0; for (let i = 0; i < 200; i++) { if (/\\d+/.test('a1') && /o/g.test('o')) n++; } n",
-        "200",
-    ),
+    ("[/a/.source, /bb/.test('xbb'), /c/i.test('C'), /d/g.flags, /e/m.flags, /f/s.flags, /g/y.flags, /h/u.flags, /i/d.flags, /j/v.flags].join('|')", "a|true|true|g|m|s|y|u|d|v"),
+    ("let n = 0; for (let i = 0; i < 200; i++) { if (/\\d+/.test('a1') && /o/g.test('o')) n++; } n", "200"),
     (
         "const text = 'The quick brown fox 123 jumps over the lazy dog 4567 '; let c = 0; for (let i = 0; i < 20; i++) { if (/\\d+/.test(text)) c++; c += text.replace(/o/g, '0').length; } c + '|' + text.replace(/o/g, '0')",
         "1080|The quick br0wn f0x 123 jumps 0ver the lazy d0g 4567 ",
@@ -41,10 +35,7 @@ const CASES: &[(&str, &str)] = &[
         "let r = new RegExp('\\\\d+', 'g'); let q = RegExp('a', 'g'); [r.test('a1b'), r.lastIndex, r.source, r.flags, 'aa'.replace(q, 'b'), q.lastIndex, new RegExp('a', 'i').test('A')].join('|')",
         "true|2|\\d+|g|bb|0|true",
     ),
-    (
-        "let r = /a/g; let s = 'aba'; [r.test(s), r.lastIndex, r.test(s), r.lastIndex, r.test(s), r.lastIndex].join('|')",
-        "true|1|true|3|false|0",
-    ),
+    ("let r = /a/g; let s = 'aba'; [r.test(s), r.lastIndex, r.test(s), r.lastIndex, r.test(s), r.lastIndex].join('|')", "true|1|true|3|false|0"),
     (
         "let r = /a/y; let a = r.test('xa'); let i1 = r.lastIndex; r.lastIndex = 1; let b = r.test('xa'); let i2 = r.lastIndex; let c = /a/y; let d = c.test('aa'); [a, i1, b, i2, d, c.lastIndex].join('|')",
         "false|0|true|2|true|1",
@@ -53,42 +44,21 @@ const CASES: &[(&str, &str)] = &[
         "let a = /a/g; a.lastIndex = NaN; let b = /a/g; b.lastIndex = Infinity; let c = /a/g; c.lastIndex = -1; let d = /a/g; d.lastIndex = 2.9; [a.test('a'), a.lastIndex, b.test('a'), b.lastIndex, c.test('ba'), c.lastIndex, d.test('abaca'), d.lastIndex].join('|')",
         "true|1|false|0|true|2|true|3",
     ),
-    (
-        "let r = /a/g; let n = 0; r.lastIndex = { valueOf() { n++; return 1; } }; let t = r.test('aba'); [t, n, r.lastIndex].join('|')",
-        "true|1|3",
-    ),
-    (
-        "let r = /a/g; let order = []; r.lastIndex = { valueOf() { order.push('li'); return 0; } }; let arg = { toString() { order.push('s'); return 'a'; } }; r.test(arg); order.join(',')",
-        "s,li",
-    ),
+    ("let r = /a/g; let n = 0; r.lastIndex = { valueOf() { n++; return 1; } }; let t = r.test('aba'); [t, n, r.lastIndex].join('|')", "true|1|3"),
+    ("let r = /a/g; let order = []; r.lastIndex = { valueOf() { order.push('li'); return 0; } }; let arg = { toString() { order.push('s'); return 'a'; } }; r.test(arg); order.join(',')", "s,li"),
     (
         "function grab(fn) { try { fn(); return 'no'; } catch (e) { return e.name + ':' + e.message; } } let r = /a/g; Object.freeze(r); let t = grab(() => r.test('a')); let u = grab(() => 'a'.replace(r, 'b')); let q = /a/; Object.freeze(q); [t, u, q.test('a')].join('|')",
         "TypeError:Cannot assign to read only property 'lastIndex'|TypeError:Cannot assign to read only property 'lastIndex'|true",
     ),
-    (
-        "RegExp.prototype.exec = function() { return null; }; let r = /a/g; [r.test('a'), 'a'.replace(r, 'b'), r.lastIndex].join('|')",
-        "false|a|0",
-    ),
+    ("RegExp.prototype.exec = function() { return null; }; let r = /a/g; [r.test('a'), 'a'.replace(r, 'b'), r.lastIndex].join('|')", "false|a|0"),
     (
         "let n = 0; Object.defineProperty(RegExp.prototype, 'global', { configurable: true, get() { n++; return false; } }); let r = /a/g; let a = r.test('aa'); let i1 = r.lastIndex; let b = r.test('aa'); let i2 = r.lastIndex; let s = 'aa'.replace(/a/g, 'b'); [a, i1, b, i2, s, n > 0].join('|')",
         "true|1|true|2|ba|true",
     ),
-    (
-        "RegExp.prototype[Symbol.replace] = function() { return 'X'; }; let r = /\\d/; [r.test('1'), 'ab'.replace(r, 'Q')].join('|')",
-        "true|X",
-    ),
-    (
-        "let r = /a/; r.exec = function() { return null; }; String(r.test('a'))",
-        "false",
-    ),
-    (
-        "let r = /a/g; r[Symbol('q')] = 1; [r.test('a'), 'aa'.replace(r, 'b')].join('|')",
-        "true|bb",
-    ),
-    (
-        "class R extends RegExp {} let r = new R('a', 'g'); [r.test('ab'), r.lastIndex, 'aa'.replace(r, 'b'), r.source, r.flags].join('|')",
-        "true|1|bb|a|g",
-    ),
+    ("RegExp.prototype[Symbol.replace] = function() { return 'X'; }; let r = /\\d/; [r.test('1'), 'ab'.replace(r, 'Q')].join('|')", "true|X"),
+    ("let r = /a/; r.exec = function() { return null; }; String(r.test('a'))", "false"),
+    ("let r = /a/g; r[Symbol('q')] = 1; [r.test('a'), 'aa'.replace(r, 'b')].join('|')", "true|bb"),
+    ("class R extends RegExp {} let r = new R('a', 'g'); [r.test('ab'), r.lastIndex, 'aa'.replace(r, 'b'), r.source, r.flags].join('|')", "true|1|bb|a|g"),
     (
         "let r = /a/g; let proto = Object.create(RegExp.prototype); proto.exec = function() { return null; }; Object.setPrototypeOf(r, proto); [String(r.test('a')), 'aa'.replace(r, 'b')].join('|')",
         "false|aa",
@@ -117,10 +87,7 @@ const CASES: &[(&str, &str)] = &[
         "['\\u00e9\\u00e9'.replace(/\\u00e9/g, 'e'), 'ab'.replace(/a/, '\\u00e9'), '\\u{1F600}'.replace(/./gu, 'x'), '\\u{1F600}'.replace(/./g, 'x'), '\\u{1F600}'.replace(/(?:)/gu, '-'), 'a\\u{1F600}b'.replace(/\\u{1F600}/gu, 'x')].join('|')",
         "ee|\u{e9}b|x|xx|-\u{1F600}-|axb",
     ),
-    (
-        "const s = '\\u{1F600}'.replace(/(?:)/g, '-'); Array.from({length: s.length}, (_, i) => s.charCodeAt(i)).join(',')",
-        "45,55357,45,56832,45",
-    ),
+    ("const s = '\\u{1F600}'.replace(/(?:)/g, '-'); Array.from({length: s.length}, (_, i) => s.charCodeAt(i)).join(',')", "45,55357,45,56832,45"),
     (
         "let a = 'hi'.replace(/i/, '!'); let b = 'abcdefghijklmnopqrstuvwxyz'.replace(/z/g, '0123456789'); [a.length, a.charCodeAt(1), a[0], a.codePointAt(0), b.length, b.charCodeAt(34), b[0], b.codePointAt(26)].join('|')",
         "2|33|h|104|35|57|a|49",
@@ -137,26 +104,14 @@ const CASES: &[(&str, &str)] = &[
         "let a = 'hello'; let b = '\\u00e9'; let c = '\\u{1F600}'; let d = 'ab'.replace(/b/, 'c'); let e = 'ab'.replace(/b/, '\\u00e9'); let f = '\\u00e9' + 'a'; let g = 'a' + '\\u{1F600}'; [a.length, a.charCodeAt(1), a[1], a.codePointAt(1), b.length, b.charCodeAt(0), b[0], b.codePointAt(0), c.length, c.charCodeAt(0), c.charCodeAt(1), c.codePointAt(0), d.length, d.charCodeAt(1), d[0], d.codePointAt(0), e.length, e.charCodeAt(1), e.codePointAt(1), f.length, f.charCodeAt(0), f[1], f.codePointAt(0), g.length, g.charCodeAt(1), g.codePointAt(1)].join('|')",
         "5|101|e|101|1|233|\u{e9}|233|2|55357|56832|128512|2|99|a|97|2|233|233|2|233|a|233|3|55357|128512",
     ),
-    (
-        "['a-b-c'.split(/-/).join(','), 'a-b-c'.split(/-/, 2).join(','), 'aba'.match(/a/g).join(','), 'a1b2'.match(/\\d/g).join(','), 'aba'.match(/a/)[0]].join('|')",
-        "a,b,c|a,b|a,a|1,2|a",
-    ),
-    (
-        "let r = /a/g; Object.defineProperty(r, 'global', { value: false }); let m = 'aa'.match(r); m.length + ':' + m[0]",
-        "1:a",
-    ),
+    ("['a-b-c'.split(/-/).join(','), 'a-b-c'.split(/-/, 2).join(','), 'aba'.match(/a/g).join(','), 'a1b2'.match(/\\d/g).join(','), 'aba'.match(/a/)[0]].join('|')", "a,b,c|a,b|a,a|1,2|a"),
+    ("let r = /a/g; Object.defineProperty(r, 'global', { value: false }); let m = 'aa'.match(r); m.length + ':' + m[0]", "1:a"),
     (
         "let r = /a/y; r.lastIndex = 1; let s = 'ba'.replace(r, 'X'); let g = /a/gy; let t = 'aaba'.replace(g, '0'); let h = /a/gy; let u = 'ba'.replace(h, 'X'); [s, r.lastIndex, t, g.lastIndex, u, h.lastIndex].join('|')",
         "bX|2|00ba|0|ba|0",
     ),
-    (
-        "let r = /a/; r.lastIndex = 5; let s = 'a'.replace(r, 'b'); let g = /a/g; g.lastIndex = 5; let t = 'a'.replace(g, 'b'); [s, r.lastIndex, t, g.lastIndex].join('|')",
-        "b|5|b|0",
-    ),
-    (
-        "['AbC'.replace(/b/gi, 'x'), 'AbC'.replace(/b/i, 'x'), 'a\\nb'.replace(/^b/m, 'x'), 'a\\nb'.replace(/a.b/s, 'x'), 'ab'.replace(/a/d, 'x')].join('|')",
-        "AxC|AxC|a\nx|x|xb",
-    ),
+    ("let r = /a/; r.lastIndex = 5; let s = 'a'.replace(r, 'b'); let g = /a/g; g.lastIndex = 5; let t = 'a'.replace(g, 'b'); [s, r.lastIndex, t, g.lastIndex].join('|')", "b|5|b|0"),
+    ("['AbC'.replace(/b/gi, 'x'), 'AbC'.replace(/b/i, 'x'), 'a\\nb'.replace(/^b/m, 'x'), 'a\\nb'.replace(/a.b/s, 'x'), 'ab'.replace(/a/d, 'x')].join('|')", "AxC|AxC|a\nx|x|xb"),
     (
         "const show = v => v === null ? 'null' : v.join(','); ['abc'.match(/z/g), 'abc'.match(/z/), 'aba'.match(/a/g), 'a'.match(/^a|a$/g), 'aa'.match(/a/g), 'ab'.match(/(?:)/g), 'ab'.match(/x*/g), 'abx'.match(/x*/g), 'a b'.match(/\\b/g)].map(show).join('|')",
         "null|null|a,a|a|a,a|,,|,,|,,x,|,,,",
@@ -221,30 +176,15 @@ const CASES: &[(&str, &str)] = &[
         "let n = 0; Object.defineProperty(RegExp.prototype, 'unicode', { configurable: true, get() { n++; return false; } }); let s = '\\u{1F600}'.split(/(?:)/u); let codes = s.map(p => { let c = []; for (let i = 0; i < p.length; i++) c.push(p.charCodeAt(i)); return c.join('.'); }); [codes.join(','), n, '\\u{1F600}'.match(/(?:)/gu).length].join('|')",
         "55357,56832|1|2",
     ),
-    (
-        "RegExp.prototype[Symbol.split] = function() { return 'X'; }; ['a-b'.split(/-/), 'ab'.match(/a/g).join(','), 'ab'.search(/b/)].join('|')",
-        "X|a|1",
-    ),
-    (
-        "delete RegExp.prototype[Symbol.split]; let t; try { t = 'a-b'.split(/-/).join(','); } catch (e) { t = e.name; } let m = 'ab'.match(/a/g).join(','); [t, m].join('|')",
-        "a-b|a",
-    ),
+    ("RegExp.prototype[Symbol.split] = function() { return 'X'; }; ['a-b'.split(/-/), 'ab'.match(/a/g).join(','), 'ab'.search(/b/)].join('|')", "X|a|1"),
+    ("delete RegExp.prototype[Symbol.split]; let t; try { t = 'a-b'.split(/-/).join(','); } catch (e) { t = e.name; } let m = 'ab'.match(/a/g).join(','); [t, m].join('|')", "a-b|a"),
     (
         "delete RegExp.prototype[Symbol.match]; let t; try { 'ab'.match(/a/); t = 'no'; } catch (e) { t = e.name + ':' + e.message; } [t, 'a-b'.split(/-/).join(',')].join('|')",
         "TypeError:undefined is not a function|a,b",
     ),
-    (
-        "RegExp.prototype[Symbol.search] = function() { return 9; }; ['ab'.search(/b/), 'ab'.match(/a/)[0]].join('|')",
-        "9|a",
-    ),
-    (
-        "delete RegExp.prototype[Symbol.search]; let t; try { 'ab'.search(/b/); t = 'no'; } catch (e) { t = e.name + ':' + e.message; } t",
-        "TypeError:undefined is not a function",
-    ),
-    (
-        "let n = 0; RegExp.prototype[Symbol.matchAll] = function() { n++; return { next() { return { done: true }; } }; }; 'ab'.matchAll(/a/g); String(n)",
-        "1",
-    ),
+    ("RegExp.prototype[Symbol.search] = function() { return 9; }; ['ab'.search(/b/), 'ab'.match(/a/)[0]].join('|')", "9|a"),
+    ("delete RegExp.prototype[Symbol.search]; let t; try { 'ab'.search(/b/); t = 'no'; } catch (e) { t = e.name + ':' + e.message; } t", "TypeError:undefined is not a function"),
+    ("let n = 0; RegExp.prototype[Symbol.matchAll] = function() { n++; return { next() { return { done: true }; } }; }; 'ab'.matchAll(/a/g); String(n)", "1"),
     (
         "let r = /a/g; r[Symbol('q')] = 1; r.lastIndex = 5; let se = 'ba'.search(r); let after = r.lastIndex; let m = 'aa'.match(r); let sp = 'a-a'.split(r); [se, after, m.join(','), sp.join(','), r.lastIndex].join('|')",
         "1|5|a,a|,-,|0",

@@ -1,12 +1,12 @@
-use alloc::sync::Arc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
-use crate::{Collect, ScopeLocal, Mutation};
+use crate::{Collect, Mutation, ScopeLocal};
 
 const INLINE: usize = 22;
 
@@ -251,11 +251,7 @@ impl<'scope> JsStr<'scope> {
     }
 
     pub fn source_text(&self) -> String {
-        if self.lone_surrogates() {
-            HiddenSurrogates::hide(self.encode_utf16())
-        } else {
-            String::from(self.as_str())
-        }
+        if self.lone_surrogates() { HiddenSurrogates::hide(self.encode_utf16()) } else { String::from(self.as_str()) }
     }
 
     pub fn encode_utf16(&self) -> impl Iterator<Item = u16> + Clone + '_ {

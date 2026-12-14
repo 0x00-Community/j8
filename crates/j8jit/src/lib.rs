@@ -19,27 +19,27 @@ macro_rules! sysv {
 }
 
 mod aarch64;
-mod build;
 mod asm;
+mod build;
 mod cfg;
 mod codegen;
 mod compile;
 mod helper;
 mod ir;
 mod live;
-mod stitch;
 mod opt;
 mod runtime;
 mod stencil;
+mod stitch;
 mod wasm;
 mod x86_64;
 
+pub use aarch64::AArch64Emit;
 pub use build::Kind;
 pub use compile::{Backend, CompileError, Compiler, MachineCode};
 pub use helper::Helper as NumberHelper;
-pub use aarch64::AArch64Emit;
-pub use x86_64::{X86_64Code, X86_64Emit, X86_64Reloc};
 pub use wasm::WasmJit;
+pub use x86_64::{X86_64Code, X86_64Emit, X86_64Reloc};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -50,9 +50,9 @@ use core::cell::RefCell;
 use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
-use build::{Builder, Hints, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE};
+use build::{Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints};
+use codegen::{RESUMED, RETURNED, Reason, THREW};
 use ir::{FrameState, Helper, Op, Rep, V};
-use codegen::{Reason, RESUMED, RETURNED, THREW};
 use runtime::{Arena, Ctx, Trampolines};
 
 #[derive(Clone, Copy, Debug)]
@@ -147,7 +147,18 @@ impl Default for Jit {
 
 impl From<u32> for Jit {
     fn from(threshold: u32) -> Self {
-        Self { threshold, debug: Debug::from_env(), ctx: core::cell::Cell::new(None), ctxs: RefCell::new(Vec::new()), floor: core::cell::Cell::new(0), epoch: core::cell::Cell::new(1), entries: core::cell::Cell::new(0), st: RefCell::new(State::default()), stencils: core::cell::OnceCell::new(), wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))) }
+        Self {
+            threshold,
+            debug: Debug::from_env(),
+            ctx: core::cell::Cell::new(None),
+            ctxs: RefCell::new(Vec::new()),
+            floor: core::cell::Cell::new(0),
+            epoch: core::cell::Cell::new(1),
+            entries: core::cell::Cell::new(0),
+            st: RefCell::new(State::default()),
+            stencils: core::cell::OnceCell::new(),
+            wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))),
+        }
     }
 }
 
@@ -496,17 +507,27 @@ impl Jit {
             st.calls.push((h, arity[i]));
         }
         let native = matches!(kind, Kind::Native(_));
-        let consts = built.graph.insts.iter().map(|i| match &i.op {
-            Op::I32(x) if i.rep == Rep::Bool => Some(u64::from(*x != 0)),
-            Op::I32(x) => Some(f64::from(*x).to_bits()),
-            Op::F64(x) => Some(x.to_bits()),
-            Op::Word(w) => Some(*w),
-            _ => None,
-        }).collect();
-        let reps = built.graph.insts.iter().map(|i| match i.op {
-            Op::I32(_) | Op::F64(_) if i.rep != Rep::Bool => Rep::Word,
-            _ => i.rep,
-        }).collect();
+        let consts = built
+            .graph
+            .insts
+            .iter()
+            .map(|i| match &i.op {
+                Op::I32(x) if i.rep == Rep::Bool => Some(u64::from(*x != 0)),
+                Op::I32(x) => Some(f64::from(*x).to_bits()),
+                Op::F64(x) => Some(x.to_bits()),
+                Op::Word(w) => Some(*w),
+                _ => None,
+            })
+            .collect();
+        let reps = built
+            .graph
+            .insts
+            .iter()
+            .map(|i| match i.op {
+                Op::I32(_) | Op::F64(_) if i.rep != Rep::Bool => Rep::Word,
+                _ => i.rep,
+            })
+            .collect();
         let hints: Vec<Option<(FuncId, u32)>> = lowered.exits.iter().map(|e| e.hint.and_then(|h| built.graph.states[h as usize].frames.last().map(|fr| (fr.func, fr.pc)))).collect();
         let meta = Rc::new(Meta { states: core::mem::take(&mut built.graph.states), reps, consts });
         let values = lowered.values;
@@ -602,7 +623,15 @@ impl Tier for Jit {
         Some(self.wasm.clone())
     }
 
-    fn call<'scope>(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'scope, '_>, f: FuncId, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Result<Value<'scope>, j8framework::Error>> {
+    fn call<'scope>(
+        &self,
+        exe: &j8executor::Executor,
+        a: &mut j8framework::Scope<'scope, '_>,
+        f: FuncId,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: &[Value<'scope>],
+    ) -> Option<Result<Value<'scope>, j8framework::Error>> {
         let func = exe.jit_function(f);
         let formals = usize::from(func.shared().formal_parameters);
         if formals > 3 || !func.plain() || func.class_constructor() || !self.stack_room() {
@@ -636,7 +665,14 @@ impl Tier for Jit {
         })
     }
 
-    fn callback<'scope>(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'scope, '_>, func: j8executor::JitFunction<'_>, callee: Value<'scope>, this: Value<'scope>) -> Option<j8framework::Callback<'scope>> {
+    fn callback<'scope>(
+        &self,
+        exe: &j8executor::Executor,
+        a: &mut j8framework::Scope<'scope, '_>,
+        func: j8executor::JitFunction<'_>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+    ) -> Option<j8framework::Callback<'scope>> {
         let arity = usize::from(func.shared().formal_parameters);
         if arity > 3 || !func.plain() || func.class_constructor() || !self.stack_room() {
             return None;

@@ -3,10 +3,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Bytecode, Constant, OperandValue, SharedFunction};
-use j8framework::{Scope, Closure, Error, FuncId, JsEnv, JsObject, ShapeKey, Value};
+use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{GlobalFeedback, PropertyFeedback, StringFeedback};
-use crate::{Args, Budget, Executor, Frame, Loaded, State, STACK_LIMIT, WasmTier};
+use crate::{Args, Budget, Executor, Frame, Loaded, STACK_LIMIT, State, WasmTier};
 
 pub trait Tier {
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered;

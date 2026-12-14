@@ -22,16 +22,16 @@ use collator::Collation;
 pub(crate) use collator::{Cases, Collators};
 use datetime::DateTimeFormat;
 pub(crate) use datetime::DateTimeFormats;
-use listformat::ListFormats;
-use ilocale::Locales;
 use displaynames::DisplayNamesBuiltins;
 use durationformat::DurationFormats;
+use ilocale::Locales;
+use listformat::ListFormats;
 use locale::Tags;
-use relativetime::RelativeTimeFormats;
-use segmenter::{ITERATOR_PROTO_SLOT, SEGMENTS_PROTO_SLOT, Segmenters};
 use number::NumberFormat;
 pub(crate) use number::NumberFormats;
 use plural::PluralRulesBuiltins;
+use relativetime::RelativeTimeFormats;
+use segmenter::{ITERATOR_PROTO_SLOT, SEGMENTS_PROTO_SLOT, Segmenters};
 pub(crate) use zone::Zone;
 
 struct Intl;
@@ -41,7 +41,6 @@ impl Intl {
         let list: Vec<String> = Tags::list(a, args.at(0))?.iter().map(alloc::string::ToString::to_string).collect();
         Ok(Tags::strings(a, &list))
     }
-
 
     fn supported_values_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let key = a.to_string(args.at(0))?;
@@ -122,7 +121,8 @@ impl<'scope> Installer<'_, 'scope> {
         let mut slots = alloc::vec![Value::Undefined; 2];
         slots[SEGMENTS_PROTO_SLOT] = segments.into();
         slots[ITERATOR_PROTO_SLOT] = iterator.into();
-        let segment = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Segmenters::segment, slots, constructor: false }), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
+        let segment =
+            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Segmenters::segment, slots, constructor: false }), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
         r.name_function(self.mc, segment, "segment", Some(1));
         self.set(segmenter, "segment", segment.into());
         self.method(segmenter, "resolvedOptions", Segmenters::resolved_options, 0);
@@ -148,7 +148,8 @@ impl<'scope> Installer<'_, 'scope> {
         let r = self.context;
         let locale = self.service(intl, "Locale", Locales::construct, None, "Intl.Locale", 1);
         for (name, f) in [("maximize", Locales::maximize as j8framework::ClosureFn), ("minimize", Locales::minimize)] {
-            let c = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![locale.into()], constructor: false }), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
+            let c = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![locale.into()], constructor: false }), proto: Some(r.function_proto), ..ObjectData::default() }
+                .alloc(self.mc);
             r.name_function(self.mc, c, name, Some(0));
             self.set(locale, name, c.into());
         }

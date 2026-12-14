@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use wast::lexer::Lexer;
-use wast::parser::{self, ParseBuffer};
 use j8bytecode::{WasmFuncType, WasmGlobalType, WasmHeapType, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8compiler::{CompileWasm, WasmError, WasmErrorKind};
-use j8executor::{FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCompiled, WasmExtern, WasmFunc, WasmHost, WasmInstantiateError, WasmLinkError, WasmRef, WasmStore, WasmThrow, WasmTrap, WasmTypes, WasmValue};
+use j8executor::{
+    FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCompiled, WasmExtern, WasmFunc, WasmHost, WasmInstantiateError, WasmLinkError, WasmRef, WasmStore,
+    WasmThrow, WasmTrap, WasmTypes, WasmValue,
+};
 use j8framework::{CreateParams, Isolate, Mutation, ScopeGlobal};
 use j8platform::DefaultPlatform;
 use wast::core::{NanPattern, V128Pattern, WastArgCore, WastRetCore};
-use wast::token::{Id, F32, F64};
+use wast::lexer::Lexer;
+use wast::parser::{self, ParseBuffer};
+use wast::token::{F32, F64, Id};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm-testsuite");
@@ -150,14 +153,14 @@ impl<'p> Spec<'p> {
                 j
             }),
             st: State {
-            types: None,
-            spectest: HashMap::new(),
-            modules: HashMap::new(),
-            instances: Vec::new(),
-            named: HashMap::new(),
-            registered: HashMap::new(),
-            current: None,
-            collect: std::env::var_os(COLLECT_ENV).is_some(),
+                types: None,
+                spectest: HashMap::new(),
+                modules: HashMap::new(),
+                instances: Vec::new(),
+                named: HashMap::new(),
+                registered: HashMap::new(),
+                current: None,
+                collect: std::env::var_os(COLLECT_ENV).is_some(),
             },
         };
         s.reset();
@@ -172,8 +175,21 @@ impl<'p> Spec<'p> {
         self.st.registered.clear();
         self.st.current = None;
         let i32t = WasmValType::I32;
-        let prints = [("print", &[][..]), ("print_i32", &[i32t][..]), ("print_i64", &[WasmValType::I64][..]), ("print_f32", &[WasmValType::F32][..]), ("print_f64", &[WasmValType::F64][..]), ("print_i32_f32", &[i32t, WasmValType::F32][..]), ("print_f64_f64", &[WasmValType::F64, WasmValType::F64][..])];
-        let globals = [("global_i32", i32t, WasmValue::I32(666)), ("global_i64", WasmValType::I64, WasmValue::I64(666)), ("global_f32", WasmValType::F32, WasmValue::F32(666.6_f32.to_bits())), ("global_f64", WasmValType::F64, WasmValue::F64(666.6_f64.to_bits()))];
+        let prints = [
+            ("print", &[][..]),
+            ("print_i32", &[i32t][..]),
+            ("print_i64", &[WasmValType::I64][..]),
+            ("print_f32", &[WasmValType::F32][..]),
+            ("print_f64", &[WasmValType::F64][..]),
+            ("print_i32_f32", &[i32t, WasmValType::F32][..]),
+            ("print_f64_f64", &[WasmValType::F64, WasmValType::F64][..]),
+        ];
+        let globals = [
+            ("global_i32", i32t, WasmValue::I32(666)),
+            ("global_i64", WasmValType::I64, WasmValue::I64(666)),
+            ("global_f32", WasmValType::F32, WasmValue::F32(666.6_f32.to_bits())),
+            ("global_f64", WasmValType::F64, WasmValue::F64(666.6_f64.to_bits())),
+        ];
         let funcref = WasmRefType { nullable: true, heap: WasmHeapType::Func };
         let spectest = &mut self.st.spectest;
         self.st.types = Some(self.isolate.scope(|mc| {
@@ -282,9 +298,7 @@ impl<'p> Spec<'p> {
             let Some(WasmExtern::Func(f)) = WasmStore::export(mc.fetch(&this.instances[inst]).get(), inv.name) else { return Run::Broken };
             let ty = store.func_type(f.get());
             match store.invoke(f, &args) {
-                Ok(v) if v.len() == ty.results.len() => {
-                    Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect())
-                }
+                Ok(v) if v.len() == ty.results.len() => Run::Values(ty.results.iter().zip(v).map(|(&t, w)| store.value(t, w)).collect()),
                 Ok(_) | Err(WasmThrow::Trap(WasmTrap::Unsupported)) => Run::Broken,
                 Err(t) => Run::Trap(t),
             }
@@ -368,8 +382,7 @@ impl<'p> Spec<'p> {
         match trap {
             WasmTrap::NullReference => message == "null function reference",
             // The reference runner may append the element index to this trap.
-            WasmTrap::UninitializedElement => message.strip_prefix("uninitialized element ")
-                .is_some_and(|index| index.parse::<u32>().is_ok()),
+            WasmTrap::UninitializedElement => message.strip_prefix("uninitialized element ").is_some_and(|index| index.parse::<u32>().is_ok()),
             _ => false,
         }
     }

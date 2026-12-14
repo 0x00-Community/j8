@@ -1,7 +1,7 @@
 use core::any::TypeId;
 use core::ptr::NonNull;
 
-use j8framework::{Scope, CellMut, CellRef, Error, ErrorKind, GcCell, Host, HostData, HostObject, JsObject, Native, NativeFn, ObjectData, ObjectKind, Property, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{CellMut, CellRef, Error, ErrorKind, GcCell, Host, HostData, HostObject, JsObject, Native, NativeFn, ObjectData, ObjectKind, Property, Scope, Slot, Trace, Tracer, Value, ValueKind};
 
 #[derive(Clone, Copy)]
 pub enum Member {

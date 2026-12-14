@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::ScopeLocal;
 
-use crate::{Scope, Capability, Error, ErrorKind, HostReaction, Job, JsObject, ObjectData, ObjectKind, Reaction, Request, Resume, Settled, Static, Step, Value};
+use crate::{Capability, Error, ErrorKind, HostReaction, Job, JsObject, ObjectData, ObjectKind, Reaction, Request, Resume, Scope, Settled, Static, Step, Value};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn new_promise(&self) -> JsObject<'scope> {
@@ -227,12 +227,10 @@ impl<'scope> Scope<'scope, '_> {
     pub fn run_job(&mut self, job: Job<'scope>) -> Result<(), Error> {
         match job {
             Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value),
-            Job::Reaction { reaction: Reaction::Host { hook }, value, rejected } => {
-                match hook.0.try_borrow_mut().and_then(|mut h| h.take()) {
-                    Some(reaction) => (reaction.0)(self, value, rejected),
-                    None => Ok(()),
-                }
-            }
+            Job::Reaction { reaction: Reaction::Host { hook }, value, rejected } => match hook.0.try_borrow_mut().and_then(|mut h| h.take()) {
+                Some(reaction) => (reaction.0)(self, value, rejected),
+                None => Ok(()),
+            },
             Job::Reaction { reaction: Reaction::Then { on_fulfilled, on_rejected, capability }, value, rejected } => {
                 let handler = if rejected { on_rejected } else { on_fulfilled };
                 let outcome = if self.is_callable(handler) {

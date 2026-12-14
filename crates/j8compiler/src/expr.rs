@@ -1,14 +1,19 @@
+use j8framework::{BinaryOp, CompareOp, Error};
 use oxc_ast::ast::{
-    Argument, ArrayAssignmentTarget, ArrayExpressionElement, ArrowFunctionBody, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, ChainElement, ComputedMemberExpression, StaticMemberExpression, TaggedTemplateExpression, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, BinaryExpression, BinaryOperator, CallExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind as PropertyKind_, SimpleAssignmentTarget, TemplateElement, UnaryOperator, UpdateExpression,
+    Argument, ArrayAssignmentTarget, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, AssignmentTargetMaybeDefault,
+    AssignmentTargetProperty, BinaryExpression, BinaryOperator, CallExpression, ChainElement, ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind,
+    ObjectExpression, ObjectPropertyKind, PropertyKind as PropertyKind_, SimpleAssignmentTarget, StaticMemberExpression, TaggedTemplateExpression, TemplateElement, UnaryOperator, UpdateExpression,
     UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
-use j8framework::{BinaryOp, CompareOp, Error};
 
 use crate::builder::{Label, RegisterList};
 use crate::compiler::{Body, Compiler, Flavor, Kind, Place, Private};
 use crate::scope::{Hidden, THIS};
-use j8bytecode::{ArrayBoilerplate, Bytecode, Constant, CreateArrayLiteralFlags, CreateObjectLiteralFlags, LiteralFlags, LiteralValue, NativeContextIndex, ObjectBoilerplate, Register, Runtime, TemplateObject, TypeOfLiteral};
+use j8bytecode::{
+    ArrayBoilerplate, Bytecode, Constant, CreateArrayLiteralFlags, CreateObjectLiteralFlags, LiteralFlags, LiteralValue, NativeContextIndex, ObjectBoilerplate, Register, Runtime, TemplateObject,
+    TypeOfLiteral,
+};
 
 const DYNAMIC_IMPORT_ARGS: u32 = 3;
 const IMPORT_PHASE_EVALUATION: i32 = 2;
@@ -227,38 +232,36 @@ impl<'a> Compiler<'a, '_> {
                 }
                 self.release(callee);
             }
-            Expression::UnaryExpression(u) => {
-                match u.operator {
-                    UnaryOperator::Delete => return self.delete(&u.argument),
-                    UnaryOperator::Typeof => {
-                        match &u.argument {
-                            Expression::Identifier(id) => self.load_typeof(id.name.as_str()),
-                            a => self.expr(a)?,
-                        }
-                        self.b().unary(Bytecode::TypeOf);
+            Expression::UnaryExpression(u) => match u.operator {
+                UnaryOperator::Delete => return self.delete(&u.argument),
+                UnaryOperator::Typeof => {
+                    match &u.argument {
+                        Expression::Identifier(id) => self.load_typeof(id.name.as_str()),
+                        a => self.expr(a)?,
                     }
-                    UnaryOperator::Void => {
-                        self.effect(&u.argument)?;
-                        self.b().load_undefined();
-                    }
-                    UnaryOperator::UnaryNegation => {
-                        self.expr(&u.argument)?;
-                        self.b().unary(Bytecode::Negate);
-                    }
-                    UnaryOperator::UnaryPlus => {
-                        self.expr(&u.argument)?;
-                        self.b().to_number();
-                    }
-                    UnaryOperator::BitwiseNot => {
-                        self.expr(&u.argument)?;
-                        self.b().unary(Bytecode::BitwiseNot);
-                    }
-                    UnaryOperator::LogicalNot => {
-                        self.expr(&u.argument)?;
-                        self.b().plain(Bytecode::ToBooleanLogicalNot);
-                    }
+                    self.b().unary(Bytecode::TypeOf);
                 }
-            }
+                UnaryOperator::Void => {
+                    self.effect(&u.argument)?;
+                    self.b().load_undefined();
+                }
+                UnaryOperator::UnaryNegation => {
+                    self.expr(&u.argument)?;
+                    self.b().unary(Bytecode::Negate);
+                }
+                UnaryOperator::UnaryPlus => {
+                    self.expr(&u.argument)?;
+                    self.b().to_number();
+                }
+                UnaryOperator::BitwiseNot => {
+                    self.expr(&u.argument)?;
+                    self.b().unary(Bytecode::BitwiseNot);
+                }
+                UnaryOperator::LogicalNot => {
+                    self.expr(&u.argument)?;
+                    self.b().plain(Bytecode::ToBooleanLogicalNot);
+                }
+            },
             Expression::BinaryExpression(b) => self.binary(b)?,
             Expression::LogicalExpression(l) => {
                 self.expr(&l.left)?;
@@ -510,7 +513,13 @@ impl<'a> Compiler<'a, '_> {
 
     fn cannot_assign(e: &Expression<'_>) -> bool {
         match e {
-            Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_) | Expression::NullLiteral(_) | Expression::BigIntLiteral(_) | Expression::Identifier(_) | Expression::ThisExpression(_) => true,
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::Identifier(_)
+            | Expression::ThisExpression(_) => true,
             Expression::ParenthesizedExpression(p) => Self::cannot_assign(&p.expression),
             Expression::UnaryExpression(u) => u.operator != UnaryOperator::Delete && Self::cannot_assign(&u.argument),
             Expression::BinaryExpression(b) => Self::cannot_assign(&b.left) && Self::cannot_assign(&b.right),
@@ -649,7 +658,10 @@ impl<'a> Compiler<'a, '_> {
                     self.b().set_named(obj, m.property.name.as_str(), strict);
                     return Ok(());
                 }
-                MemberExpression::ComputedMemberExpression(m) if Self::cannot_assign(&m.expression) && let Some(obj) = self.in_register(&m.object) => {
+                MemberExpression::ComputedMemberExpression(m)
+                    if Self::cannot_assign(&m.expression)
+                        && let Some(obj) = self.in_register(&m.object) =>
+                {
                     self.expr(&m.expression)?;
                     let key = self.temp();
                     self.b().star(key);
@@ -955,9 +967,7 @@ impl<'a> Compiler<'a, '_> {
             (_, Spread::Last) => {
                 let list = match receiver {
                     Some(r) => RegisterList { first: r, count: args.count },
-                    None => {
-                        args
-                    }
+                    None => args,
                 };
                 self.b().call_with_spread(callee, list);
             }

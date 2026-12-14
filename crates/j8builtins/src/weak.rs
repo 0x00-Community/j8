@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Scope, Error, ErrorKind, JsObject, ObjectKind, Value};
+use j8framework::{Error, ErrorKind, JsObject, ObjectKind, Scope, Value};
 
 use crate::{Args, Installer};
 

@@ -1,5 +1,5 @@
 use j8bytecode::{Bytecode, Constant, OperandValue};
-use j8framework::{Scope, Env, Error, ErrorKind, Value, ValueBits};
+use j8framework::{Env, Error, ErrorKind, Scope, Value, ValueBits};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Frame, Insn, Loaded, Opening, Outcome, State};
 
@@ -80,11 +80,7 @@ macro_rules! property_cache {
 macro_rules! reg {
     ($cx:ident, $regs:ident, $k:expr) => {{
         let k = $k;
-        if k > Loaded::SPECIAL_LIMIT {
-            unsafe { *$regs.offset(k as isize) }
-        } else {
-            Executor::reg(&$cx.st.regs, $cx.st.f(), k)
-        }
+        if k > Loaded::SPECIAL_LIMIT { unsafe { *$regs.offset(k as isize) } } else { Executor::reg(&$cx.st.regs, $cx.st.f(), k) }
     }};
 }
 

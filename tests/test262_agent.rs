@@ -59,11 +59,8 @@ fn arg<'scope>(args: &[Value<'scope>], index: usize) -> Value<'scope> {
 
 fn attach<'scope>(a: &mut Scope<'scope, '_>, worker: bool) -> Result<Value<'scope>, Error> {
     let agent = a.object();
-    let methods: &[(&str, NativeFn)] = if worker {
-        &[("receiveBroadcast", receive), ("report", report), ("leaving", leaving)]
-    } else {
-        &[("start", start), ("broadcast", broadcast), ("getReport", get_report)]
-    };
+    let methods: &[(&str, NativeFn)] =
+        if worker { &[("receiveBroadcast", receive), ("report", report), ("leaving", leaving)] } else { &[("start", start), ("broadcast", broadcast), ("getReport", get_report)] };
     for &(name, native) in methods.iter().chain(&[("sleep", sleep as NativeFn), ("monotonicNow", now as NativeFn)]) {
         let function = a.context.native(a.mc, native);
         a.set_named(agent.into(), name, function.into())?;
@@ -83,7 +80,8 @@ pub(super) fn install_main(a: &mut Scope<'_, '_>, asynchronous: bool) -> Result<
     Ok(())
 }
 
-pub(super) const TIMERS: &str = "((timer) => { globalThis.setTimeout = (callback, ms, ...args) => timer(ms).then(() => callback(...args)); })(globalThis.__j8Test262Timer); delete globalThis.__j8Test262Timer;\n";
+pub(super) const TIMERS: &str =
+    "((timer) => { globalThis.setTimeout = (callback, ms, ...args) => timer(ms).then(() => callback(...args)); })(globalThis.__j8Test262Timer); delete globalThis.__j8Test262Timer;\n";
 
 fn thrown(a: &mut Scope<'_, '_>, code: Error) -> String {
     if matches!(code, Error::Exception) {
@@ -119,8 +117,12 @@ pub(super) fn finish_main(join: bool) -> Result<(), String> {
         if join {
             match thread.join() {
                 Ok(Ok(())) => {}
-                Ok(Err(message)) => { failure.get_or_insert(message); }
-                Err(_) => { failure.get_or_insert_with(|| "an agent panicked".into()); }
+                Ok(Err(message)) => {
+                    failure.get_or_insert(message);
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| "an agent panicked".into());
+                }
             }
         }
     }
@@ -139,19 +141,21 @@ fn run_async_worker(host: Host, platform: &Capture, bootstrap: &Source<'_>, scri
         });
         let status = EventLoopSet::scope(platform, std::num::NonZeroUsize::MIN, |set| {
             let worker = set.spawn_with_params(Executor::default(), &Builtins, params(true));
-            worker.enter(move |a| {
-                HOST.set(Some(host));
-                install_worker(a)?;
-                let promise = a.new_promise();
-                let (resolve, reject) = a.promise_resolvers(promise);
-                let lifetime = async move {
-                    released.await;
-                    let settle: Settle = Box::new(|_| Ok(Value::Undefined));
-                    settle
-                };
-                let job = AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(lifetime));
-                a.spawn(job).map_err(|_| error(a, "worker event loop cannot host its lifetime"))
-            }).map_err(|e| format!("install worker agent: {e:?}"))?;
+            worker
+                .enter(move |a| {
+                    HOST.set(Some(host));
+                    install_worker(a)?;
+                    let promise = a.new_promise();
+                    let (resolve, reject) = a.promise_resolvers(promise);
+                    let lifetime = async move {
+                        released.await;
+                        let settle: Settle = Box::new(|_| Ok(Value::Undefined));
+                        settle
+                    };
+                    let job = AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(lifetime));
+                    a.spawn(job).map_err(|_| error(a, "worker event loop cannot host its lifetime"))
+                })
+                .map_err(|e| format!("install worker agent: {e:?}"))?;
             eval(&worker, bootstrap, ScriptKind::Classic)?;
             ready.send(()).map_err(|e| e.to_string())?;
             eval(&worker, script, ScriptKind::Classic)?;
@@ -174,26 +178,29 @@ fn start<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'sco
     let (ready, entered) = mpsc::sync_channel(0);
     let (shutdown, until_shutdown) = mpsc::channel();
     let worker_shutdown = asynchronous.then(|| shutdown.clone());
-    let thread = thread::Builder::new().name("test262-agent".into()).spawn(move || {
-        let platform = Capture { start: origin, lines: std::sync::Mutex::default() };
-        let host = Host { origin, reports, asynchronous, role: Role::Worker { incoming: inbox, shutdown: worker_shutdown } };
-        let bootstrap = Source { text: HOST_262, file: "[agent host]" };
-        let script = Source { text: &src, file: "[agent]" };
-        if asynchronous {
-            return run_async_worker(host, &platform, &bootstrap, &script, ready, until_shutdown);
-        }
-        HOST.set(Some(host));
-        let mut isolate = Isolate::new(&platform, params(true));
-        let engine = Executor::default();
-        let context = isolate.create_context(&Builtins);
-        isolate.enter(&context, &engine, install_worker).map_err(|e| format!("install worker agent: {e:?}"))?;
-        engine.eval(&mut isolate, &context, &bootstrap).map_err(|e| format!("compile worker host: {e:?}"))?;
-        ready.send(()).map_err(|e| e.to_string())?;
-        match engine.eval(&mut isolate, &context, &script) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("worker: {}", isolate.enter(&context, &engine, |a| thrown(a, e)))),
-        }
-    }).map_err(|e| error(a, &e.to_string()))?;
+    let thread = thread::Builder::new()
+        .name("test262-agent".into())
+        .spawn(move || {
+            let platform = Capture { start: origin, lines: std::sync::Mutex::default() };
+            let host = Host { origin, reports, asynchronous, role: Role::Worker { incoming: inbox, shutdown: worker_shutdown } };
+            let bootstrap = Source { text: HOST_262, file: "[agent host]" };
+            let script = Source { text: &src, file: "[agent]" };
+            if asynchronous {
+                return run_async_worker(host, &platform, &bootstrap, &script, ready, until_shutdown);
+            }
+            HOST.set(Some(host));
+            let mut isolate = Isolate::new(&platform, params(true));
+            let engine = Executor::default();
+            let context = isolate.create_context(&Builtins);
+            isolate.enter(&context, &engine, install_worker).map_err(|e| format!("install worker agent: {e:?}"))?;
+            engine.eval(&mut isolate, &context, &bootstrap).map_err(|e| format!("compile worker host: {e:?}"))?;
+            ready.send(()).map_err(|e| e.to_string())?;
+            match engine.eval(&mut isolate, &context, &script) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(format!("worker: {}", isolate.enter(&context, &engine, |a| thrown(a, e)))),
+            }
+        })
+        .map_err(|e| error(a, &e.to_string()))?;
     entered.recv_timeout(TIMEOUT).map_err(|e| error(a, &format!("starting agent: {e}")))?;
     HOST.with_borrow_mut(|host| {
         let Role::Main { workers, .. } = &mut host.as_mut().unwrap().role else { unreachable!() };
@@ -209,13 +216,15 @@ fn broadcast<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<
         _ => Id::Int(a.to_int32(arg(args, 1))?),
     };
     let (delivered, received) = mpsc::channel();
-    let count = HOST.with_borrow(|host| {
-        let Role::Main { workers, .. } = &host.as_ref().unwrap().role else { unreachable!() };
-        for worker in workers {
-            worker.mailbox.send(Broadcast { buffer: buffer.clone(), id: id.clone(), delivered: delivered.clone() }).map_err(|_| "the worker exited before broadcast")?;
-        }
-        Ok(workers.len())
-    }).map_err(|message| error(a, message))?;
+    let count = HOST
+        .with_borrow(|host| {
+            let Role::Main { workers, .. } = &host.as_ref().unwrap().role else { unreachable!() };
+            for worker in workers {
+                worker.mailbox.send(Broadcast { buffer: buffer.clone(), id: id.clone(), delivered: delivered.clone() }).map_err(|_| "the worker exited before broadcast")?;
+            }
+            Ok(workers.len())
+        })
+        .map_err(|message| error(a, message))?;
     drop(delivered);
     for _ in 0..count {
         received.recv_timeout(TIMEOUT).map_err(|e| error(a, &format!("broadcast: {e}")))?;
@@ -228,10 +237,12 @@ fn receive<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'s
     if !a.is_callable(callback) {
         return Err(a.throw(ErrorKind::Type, "receiveBroadcast requires a callback"));
     }
-    let Broadcast { buffer, id, delivered } = HOST.with_borrow(|host| {
-        let Role::Worker { incoming, .. } = &host.as_ref().unwrap().role else { unreachable!() };
-        incoming.recv_timeout(TIMEOUT)
-    }).map_err(|e| error(a, &format!("receiveBroadcast: {e}")))?;
+    let Broadcast { buffer, id, delivered } = HOST
+        .with_borrow(|host| {
+            let Role::Worker { incoming, .. } = &host.as_ref().unwrap().role else { unreachable!() };
+            incoming.recv_timeout(TIMEOUT)
+        })
+        .map_err(|e| error(a, &format!("receiveBroadcast: {e}")))?;
     delivered.send(()).map_err(|e| error(a, &format!("receiveBroadcast: {e}")))?;
     let value = buffer.into_js(a)?;
     let id = match id {

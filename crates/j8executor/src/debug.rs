@@ -7,7 +7,7 @@ use j8bytecode::{CatchPrediction, Module, Register};
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CallSite, Closure, ContextKind, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, Value, ValueKind};
 
-use crate::{threaded, Executor, Frame, Loaded, State};
+use crate::{Executor, Frame, Loaded, State, threaded};
 
 pub trait Debugger {
     fn paused(&self, p: &mut Paused<'_, '_, '_, '_>) -> Action;
@@ -263,9 +263,9 @@ impl Executor<'_> {
             }
         };
         let functions = (from..to).filter_map(|f| Some((FuncId(f), self.live_function(FuncId(f))?))).filter_map(|(f, l)| Some((f, l, target(l)?)));
-        let (source, f, i) = functions.flat_map(|(f, l, at)| {
-            l.func.bytecode.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, l.index_of(p.offset as usize)))
-        }).min_by_key(|&(source, f, i)| (source, f.0, i))?;
+        let (source, f, i) = functions
+            .flat_map(|(f, l, at)| l.func.bytecode.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, l.index_of(p.offset as usize))))
+            .min_by_key(|&(source, f, i)| (source, f.0, i))?;
         r.site = Some((f, i));
         self.arm((f, i));
         let loaded = self.live_function(f)?;
@@ -346,10 +346,15 @@ impl Executor<'_> {
     fn locals<'scope>(st: &State<'scope>, f: &Frame, loaded: &Loaded) -> Vec<(Box<str>, Value<'scope>)> {
         let at = loaded.prepared().insns.get(f.insn).map_or(0, |d| d.start);
         let count = loaded.func.bytecode.parameter_count;
-        loaded.func.bytecode.locals_at(at).map(|l| {
-            let v = Executor::reg(&st.regs, f, Loaded::register(i64::from(i32::from(Register(l.register))), count));
-            (l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v })
-        }).collect()
+        loaded
+            .func
+            .bytecode
+            .locals_at(at)
+            .map(|l| {
+                let v = Executor::reg(&st.regs, f, Loaded::register(i64::from(i32::from(Register(l.register))), count));
+                (l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v })
+            })
+            .collect()
     }
 
     pub(crate) fn debug_break<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, level: usize, statement: bool) {

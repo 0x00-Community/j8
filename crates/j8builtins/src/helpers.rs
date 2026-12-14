@@ -1,8 +1,8 @@
-use j8framework::ValueKind;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Error, ErrorKind, HelperKind, HelperState, IterRecord, IteratorHelper, JsObject, Key, ObjectData, ObjectKind, Property, Slot, Value};
+use j8framework::{Error, ErrorKind, HelperKind, HelperState, IterRecord, IteratorHelper, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 

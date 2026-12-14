@@ -100,9 +100,7 @@ impl<'scope> Scope<'scope, '_> {
         match Scope::promise_state(promise.into()) {
             Some(crate::Settled::Fulfilled(_)) => Ok(self.module_namespace(m)),
             Some(crate::Settled::Rejected(reason)) => Err(self.throw_value(reason)),
-            Some(crate::Settled::Pending) | None => {
-                Err(self.throw(crate::ErrorKind::Type, "require() of an ES module with top-level await; use import()"))
-            }
+            Some(crate::Settled::Pending) | None => Err(self.throw(crate::ErrorKind::Type, "require() of an ES module with top-level await; use import()")),
         }
     }
 

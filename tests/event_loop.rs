@@ -104,10 +104,14 @@ fn idle_threads_pull_and_rebalance_evens_out() {
         set.split(0);
         assert!(until(|| set.loads()[1] < 10), "an idle thread pulled: {:?}", set.loads());
         set.rebalance();
-        assert!(until(|| {
-            let l = set.loads();
-            l.iter().max().unwrap_or(&0) - l.iter().min().unwrap_or(&0) <= 1 && l.iter().sum::<usize>() == 20
-        }), "evened out: {:?}", set.loads());
+        assert!(
+            until(|| {
+                let l = set.loads();
+                l.iter().max().unwrap_or(&0) - l.iter().min().unwrap_or(&0) <= 1 && l.iter().sum::<usize>() == 20
+            }),
+            "evened out: {:?}",
+            set.loads()
+        );
         for (i, l) in loops.iter_mut().enumerate() {
             let g = l.eval(&Source { text: &format!("{i} * 3"), file: "x.js" }, ScriptKind::Classic).expect("runs");
             assert_eq!(text(l, &g), (i * 3).to_string());
@@ -251,16 +255,11 @@ fn wasm_jsapi_harness_reports_falsy_failures() {
             __run();
             ",
             "wpt-cases.js",
-        ).expect("cases run");
+        )
+        .expect("cases run");
         rt.run_until_idle().expect("promise tests settle");
-        let got = rt.eval(
-            "setup(() => { throw null; }); test(() => {}, 'setup'); log.join('|')",
-            "wpt-check.js",
-        ).expect("check runs");
-        assert_eq!(
-            rt.text(&got),
-            "FAIL\tsync\tundefined|PASS\tcontrol|second cleanup|FAIL\tcleanup\tnull|FAIL\tpromise\tundefined|DONE|FAIL\tsetup\tnull",
-        );
+        let got = rt.eval("setup(() => { throw null; }); test(() => {}, 'setup'); log.join('|')", "wpt-check.js").expect("check runs");
+        assert_eq!(rt.text(&got), "FAIL\tsync\tundefined|PASS\tcontrol|second cleanup|FAIL\tcleanup\tnull|FAIL\tpromise\tundefined|DONE|FAIL\tsetup\tnull",);
     });
 }
 
@@ -291,10 +290,7 @@ fn atomics_wait_async_resolves_in_fifo_order_across_agents() {
 
         let notify = |source| notifier.text(&notifier.eval(source, "notify.js").unwrap());
         assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 0)"), "0");
-        assert_eq!(
-            notify("Atomics.notify(new BigInt64Array(shared), 1, 1)"),
-            "1"
-        );
+        assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 1, 1)"), "1");
         let outcomes = || waiter.text(&waiter.eval("outcomes.join(',')", "check.js").unwrap());
         assert!(until(|| outcomes() == "first:ok"));
         assert_eq!(notify("Atomics.notify(new BigInt64Array(shared), 1)"), "1");
@@ -327,9 +323,7 @@ fn atomics_wait_async_honors_immediate_results_and_real_timeouts() {
             ),
             "false,not-equal,false,timed-out,true"
         );
-        assert!(until(
-            || eval("outcomes.join(',')") == "ok,microtask,timed-out"
-        ));
+        assert!(until(|| eval("outcomes.join(',')") == "ok,microtask,timed-out"));
         assert!(start.elapsed() >= Duration::from_millis(25));
         assert_eq!(eval("Atomics.notify(words, 0)"), "0");
     });

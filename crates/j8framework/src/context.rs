@@ -2,8 +2,8 @@ use core::fmt;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Collect, Cow, GcCell, ScopeLocal, GcQueue, Mutation};
 use crate::GcSlot as Slot;
+use crate::{Collect, Cow, GcCell, GcQueue, Mutation, ScopeLocal};
 
 use crate::{ErrorKind, Job, JsObject, JsString, JsSymbol, Native, NativeFn, ObjectData, ObjectKind, Property, SymbolData, Value};
 

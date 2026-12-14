@@ -156,7 +156,6 @@ pub struct Scope<'scope, 'x> {
     pub shares: &'x mut crate::Shares<'x>,
 }
 
-
 #[derive(Default)]
 pub struct Visiting<'scope>(Vec<JsObject<'scope>>);
 

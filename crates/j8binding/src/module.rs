@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt::Write as _;
 
-use j8framework::{Scope, JsObject, Property};
+use j8framework::{JsObject, Property, Scope};
 
 use crate::{Glue, Member, Object};
 

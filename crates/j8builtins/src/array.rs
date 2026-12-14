@@ -1,9 +1,9 @@
-use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Callback, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ValueBits};
+use j8framework::{Callback, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Property, Scope, Slot, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -307,13 +307,7 @@ impl Arrays {
     }
 
     fn move_range<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, from: f64, to: f64, count: f64) -> Result<(), Error> {
-        let step = |a: &mut Scope<'scope, '_>, f: f64, t: f64| -> Result<(), Error> {
-            if let Some(v) = a.present_index(o, f)? {
-                a.set_index(o.into(), t, v)
-            } else {
-                a.delete_index(o, t)
-            }
-        };
+        let step = |a: &mut Scope<'scope, '_>, f: f64, t: f64| -> Result<(), Error> { if let Some(v) = a.present_index(o, f)? { a.set_index(o.into(), t, v) } else { a.delete_index(o, t) } };
         if from > to {
             let mut k = 0.0;
             while k < count {
@@ -672,7 +666,14 @@ impl Arrays {
     }
 
     #[inline]
-    fn load<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, k: f64, idx: Option<u32>, run: &mut Option<j8framework::ElementRun<'scope>>, skip_hole: bool) -> Result<Option<Value<'scope>>, Error> {
+    fn load<'scope>(
+        a: &mut Scope<'scope, '_>,
+        o: JsObject<'scope>,
+        k: f64,
+        idx: Option<u32>,
+        run: &mut Option<j8framework::ElementRun<'scope>>,
+        skip_hole: bool,
+    ) -> Result<Option<Value<'scope>>, Error> {
         if let Some(i) = idx
             && let Some(v) = Self::dense(o, i as usize, run)
         {
@@ -692,7 +693,15 @@ impl Arrays {
     }
 
     #[inline]
-    fn apply<'scope>(a: &mut Scope<'scope, '_>, cb: &Callback<'scope>, n: usize, v0: Value<'scope>, v1: impl FnOnce() -> Value<'scope>, v2: impl FnOnce() -> Value<'scope>, v3: impl FnOnce() -> Value<'scope>) -> Result<Value<'scope>, Error> {
+    fn apply<'scope>(
+        a: &mut Scope<'scope, '_>,
+        cb: &Callback<'scope>,
+        n: usize,
+        v0: Value<'scope>,
+        v1: impl FnOnce() -> Value<'scope>,
+        v2: impl FnOnce() -> Value<'scope>,
+        v3: impl FnOnce() -> Value<'scope>,
+    ) -> Result<Value<'scope>, Error> {
         let k = match cb.passed() {
             Some(p) => p.min(n),
             None => n,
@@ -708,7 +717,18 @@ impl Arrays {
 
     #[expect(clippy::too_many_arguments, reason = "one step of a visiting loop")]
     #[inline]
-    fn drive<'scope>(a: &mut Scope<'scope, '_>, cb: &mut Callback<'scope>, how: Visit, source: &mut JsObject<'scope>, out: &mut Option<JsObject<'scope>>, fresh: bool, k: f64, idx: Option<u32>, run: &mut Option<j8framework::ElementRun<'scope>>, to: &mut f64) -> Result<Option<Value<'scope>>, Error> {
+    fn drive<'scope>(
+        a: &mut Scope<'scope, '_>,
+        cb: &mut Callback<'scope>,
+        how: Visit,
+        source: &mut JsObject<'scope>,
+        out: &mut Option<JsObject<'scope>>,
+        fresh: bool,
+        k: f64,
+        idx: Option<u32>,
+        run: &mut Option<j8framework::ElementRun<'scope>>,
+        to: &mut f64,
+    ) -> Result<Option<Value<'scope>>, Error> {
         let src = *source;
         let Some(v) = Self::load(a, src, k, idx, run, true)? else { return Ok(None) };
         let mut held = [src.into(), out.map_or(Value::Undefined, Into::into), v, cb.callee, cb.this];
@@ -776,7 +796,14 @@ impl Arrays {
 
     #[expect(clippy::inline_always, reason = "the per-element load has to sit in the specialised loop")]
     #[inline(always)]
-    fn dense_or<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, i: u32, run: &mut Option<j8framework::ElementRun<'scope>>, skip_hole: bool, quiet: &mut bool) -> Result<Option<Value<'scope>>, Error> {
+    fn dense_or<'scope>(
+        a: &mut Scope<'scope, '_>,
+        o: JsObject<'scope>,
+        i: u32,
+        run: &mut Option<j8framework::ElementRun<'scope>>,
+        skip_hole: bool,
+        quiet: &mut bool,
+    ) -> Result<Option<Value<'scope>>, Error> {
         if let Some(v) = Self::dense(o, i as usize, run) {
             return Ok(Some(v));
         }
@@ -1136,7 +1163,16 @@ impl Arrays {
     }
 
     #[expect(clippy::too_many_arguments, reason = "these are exactly the parameters of the spec's abstract operation")]
-    fn flatten<'scope>(a: &mut Scope<'scope, '_>, target: JsObject<'scope>, source: JsObject<'scope>, len: f64, start: f64, depth: f64, mapper: Value<'scope>, this_arg: Value<'scope>) -> Result<f64, Error> {
+    fn flatten<'scope>(
+        a: &mut Scope<'scope, '_>,
+        target: JsObject<'scope>,
+        source: JsObject<'scope>,
+        len: f64,
+        start: f64,
+        depth: f64,
+        mapper: Value<'scope>,
+        this_arg: Value<'scope>,
+    ) -> Result<f64, Error> {
         let mut to = start;
         let mut k = 0.0;
         while k < len {
@@ -1412,7 +1448,8 @@ impl Installer<'_, '_> {
         self.method(ctor, "of", Arrays::of, 0);
         self.method(ctor, "from", Arrays::from, 1);
         let species = self.context.named_native(self.mc, Arrays::species, "get [Symbol.species]", 0);
-        ctor.borrow_mut(self.mc).define_symbol(self.context.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });
+        ctor.borrow_mut(self.mc)
+            .define_symbol(self.context.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });
         let methods: [(&str, j8framework::NativeFn, u32); 34] = [
             ("at", Arrays::at, 1),
             ("concat", Arrays::concat, 1),

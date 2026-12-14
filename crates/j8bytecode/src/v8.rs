@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::{BytecodeError, OperandScale, OperandSize, Opcode};
+use crate::{BytecodeError, Opcode, OperandScale, OperandSize};
 
 j8macros::bytecodes!("v8.json");
 
@@ -125,7 +125,6 @@ impl From<i32> for Register {
         Self::at_fp_slot(operand)
     }
 }
-
 
 impl Opcode for Bytecode {
     fn read(code: &[u8], at: usize) -> Result<(Self, usize), BytecodeError<Self>> {

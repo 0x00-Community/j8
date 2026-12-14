@@ -1,10 +1,10 @@
-use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::Range;
+use j8framework::ValueKind;
 
-use j8framework::{Backing, Scope, ScopeLocal, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Backing, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
