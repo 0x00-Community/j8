@@ -214,29 +214,56 @@ fn an_interrupt_pauses_a_busy_loop() {
         let js = set.spawn(Executor::default().with_debugger(&recorder), &Builtins);
         let script = "var spin = true, end = Date.now() + 20000;\nvar turns = 0;\nwhile (spin && Date.now() < end) {\n  turns++;\n}\nturns > 0;\n";
         let ticket = js.submit(&Source { text: script, file: "spin.js" }, ScriptKind::Classic);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut armed = None;
-        let mut tries = Vec::new();
-        while armed.is_none() && Instant::now() < deadline {
-            let (tx, rx) = std::sync::mpsc::channel();
-            js.interrupter().interrupt(move |exe, a| {
-                let turns = a.get_named(Value::Object(a.context.global), "turns").ok().and_then(Value::as_number);
-                if turns.is_some_and(|t| t > 0.0) {
-                    exe.pause();
+        let handle = js.handle();
+        let finished = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        std::thread::scope(|threads| {
+            let watch = std::sync::Arc::clone(&finished);
+            let watched = handle.clone();
+            // the test fails instead of hanging: the JS thread is stopped 30 s in, whatever state it is in
+            let watchdog = threads.spawn(move || {
+                let (done, changed) = &*watch;
+                let (done, timeout) = changed.wait_timeout_while(done.lock().unwrap(), Duration::from_secs(30), |d| !*d).unwrap();
+                if timeout.timed_out() && !*done {
+                    watched.terminate();
+                    return true;
                 }
-                _ = tx.send(turns);
+                false
             });
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Some(t)) if t > 0.0 => armed = Some(t),
-                Ok(t) => tries.push(format!("{t:?}")),
-                Err(_) => tries.push("lost".to_owned()),
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut armed = None;
+            let mut tries = Vec::new();
+            while armed.is_none() && Instant::now() < deadline {
+                let (tx, rx) = std::sync::mpsc::channel();
+                js.interrupter().interrupt(move |exe, a| {
+                    let turns = a.get_named(Value::Object(a.context.global), "turns").ok().and_then(Value::as_number);
+                    if turns.is_some_and(|t| t > 0.0) {
+                        exe.pause();
+                    }
+                    _ = tx.send(turns);
+                });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Some(t)) if t > 0.0 => armed = Some(t),
+                    Ok(t) => tries.push(format!("{t:?}")),
+                    Err(_) => tries.push("lost".to_owned()),
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let g = js.wait(ticket).expect("runs");
-        let result = answer(&js, &g);
-        let state = js.eval(&Source { text: "`spin=${spin} turns=${turns}`", file: "state.js" }, ScriptKind::Classic).map_or_else(|_| String::new(), |g| answer(&js, &g));
-        (result, armed, tries, state)
+            if armed.is_none() {
+                // never paused: stop the loop now, so the failure comes with its diagnostics instead of a wait
+                handle.terminate();
+            }
+            let result = js.wait(ticket).map_or_else(|e| format!("not finished: {e:?}"), |g| answer(&js, &g));
+            {
+                let (done, changed) = &*finished;
+                *done.lock().unwrap() = true;
+                changed.notify_all();
+            }
+            if watchdog.join().unwrap_or(false) {
+                tries.push("stopped by the 30 s watchdog".to_owned());
+            }
+            let state = js.eval(&Source { text: "`spin=${spin} turns=${turns}`", file: "state.js" }, ScriptKind::Classic).map_or_else(|e| format!("state unreadable: {e:?}"), |g| answer(&js, &g));
+            (result, armed, tries, state)
+        })
     });
     let why = format!("armed at turns={armed:?}, earlier tries={tries:?}, after: {state}, pauses={:?}", recorder.pauses());
     assert!(armed.is_some(), "never paused the loop: {why}");
