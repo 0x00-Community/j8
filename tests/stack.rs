@@ -99,6 +99,14 @@ fn calls_whose_callee_is_not_a_name_point_at_the_arguments() {
 }
 
 #[test]
+fn a_tag_call_is_placed_at_its_template() {
+    let method = "var o = { m() { notDefined; } };\n";
+    assert_eq!(frames(&format!("{method}o.m`t`;")), "    at m (stack.js:1:17)\n    at stack.js:2:4");
+    assert_eq!(frames(&format!("{method}o.m  `t`;")), "    at m (stack.js:1:17)\n    at stack.js:2:6");
+    assert_eq!(frames("function m() { notDefined; }\nm`t`;"), "    at m (stack.js:1:16)\n    at stack.js:2:2");
+}
+
+#[test]
 fn a_name_that_is_not_defined_is_placed_where_v8_places_it() {
     assert_eq!(frames("var a = 1;\na + notDefined;"), "    at stack.js:2:5");
     assert_eq!(frames("function g() {}\ng(1, notDefined);"), "    at stack.js:2:6");

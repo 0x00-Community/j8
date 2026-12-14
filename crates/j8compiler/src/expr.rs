@@ -423,6 +423,7 @@ impl<'a> Compiler<'a, '_> {
             self.expr(e)?;
             self.b().star(args.at(i));
         }
+        self.b().at(t.quasi.span.start);
         match receiver {
             Some(r) => self.b().call_property(callee, RegisterList { first: r, count: argc + 1 }),
             None => self.b().call_undefined_receiver(callee, args),
