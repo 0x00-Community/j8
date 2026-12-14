@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "crossheap"))]
 
+use std::fmt::Write;
 use std::num::NonZeroUsize;
 
 use j8framework::{CreateParams, GcSlot, Isolate, JsStr};
@@ -50,7 +51,10 @@ fn shared_objects_are_signed_when_the_turn_ends() {
         let sig = find(ticket).expect("a string is shareable");
         isolate.cross_heap().expect("attached").scope(|cm| cm.resolve::<StrX>(&sig).map(|s| (s.as_str().to_owned(), s.units().iter().collect::<Vec<u16>>())))
     };
-    let long: String = (0..100).map(|i| format!("ab{i}")).collect();
+    let long = (0..100).fold(String::new(), |mut s, i| {
+        let _ = write!(s, "ab{i}");
+        s
+    });
     assert_eq!(text(tickets.2), Some((long.clone(), long.encode_utf16().collect())), "a string built by extending a buffer travels with its buffer");
     assert_eq!(text(tickets.3), Some(("中文ñ😀".to_owned(), "中文ñ😀".encode_utf16().collect())), "a wide string keeps its UTF-16 units");
     isolate.collect();
