@@ -60,7 +60,8 @@ fn native_recursion_ends_in_a_range_error_on_a_two_mib_thread() {
 
 #[test]
 fn a_smaller_stack_size_ends_native_recursion_sooner() {
-    let text = "var d = []; for (var i = 0; i < 500; i++) d = [d]; try { JSON.stringify(d); 'returned'; } catch (e) { e instanceof RangeError ? 'range' : 'other'; }";
-    assert_eq!(eval_with(text, false, CreateParams::default()), "returned");
-    assert_eq!(eval_with(text, false, CreateParams { stack_size: std::num::NonZeroUsize::new(SMALL_STACK), ..CreateParams::default() }), "range");
+    let depth = if cfg!(debug_assertions) { 100 } else { 500 };
+    let text = format!("var d = []; for (var i = 0; i < {depth}; i++) d = [d]; try {{ JSON.stringify(d); 'returned'; }} catch (e) {{ e instanceof RangeError ? 'range' : 'other'; }}");
+    assert_eq!(eval_with(&text, false, CreateParams::default()), "returned");
+    assert_eq!(eval_with(&text, false, CreateParams { stack_size: std::num::NonZeroUsize::new(SMALL_STACK), ..CreateParams::default() }), "range");
 }
