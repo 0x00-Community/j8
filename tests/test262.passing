@@ -43881,6 +43881,7 @@ staging/sm/expressions/optional-chain-first-expression-module.js
 staging/sm/expressions/optional-chain-first-expression.js
 staging/sm/expressions/optional-chain-super-elem.js
 staging/sm/expressions/optional-chain-tdz.js
+staging/sm/expressions/optional-chain.js
 staging/sm/expressions/primitive-this-boxing-behavior.js
 staging/sm/expressions/short-circuit-compound-assignment-anon-fns.js
 staging/sm/expressions/short-circuit-compound-assignment-const.js

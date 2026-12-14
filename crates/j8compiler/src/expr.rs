@@ -1343,35 +1343,20 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn delete(&mut self, e: &'a Expression<'a>) -> Result<(), Error> {
-        if let Expression::ParenthesizedExpression(p) = e {
-            return self.delete(&p.expression);
+        let e = e.without_parentheses();
+        if let Some(m) = e.as_member_expression() {
+            return self.delete_member(m);
         }
-        let strict = self.strict_here();
         match e {
-            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
-                self.load(THIS);
-                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
-            }
-            Expression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
-                self.load(THIS);
-                self.expr(&m.expression)?;
-                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
-            }
-            Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                self.expr(&m.object)?;
-                let obj = self.temp();
-                self.b().star(obj);
-                self.b().load_string(m.property.name.as_str());
-                self.b().delete_property(obj, strict);
-                self.release(obj);
-            }
-            Expression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                self.expr(&m.object)?;
-                let obj = self.temp();
-                self.b().star(obj);
-                self.expr(&m.expression)?;
-                self.b().delete_property(obj, strict);
-                self.release(obj);
+            Expression::ChainExpression(c) if let Some(m) = c.expression.as_member_expression() => {
+                self.chains.push(Label::default());
+                self.delete_member(m)?;
+                let mut nullish = self.chains.pop().expect("this chain");
+                let mut end = Label::default();
+                self.b().jump(Bytecode::Jump, &mut end);
+                self.b().bind(&mut nullish);
+                self.b().load_bool(true);
+                self.b().bind(&mut end);
             }
             Expression::Identifier(id) => match self.lookup(id.name.as_str()).0 {
                 Place::Global(_) | Place::Lookup(_) => {
@@ -1387,6 +1372,41 @@ impl<'a> Compiler<'a, '_> {
                 self.effect(e)?;
                 self.b().load_bool(true);
             }
+        }
+        Ok(())
+    }
+
+    fn delete_member(&mut self, m: &'a MemberExpression<'a>) -> Result<(), Error> {
+        let strict = self.strict_here();
+        match m {
+            MemberExpression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
+                self.load(THIS);
+                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
+            }
+            MemberExpression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
+                self.load(THIS);
+                self.expr(&m.expression)?;
+                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
+            }
+            MemberExpression::StaticMemberExpression(m) => {
+                self.expr(&m.object)?;
+                self.optional(m.optional, m.span)?;
+                let obj = self.temp();
+                self.b().star(obj);
+                self.b().load_string(m.property.name.as_str());
+                self.b().delete_property(obj, strict);
+                self.release(obj);
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                self.expr(&m.object)?;
+                self.optional(m.optional, m.span)?;
+                let obj = self.temp();
+                self.b().star(obj);
+                self.expr(&m.expression)?;
+                self.b().delete_property(obj, strict);
+                self.release(obj);
+            }
+            MemberExpression::PrivateFieldExpression(p) => return Err(self.unsupported(p.span, "delete of a private field")),
         }
         Ok(())
     }

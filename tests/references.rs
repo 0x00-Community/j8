@@ -107,6 +107,27 @@ const TARGETS: &[Case] = &[
     Case { what: "(undeclared) = 1 in strict code", text: "(function () { 'use strict'; try { (notDeclared) = 1; return 'no'; } catch (e) { return e.name; } })()", want: "ReferenceError" },
 ];
 
+/// `delete` of an optional chain deletes the property it reaches, and is `true` where the chain short-circuits.
+const DELETE_CHAINS: &[Case] = &[
+    Case { what: "delete o?.p", text: "(function () { var o = { p: 1 }; return [delete o?.p, 'p' in o].join(); })()", want: "true,false" },
+    Case { what: "delete (o?.p)", text: "(function () { var o = { p: 1 }; return [delete (o?.p), 'p' in o].join(); })()", want: "true,false" },
+    Case { what: "delete o?.['p']", text: "(function () { var o = { p: 1 }; return [delete o?.['p'], 'p' in o].join(); })()", want: "true,false" },
+    Case { what: "delete o?.p.q", text: "(function () { var o = { p: { q: 1 } }; return [delete o?.p.q, 'q' in o.p].join(); })()", want: "true,false" },
+    Case { what: "delete n?.p with n null", text: "(function () { var n = null; return delete n?.p; })()", want: "true" },
+    Case { what: "delete n?.p.q with n null", text: "(function () { var n = null; return delete n?.p.q; })()", want: "true" },
+    Case { what: "delete (n?.p).q with n null", text: "(function () { var n = null; try { delete (n?.p).q; return 'no'; } catch (e) { return e.name; } })()", want: "TypeError" },
+    Case {
+        what: "delete o?.p of a non-configurable property in strict code",
+        text: "(function () { 'use strict'; var o = Object.freeze({ p: 1 }); try { delete o?.p; return 'no'; } catch (e) { return e.name; } })()",
+        want: "TypeError",
+    },
+    Case {
+        what: "delete (this.#p) is an early error",
+        text: "(function () { try { eval('(class { #p; m() { delete (this.#p); } })'); return 'no'; } catch (e) { return e.name; } })()",
+        want: "SyntaxError",
+    },
+];
+
 #[derive(Clone, Copy, Debug)]
 enum Tier {
     Interpreter,
@@ -179,4 +200,9 @@ fn a_parenthesized_target_does_not_name_the_function() {
 #[test]
 fn parenthesized_assignment_targets() {
     check(TARGETS);
+}
+
+#[test]
+fn delete_of_an_optional_chain() {
+    check(DELETE_CHAINS);
 }
