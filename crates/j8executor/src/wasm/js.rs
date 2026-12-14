@@ -886,7 +886,7 @@ impl Js {
         };
         let inst = match r {
             Ok(i) => i,
-            Err(_) if oom => return Err(a.throw(ErrorKind::Range, "could not allocate the module's memory")),
+            Err(_) if oom => return Err(Self::out_of_memory(a, "could not allocate the module's memory")),
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
         };
@@ -1095,6 +1095,10 @@ impl Js {
                 Ok(a.array_from_slice(&items).into())
             }
         }
+    }
+
+    fn out_of_memory(a: &Scope<'_, '_>, message: &str) -> Error {
+        if a.stop.observe() { Error::Terminated } else { a.throw(ErrorKind::Range, message) }
     }
 
     fn raise<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, t: WasmThrow) -> Error {
@@ -1355,7 +1359,7 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
-        let Some(mem) = WasmMemory::try_new(ty) else { return Err(a.throw(ErrorKind::Range, "could not allocate memory")) };
+        let Some(mem) = WasmMemory::try_new_within(ty, a.mc, &a.limits()) else { return Err(Self::out_of_memory(a, "could not allocate memory")) };
         let mem = a.mc.alloc(mem);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
@@ -1394,9 +1398,9 @@ impl Js {
         let m = Self::memory_of(a, this)?;
         let wide = m.ty.memory64;
         let delta = Self::address(a, wide, Self::arg(args, 0), "delta")?;
-        let old = WasmStore::grow_memory(a.mc, m, delta);
+        let old = WasmStore::grow_memory_within(a.mc, m, delta, &a.limits());
         if old == u64::MAX {
-            return Err(a.throw(ErrorKind::Range, "failed to grow memory"));
+            return Err(Self::out_of_memory(a, "failed to grow memory"));
         }
         Ok(Self::address_value(a, wide, old))
     }

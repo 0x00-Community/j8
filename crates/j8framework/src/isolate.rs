@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 
 use j8lockfree::Fifo;
 
-use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
+use crate::{AsyncJob, ExternalMemory, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 use crate::{Erased, ScopeLocal, erase};
 
@@ -107,9 +107,19 @@ impl HeapLimit<'_> {
     pub(crate) fn current(&self) -> usize {
         self.current.get()
     }
+}
 
-    pub(crate) fn pending(&self) -> &Cell<bool> {
+impl crate::limits::Judge for HeapLimit<'_> {
+    fn current(&self) -> usize {
+        self.current.get()
+    }
+
+    fn pending(&self) -> &Cell<bool> {
         &self.pending
+    }
+
+    fn exceeded(&self, used: usize) -> bool {
+        HeapLimit::exceeded(self, used)
     }
 }
 
@@ -125,6 +135,7 @@ pub struct Isolate<'p> {
     parked: core::cell::RefCell<Parked<'p>>,
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
+    external: Arc<ExternalMemory>,
     stack_size: usize,
     allow_atomics_wait: bool,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -153,6 +164,7 @@ impl<'p> Isolate<'p> {
             parked: core::cell::RefCell::default(),
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
+            external: Arc::default(),
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -216,6 +228,7 @@ impl<'p> Isolate<'p> {
         let parked = &self.parked;
         let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
+        let external = &self.external;
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let shares = &mut self.shares;
         let carried = self.exception.take();
@@ -242,6 +255,7 @@ impl<'p> Isolate<'p> {
                 async_waits: unsafe { rebrand_ref(async_waits) },
                 spare_regs: Vec::new(),
                 heap_limit: heap_limit.map(|l| unsafe { rebrand_ref(l) }),
+                external,
                 stack_limit: Scope::stack_limit_here(stack_size),
                 allow_atomics_wait,
                 joining: crate::Visiting::default(),
@@ -291,23 +305,32 @@ impl<'p> Isolate<'p> {
         self.heap.used()
     }
 
+    pub fn external_memory(&self) -> usize {
+        self.external.bytes()
+    }
+
+    fn limited_used(&self) -> usize {
+        self.heap_used().saturating_add(self.external_memory())
+    }
+
     pub fn set_heap_limit(&mut self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>, interrupt: impl Fn() + Send + Sync + 'p) {
-        let used = self.heap_used();
+        let used = self.limited_used();
         self.heap_limit = limit.map(|l| HeapLimit { current: Cell::new(l.get()), initial: l.get(), callback: RefCell::new(callback), collected_at: Cell::new(used), pending: Cell::new(false) });
         self.heap.on_limit(interrupt);
-        self.heap.set_limit(limit.map(NonZeroUsize::get));
+        self.heap.set_limit(limit.map(|l| l.get().saturating_sub(self.external_memory())));
     }
 
     fn rearm_heap_limit(&mut self) {
         let Some((current, collected_at)) = self.heap_limit.as_ref().map(|l| (l.current(), l.collected_at.get())) else { return };
-        if self.heap_used().saturating_sub(collected_at) >= current / COLLECT_FRACTION {
+        let used = self.limited_used();
+        if used > current || used.saturating_sub(collected_at) >= current / COLLECT_FRACTION {
             self.collect();
-            let used = self.heap_used();
+            let used = self.limited_used();
             if let Some(limit) = &self.heap_limit {
                 limit.collected_at.set(used);
             }
         }
-        self.heap.set_limit(Some(current));
+        self.heap.set_limit(Some(current.saturating_sub(self.external_memory())));
     }
 
     pub fn collect(&mut self) {

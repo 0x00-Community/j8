@@ -135,6 +135,10 @@ J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
 - **终止。** 解释器每 1024 次循环回边和调用检查一次 isolate 的终止标志，wasm JIT 在函数入口和循环头做同样的检查，
   所以 `terminate()` 停下在循环或（尾）调用链里打转的 guest，和停下 JS 的 `for (;;) {}` 一样：返回
   `Error::Terminated`，任何处理器都捕获不到（`tests/terminate.rs`）。
+- **堆上限。** 内存的字节和 GC 堆一起计入 isolate 的堆上限（`EventLoop::set_heap_limit`），不管内存是从 JS 创建、
+  增长，还是由 `memory.grow` 增长。单块就比上限大、或会让总量超过两倍上限的内存先问上限回调；回调不调高上限，分配
+  就失败，isolate 被终止，和 GC 堆超限时一样。低于这些时总量和 GC 堆一样判断：先回收成为垃圾的内存；wasm 调用里
+  什么都回收不了，上限按两倍判断（`tests/heap_limit.rs`）。
 
 ## ✍️ 约定
 

@@ -463,12 +463,13 @@ assumed. A long-running native builtin (a big `sort`, regular expression backtra
 until it returns. A debugger that sets a breakpoint or pauses a busy loop needs exactly this. Without a request the
 checks cost what they did before. See the book's Framework chapter.
 
-WebAssembly checks too, every 1024 loop back edges and calls, interpreted or compiled, but only for termination:
-`terminate()` stops a guest spinning in wasm with `Error::Terminated`, which neither a wasm exception handler nor a JS
+WebAssembly checks too, every 1024 loop back edges and calls, interpreted or compiled, but only for termination and
+the heap limit (5.8): `terminate()` stops a guest spinning in wasm with `Error::Terminated`, which neither a wasm exception handler nor a JS
 `catch` sees. Its frames hold values the collector does not see, so `f` waits until the guest returns to JS, as it does
 for a native builtin. A host driving a `WasmStore` itself gets the same with `with_limits(scope.limits())`
 (`j8framework::Limits`): once the isolate terminates, the guest unwinds with a trap, which the host tells from a real
-one by `scope.stop.is_terminating()`.
+one by `scope.stop.is_terminating()`. The same limits charge the store's memories to the heap limit (5.8);
+`WasmMemory::try_new_within` and `WasmStore::grow_memory_within` do it for memories made outside a store.
 
 ### 5.8 A heap limit
 
@@ -483,10 +484,26 @@ gone past the limit, not before:
   This reaches an allocating loop in a module body or a promise callback, which never reach a safe point.
 - An interrupt that arrives while no JS runs (the host allocated outside JS) does nothing; the next safe point takes over.
 - At each safe point (after a turn or a slice) the isolate runs a full collection once the heap has grown by half the
-  limit since the last one, then arms the limit again, so garbage left by earlier tasks does not count and a page whose
-  live data stays large is not collected every turn. A safe point never terminates anything.
-- Only the GC heap counts: memory objects own outside it (`ArrayBuffer` bytes, host objects' `Vec`s) does not. Within
-  one task garbage counts, because j8 collects only at safe points.
+  limit since the last one, or is over the limit (what a terminated task left behind), then arms the limit again, so
+  garbage left by earlier tasks does not count and a page whose live data stays large is not collected every turn. A
+  safe point never terminates anything.
+- A native builtin that asks for a collection or crosses the limit ends the interpreter's current budget, so the
+  request is served at the next check (the next back edge, call or return) instead of up to 1024 instructions later,
+  as JIT helpers already do: one call can allocate far more than 1024 instructions of JS.
+- Besides the GC heap, the isolate's external memory counts: `heap_used() + external_memory()` is what the limit is
+  held against. WebAssembly memories are charged to it as they are created and grown, and released when the collector
+  frees them. A memory that alone would be larger than the limit, or that would take the total past twice the limit,
+  asks the callback at once and is refused when the limit stays below it: `new WebAssembly.Memory` and `grow()` fail,
+  `memory.grow` returns -1, instantiation fails, and the isolate is terminated as it would be over the limit. Below
+  that, a memory is admitted and the total is judged like the GC heap's, so memories left as garbage are collected
+  before they stop anything.
+- A wasm call cannot be collected under (its frames hold values the collector does not see), so while one runs the
+  limit is judged at twice its value at the guest's checks (5.7), as for compiled code that called JS through a helper.
+- A host charges its own memory the same way: `scope.limits().charge(mc, bytes)` returns a `j8framework::Charge` that
+  keeps the bytes counted until it is dropped, or `None` when the limit refuses them; `Limits::grow(&mut charge, mc,
+  bytes)` grows it under the same rule and `Charge::resize` changes it unchecked.
+- Other memory objects own outside the GC heap does not count: `ArrayBuffer` bytes, host objects' `Vec`s. Within one
+  task garbage counts, because j8 collects only at safe points.
 - The limit needs an event loop: it is enforced by interrupts. `Isolate::set_heap_limit` is the piece the event loop
   builds on; an isolate run without one only collects at safe points.
 

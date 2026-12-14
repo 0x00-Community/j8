@@ -52,7 +52,7 @@ pub use j8macros::heap;
 pub use j8taskqueue::Quota;
 pub use layout::Layout;
 pub use lazy::Lazy;
-pub use limits::Limits;
+pub use limits::{Charge, ExternalMemory, Limits};
 pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
 pub use object::{
     Accessor, ArgumentsMap, BigIntData, Bound, BufferData, Capability, Closure, ClosureFn, Code, Collection, ContextKind, ContextName, ContextShape, Coroutine, CoroutineState, ElementKind, Env, Few,

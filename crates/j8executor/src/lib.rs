@@ -695,6 +695,13 @@ impl<'s> Budget<'s> {
         false
     }
 
+    fn expire(&mut self) {
+        if let Some(left) = &mut self.left {
+            *left += self.tick;
+        }
+        self.tick = 0;
+    }
+
     #[inline]
     fn spent(&mut self) -> bool {
         if self.tick == 0 {
