@@ -1,0 +1,4 @@
+# test262, wasmspec and wasmjsapi have their own harness (no --list); run them with
+# `cargo test --release --test <name>` (ci.yml's extra suite)
+[profile.default]
+default-filter = "not (binary_id(j8::test262) | binary_id(j8::wasmspec) | binary_id(j8::wasmjsapi))"

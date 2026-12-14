@@ -1,9 +1,10 @@
 name: release
 
 # Lib-class release (the same file in every library repository; only the values under `env` differ).
-# Pushing an annotated tag vX.Y.Z (or vX.Y.Z-alpha.N, a crates.io pre-release) on the line's branch publishes the
-# workspace's crates at that version to crates.io, nothing else: no GitHub releases, no binaries. The tag names the
-# version committed in the workspace: bump it on the branch, then tag that commit.
+# Pushing an annotated tag vX.Y.Z on the line's branch publishes the workspace's crates at that version to
+# crates.io, nothing else: no GitHub releases, no binaries. The tag names the version committed in the workspace:
+# bump it on the branch, then tag that commit. Every release is a final one: no alpha/beta/rc tags or versions
+# (crates.sh refuses them, also on a manual run); a ces line's vX.Y.Z-ces.N is the only suffix.
 # `check` runs the guards of scripts/release/crates.sh and packages and verify-builds the crates, without a token.
 # `publish`, the only job that may get one, gets a short-lived token through crates.io trusted publishing in the
 # environment crates-io (whose deployment policy admits only release tags), publishes the crates crates.io lacks
