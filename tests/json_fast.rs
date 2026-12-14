@@ -295,6 +295,34 @@ const CASES: &[Case] = &[
         script: "(() => { try { JSON.parse(\"'\"); } catch (e) { return e.name + ': ' + e.message; } })()",
         expect: "SyntaxError: Unexpected token ''' in JSON at position 0 (expected a value)",
     },
+    Case {
+        script: r#"(() => { const vs = ['plain', 'a\nb', 'long run before the escape é 🙂 here\t and after it "quoted" \\ done', 'x', '\n', '\u2028\u0000\u001f', 'é\nü\n漢字\n🙂', '"', 'tail\\']; const s = JSON.stringify(vs); const back = JSON.parse(s); return back.length === vs.length && back.every((v, i) => v === vs[i]) ? 'escaped-runs' : 'bad:' + JSON.stringify(back); })()"#,
+        expect: "escaped-runs",
+    },
+    Case {
+        script: r#"JSON.stringify(JSON.parse('["ab\\u0041cd\\uD83D\\uDE00ef\\ngh", "\\u00e9\\u00e9x", "\\uD83Dz", "\\uDE00\\u0041", "q\\u0041\\n\\u0042r"]'))"#,
+        expect: "[\"abAcd😀ef\\ngh\",\"ééx\",\"\u{FFFD}z\",\"\u{FFFD}A\",\"qA\\nBr\"]",
+    },
+    Case {
+        script: r#"(() => { const o = JSON.parse('{"k\\ney":"v\\talue","plain":"p","k\\ney2":"long \\" value"}'); return Object.keys(o).join('|') + '/' + Object.values(o).join('|'); })()"#,
+        expect: "k\ney|plain|k\ney2/v\talue|p|long \" value",
+    },
+    Case {
+        script: r#"(() => { try { JSON.parse('"abc\\ndef' + '\u0001' + '"'); } catch (e) { return e.name + ': ' + e.message; } })()"#,
+        expect: "SyntaxError: Unexpected token '\u{1}' in JSON at position 9 (bad control character in string)",
+    },
+    Case {
+        script: r#"(() => { try { JSON.parse('"abc\\ndef'); } catch (e) { return e.name + ': ' + e.message; } })()"#,
+        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 9 (unterminated string)",
+    },
+    Case {
+        script: "(() => { const r = []; for (const s of ['tru', 'nul', 'fals', 'True', 'nulll']) { try { JSON.parse(s); r.push('ok'); } catch (e) { r.push(e.message); } } return r.join('|'); })()",
+        expect: "Unexpected token 't' in JSON at position 0 (expected a value)|Unexpected token 'n' in JSON at position 0 (expected a value)|Unexpected token 'f' in JSON at position 0 (expected a value)|Unexpected token 'T' in JSON at position 0 (expected a value)|Unexpected token 'l' in JSON at position 4 (unexpected trailing input)",
+    },
+    Case {
+        script: "(() => { const xs = ['0.1', '1.25', '-1.25', '0.0', '-0.0', '0e5', '-0e-5', '1e22', '1e23', '-1e-22', '1e-23', '123456789012345.6', '12345678901234.56', '1234567890123456.7', '0.000001', '0.1e1', '1.5e300', '1.7976931348623157e308', '1.8e308', '-1.8e308', '5e-324', '2e-324', '2.2250738585072014e-308', '1e-400', '9007199254740993', '9007199254740993.0', '123456789012345678901234567890', '0.30000000000000004', '428.42857142857144', '-428.42857142857144', '3.141592653589793', '100E-2', '1E+2', '1e0', '1e-0', '999999999999999.9', '99999999999999.99', '4.35', '0.000123456789012345', '1e00000000000000000022', '1.0000000000000000000000001', '00.5'.slice(1)]; for (let i = 0; i < 3000; i++) { xs.push(String(i * 1.25), String(i / 7), String(-i / 9), (i % 997) + '.' + (i * 7919 % 100000) + 'e' + ((i % 61) - 30)); } const bad = xs.filter(s => { const a = JSON.parse(s), b = Number(s); return !(Object.is(a, b)); }); return bad.length ? 'mismatch:' + bad.slice(0, 5).join(',') : 'numbers-agree'; })()",
+        expect: "numbers-agree",
+    },
 ];
 
 #[test]
