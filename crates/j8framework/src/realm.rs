@@ -16,6 +16,8 @@ enum Hold<'i> {
 pub struct Realms<'i> {
     held: RefCell<alloc::vec::Vec<Option<Hold<'i>>>>,
     hook: core::cell::Cell<Option<fn(u64)>>,
+    /// A realm was forgotten since the last full collection
+    disposed: core::cell::Cell<bool>,
 }
 
 impl Realms<'_> {
@@ -55,7 +57,13 @@ impl Realms<'_> {
         if let Some(Hold::Root(g)) = slot {
             let weak = mc.weak::<ContextBrand>(mc.fetch(g));
             *slot = Some(Hold::Weak(weak));
+            self.disposed.set(true);
         }
+    }
+
+    /// Whether a realm was forgotten since the last full collection, which this one is to be (clears it)
+    pub(crate) fn disposed(&self) -> bool {
+        self.disposed.replace(false)
     }
 
     fn len(&self) -> usize {
@@ -112,6 +120,13 @@ impl<'scope> Scope<'scope, '_> {
         let cx = Context::create_in(self.mc, intrinsics, id, Some(self.context.agent));
         self.realms.register(self.mc, id, cx);
         cx
+    }
+
+    /// Whether a realm was forgotten since this was last asked, and so whether the collection about to run should be a
+    /// full one: a forgotten realm's objects have mostly lived long enough to be old, which only a full collection frees
+    /// (as V8's `ContextDisposedNotification` tells its heuristics)
+    pub fn take_realm_disposed(&self) -> bool {
+        self.realms.disposed()
     }
 
     /// Stop holding a realm as a root. It stays alive, and its functions keep running in it, while its global object,

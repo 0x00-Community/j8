@@ -499,3 +499,34 @@ fn a_native_can_find_the_realm_that_called_into_its_script() {
     });
     assert_eq!(out, "1,0,0");
 }
+
+/// `collections()`: how many collections the heap has run
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn collections<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(Value::Number(f64::from(u32::try_from(a.mc.generation()).unwrap_or(u32::MAX))))
+}
+
+#[test]
+fn the_first_collection_after_a_realm_is_forgotten_frees_it() {
+    let platform = DefaultPlatform::default();
+    let executor = executor(false);
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(core::num::NonZeroUsize::new(1 << 20).expect("nonzero")), ..CreateParams::default() });
+    let cx = isolate.create_context(&Builtins);
+    isolate
+        .enter(&cx, &executor, |a| {
+            install_lifetime(a)?;
+            let native = a.context.native(a.mc, collections);
+            a.set_named(a.context.global.into(), "collections", native.into())
+        })
+        .expect("installed");
+    let text = "var w = createRealm(); var fill = new w.Function('globalThis.keep = []; for (let i = 0; i < 20000; i++) keep.push({ i })'); fill(); 'ok'";
+    let r = executor.eval(&mut isolate, &cx, &Source { text, file: "realms.js" });
+    assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
+    // a full collection: the realm's objects are old now, and the heap's next automatic collections are young ones
+    isolate.collect();
+    for text in ["forgetRealm(fill); w = fill = undefined; 'ok'", "const before = collections(); while (collections() === before) ({ at: before }); 'ok'"] {
+        let r = executor.eval(&mut isolate, &cx, &Source { text, file: "realms.js" });
+        assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
+    }
+    isolate.enter(&cx, &executor, |a| assert_eq!(a.realm_count(), 1, "the one collection that ran after it was forgotten freed it"));
+}

@@ -291,7 +291,12 @@ impl<'p> Isolate<'p> {
             self.generation += 1;
             self.shares.settle(&mut self.heap);
         }
-        if self.heap.collect_if_needed() {
+        // the collection due after a realm was forgotten is a full one (`Scope::take_realm_disposed`)
+        let due = self.heap.stats().allocated >= self.heap.collect_threshold();
+        if due && self.realms.disposed() {
+            self.heap.collect();
+            self.generation += 1;
+        } else if self.heap.collect_if_needed() {
             self.generation += 1;
         }
         self.rearm_heap_limit();
