@@ -4,7 +4,7 @@ use core::cmp::Ordering;
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 
-use crate::{Scope, BigIntData, BinaryOp, Error, ErrorKind, Hint, JsBigInt, Value};
+use crate::{BigIntData, BinaryOp, Error, ErrorKind, Hint, JsBigInt, Scope, Value};
 
 const MAX_SHIFT: i64 = 1 << 30;
 

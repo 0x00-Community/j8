@@ -5,9 +5,9 @@ use core::cmp::Ordering;
 use icu_casemap::CaseMapper;
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
 use icu_collator::{CollatorBorrowed, CollatorPreferences};
-use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::{CollationCaseFirst, CollationNumericOrdering, CollationType};
+use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value};
 
@@ -138,7 +138,6 @@ impl Collation<'_> {
             Ordering::Greater => 1.0,
         }
     }
-
 }
 
 impl Settings {

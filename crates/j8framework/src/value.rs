@@ -103,14 +103,12 @@ impl<'scope> Value<'scope> {
 
     #[inline]
     pub fn as_object(self) -> Option<JsObject<'scope>> {
-        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::OBJECT, 0) >> ValueBits::TAG_SHIFT)
-            .then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
+        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::OBJECT, 0) >> ValueBits::TAG_SHIFT).then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
     }
 
     #[inline]
     pub fn as_string(self) -> Option<JsString<'scope>> {
-        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::STRING, 0) >> ValueBits::TAG_SHIFT)
-            .then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
+        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::STRING, 0) >> ValueBits::TAG_SHIFT).then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
     }
 
     #[inline]
@@ -260,9 +258,7 @@ impl<'scope> Value<'scope> {
 
     #[inline]
     pub fn as_lazy(self) -> Option<crate::Lazy> {
-        (self.bits >> ValueBits::TAG_SHIFT == Self::LAZY_TAG)
-            .then(|| crate::Lazy::try_from(self.bits & ValueBits::PAYLOAD).ok())
-            .flatten()
+        (self.bits >> ValueBits::TAG_SHIFT == Self::LAZY_TAG).then(|| crate::Lazy::try_from(self.bits & ValueBits::PAYLOAD).ok()).flatten()
     }
 
     #[inline]
@@ -277,8 +273,7 @@ impl<'scope> Value<'scope> {
 
     #[inline]
     pub fn as_accessor(self) -> Option<ScopeLocal<'scope, crate::Accessor<'scope>>> {
-        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::ACCESSOR, 0) >> ValueBits::TAG_SHIFT)
-            .then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
+        (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::ACCESSOR, 0) >> ValueBits::TAG_SHIFT).then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
     }
 
     #[inline]

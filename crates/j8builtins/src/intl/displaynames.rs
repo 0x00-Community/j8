@@ -172,14 +172,11 @@ impl DisplayNamesBuiltins {
     }
 
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (locale, style, kind, fallback, language_display) = Self::with(a, this, "Intl.DisplayNames.prototype.resolvedOptions", |d| (d.locale.clone(), d.style, d.kind, d.fallback, d.language_display))?;
+        let (locale, style, kind, fallback, language_display) =
+            Self::with(a, this, "Intl.DisplayNames.prototype.resolvedOptions", |d| (d.locale.clone(), d.style, d.kind, d.fallback, d.language_display))?;
         let o = a.object();
-        let mut fields: Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", a.string(&locale).into()),
-            ("style", a.string(style.name()).into()),
-            ("type", a.string(kind.name()).into()),
-            ("fallback", a.string(fallback.name()).into()),
-        ];
+        let mut fields: Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", a.string(&locale).into()), ("style", a.string(style.name()).into()), ("type", a.string(kind.name()).into()), ("fallback", a.string(fallback.name()).into()),];
         if let Some(l) = language_display {
             fields.push(("languageDisplay", a.string(l.name()).into()));
         }

@@ -28,7 +28,7 @@ struct Case {
     want: &'static str,
 }
 
-const PAIRS: &str = r#"function show(x) {
+const PAIRS: &str = r"function show(x) {
   if (Object.is(x, -0)) return '-0';
   if (Object.is(x, 0)) return '0';
   if (Number.isNaN(x)) return 'NaN';
@@ -70,7 +70,7 @@ let seed = 7;
 for (let i = 0; i < 100000; i++) seed = (seed * 1103515245 + 12345) % 2147483648;
 out.push(show(seed));
 out.join('|')
-"#;
+";
 
 const CASES: &[Case] = &[
     Case {

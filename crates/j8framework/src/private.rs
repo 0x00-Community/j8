@@ -1,9 +1,9 @@
 use crate::ValueKind;
 use alloc::boxed::Box;
 
-use crate::{ScopeLocal};
+use crate::ScopeLocal;
 
-use crate::{Scope, Error, ErrorKind, JsObject, JsSymbol, Property, Slot, SymbolData, Value};
+use crate::{Error, ErrorKind, JsObject, JsSymbol, Property, Scope, Slot, SymbolData, Value};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {

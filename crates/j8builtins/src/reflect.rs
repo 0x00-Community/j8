@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Scope, Error, ErrorKind, JsObject, NativeClosure, ObjectData, ObjectKind, Property, ProxyData, Value};
+use j8framework::{Error, ErrorKind, JsObject, NativeClosure, ObjectData, ObjectKind, Property, ProxyData, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -24,7 +24,12 @@ impl Reflects {
 
     fn revocable<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let p = Self::create(a, args.at(0), args.at(1))?;
-        let revoke = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Self::revoke, slots: alloc::vec![p.into()], constructor: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let revoke = ObjectData {
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Self::revoke, slots: alloc::vec![p.into()], constructor: false }),
+            proto: Some(a.context.function_proto),
+            ..ObjectData::default()
+        }
+        .alloc(a.mc);
         a.context.name_function(a.mc, revoke, "", Some(0));
         let out = a.object();
         a.create_data_property_or_throw(out, j8framework::Key::Str("proxy"), p.into())?;

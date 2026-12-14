@@ -1,7 +1,7 @@
-use j8framework::ValueKind;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Capability, Error, ErrorKind, JsObject, Key, NativeClosure, ObjectData, ObjectKind, Property, Reaction, Slot, Value};
+use j8framework::{Capability, Error, ErrorKind, JsObject, Key, NativeClosure, ObjectData, ObjectKind, Property, Reaction, Scope, Slot, Value};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -178,11 +178,8 @@ impl Promises {
         let p = Self::this_object(a, this)?;
         let c = Buffers::species_constructor(a, p, a.context.promise_ctor.into())?;
         let f = args.at(0);
-        let (then_f, catch_f): (Value<'scope>, Value<'scope>) = if a.is_callable(f) {
-            (Self::closure(a, Self::then_finally, alloc::vec![f, c], 1).into(), Self::closure(a, Self::catch_finally, alloc::vec![f, c], 1).into())
-        } else {
-            (f, f)
-        };
+        let (then_f, catch_f): (Value<'scope>, Value<'scope>) =
+            if a.is_callable(f) { (Self::closure(a, Self::then_finally, alloc::vec![f, c], 1).into(), Self::closure(a, Self::catch_finally, alloc::vec![f, c], 1).into()) } else { (f, f) };
         let then = a.get_named(p, "then")?;
         a.call(then, p, &[then_f, catch_f])
     }
@@ -274,7 +271,15 @@ impl Promises {
         Ok(n + d)
     }
 
-    fn perform<'scope>(a: &mut Scope<'scope, '_>, c: Value<'scope>, resolve: Value<'scope>, it: j8framework::IterRecord<'scope>, cap: &Capability<'scope>, how: Combinator, done: &mut bool) -> Result<Value<'scope>, Error> {
+    fn perform<'scope>(
+        a: &mut Scope<'scope, '_>,
+        c: Value<'scope>,
+        resolve: Value<'scope>,
+        it: j8framework::IterRecord<'scope>,
+        cap: &Capability<'scope>,
+        how: Combinator,
+        done: &mut bool,
+    ) -> Result<Value<'scope>, Error> {
         let values = a.array(Vec::new());
         let remaining = Self::box_value(a, 1.0.into());
         let mut index = 0.0;

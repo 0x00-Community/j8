@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
-use j8framework::{Scope, AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
+use j8framework::{AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, Scope, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
 use j8lockfree::{Fifo, Oneshot, Sender};
 
 use crate::convert::Ffi;
@@ -26,7 +26,8 @@ impl<T> Raw<T> {
 impl Env<'_> {
     fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing) -> j8framework::JsObject<'scope> {
         let len = bytes.len();
-        let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        let buffer =
+            ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
         let view = ViewData { buffer, offset: 0, length: Some(len) };
         ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc)
@@ -472,7 +473,7 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(func: *const Tsfn) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_release_threadsafe_function(func: *const Tsfn, mode: i32) -> Status {
     let (Ok(t), Ok(mode)) = (Tsfn::of(func), ReleaseMode::try_from(mode)) else { return Status::InvalidArg };
-    let left = t.threads.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    let left = t.threads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     let Ok(before) = left else { return Status::InvalidArg };
     if mode == ReleaseMode::Abort {
         t.aborted.store(true, Ordering::Release);

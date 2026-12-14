@@ -1,8 +1,8 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use moremath::{Executor, ThreadMulti};
 use j8framework::{Error, Platform, Scope, Task};
+use moremath::{Executor, ThreadMulti};
 
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 

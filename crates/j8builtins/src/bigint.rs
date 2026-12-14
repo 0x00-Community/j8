@@ -1,6 +1,6 @@
 use j8framework::ValueKind;
+use j8framework::{Error, ErrorKind, Hint, Scope, Value};
 use num_bigint::BigInt;
-use j8framework::{Scope, Error, ErrorKind, Hint, Value};
 
 use crate::{Args, Installer};
 
@@ -10,7 +10,8 @@ impl BigInts {
     fn construct<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let prim = a.to_primitive(args.at(0), Hint::Number)?;
         let b = match prim.kind() {
-            ValueKind::Number(x) => Scope::number_to_bigint(x).ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("The number {} cannot be converted to a BigInt because it is not an integer", ryu_js::Buffer::new().format(x))))?,
+            ValueKind::Number(x) => Scope::number_to_bigint(x)
+                .ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("The number {} cannot be converted to a BigInt because it is not an integer", ryu_js::Buffer::new().format(x))))?,
             ValueKind::Bool(t) => BigInt::from(u8::from(t)),
             ValueKind::BigInt(b) => return Ok(Value::BigInt(b)),
             ValueKind::String(s) => Scope::parse_bigint(&s).ok_or_else(|| a.throw(ErrorKind::Syntax, &alloc::format!("Cannot convert {} to a BigInt", &**s)))?,

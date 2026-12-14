@@ -1,21 +1,21 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
 use core::any::TypeId;
+use core::fmt;
 use core::ptr::NonNull;
 
-use writeable::{Part, PartsWrite, Writeable};
 use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, ScopeLocal, Trace, Tracer, Value, ValueKind};
+use writeable::{Part, PartsWrite, Writeable};
 
 use super::collator::Collation;
-use super::locale::Tags;
 use super::datetime::DateTimeFormat;
+use super::displaynames::DisplayNames;
+use super::durationformat::Durations;
+use super::listformat::Lists;
+use super::locale::Tags;
 use super::number::NumberFormat;
 use super::plural::Plurals;
-use super::listformat::Lists;
-use super::durationformat::Durations;
-use super::displaynames::DisplayNames;
 use super::relativetime::RelativeTimes;
 use super::segmenter::{SegmentCursor, Segmented, Segmenter};
 

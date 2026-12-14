@@ -79,15 +79,7 @@ impl Env<'_> {
         Ok(a.string_units(units).into())
     }
 
-    fn create_external_string(
-        &self,
-        v: Value<'_>,
-        data: *mut c_void,
-        finalize_callback: Finalize,
-        finalize_hint: *mut c_void,
-        result: *mut Handle,
-        copied: *mut bool,
-    ) -> Result<(), Status> {
+    fn create_external_string(&self, v: Value<'_>, data: *mut c_void, finalize_callback: Finalize, finalize_hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Result<(), Status> {
         self.out(result, v)?;
         Ffi::put_opt(copied, true);
         if let Some(cb) = finalize_callback {
@@ -257,6 +249,7 @@ napi! {
 
     fn napi_get_value_string_latin1(env, value: Handle, buf: *mut c_char, bufsize: usize, result: *mut usize) {
         let s = env.string(value)?;
+        #[expect(clippy::cast_possible_truncation, reason = "Latin-1 keeps the low byte of each unit, as Node-API does")]
         let bytes: Vec<u8> = s.encode_utf16().map(|u| u as u8).collect();
         Env::write_units(&bytes, buf.cast::<u8>(), bufsize, result)
     }

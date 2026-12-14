@@ -296,28 +296,26 @@ impl Case {
             let text = if strict { std::borrow::Cow::Owned(format!("\"use strict\";\n{}", self.text)) } else { std::borrow::Cow::Borrowed(self.text.as_str()) };
             executor.eval(&mut isolate, &cx, &Source { text: &text, file: &file })
         };
-        let (outcome, why) = isolate.enter(&cx, &executor, |agent| {
-            match (r, expected) {
-                (Err(Error::Unsupported(m)), _) => (Outcome::Unsupported, m),
-                (Err(Error::Syntax(_)), Some(n)) if n.phase != Phase::Runtime && n.kind == ErrorType::SyntaxError => (Outcome::Pass, String::new()),
-                (Err(Error::Syntax(m)), _) => (Outcome::Fail, format!("syntax error: {m}")),
-                (Err(Error::Terminated), _) => (Outcome::Fail, String::from("execution terminated")),
-                (Err(Error::Parked(_)), _) => (Outcome::Fail, String::from("a parked exception reached the script")),
-                (Err(Error::Exception), n) => {
-                    let v = agent.take_exception();
-                    let name = agent.get_named(v, "constructor").and_then(|c| agent.get_named(c, "name")).and_then(|n| agent.to_string(n));
-                    let name = name.map_or_else(|_| String::new(), |s| String::from(&**s));
-                    match n {
-                        Some(n) if n.phase == Phase::Runtime && name == n.kind.name() => (Outcome::Pass, String::new()),
-                        _ => {
-                            let text = agent.to_string(v).map_or_else(|_| String::from("?"), |s| String::from(&**s));
-                            (Outcome::Fail, format!("threw {text}"))
-                        }
+        let (outcome, why) = isolate.enter(&cx, &executor, |agent| match (r, expected) {
+            (Err(Error::Unsupported(m)), _) => (Outcome::Unsupported, m),
+            (Err(Error::Syntax(_)), Some(n)) if n.phase != Phase::Runtime && n.kind == ErrorType::SyntaxError => (Outcome::Pass, String::new()),
+            (Err(Error::Syntax(m)), _) => (Outcome::Fail, format!("syntax error: {m}")),
+            (Err(Error::Terminated), _) => (Outcome::Fail, String::from("execution terminated")),
+            (Err(Error::Parked(_)), _) => (Outcome::Fail, String::from("a parked exception reached the script")),
+            (Err(Error::Exception), n) => {
+                let v = agent.take_exception();
+                let name = agent.get_named(v, "constructor").and_then(|c| agent.get_named(c, "name")).and_then(|n| agent.to_string(n));
+                let name = name.map_or_else(|_| String::new(), |s| String::from(&**s));
+                match n {
+                    Some(n) if n.phase == Phase::Runtime && name == n.kind.name() => (Outcome::Pass, String::new()),
+                    _ => {
+                        let text = agent.to_string(v).map_or_else(|_| String::from("?"), |s| String::from(&**s));
+                        (Outcome::Fail, format!("threw {text}"))
                     }
                 }
-                (Ok(_), Some(n)) => (Outcome::Fail, format!("expected {} ({} phase)", n.kind.name(), n.phase.name())),
-                (Ok(_), None) => (Outcome::Pass, String::new()),
             }
+            (Ok(_), Some(n)) => (Outcome::Fail, format!("expected {} ({} phase)", n.kind.name(), n.phase.name())),
+            (Ok(_), None) => (Outcome::Pass, String::new()),
         });
         if crossheap {
             isolate.collect();
@@ -439,12 +437,7 @@ impl Suite {
     }
 
     fn run_one(&self, rel: &str) -> Ran {
-        let spawned = Command::new(&self.exe)
-            .env(CASE_ENV, Self::test_dir().join(rel))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
+        let spawned = Command::new(&self.exe).env(CASE_ENV, Self::test_dir().join(rel)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => return Ran { rel: rel.into(), outcome: Outcome::Crash, why: e.to_string() },

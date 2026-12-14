@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, Declaration, ExportDefaultDeclarationKind, ArrowFunctionBody, AssignmentTargetMaybeDefault, AssignmentTargetProperty, CatchClause, ChainElement, Class, ClassElement, ArrowFunctionExpression, AssignmentTarget, BindingIdentifier, BindingPattern, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function, MemberExpression, ObjectPropertyKind, PrivateIdentifier, PropertyKey, SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
-};
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern,
+    CatchClause, ChainElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function, MemberExpression,
+    ObjectPropertyKind, PrivateIdentifier, PropertyKey, SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
+};
 use oxc_span::Span;
 
 pub(crate) type Key = u64;
@@ -409,7 +411,14 @@ impl<'a> Decls<'a> {
         d
     }
 
-    pub fn function(this: Option<Key>, self_name: Option<&'a BindingIdentifier<'a>>, params: Option<&'a FormalParameters<'a>>, stmts: &'a [Statement<'a>], sloppy: bool, eval_vars: Option<&'a str>) -> Self {
+    pub fn function(
+        this: Option<Key>,
+        self_name: Option<&'a BindingIdentifier<'a>>,
+        params: Option<&'a FormalParameters<'a>>,
+        stmts: &'a [Statement<'a>],
+        sloppy: bool,
+        eval_vars: Option<&'a str>,
+    ) -> Self {
         let mut d = Self::default();
         if let (Some(name), Some(p)) = (eval_vars, params) {
             d.add(Decl { name, key: EVAL_VARS_KEY | Self::key(p.span), kind: DeclKind::Var, ready: None });
@@ -503,8 +512,30 @@ pub(crate) struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    pub fn script(stmts: &'a [Statement<'a>], this: Key, alloc: &'a Allocator, local: Option<&Decls<'a>>, strict: bool, eval_scopes: HashSet<oxc_syntax::scope::ScopeId>, outer: Option<&[Vec<&'a str>]>) -> Self {
-        let mut r = Self { levels: Vec::new(), funcs: 0, func: 0, alloc, captured: HashSet::new(), used: HashSet::new(), strict, eval_scopes, eval_fns: HashSet::new(), eval_this: HashSet::new(), suspends: HashMap::new(), suspend_count: 0, async_generator: false };
+    pub fn script(
+        stmts: &'a [Statement<'a>],
+        this: Key,
+        alloc: &'a Allocator,
+        local: Option<&Decls<'a>>,
+        strict: bool,
+        eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
+        outer: Option<&[Vec<&'a str>]>,
+    ) -> Self {
+        let mut r = Self {
+            levels: Vec::new(),
+            funcs: 0,
+            func: 0,
+            alloc,
+            captured: HashSet::new(),
+            used: HashSet::new(),
+            strict,
+            eval_scopes,
+            eval_fns: HashSet::new(),
+            eval_this: HashSet::new(),
+            suspends: HashMap::new(),
+            suspend_count: 0,
+            async_generator: false,
+        };
         let mut n = 0;
         for level in outer.unwrap_or(&[]).iter().rev() {
             let names = level.iter().map(|&name| {
@@ -865,6 +896,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over the statement kinds")]
     fn statement(&mut self, s: &'a Statement<'a>) {
         match s {
             Statement::ExpressionStatement(e) => self.expr(&e.expression),
@@ -998,20 +1030,18 @@ impl<'a> Resolver<'a> {
     fn simple_target(&mut self, t: &'a SimpleAssignmentTarget<'a>) {
         match t {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.reference(id.name.as_str()),
-            t => {
-                match t.as_member_expression() {
-                    Some(MemberExpression::StaticMemberExpression(m)) => self.expr(&m.object),
-                    Some(MemberExpression::ComputedMemberExpression(m)) => {
-                        self.expr(&m.object);
-                        self.expr(&m.expression);
-                    }
-                    Some(MemberExpression::PrivateFieldExpression(m)) => {
-                        self.private_reference(&m.field);
-                        self.expr(&m.object);
-                    }
-                    None => {}
+            t => match t.as_member_expression() {
+                Some(MemberExpression::StaticMemberExpression(m)) => self.expr(&m.object),
+                Some(MemberExpression::ComputedMemberExpression(m)) => {
+                    self.expr(&m.object);
+                    self.expr(&m.expression);
                 }
-            }
+                Some(MemberExpression::PrivateFieldExpression(m)) => {
+                    self.private_reference(&m.field);
+                    self.expr(&m.object);
+                }
+                None => {}
+            },
         }
     }
 

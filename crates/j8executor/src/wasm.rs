@@ -9,15 +9,21 @@ mod js;
 mod simd;
 mod types;
 
-pub use entity::{CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmTypes};
+pub use entity::{
+    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag,
+    WasmTypes,
+};
 use entity::{Code, Ptr};
 use gc::{Objects, WasmObject, Word};
-pub use js::WebAssembly;
-pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
-use jit::WasmJit;
-use j8bytecode::{Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType, WasmTableType, WasmValType};
+use j8bytecode::{
+    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType,
+    WasmTableType, WasmValType,
+};
 use j8framework::{GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
+use jit::WasmJit;
+pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
+pub use js::WebAssembly;
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,11 +320,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn limits_match(have: (u64, Option<u64>), want: (u64, Option<u64>)) -> bool {
-        have.0 >= want.0 && match (have.1, want.1) {
-            (_, None) => true,
-            (Some(h), Some(w)) => h <= w,
-            (None, Some(_)) => false,
-        }
+        have.0 >= want.0
+            && match (have.1, want.1) {
+                (_, None) => true,
+                (Some(h), Some(w)) => h <= w,
+                (None, Some(_)) => false,
+            }
     }
 
     fn link(&self, kind: &WasmImportKind, ext: WasmExtern<'scope>, ids: &[u32]) -> Result<(), WasmLinkError> {
@@ -329,7 +336,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             (WasmImportKind::Table(t), WasmExtern::Table(x)) => {
                 let have = x.get();
                 let size = u64::try_from(have.cells().len()).unwrap_or(0);
-                WasmValType::Ref(have.ty.element) == WasmValType::Ref(t.element).map(&canon) && have.ty.table64 == t.table64 && Self::limits_match((size, have.ty.limits.max), (t.limits.min, t.limits.max))
+                WasmValType::Ref(have.ty.element) == WasmValType::Ref(t.element).map(&canon)
+                    && have.ty.table64 == t.table64
+                    && Self::limits_match((size, have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
@@ -357,7 +366,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         let canon = |i: u32| ids[i as usize];
         let count = |k: WasmExternKind, defined: usize| module.imported(k).count() + defined;
-        let (mut funcs, mut tables, mut memories, mut globals, mut tags) = (Self::slots(module.functions.len()), Self::slots(count(WasmExternKind::Table, module.tables.len())), Self::slots(count(WasmExternKind::Memory, module.memories.len())), Self::slots(count(WasmExternKind::Global, module.globals.len())), Self::slots(count(WasmExternKind::Tag, module.tags.len())));
+        let (mut funcs, mut tables, mut memories, mut globals, mut tags) = (
+            Self::slots(module.functions.len()),
+            Self::slots(count(WasmExternKind::Table, module.tables.len())),
+            Self::slots(count(WasmExternKind::Memory, module.memories.len())),
+            Self::slots(count(WasmExternKind::Global, module.globals.len())),
+            Self::slots(count(WasmExternKind::Tag, module.tags.len())),
+        );
         let mut at = [0usize; 5];
         for &ext in imports {
             match ext {
@@ -720,7 +735,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
     }
 
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, reason = "the interpreter loop: one arm per bytecode, with WebAssembly's wrapping and bit-level numeric semantics")]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "the interpreter loop: one arm per bytecode, with WebAssembly's wrapping and bit-level numeric semantics"
+    )]
     fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
         let mc = self.mc;
         macro_rules! r {
@@ -1065,7 +1086,15 @@ impl WasmScalar {
     }
 
     #[inline]
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::float_cmp, reason = "one arm per scalar bytecode, with WebAssembly's wrapping and bit-level numeric semantics")]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        reason = "one arm per scalar bytecode, with WebAssembly's wrapping and bit-level numeric semantics"
+    )]
     pub fn eval(op: WasmBytecode, x0: u64, y0: u64) -> Result<Option<u64>, WasmTrap> {
         let i32s = |v: i32| u64::from(v.cast_unsigned());
         let u32s = |v: u32| u64::from(v);
@@ -1081,9 +1110,18 @@ impl WasmScalar {
                 }
                 v
             }
-            WasmBytecode::I32Add => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_add(y)) }
-            WasmBytecode::I32Sub => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_sub(y)) }
-            WasmBytecode::I32Mul => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_mul(y)) }
+            WasmBytecode::I32Add => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_add(y))
+            }
+            WasmBytecode::I32Sub => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_sub(y))
+            }
+            WasmBytecode::I32Mul => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_mul(y))
+            }
             WasmBytecode::I32DivS => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 if y == 0 {
@@ -1105,31 +1143,106 @@ impl WasmScalar {
                 }
                 i32s(x.wrapping_rem(y))
             }
-            WasmBytecode::I32And => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x & y) }
-            WasmBytecode::I32Ior => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x | y) }
-            WasmBytecode::I32Xor => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x ^ y) }
-            WasmBytecode::I32Shl => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.wrapping_shl(y)) }
-            WasmBytecode::I32ShrS => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_shr(y.cast_unsigned())) }
-            WasmBytecode::I32ShrU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.wrapping_shr(y)) }
-            WasmBytecode::I32Rol => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.rotate_left(y % 32)) }
-            WasmBytecode::I32Ror => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.rotate_right(y % 32)) }
-            WasmBytecode::I32Clz => { let x = Slot(x0).u32(); u32s(x.leading_zeros()) }
-            WasmBytecode::I32Ctz => { let x = Slot(x0).u32(); u32s(x.trailing_zeros()) }
-            WasmBytecode::I32Popcnt => { let x = Slot(x0).u32(); u32s(x.count_ones()) }
-            WasmBytecode::I32Eqz => { let x = Slot(x0).u32(); b(x == 0) }
-            WasmBytecode::I32Eq => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x == y) }
-            WasmBytecode::I32Ne => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x != y) }
-            WasmBytecode::I32LtS => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x < y) }
-            WasmBytecode::I32LtU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x < y) }
-            WasmBytecode::I32GtS => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x > y) }
-            WasmBytecode::I32GtU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x > y) }
-            WasmBytecode::I32LeS => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x <= y) }
-            WasmBytecode::I32LeU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x <= y) }
-            WasmBytecode::I32GeS => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x >= y) }
-            WasmBytecode::I32GeU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x >= y) }
-            WasmBytecode::I64Add => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_add(y) as u64 }
-            WasmBytecode::I64Sub => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_sub(y) as u64 }
-            WasmBytecode::I64Mul => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_mul(y) as u64 }
+            WasmBytecode::I32And => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x & y)
+            }
+            WasmBytecode::I32Ior => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x | y)
+            }
+            WasmBytecode::I32Xor => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x ^ y)
+            }
+            WasmBytecode::I32Shl => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.wrapping_shl(y))
+            }
+            WasmBytecode::I32ShrS => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_shr(y.cast_unsigned()))
+            }
+            WasmBytecode::I32ShrU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.wrapping_shr(y))
+            }
+            WasmBytecode::I32Rol => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.rotate_left(y % 32))
+            }
+            WasmBytecode::I32Ror => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.rotate_right(y % 32))
+            }
+            WasmBytecode::I32Clz => {
+                let x = Slot(x0).u32();
+                u32s(x.leading_zeros())
+            }
+            WasmBytecode::I32Ctz => {
+                let x = Slot(x0).u32();
+                u32s(x.trailing_zeros())
+            }
+            WasmBytecode::I32Popcnt => {
+                let x = Slot(x0).u32();
+                u32s(x.count_ones())
+            }
+            WasmBytecode::I32Eqz => {
+                let x = Slot(x0).u32();
+                b(x == 0)
+            }
+            WasmBytecode::I32Eq => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x == y)
+            }
+            WasmBytecode::I32Ne => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x != y)
+            }
+            WasmBytecode::I32LtS => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x < y)
+            }
+            WasmBytecode::I32LtU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x < y)
+            }
+            WasmBytecode::I32GtS => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x > y)
+            }
+            WasmBytecode::I32GtU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x > y)
+            }
+            WasmBytecode::I32LeS => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x <= y)
+            }
+            WasmBytecode::I32LeU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x <= y)
+            }
+            WasmBytecode::I32GeS => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x >= y)
+            }
+            WasmBytecode::I32GeU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x >= y)
+            }
+            WasmBytecode::I64Add => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_add(y) as u64
+            }
+            WasmBytecode::I64Sub => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_sub(y) as u64
+            }
+            WasmBytecode::I64Mul => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_mul(y) as u64
+            }
             WasmBytecode::I64DivS => {
                 let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
                 if y == 0 {
@@ -1151,69 +1264,258 @@ impl WasmScalar {
                 }
                 x.wrapping_rem(y) as u64
             }
-            WasmBytecode::I64And => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x & y }
-            WasmBytecode::I64Ior => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x | y }
-            WasmBytecode::I64Xor => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x ^ y }
-            WasmBytecode::I64Shl => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.wrapping_shl(y as u32) }
-            WasmBytecode::I64ShrS => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_shr(y as u32) as u64 }
-            WasmBytecode::I64ShrU => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.wrapping_shr(y as u32) }
-            WasmBytecode::I64Rol => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.rotate_left((y % 64) as u32) }
-            WasmBytecode::I64Ror => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.rotate_right((y % 64) as u32) }
-            WasmBytecode::I64Clz => { let x = Slot(x0).u64(); u64::from(x.leading_zeros()) }
-            WasmBytecode::I64Ctz => { let x = Slot(x0).u64(); u64::from(x.trailing_zeros()) }
-            WasmBytecode::I64Popcnt => { let x = Slot(x0).u64(); u64::from(x.count_ones()) }
-            WasmBytecode::I64Eqz => { let x = Slot(x0).u64(); b(x == 0) }
-            WasmBytecode::I64Eq | WasmBytecode::RefEq => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x == y) }
-            WasmBytecode::I64Ne => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x != y) }
-            WasmBytecode::I64LtS => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x < y) }
-            WasmBytecode::I64LtU => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x < y) }
-            WasmBytecode::I64GtS => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x > y) }
-            WasmBytecode::I64GtU => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x > y) }
-            WasmBytecode::I64LeS => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x <= y) }
-            WasmBytecode::I64LeU => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x <= y) }
-            WasmBytecode::I64GeS => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x >= y) }
-            WasmBytecode::I64GeU => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x >= y) }
-            WasmBytecode::F32Eq => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x == y) }
-            WasmBytecode::F32Ne => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x != y) }
-            WasmBytecode::F32Lt => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x < y) }
-            WasmBytecode::F32Gt => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x > y) }
-            WasmBytecode::F32Le => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x <= y) }
-            WasmBytecode::F32Ge => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x >= y) }
-            WasmBytecode::F64Eq => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x == y) }
-            WasmBytecode::F64Ne => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x != y) }
-            WasmBytecode::F64Lt => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x < y) }
-            WasmBytecode::F64Gt => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x > y) }
-            WasmBytecode::F64Le => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x <= y) }
-            WasmBytecode::F64Ge => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x >= y) }
-            WasmBytecode::F32Abs => { let x = Slot(x0).u32(); u32s(x & 0x7fff_ffff) }
-            WasmBytecode::F32Neg => { let x = Slot(x0).u32(); u32s(x ^ 0x8000_0000) }
-            WasmBytecode::F32Ceil => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.ceil() }) }
-            WasmBytecode::F32Floor => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.floor() }) }
-            WasmBytecode::F32Trunc => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.trunc() }) }
-            WasmBytecode::F32NearestInt => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.round_ties_even() }) }
-            WasmBytecode::F32Sqrt => { let x = Slot(x0).f32(); f32s(x.sqrt()) }
-            WasmBytecode::F32Add => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x + y) }
-            WasmBytecode::F32Sub => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x - y) }
-            WasmBytecode::F32Mul => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x * y) }
-            WasmBytecode::F32Div => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x / y) }
-            WasmBytecode::F32Min => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(Float::min32(x, y)) }
-            WasmBytecode::F32Max => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(Float::max32(x, y)) }
-            WasmBytecode::F32CopySign => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s((x & 0x7fff_ffff) | (y & 0x8000_0000)) }
-            WasmBytecode::F64Abs => { let x = Slot(x0).u64(); x & 0x7fff_ffff_ffff_ffff }
-            WasmBytecode::F64Neg => { let x = Slot(x0).u64(); x ^ 0x8000_0000_0000_0000 }
-            WasmBytecode::F64Ceil => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.ceil() }) }
-            WasmBytecode::F64Floor => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.floor() }) }
-            WasmBytecode::F64Trunc => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.trunc() }) }
-            WasmBytecode::F64NearestInt => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.round_ties_even() }) }
-            WasmBytecode::F64Sqrt => { let x = Slot(x0).f64(); f64s(x.sqrt()) }
-            WasmBytecode::F64Add => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x + y) }
-            WasmBytecode::F64Sub => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x - y) }
-            WasmBytecode::F64Mul => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x * y) }
-            WasmBytecode::F64Div => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x / y) }
-            WasmBytecode::F64Min => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(Float::min64(x, y)) }
-            WasmBytecode::F64Max => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(Float::max64(x, y)) }
-            WasmBytecode::F64CopySign => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); (x & 0x7fff_ffff_ffff_ffff) | (y & 0x8000_0000_0000_0000) }
-            WasmBytecode::I32ConvertI64 => { let x = Slot(x0).u64(); x & u64::from(u32::MAX) }
+            WasmBytecode::I64And => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x & y
+            }
+            WasmBytecode::I64Ior => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x | y
+            }
+            WasmBytecode::I64Xor => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x ^ y
+            }
+            WasmBytecode::I64Shl => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.wrapping_shl(y as u32)
+            }
+            WasmBytecode::I64ShrS => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_shr(y as u32) as u64
+            }
+            WasmBytecode::I64ShrU => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.wrapping_shr(y as u32)
+            }
+            WasmBytecode::I64Rol => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.rotate_left((y % 64) as u32)
+            }
+            WasmBytecode::I64Ror => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.rotate_right((y % 64) as u32)
+            }
+            WasmBytecode::I64Clz => {
+                let x = Slot(x0).u64();
+                u64::from(x.leading_zeros())
+            }
+            WasmBytecode::I64Ctz => {
+                let x = Slot(x0).u64();
+                u64::from(x.trailing_zeros())
+            }
+            WasmBytecode::I64Popcnt => {
+                let x = Slot(x0).u64();
+                u64::from(x.count_ones())
+            }
+            WasmBytecode::I64Eqz => {
+                let x = Slot(x0).u64();
+                b(x == 0)
+            }
+            WasmBytecode::I64Eq | WasmBytecode::RefEq => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x == y)
+            }
+            WasmBytecode::I64Ne => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x != y)
+            }
+            WasmBytecode::I64LtS => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x < y)
+            }
+            WasmBytecode::I64LtU => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x < y)
+            }
+            WasmBytecode::I64GtS => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x > y)
+            }
+            WasmBytecode::I64GtU => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x > y)
+            }
+            WasmBytecode::I64LeS => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x <= y)
+            }
+            WasmBytecode::I64LeU => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x <= y)
+            }
+            WasmBytecode::I64GeS => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x >= y)
+            }
+            WasmBytecode::I64GeU => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x >= y)
+            }
+            WasmBytecode::F32Eq => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x == y)
+            }
+            WasmBytecode::F32Ne => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x != y)
+            }
+            WasmBytecode::F32Lt => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x < y)
+            }
+            WasmBytecode::F32Gt => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x > y)
+            }
+            WasmBytecode::F32Le => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x <= y)
+            }
+            WasmBytecode::F32Ge => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x >= y)
+            }
+            WasmBytecode::F64Eq => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x == y)
+            }
+            WasmBytecode::F64Ne => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x != y)
+            }
+            WasmBytecode::F64Lt => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x < y)
+            }
+            WasmBytecode::F64Gt => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x > y)
+            }
+            WasmBytecode::F64Le => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x <= y)
+            }
+            WasmBytecode::F64Ge => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x >= y)
+            }
+            WasmBytecode::F32Abs => {
+                let x = Slot(x0).u32();
+                u32s(x & 0x7fff_ffff)
+            }
+            WasmBytecode::F32Neg => {
+                let x = Slot(x0).u32();
+                u32s(x ^ 0x8000_0000)
+            }
+            WasmBytecode::F32Ceil => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.ceil() })
+            }
+            WasmBytecode::F32Floor => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.floor() })
+            }
+            WasmBytecode::F32Trunc => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.trunc() })
+            }
+            WasmBytecode::F32NearestInt => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.round_ties_even() })
+            }
+            WasmBytecode::F32Sqrt => {
+                let x = Slot(x0).f32();
+                f32s(x.sqrt())
+            }
+            WasmBytecode::F32Add => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x + y)
+            }
+            WasmBytecode::F32Sub => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x - y)
+            }
+            WasmBytecode::F32Mul => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x * y)
+            }
+            WasmBytecode::F32Div => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x / y)
+            }
+            WasmBytecode::F32Min => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(Float::min32(x, y))
+            }
+            WasmBytecode::F32Max => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(Float::max32(x, y))
+            }
+            WasmBytecode::F32CopySign => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s((x & 0x7fff_ffff) | (y & 0x8000_0000))
+            }
+            WasmBytecode::F64Abs => {
+                let x = Slot(x0).u64();
+                x & 0x7fff_ffff_ffff_ffff
+            }
+            WasmBytecode::F64Neg => {
+                let x = Slot(x0).u64();
+                x ^ 0x8000_0000_0000_0000
+            }
+            WasmBytecode::F64Ceil => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.ceil() })
+            }
+            WasmBytecode::F64Floor => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.floor() })
+            }
+            WasmBytecode::F64Trunc => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.trunc() })
+            }
+            WasmBytecode::F64NearestInt => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.round_ties_even() })
+            }
+            WasmBytecode::F64Sqrt => {
+                let x = Slot(x0).f64();
+                f64s(x.sqrt())
+            }
+            WasmBytecode::F64Add => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x + y)
+            }
+            WasmBytecode::F64Sub => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x - y)
+            }
+            WasmBytecode::F64Mul => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x * y)
+            }
+            WasmBytecode::F64Div => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x / y)
+            }
+            WasmBytecode::F64Min => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(Float::min64(x, y))
+            }
+            WasmBytecode::F64Max => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(Float::max64(x, y))
+            }
+            WasmBytecode::F64CopySign => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                (x & 0x7fff_ffff_ffff_ffff) | (y & 0x8000_0000_0000_0000)
+            }
+            WasmBytecode::I32ConvertI64 => {
+                let x = Slot(x0).u64();
+                x & u64::from(u32::MAX)
+            }
             WasmBytecode::I32SConvertF32 => Self::trunc(Slot(x0).f32(), -2_147_483_904.0_f32, 2_147_483_648.0_f32, |t| i32s(t as i32))?,
             WasmBytecode::I32UConvertF32 => Self::trunc(Slot(x0).f32(), -1.0_f32, 4_294_967_296.0_f32, |t| u32s(t as u32))?,
             WasmBytecode::I32SConvertF64 => Self::trunc(Slot(x0).f64(), -2_147_483_649.0_f64, 2_147_483_648.0_f64, |t| i32s(t as i32))?,
@@ -1222,33 +1524,111 @@ impl WasmScalar {
             WasmBytecode::I64UConvertF32 => Self::trunc(Slot(x0).f32(), -1.0_f32, 18_446_744_073_709_551_616.0_f32, |t| t as u64)?,
             WasmBytecode::I64SConvertF64 => Self::trunc(Slot(x0).f64(), -9_223_372_036_854_777_856.0_f64, 9_223_372_036_854_775_808.0_f64, |t| (t as i64) as u64)?,
             WasmBytecode::I64UConvertF64 => Self::trunc(Slot(x0).f64(), -1.0_f64, 18_446_744_073_709_551_616.0_f64, |t| t as u64)?,
-            WasmBytecode::I32SConvertSatF32 => { let x = Slot(x0).f32(); i32s(x as i32) }
-            WasmBytecode::I32UConvertSatF32 => { let x = Slot(x0).f32(); u32s(x as u32) }
-            WasmBytecode::I32SConvertSatF64 => { let x = Slot(x0).f64(); i32s(x as i32) }
-            WasmBytecode::I32UConvertSatF64 => { let x = Slot(x0).f64(); u32s(x as u32) }
-            WasmBytecode::I64SConvertSatF32 => { let x = Slot(x0).f32(); (x as i64) as u64 }
-            WasmBytecode::I64UConvertSatF32 => { let x = Slot(x0).f32(); x as u64 }
-            WasmBytecode::I64SConvertSatF64 => { let x = Slot(x0).f64(); (x as i64) as u64 }
-            WasmBytecode::I64UConvertSatF64 => { let x = Slot(x0).f64(); x as u64 }
-            WasmBytecode::I64SConvertI32 => { let x = Slot(x0).i32(); i64::from(x) as u64 }
-            WasmBytecode::I64UConvertI32 => { let x = Slot(x0).u32(); u64::from(x) }
-            WasmBytecode::F32SConvertI32 => { let x = Slot(x0).i32(); f32s(x as f32) }
-            WasmBytecode::F32UConvertI32 => { let x = Slot(x0).u32(); f32s(x as f32) }
-            WasmBytecode::F32SConvertI64 => { let x = Slot(x0).i64(); f32s(x as f32) }
-            WasmBytecode::F32UConvertI64 => { let x = Slot(x0).u64(); f32s(x as f32) }
-            WasmBytecode::F32ConvertF64 => { let x = Slot(x0).f64(); f32s(x as f32) }
-            WasmBytecode::F64SConvertI32 => { let x = Slot(x0).i32(); f64s(f64::from(x)) }
-            WasmBytecode::F64UConvertI32 => { let x = Slot(x0).u32(); f64s(f64::from(x)) }
-            WasmBytecode::F64SConvertI64 => { let x = Slot(x0).i64(); f64s(x as f64) }
-            WasmBytecode::F64UConvertI64 => { let x = Slot(x0).u64(); f64s(x as f64) }
-            WasmBytecode::F64ConvertF32 => { let x = Slot(x0).f32(); f64s(f64::from(x)) }
-            WasmBytecode::I32ReinterpretF32 | WasmBytecode::F32ReinterpretI32 => { let x = Slot(x0).u32(); u32s(x) }
+            WasmBytecode::I32SConvertSatF32 => {
+                let x = Slot(x0).f32();
+                i32s(x as i32)
+            }
+            WasmBytecode::I32UConvertSatF32 => {
+                let x = Slot(x0).f32();
+                u32s(x as u32)
+            }
+            WasmBytecode::I32SConvertSatF64 => {
+                let x = Slot(x0).f64();
+                i32s(x as i32)
+            }
+            WasmBytecode::I32UConvertSatF64 => {
+                let x = Slot(x0).f64();
+                u32s(x as u32)
+            }
+            WasmBytecode::I64SConvertSatF32 => {
+                let x = Slot(x0).f32();
+                (x as i64) as u64
+            }
+            WasmBytecode::I64UConvertSatF32 => {
+                let x = Slot(x0).f32();
+                x as u64
+            }
+            WasmBytecode::I64SConvertSatF64 => {
+                let x = Slot(x0).f64();
+                (x as i64) as u64
+            }
+            WasmBytecode::I64UConvertSatF64 => {
+                let x = Slot(x0).f64();
+                x as u64
+            }
+            WasmBytecode::I64SConvertI32 => {
+                let x = Slot(x0).i32();
+                i64::from(x) as u64
+            }
+            WasmBytecode::I64UConvertI32 => {
+                let x = Slot(x0).u32();
+                u64::from(x)
+            }
+            WasmBytecode::F32SConvertI32 => {
+                let x = Slot(x0).i32();
+                f32s(x as f32)
+            }
+            WasmBytecode::F32UConvertI32 => {
+                let x = Slot(x0).u32();
+                f32s(x as f32)
+            }
+            WasmBytecode::F32SConvertI64 => {
+                let x = Slot(x0).i64();
+                f32s(x as f32)
+            }
+            WasmBytecode::F32UConvertI64 => {
+                let x = Slot(x0).u64();
+                f32s(x as f32)
+            }
+            WasmBytecode::F32ConvertF64 => {
+                let x = Slot(x0).f64();
+                f32s(x as f32)
+            }
+            WasmBytecode::F64SConvertI32 => {
+                let x = Slot(x0).i32();
+                f64s(f64::from(x))
+            }
+            WasmBytecode::F64UConvertI32 => {
+                let x = Slot(x0).u32();
+                f64s(f64::from(x))
+            }
+            WasmBytecode::F64SConvertI64 => {
+                let x = Slot(x0).i64();
+                f64s(x as f64)
+            }
+            WasmBytecode::F64UConvertI64 => {
+                let x = Slot(x0).u64();
+                f64s(x as f64)
+            }
+            WasmBytecode::F64ConvertF32 => {
+                let x = Slot(x0).f32();
+                f64s(f64::from(x))
+            }
+            WasmBytecode::I32ReinterpretF32 | WasmBytecode::F32ReinterpretI32 => {
+                let x = Slot(x0).u32();
+                u32s(x)
+            }
             WasmBytecode::I64ReinterpretF64 | WasmBytecode::F64ReinterpretI64 => Slot(x0).u64(),
-            WasmBytecode::I32SExtendI8 => { let x = Slot(x0).u32(); i32s(i32::from(x as u8 as i8)) }
-            WasmBytecode::I32SExtendI16 => { let x = Slot(x0).u32(); i32s(i32::from(x as u16 as i16)) }
-            WasmBytecode::I64SExtendI8 => { let x = Slot(x0).u64(); i64::from(x as u8 as i8) as u64 }
-            WasmBytecode::I64SExtendI16 => { let x = Slot(x0).u64(); i64::from(x as u16 as i16) as u64 }
-            WasmBytecode::I64SExtendI32 => { let x = Slot(x0).u64(); i64::from(x as u32 as i32) as u64 }
+            WasmBytecode::I32SExtendI8 => {
+                let x = Slot(x0).u32();
+                i32s(i32::from(x as u8 as i8))
+            }
+            WasmBytecode::I32SExtendI16 => {
+                let x = Slot(x0).u32();
+                i32s(i32::from(x as u16 as i16))
+            }
+            WasmBytecode::I64SExtendI8 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u8 as i8) as u64
+            }
+            WasmBytecode::I64SExtendI16 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u16 as i16) as u64
+            }
+            WasmBytecode::I64SExtendI32 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u32 as i32) as u64
+            }
             _ => return Ok(None),
         }))
     }

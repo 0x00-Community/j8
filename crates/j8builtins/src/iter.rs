@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Scope, Error, ErrorKind, IterKind, IteratorState, ObjectKind, Resume, Step, SymbolData, Value};
+use j8framework::{Error, ErrorKind, IterKind, IteratorState, ObjectKind, Resume, Scope, Step, SymbolData, Value};
 
 use crate::{Args, Installer};
 

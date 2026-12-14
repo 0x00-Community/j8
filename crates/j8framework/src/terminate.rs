@@ -32,7 +32,7 @@ impl Termination {
     }
 
     pub fn request(&self) {
-        if self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
+        if self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
             let blocked = self.blocked.lock().expect("blocked waiter is unpoisoned").clone();
             if let Some(wait) = blocked {
                 wait.wake();
@@ -56,12 +56,12 @@ impl Termination {
         if !self.is_set() {
             return false;
         }
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
         self.is_terminating()
     }
 
     pub fn finish(&self) {
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
     }
 
     pub fn interrupt(&self) {

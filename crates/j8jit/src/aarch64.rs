@@ -4,8 +4,8 @@ use std::string::String;
 use std::vec::Vec;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 use crate::live::{Attrs, Interval, Predicate, Template};
@@ -372,6 +372,8 @@ impl<'b, 'a> A64<'b, 'a> {
         Ok(())
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "a two's-complement branch offset, masked to its field")]
+    #[expect(clippy::cast_sign_loss, reason = "a two's-complement branch offset, masked to its field")]
     fn patch(&mut self, at: usize, to: usize, fix: Fix) {
         let words = (i64::try_from(to).unwrap_or(0) - i64::try_from(at).unwrap_or(0)) / 4;
         let mut insn = u32::from_le_bytes([self.code[at], self.code[at + 1], self.code[at + 2], self.code[at + 3]]);
@@ -382,6 +384,7 @@ impl<'b, 'a> A64<'b, 'a> {
         self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn op(&mut self, op: OpId) -> Result<(), Error> {
         let body = self.body;
         if let Some(&r) = body.results(op).first()
@@ -719,7 +722,7 @@ impl<'b, 'a> A64<'b, 'a> {
     }
 
     fn call(&mut self, op: OpId) -> Result<(), Error> {
-        let callee = Template::callee(self.body, op).ok_or_else(|| Error("an indirect call is not supported".into()))?.to_owned();
+        let callee = Template::callee(self.body, op).ok_or_else(|| Error("an indirect call is not supported".into()))?.clone();
         if callee.starts_with(Template::SLOT) {
             return Ok(());
         }

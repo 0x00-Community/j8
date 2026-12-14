@@ -4,15 +4,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use crate::stencil::{HoleKind, Stencil, Stencils};
 use j8executor::FrameSlots;
 use j8framework::{Layout, Value, ValueBits};
-use crate::stencil::{HoleKind, Stencil, Stencils};
 
-use crate::asm::{Asm, Label, RAX, RCX, RDI, RDX, RSI, R15, R8, R9, RBP};
+use crate::asm::{Asm, Label, R8, R9, R15, RAX, RBP, RCX, RDI, RDX, RSI};
 use crate::build::{Kind, OBJECT_TAG, STRING_TAG};
-use crate::codegen::{Exit, Generated, Reason, Sym, RETURNED};
+use crate::codegen::{Exit, Generated, RETURNED, Reason, Sym};
+use crate::ir::{B, Cond, FloatOp, Fs, Graph, Helper, IntOp, Op, Rep, Slot, V};
 use crate::live::Template;
-use crate::ir::{Cond, FloatOp, Graph, Helper, IntOp, Op, Rep, Slot, B, Fs, V};
 use crate::runtime::{Ctx, Ret};
 
 #[derive(Debug)]
@@ -74,7 +74,26 @@ impl St {
             }
         }
         out.extend(FLOAT_OPS.map(St::Float));
-        out.extend([St::IntToFloat, St::BoxFloat, St::BoxBool, St::BoxPtr, St::Untag, St::UnboxInt, St::FloatToInt, St::UnboxFloat, St::CheckObject, St::CheckString, St::CheckNotHole, St::CheckNotLazy, St::CheckFunc, St::CheckNative, St::CheckShape(false), St::CheckShape(true), St::Check(false), St::Check(true)]);
+        out.extend([
+            St::IntToFloat,
+            St::BoxFloat,
+            St::BoxBool,
+            St::BoxPtr,
+            St::Untag,
+            St::UnboxInt,
+            St::FloatToInt,
+            St::UnboxFloat,
+            St::CheckObject,
+            St::CheckString,
+            St::CheckNotHole,
+            St::CheckNotLazy,
+            St::CheckFunc,
+            St::CheckNative,
+            St::CheckShape(false),
+            St::CheckShape(true),
+            St::Check(false),
+            St::Check(true),
+        ]);
         for c in CONDS {
             out.extend([St::CmpInt(c), St::CmpWord(c), St::CmpFloat(c)]);
         }
@@ -227,7 +246,7 @@ impl Tpl {
     fn integral(&mut self, f: &str, raw: &str, jump: u8) -> String {
         let i = self.line(&format!("llvm.fptosi {f} : f64 to i32"));
         let back = self.line(&format!("llvm.sitofp {i} : i32 to f64"));
-        let inexact = self.line(&Template::fcmp("une", &f, &back));
+        let inexact = self.line(&Template::fcmp("une", f, &back));
         self.exit_if(&inexact, jump);
         let zero = self.c32(0);
         let z = self.icmp("eq", &i, &zero, "i32");
@@ -248,6 +267,7 @@ impl Tpl {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn build(&mut self, st: St) {
         match st {
             St::Int(op, checked) => self.int(op, checked),
@@ -786,7 +806,29 @@ impl<'g, 't> Stitch<'g, 't> {
         let frame = (n * 8 + 15) / 16 * 16 + 8;
         let mut a = Asm::default();
         let epilogue = a.label();
-        let mut me = Stitch { g, kind, globals, table, a, slot, temps, params, regs, blocks: vec![None; g.blocks.len()], epilogue, jumps: Vec::new(), relocs: Vec::new(), stubs: Vec::new(), exits: Vec::new(), values: Vec::new(), calls: Vec::new(), arity: Vec::new(), deopt_base, helper_base, cur: 0 };
+        let mut me = Stitch {
+            g,
+            kind,
+            globals,
+            table,
+            a,
+            slot,
+            temps,
+            params,
+            regs,
+            blocks: vec![None; g.blocks.len()],
+            epilogue,
+            jumps: Vec::new(),
+            relocs: Vec::new(),
+            stubs: Vec::new(),
+            exits: Vec::new(),
+            values: Vec::new(),
+            calls: Vec::new(),
+            arity: Vec::new(),
+            deopt_base,
+            helper_base,
+            cur: 0,
+        };
         me.run(frame)?;
         let _ = me.a.finish();
         for &(at, l, kind) in &me.jumps {
@@ -998,6 +1040,7 @@ impl<'g, 't> Stitch<'g, 't> {
         self.a.jmp(l);
     }
 
+    #[expect(clippy::too_many_lines, reason = "one pass over the stencil holes")]
     fn inst(&mut self, b: B, v: V) -> Stitching<()> {
         let op = self.g.op(v).clone();
         match op {

@@ -1,11 +1,11 @@
-use j8framework::ValueKind;
 use alloc::boxed::Box;
-use core::fmt::Write;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
+use j8framework::ValueKind;
 
+use j8framework::{Error, ErrorKind, JsObject, JsString, Key, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, Units, Value};
 use j8framework::{ScopeLocal, Static};
-use j8framework::{Scope, Error, ErrorKind, JsObject, JsString, Key, ObjectData, ObjectKind, Property, RegExpData, Slot, SmallStr, Units, Value};
 
 use crate::buffer::Buffers;
 use crate::string::Strings;
@@ -85,7 +85,9 @@ impl Compiled {
 
     fn text(bits: u16) -> String {
         let mut out = String::new();
-        for (c, bit) in [('d', Self::INDICES), ('g', Self::GLOBAL), ('i', Self::IGNORE_CASE), ('m', Self::MULTILINE), ('s', Self::DOT_ALL), ('u', Self::UNICODE), ('v', Self::UNICODE_SETS), ('y', Self::STICKY)] {
+        for (c, bit) in
+            [('d', Self::INDICES), ('g', Self::GLOBAL), ('i', Self::IGNORE_CASE), ('m', Self::MULTILINE), ('s', Self::DOT_ALL), ('u', Self::UNICODE), ('v', Self::UNICODE_SETS), ('y', Self::STICKY)]
+        {
             if Self::on(bits, bit) {
                 out.push(c);
             }
@@ -155,11 +157,7 @@ impl Regexps {
         const K: u32 = b'k' as u32;
         const EQ: u32 = b'=' as u32;
         const BANG: u32 = b'!' as u32;
-        let points: Vec<u32> = if unicode {
-            char::decode_utf16(units).map(|c| c.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from)).collect()
-        } else {
-            units.map(u32::from).collect()
-        };
+        let points: Vec<u32> = if unicode { char::decode_utf16(units).map(|c| c.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from)).collect() } else { units.map(u32::from).collect() };
         let lead = Surrogate::lead;
         let trail = Surrogate::trail;
         let hex4 = |at: usize| -> Option<u32> {
@@ -203,7 +201,10 @@ impl Regexps {
                 continue;
             }
             if let Some(v) = hex4(i + 2) {
-                if joined && lead(v) && points.get(i + 6) == Some(&BACKSLASH) && points.get(i + 7) == Some(&U)
+                if joined
+                    && lead(v)
+                    && points.get(i + 6) == Some(&BACKSLASH)
+                    && points.get(i + 7) == Some(&U)
                     && let Some(t) = hex4(i + 8).filter(|&t| trail(t))
                 {
                     out.push(Surrogate::join(v, t));
@@ -215,7 +216,8 @@ impl Regexps {
                     i += 6;
                     continue;
                 }
-            } else if joined && points.get(i + 2) == Some(&OPEN)
+            } else if joined
+                && points.get(i + 2) == Some(&OPEN)
                 && let Some(len) = points[i + 3..].iter().position(|&d| d == CLOSE)
                 && let Some(v) = points[i + 3..i + 3 + len].iter().try_fold(0u32, |acc, &d| acc.checked_mul(16)?.checked_add(char::from_u32(d)?.to_digit(16)?))
                 && (lead(v) || trail(v))
@@ -282,7 +284,13 @@ impl Regexps {
         usize::try_from(mixed >> 40).unwrap_or(0) % j8framework::RegExpCompiled::BUCKETS
     }
 
-    fn literal_load<'scope>(slot: &j8framework::GcSlot<'scope, j8framework::RegExpLiteralEntry<'scope>>, ptr: usize, len: usize, flags: u16, source: &str) -> Option<j8framework::RegExpShared<'scope>> {
+    fn literal_load<'scope>(
+        slot: &j8framework::GcSlot<'scope, j8framework::RegExpLiteralEntry<'scope>>,
+        ptr: usize,
+        len: usize,
+        flags: u16,
+        source: &str,
+    ) -> Option<j8framework::RegExpShared<'scope>> {
         let e = slot.get()?;
         (e.ptr == ptr && e.len == len && e.flags == flags && **e.compiled.source == *source).then_some(e.shared)
     }
@@ -1159,7 +1167,11 @@ impl Regexps {
         if s.unit_ascii() {
             return match (&c.atom, &c.dfa) {
                 (Some(atom), _) => {
-                    if let [b] = atom.as_bytes() { s.contains(char::from(*b)) } else { s.contains(atom.as_ref()) }
+                    if let [b] = atom.as_bytes() {
+                        s.contains(char::from(*b))
+                    } else {
+                        s.contains(atom.as_ref())
+                    }
                 }
                 (None, Some(d)) => d.is_match(s),
                 (None, None) => c.regex.find_from(s, 0).next().is_some(),
@@ -1773,7 +1785,8 @@ impl Regexps {
     fn match_all<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let arg = args.at(0);
         let recv = Self::subject(a, this)?;
-        if arg.as_object().is_some() && !matches!(recv.kind(), ValueKind::Object(_))
+        if arg.as_object().is_some()
+            && !matches!(recv.kind(), ValueKind::Object(_))
             && let Some((rx, _)) = Self::open(a, arg, true)
             && Self::symbol_holds(a, SYM_MATCH_ALL)
             && Self::symbol_holds(a, SYM_MATCH)

@@ -32,7 +32,7 @@ impl Asm {
     pub fn finish(&mut self) -> bool {
         for &(at, l) in &self.fixups {
             let Some(to) = self.labels[l as usize] else { return false };
-            let rel = i32::try_from(to as isize - (at as isize + 4)).unwrap_or(0);
+            let rel = i32::try_from(to.cast_signed() - (at.cast_signed() + 4)).unwrap_or(0);
             self.bytes[at..at + 4].copy_from_slice(&rel.to_le_bytes());
         }
         true
@@ -69,6 +69,7 @@ impl Asm {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "an instruction's encoding fields")]
     fn op_rm(&mut self, prefix: Option<u8>, w: bool, opcode: &[u8], reg: u8, base: R, disp: i32, byte_reg: bool) {
         if let Some(p) = prefix {
             self.b(p);
@@ -238,5 +239,4 @@ impl Asm {
     fn ret(&mut self) {
         self.b(0xc3);
     }
-
 }

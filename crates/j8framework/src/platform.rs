@@ -15,7 +15,11 @@ pub struct AsyncJob<'i> {
 }
 
 impl<'i> AsyncJob<'i> {
-    pub fn new(resolve: crate::ScopeGlobal<'i, crate::ValueBrand>, reject: crate::ScopeGlobal<'i, crate::ValueBrand>, future: core::pin::Pin<Box<dyn core::future::Future<Output = Settle> + Send>>) -> Self {
+    pub fn new(
+        resolve: crate::ScopeGlobal<'i, crate::ValueBrand>,
+        reject: crate::ScopeGlobal<'i, crate::ValueBrand>,
+        future: core::pin::Pin<Box<dyn core::future::Future<Output = Settle> + Send>>,
+    ) -> Self {
         Self { resolve, reject, future, keep_alive: true }
     }
 
@@ -59,7 +63,11 @@ pub type ModuleFingerprint = [u8; 32];
 pub type ModuleLookup<'a> = dyn Fn(&str, &ModuleFingerprint) -> Option<u32> + 'a;
 
 pub enum ModuleLoad {
-    Source { path: alloc::string::String, text: alloc::string::String, fingerprint: Option<ModuleFingerprint> },
+    Source {
+        path: alloc::string::String,
+        text: alloc::string::String,
+        fingerprint: Option<ModuleFingerprint>,
+    },
     /// Reuse the ID returned by the most recent lookup in this load request.
     Cached(u32),
 }

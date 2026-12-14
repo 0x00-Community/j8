@@ -5,8 +5,8 @@ use std::vec::Vec;
 use std::format;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 
@@ -26,6 +26,7 @@ impl Interval {
         ssa.name(op) == "llvm.call" && !Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one pass over the blocks")]
     pub fn of(ssa: &SsaCfg<'_>, blocks: &[BlockId]) -> Result<Vec<Interval>, Error> {
         let mut index: HashMap<ValueId, u32> = HashMap::new();
         let mut values: Vec<ValueId> = Vec::new();
@@ -48,13 +49,13 @@ impl Interval {
         };
         for (bi, &b) in blocks.iter().enumerate() {
             start[bi] = pos;
-            for &a in ssa.args(b).iter() {
+            for &a in ssa.args(b) {
                 let k = define(a, pos, &mut index, &mut values, &mut def, &mut used);
                 defs[bi].push(k);
             }
             for op in ssa.block_ops(b) {
                 pos += 1;
-                for &r in ssa.results(op).iter() {
+                for &r in ssa.results(op) {
                     let k = define(r, pos, &mut index, &mut values, &mut def, &mut used);
                     defs[bi].push(k);
                 }
@@ -74,7 +75,7 @@ impl Interval {
             }
             for op in ssa.block_ops(b) {
                 at += 1;
-                for &v in ssa.operands(op).iter() {
+                for &v in ssa.operands(op) {
                     let k = *index.get(&v).ok_or_else(|| Error("a value defined outside the function".into()))?;
                     used[k as usize] = used[k as usize].max(at);
                     let local = seen[k as usize] == u32::try_from(bi).unwrap_or(u32::MAX) && def[k as usize] < at;
@@ -162,16 +163,14 @@ impl Template {
     }
 
     pub fn slots(ssa: &SsaCfg<'_>, f: OpId) -> Option<BTreeMap<ValueId, String>> {
-        if ssa.op(f).attr(Self::ATTR).is_none() {
-            return None;
-        }
+        ssa.op(f).attr(Self::ATTR)?;
         let region = ssa.regions(f)[0];
         let frame = ssa.blocks(region).first().and_then(|b| ssa.args(*b).get(1).copied());
         let mut slots: BTreeMap<ValueId, String> = BTreeMap::new();
-        for &b in ssa.blocks(region).iter() {
+        for &b in ssa.blocks(region) {
             for op in ssa.block_ops(b) {
                 let virt = match Self::callee(ssa, op) {
-                    Some(c) if c.starts_with(Self::SLOT) => Some(String::from(c)),
+                    Some(c) if c.starts_with(Self::SLOT) => Some(c),
                     _ => match (ssa.name(op), ssa.operands(op).first(), ssa.operands(op).get(1)) {
                         ("llvm.add", Some(&a), Some(o)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.add", Some(o), Some(&a)) if Some(a) == frame => slots.get(o).cloned(),
@@ -221,7 +220,10 @@ impl Template {
 
     /// `llvm.func @name(%ctx: i64, %fp: i64) attributes {stencil}`, in the generic form the parser takes.
     pub fn func(name: &str, body: &str) -> String {
-        format!("  \"llvm.func\"() <{{function_type = !llvm.func<void (i64, i64)>, sym_name = \"{name}\"}}> ({{\n  ^entry(%ctx: i64, %fp: i64):\n{body}    llvm.return\n  }}) {{{}}} : () -> ()\n", Self::ATTR)
+        format!(
+            "  \"llvm.func\"() <{{function_type = !llvm.func<void (i64, i64)>, sym_name = \"{name}\"}}> ({{\n  ^entry(%ctx: i64, %fp: i64):\n{body}    llvm.return\n  }}) {{{}}} : () -> ()\n",
+            Self::ATTR
+        )
     }
 
     /// `llvm.call @callee(args) : (tys) -> result`, generic; `result` is `None` for a call that returns nothing.
@@ -264,12 +266,40 @@ pub trait Predicate: Sized + Copy + 'static {
 }
 
 impl Predicate for ICmpPredicate {
-    const ALL: &'static [Self] = &[ICmpPredicate::Eq, ICmpPredicate::Ne, ICmpPredicate::Slt, ICmpPredicate::Sle, ICmpPredicate::Sgt, ICmpPredicate::Sge, ICmpPredicate::Ult, ICmpPredicate::Ule, ICmpPredicate::Ugt, ICmpPredicate::Uge];
+    const ALL: &'static [Self] = &[
+        ICmpPredicate::Eq,
+        ICmpPredicate::Ne,
+        ICmpPredicate::Slt,
+        ICmpPredicate::Sle,
+        ICmpPredicate::Sgt,
+        ICmpPredicate::Sge,
+        ICmpPredicate::Ult,
+        ICmpPredicate::Ule,
+        ICmpPredicate::Ugt,
+        ICmpPredicate::Uge,
+    ];
     const NAMES: &'static [&'static str] = &["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"];
 }
 
 impl Predicate for FCmpPredicate {
-    const ALL: &'static [Self] = &[FCmpPredicate::False, FCmpPredicate::Oeq, FCmpPredicate::Ogt, FCmpPredicate::Oge, FCmpPredicate::Olt, FCmpPredicate::Ole, FCmpPredicate::One, FCmpPredicate::Ord, FCmpPredicate::Ueq, FCmpPredicate::Ugt, FCmpPredicate::Uge, FCmpPredicate::Ult, FCmpPredicate::Ule, FCmpPredicate::Une, FCmpPredicate::Uno, FCmpPredicate::True];
+    const ALL: &'static [Self] = &[
+        FCmpPredicate::False,
+        FCmpPredicate::Oeq,
+        FCmpPredicate::Ogt,
+        FCmpPredicate::Oge,
+        FCmpPredicate::Olt,
+        FCmpPredicate::Ole,
+        FCmpPredicate::One,
+        FCmpPredicate::Ord,
+        FCmpPredicate::Ueq,
+        FCmpPredicate::Ugt,
+        FCmpPredicate::Uge,
+        FCmpPredicate::Ult,
+        FCmpPredicate::Ule,
+        FCmpPredicate::Une,
+        FCmpPredicate::Uno,
+        FCmpPredicate::True,
+    ];
     const NAMES: &'static [&'static str] = &["false", "oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno", "true"];
 }
 

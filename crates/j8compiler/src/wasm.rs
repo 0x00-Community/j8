@@ -3,8 +3,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use j8bytecode::{Encoder, Opcode, OperandScale, OperandValue, WasmBytecode, WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmHandler, WasmStorageType, WasmSubType, WasmGlobal, WasmGlobalType, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmOperandType, WasmRefType, WasmSegmentMode, WasmTable, WasmTableType, WasmValType};
-use wasmparser::{AbstractHeapType, BinaryReaderError, BlockType, Catch, CompositeInnerType, StorageType, ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, FuncValidator, FunctionBody, HeapType, MemoryType, Operator, Parser, Payload, RefType, TableInit, TableType, TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures, WasmModuleResources};
+use j8bytecode::{
+    Encoder, Opcode, OperandScale, OperandValue, WasmBytecode, WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType,
+    WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmOperandType, WasmRefType, WasmSegmentMode,
+    WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
+};
+use wasmparser::{
+    AbstractHeapType, BinaryReaderError, BlockType, Catch, CompositeInnerType, ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, FuncValidator, FunctionBody, HeapType, MemoryType,
+    Operator, Parser, Payload, RefType, StorageType, TableInit, TableType, TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures, WasmModuleResources,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WasmErrorKind {
@@ -453,11 +460,7 @@ impl Leb {
     fn s64(b: &[u8]) -> (i64, usize) {
         let (v, n) = Self::u64(b);
         let bits = u32::try_from(7 * n).unwrap_or(64);
-        if bits < 64 && b.get(n - 1).is_some_and(|x| x & 0x40 != 0) {
-            ((v | (u64::MAX << bits)).cast_signed(), n)
-        } else {
-            (v.cast_signed(), n)
-        }
+        if bits < 64 && b.get(n - 1).is_some_and(|x| x & 0x40 != 0) { ((v | (u64::MAX << bits)).cast_signed(), n) } else { (v.cast_signed(), n) }
     }
 }
 
@@ -792,7 +795,14 @@ impl Body<'_, '_> {
                 let b = if matches!(op, Operator::CallRef { .. }) { WasmBytecode::CallRef } else { WasmBytecode::ReturnCallRef };
                 e.emit(b, &[OperandValue::from(type_index), callee, base])?;
             }
-            Operator::MemoryInit { .. } | Operator::MemoryCopy { .. } | Operator::MemoryFill { .. } | Operator::TableFill { .. } | Operator::ArrayFill { .. } | Operator::ArrayCopy { .. } | Operator::ArrayInitData { .. } | Operator::ArrayInitElem { .. } => {
+            Operator::MemoryInit { .. }
+            | Operator::MemoryCopy { .. }
+            | Operator::MemoryFill { .. }
+            | Operator::TableFill { .. }
+            | Operator::ArrayFill { .. }
+            | Operator::ArrayCopy { .. }
+            | Operator::ArrayInitData { .. }
+            | Operator::ArrayInitElem { .. } => {
                 let (code, imm) = e.raw(at);
                 let b = WasmBytecode::from_wasm(code).ok_or_else(|| WasmError::unsupported(at, "bulk operator"))?;
                 let pops = match op {
@@ -994,7 +1004,17 @@ impl ModuleBuilder<'_> {
         }
         let base = e.reg(0);
         e.emit(WasmBytecode::Return, &[base, 1])?;
-        let f = WasmFunction { ty: u32::MAX, params: 0, results: 1, registers: e.registers + 1, code: e.enc.code.into(), bits: e.bits.into(), tables: e.tables.into(), handlers: Box::new([]), vector: true };
+        let f = WasmFunction {
+            ty: u32::MAX,
+            params: 0,
+            results: 1,
+            registers: e.registers + 1,
+            code: e.enc.code.into(),
+            bits: e.bits.into(),
+            tables: e.tables.into(),
+            handlers: Box::new([]),
+            vector: true,
+        };
         self.module.inits.push(f);
         Ok(u32::try_from(self.module.inits.len() - 1).unwrap_or(0))
     }

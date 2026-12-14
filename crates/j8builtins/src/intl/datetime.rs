@@ -42,9 +42,8 @@ const KEY_CALENDAR: usize = 0;
 const KEY_CYCLE: usize = 1;
 const KEY_NUMBERING: usize = 2;
 const FRACTION_MAX: u32 = 3;
-const CALENDARS: [&str; 16] = [
-    "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc",
-];
+const CALENDARS: [&str; 16] =
+    ["buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Required {
@@ -411,7 +410,7 @@ impl DateTimeFormat {
     }
 
     fn pattern(&self) -> String {
-        self.input(0.0).map(|i| self.formatter.format(&i).pattern().write_to_string().into_owned()).unwrap_or_default()
+        self.input(0.0).map_or_default(|i| self.formatter.format(&i).pattern().write_to_string().into_owned())
     }
 
     fn part(parts: &[&Part]) -> &'static str {
@@ -427,7 +426,7 @@ impl DateTimeFormat {
     }
 
     pub(crate) fn pieces(&self, t: f64) -> Pieces {
-        self.input(t).map(|i| Pieces::collect(&self.formatter.format(&i), Self::part)).unwrap_or_default()
+        self.input(t).map_or_default(|i| Pieces::collect(&self.formatter.format(&i), Self::part))
     }
 
     pub(crate) fn format(&self, t: f64) -> String {
@@ -439,12 +438,8 @@ impl Settings {
     fn resolved<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let o = a.object();
         let text = |a: &mut Scope<'scope, '_>, s: &str| -> Value<'scope> { a.string(s).into() };
-        let mut fields: Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", text(a, &self.locale)),
-            ("calendar", text(a, &self.calendar)),
-            ("numberingSystem", text(a, &self.numbering_system)),
-            ("timeZone", text(a, &self.time_zone)),
-        ];
+        let mut fields: Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", text(a, &self.locale)), ("calendar", text(a, &self.calendar)), ("numberingSystem", text(a, &self.numbering_system)), ("timeZone", text(a, &self.time_zone)),];
         if let Some(c) = self.cycle {
             fields.push(("hourCycle", text(a, c.name())));
             fields.push(("hour12", matches!(c, Cycle::H11 | Cycle::H12).into()));

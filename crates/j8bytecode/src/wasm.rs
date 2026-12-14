@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::{BytecodeError, OperandScale, OperandSize, OperandTypeInfo, Opcode};
+use crate::{BytecodeError, Opcode, OperandScale, OperandSize, OperandTypeInfo};
 
 j8macros::wasm_bytecodes!("wasm.json");
 

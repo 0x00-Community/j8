@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -8,7 +8,7 @@ use j8executor::{Executor, JitFunction as Function, JitReg as Reg};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
-use crate::ir::{Cond, FloatOp, Frame, FrameState, Graph, Helper, IntOp, Op, Rep, Slot, VirtualObject, B, Fs, V};
+use crate::ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, V, VirtualObject};
 use crate::runtime::Ctx;
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
@@ -118,6 +118,7 @@ impl Fact {
 }
 
 #[derive(Clone)]
+#[expect(clippy::struct_field_names, reason = "the registers, next to the parameters")]
 struct Regs {
     params: Vec<V>,
     regs: Vec<V>,
@@ -159,9 +160,9 @@ enum Key {
 #[derive(Default, Clone)]
 struct Widen {
     word: BTreeMap<(u32, usize, usize, Key), Rep>,
-    real: BTreeMap<(u32, usize, usize, Key), ()>,
-    flush: BTreeMap<(u32, usize, usize), ()>,
-    unknown: BTreeMap<(u32, usize, usize), ()>,
+    real: BTreeSet<(u32, usize, usize, Key)>,
+    flush: BTreeSet<(u32, usize, usize)>,
+    unknown: BTreeSet<(u32, usize, usize)>,
     bad: Vec<((u32, usize, usize), Fact)>,
 }
 
@@ -223,7 +224,26 @@ impl<'e, 'p> Builder<'e, 'p> {
             if log && round > 0 {
                 std::eprintln!("j8jit: restart {round}");
             }
-            let mut b = Builder { exe, hints, g: Graph::default(), targets: Vec::new(), shapes: Vec::new(), keep: Vec::new(), codes: Vec::new(), cfgs: BTreeMap::new(), widen: widen.clone(), instances: 0, cur: None, undef: 0, restart: false, kind, root, paths, directs, log };
+            let mut b = Builder {
+                exe,
+                hints,
+                g: Graph::default(),
+                targets: Vec::new(),
+                shapes: Vec::new(),
+                keep: Vec::new(),
+                codes: Vec::new(),
+                cfgs: BTreeMap::new(),
+                widen: widen.clone(),
+                instances: 0,
+                cur: None,
+                undef: 0,
+                restart: false,
+                kind,
+                root,
+                paths,
+                directs,
+                log,
+            };
             if let Err(e) = b.run() {
                 if log {
                     std::eprintln!("j8jit: rejected {e:?}");
@@ -388,6 +408,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         out
     }
 
+    #[expect(clippy::too_many_arguments, reason = "an activation's parts")]
     fn activation(&mut self, f: Function<'e>, callee: V, argc: u32, construct: Option<(V, V)>, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
         let cfg = self.cfg(f);
         self.instances += 1;
@@ -414,6 +435,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         Ok(())
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "the incoming edges are consumed with the block")]
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other block entries")]
     fn enter_block(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, edges: Vec<(B, St)>, header: bool) -> Option<St> {
         let b = self.g.add_block();
         for (p, _) in &edges {
@@ -542,6 +565,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "the parts of a merge")]
+    #[expect(clippy::too_many_lines, reason = "one merge over every slot kind")]
     fn merge(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, b: B, edges: &[(B, St)], live: &Bits, header: bool) -> St {
         let cfg = act.cfg.clone();
         let n = cfg.params + cfg.regs + 1;
@@ -560,7 +584,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let virt: Vec<bool> = edges.iter().zip(&vals).map(|((_, s), v)| Self::is_virtual(s, *v)).collect();
                 let all_same = vals.iter().all(|v| *v == vals[0]);
                 let any_virt = virt.iter().any(|x| *x);
-                let force = header && self.widen.real.contains_key(&hkey(k));
+                let force = header && self.widen.real.contains(&hkey(k));
                 if any_virt && (!all_same || force || (edges.len() > 1 && !virt.iter().all(|x| *x))) {
                     for (j, (p, s)) in edges.iter_mut().enumerate() {
                         if virt[j] {
@@ -580,9 +604,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let mut phis = Vec::new();
         for &k in &slots {
             let vals: Vec<V> = edges.iter().map(|(_, s)| slot_val(s, k)).collect();
-            let merged = if !header && vals.iter().all(|v| *v == vals[0]) {
-                vals[0]
-            } else if header && Self::is_virtual(&edges[0].1, vals[0]) && edges.len() == 1 {
+            let merged = if (!header && vals.iter().all(|v| *v == vals[0])) || (header && Self::is_virtual(&edges[0].1, vals[0]) && edges.len() == 1) {
                 vals[0]
             } else {
                 let mut rep = vals.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
@@ -630,17 +652,17 @@ impl<'e, 'p> Builder<'e, 'p> {
                 o.proto = proto;
             }
         }
-        let flush = header && self.widen.flush.contains_key(&(act.inst, ri, bb as usize));
+        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
-        let remap: Vec<(V, V)> = phis.iter().filter_map(|(k, phi)| matches!(k, Key::Ctx | Key::Reg(_)).then(|| (slot_val(&edges[0].1, *k), *phi))).collect();
+        let remap: Vec<(V, V)> = phis.iter().filter(|&(k, _phi)| matches!(k, Key::Ctx | Key::Reg(_))).map(|(k, phi)| (slot_val(&edges[0].1, *k), *phi)).collect();
         let rekey = |c: V| remap.iter().find(|(from, _)| *from == c).map_or(c, |(_, to)| *to);
         if !flush {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
                 let vals: Option<Vec<(V, bool)>> = edges.iter().map(|(_, s)| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| (x.val, x.dirty))).collect();
                 let Some(vals) = vals else { continue };
                 let dirty = vals.iter().any(|(_, d)| *d);
-                let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains_key(&hkey(Key::Mem(mi)));
+                let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains(&hkey(Key::Mem(mi)));
                 let val = if keep_virtual || (!header && vals.iter().all(|(v, _)| *v == vals[0].0)) {
                     vals[0].0
                 } else {
@@ -660,10 +682,16 @@ impl<'e, 'p> Builder<'e, 'p> {
                         }
                         rep = Rep::Word;
                     }
-                    let inputs: Vec<V> = edges.iter().map(|(p, s)| {
-                        let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
-                        (*p, x)
-                    }).collect::<Vec<_>>().into_iter().map(|(p, x)| self.convert_at(p, x, rep)).collect();
+                    let inputs: Vec<V> = edges
+                        .iter()
+                        .map(|(p, s)| {
+                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
+                            (*p, x)
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|(p, x)| self.convert_at(p, x, rep))
+                        .collect();
                     let phi = self.g.push_phi(b, inputs, rep);
                     if header {
                         hmem.push((rekey(m.ctx), m.idx, phi));
@@ -683,7 +711,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         out.heap.mem = mem;
         let mut known: Vec<Fact> = edges[0].1.heap.known.clone();
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
-        if header && self.widen.unknown.contains_key(&(act.inst, ri, bb as usize)) {
+        if header && self.widen.unknown.contains(&(act.inst, ri, bb as usize)) {
             known.clear();
         }
         if header {
@@ -697,19 +725,22 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
             let sub = |v: V| into.iter().find(|(x, _)| *x == v).map_or(v, |(_, phi)| *phi);
-            let extra: Vec<Fact> = known.iter().filter_map(|f| {
-                let g = match f {
-                    Fact::Load(k, b, o, v) => Fact::Load(*k, sub(*b), *o, *v),
-                    Fact::Object(w, p) => Fact::Object(sub(*w), *p),
-                    Fact::Env(w, c) => Fact::Env(sub(*w), *c),
-                    f => f.map(sub),
-                };
-                (g != *f).then_some(g)
-            }).collect();
+            let extra: Vec<Fact> = known
+                .iter()
+                .filter_map(|f| {
+                    let g = match f {
+                        Fact::Load(k, b, o, v) => Fact::Load(*k, sub(*b), *o, *v),
+                        Fact::Object(w, p) => Fact::Object(sub(*w), *p),
+                        Fact::Env(w, c) => Fact::Env(sub(*w), *c),
+                        f => f.map(sub),
+                    };
+                    (g != *f).then_some(g)
+                })
+                .collect();
             known.extend(extra);
             known.retain(|f| !self.widen.bad.iter().any(|(k, b)| *k == hk && b == f));
         }
-        out.heap.known = known.clone();
+        out.heap.known.clone_from(&known);
         if header {
             if edges.len() == 1 {
                 let pc = act.cfg.starts[bb as usize];
@@ -723,7 +754,9 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn reachable(st: &St, id: V) -> bool {
         let r = &st.r;
-        r.params.iter().chain(&r.regs).chain([&r.acc, &r.ctx]).any(|v| *v == id) || st.heap.objs.iter().any(|(o, x)| *o != id && (x.fields.contains(&id) || x.proto == id)) || st.heap.mem.iter().any(|m| m.val == id)
+        r.params.iter().chain(&r.regs).chain([&r.acc, &r.ctx]).any(|v| *v == id)
+            || st.heap.objs.iter().any(|(o, x)| *o != id && (x.fields.contains(&id) || x.proto == id))
+            || st.heap.mem.iter().any(|m| m.val == id)
     }
 
     fn write_back(&mut self, st: &mut St, m: &Mem, p: Option<B>) {
@@ -770,7 +803,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if st.heap.known.contains(&Fact::Shape(p, addr)) {
             return;
         }
-        self.keep(&shape);
+        self.keep(shape);
         let fs = self.state(act, st, pc);
         self.emit(Op::CheckShape(p, shape, fs), Rep::None);
         st.heap.known.push(Fact::Shape(p, addr));
@@ -790,6 +823,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         v
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits a conversion to a machine word")]
     fn to_word(&mut self, v: V) -> V {
         match self.g.rep(v) {
             Rep::Word => v,
@@ -812,10 +846,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         let mut ids: Vec<V> = Vec::new();
         let mut frames = Vec::new();
         let mut chain = Vec::new();
-        let mut c = act.caller.clone();
+        let mut c = act.caller.as_ref();
         while let Some(x) = c {
-            c = x.parent.clone();
-            chain.push(x);
+            c = x.parent.as_ref();
+            chain.push(Rc::clone(x));
         }
         chain.reverse();
         for c in &chain {
@@ -825,7 +859,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let mut writes = Vec::new();
         for m in &st.heap.mem {
             if m.dirty {
-                let s = self.slot(st, &mut objects, &mut ids, m.val);
+                let s = Self::slot(st, &mut objects, &mut ids, m.val);
                 writes.push((m.ctx, m.idx, s));
             }
         }
@@ -834,16 +868,16 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     #[expect(clippy::too_many_arguments, reason = "a frame's parts")]
     fn frame(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, func: FuncId, pc: u32, callee: V, argc: u32, r: &Regs, construct: Option<(V, V)>, caller: bool, env: V) -> Frame {
-        let callee = self.slot(st, objects, ids, callee);
-        let params = r.params.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
-        let regs = r.regs.iter().map(|v| self.slot(st, objects, ids, *v)).collect();
-        let context = if r.ctx == env { Slot::Closure } else { self.slot(st, objects, ids, r.ctx) };
-        let acc = if caller { Slot::Value(self.undef) } else { self.slot(st, objects, ids, r.acc) };
-        let construct = construct.map(|(n, t)| (self.slot(st, objects, ids, n), self.slot(st, objects, ids, t)));
+        let callee = Self::slot(st, objects, ids, callee);
+        let params = r.params.iter().map(|v| Self::slot(st, objects, ids, *v)).collect();
+        let regs = r.regs.iter().map(|v| Self::slot(st, objects, ids, *v)).collect();
+        let context = if r.ctx == env { Slot::Closure } else { Self::slot(st, objects, ids, r.ctx) };
+        let acc = if caller { Slot::Value(self.undef) } else { Self::slot(st, objects, ids, r.acc) };
+        let construct = construct.map(|(n, t)| (Self::slot(st, objects, ids, n), Self::slot(st, objects, ids, t)));
         Frame { func, pc, callee, params, argc, regs, context, acc, construct }
     }
 
-    fn slot(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, v: V) -> Slot {
+    fn slot(st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, v: V) -> Slot {
         let Some(o) = Self::vobj(st, v).cloned() else { return Slot::Value(v) };
         if let Some(i) = ids.iter().position(|x| *x == v) {
             return Slot::Virtual(u32::try_from(i).unwrap_or(0));
@@ -851,7 +885,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let i = objects.len();
         ids.push(v);
         objects.push(VirtualObject { proto: o.proto, shape: o.shape, fields: Vec::new() });
-        let fields = o.fields.iter().map(|f| self.slot(st, objects, ids, *f)).collect();
+        let fields = o.fields.iter().map(|f| Self::slot(st, objects, ids, *f)).collect();
         objects[i].fields = fields;
         Slot::Virtual(u32::try_from(i).unwrap_or(0))
     }
@@ -924,7 +958,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let tb = act.cfg.block_of.get(t).copied().unwrap_or(u32::MAX);
         let target = if back && reg.peel == Some(t) {
             ri + 1
-        } else if t >= reg.start && t <= reg.end && !(back && reg.peel.is_some() && reg.peel != Some(t) && t < reg.start) {
+        } else if t >= reg.start && t <= reg.end {
             ri
         } else {
             match (ri + 1..act.regions.len()).find(|&r| act.regions[r].start <= t && t <= act.regions[r].end) {
@@ -958,9 +992,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.cur = None;
     }
 
+    #[expect(clippy::too_many_lines, reason = "one match over the loop-carried facts")]
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {
         let Some(h) = act.headers.get(&(ri, tb)) else {
-            if self.log { std::eprintln!("j8jit: restart: no header"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: no header");
+            }
             self.restart = true;
             return;
         };
@@ -985,39 +1022,36 @@ impl<'e, 'p> Builder<'e, 'p> {
             let hvirt = Self::vobj(&hst, hv).cloned();
             match hvirt {
                 Some(ho) => match Self::vobj(&st, bv) {
-                    Some(bo) if Self::same_shape(&ho.shape, &bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
+                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
                         Some((_, y)) if *y != bv => {
-                            self.widen.real.insert(key(k), ());
+                            self.widen.real.insert(key(k));
                             fail = true;
                         }
                         Some(_) => {}
                         None => map.push((hv, bv)),
                     },
                     _ => {
-                        self.widen.real.insert(key(k), ());
+                        self.widen.real.insert(key(k));
                         fail = true;
                     }
                 },
-                None => {
-                    if Self::is_virtual(&st, bv) {
-                    }
-                }
+                None => if Self::is_virtual(&st, bv) {},
             }
         }
         for (mi, hm) in hst.heap.mem.iter().enumerate() {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
             let bv = st.heap.mem.iter().find(|m| m.ctx == hm.ctx && m.idx == hm.idx).map(|m| m.val);
             match bv.and_then(|bv| Self::vobj(&st, bv).map(|bo| (bv, bo.clone()))) {
-                Some((bv, bo)) if Self::same_shape(&ho.shape, &bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
+                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
                     Some((_, y)) if *y != bv => {
-                        self.widen.real.insert(key(Key::Mem(mi)), ());
+                        self.widen.real.insert(key(Key::Mem(mi)));
                         fail = true;
                     }
                     Some(_) => {}
                     None => map.push((hm.val, bv)),
                 },
                 _ => {
-                    self.widen.real.insert(key(Key::Mem(mi)), ());
+                    self.widen.real.insert(key(Key::Mem(mi)));
                     fail = true;
                 }
             }
@@ -1031,18 +1065,22 @@ impl<'e, 'p> Builder<'e, 'p> {
                 if !matches!(self.g.op(p), Op::Phi(_)) {
                     return None;
                 }
-                h.phis.iter().find(|(_, x)| *x == p).map(|(k, _)| match k {
-                    Key::Reg(i) => Self::get(&cfg, &st.r, *i),
-                    Key::Ctx => st.r.ctx,
-                    Key::Mem(_) => p,
-                }).or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == *c && m.idx == *i).map(|m| m.val)))
-                .or_else(|| {
-                    let (hid, phis) = h.objs.iter().find(|(_, ph)| ph.contains(&p))?;
-                    let j = phis.iter().position(|x| *x == p)?;
-                    let (_, bid) = map.iter().find(|(x, _)| x == hid)?;
-                    let bo = Self::vobj(&st, *bid)?;
-                    Some(if j == 0 { bo.proto } else { *bo.fields.get(j - 1)? })
-                })
+                h.phis
+                    .iter()
+                    .find(|(_, x)| *x == p)
+                    .map(|(k, _)| match k {
+                        Key::Reg(i) => Self::get(&cfg, &st.r, *i),
+                        Key::Ctx => st.r.ctx,
+                        Key::Mem(_) => p,
+                    })
+                    .or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == *c && m.idx == *i).map(|m| m.val)))
+                    .or_else(|| {
+                        let (hid, phis) = h.objs.iter().find(|(_, ph)| ph.contains(&p))?;
+                        let j = phis.iter().position(|x| *x == p)?;
+                        let (_, bid) = map.iter().find(|(x, _)| x == hid)?;
+                        let bo = Self::vobj(&st, *bid)?;
+                        Some(if j == 0 { bo.proto } else { *bo.fields.get(j - 1)? })
+                    })
             };
             phi_in(v).unwrap_or(v)
         };
@@ -1080,12 +1118,14 @@ impl<'e, 'p> Builder<'e, 'p> {
         let h = act.headers.get(&(ri, tb)).expect("checked above");
         for (ctx, idx, _) in &h.mem {
             if !st.heap.mem.iter().any(|m| m.ctx == *ctx && m.idx == *idx) {
-                self.widen.flush.insert((act.inst, ri, tb as usize), ());
+                self.widen.flush.insert((act.inst, ri, tb as usize));
                 fail = true;
             }
         }
         if fail {
-            if self.log { std::eprintln!("j8jit: restart: virtual/mem mismatch"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: virtual/mem mismatch");
+            }
             self.restart = true;
             return;
         }
@@ -1153,16 +1193,20 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let k = slots.iter().find(|(_, p)| p == phi).map(|(k, _)| *k).or_else(|| hm.iter().position(|(_, _, p)| p == phi).map(Key::Mem));
                 if let Some(k) = k {
                     self.widen.word.insert(key(k), Self::join(want, have));
-                    if self.log { std::eprintln!("j8jit: restart: rep widen"); }
+                    if self.log {
+                        std::eprintln!("j8jit: restart: rep widen");
+                    }
                     self.restart = true;
                     return;
                 }
                 for (k, hv) in keys.iter().map(|k| (*k, get(&hst, *k))) {
                     if Self::is_virtual(&hst, hv) {
-                        self.widen.real.insert(key(k), ());
+                        self.widen.real.insert(key(k));
                     }
                 }
-                if self.log { std::eprintln!("j8jit: restart: field rep"); }
+                if self.log {
+                    std::eprintln!("j8jit: restart: field rep");
+                }
                 self.restart = true;
                 return;
             }
@@ -1178,12 +1222,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn same_shape(a: &Option<ShapeKey>, b: &Option<ShapeKey>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        }
+    fn same_shape(a: Option<ShapeKey>, b: Option<ShapeKey>) -> bool {
+        a == b
     }
 
     fn reg(act: &Act<'e>, st: &St, k: OperandValue) -> R<V> {
@@ -1240,6 +1280,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other lowering steps")]
     fn as_float(&mut self, act: &Act<'e>, st: &mut St, v: V, pc: usize) -> R<Option<V>> {
         if self.hint(act.id, pc) & HINT_GENERIC != 0 {
             return Ok(None);
@@ -1273,7 +1314,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         if !float_hint && lr != Rep::F64 && rr != Rep::F64 {
             let a = self.as_int(act, st, l, pc)?;
             if let Some(a) = a {
-                let r = if st.r.params.contains(&r) || st.r.regs.contains(&r) || st.r.acc == r { r } else { r };
                 let b = self.as_int(act, st, r, pc)?;
                 if let Some(b) = b {
                     return Ok(Some((a, b, true)));
@@ -1375,6 +1415,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         self.emit(Op::BoxPtr(raw, STRING_TAG), Rep::Word)
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other lowering steps")]
     fn generic_binary(&mut self, act: &Act<'e>, st: &mut St, op: BinaryOp, l: V, r: V, pc: usize) -> R<V> {
         let a = self.real(st, l);
         let b = self.real(st, r);
@@ -1416,10 +1457,10 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn strict_equals(&mut self, act: &Act<'e>, st: &mut St, l: V, r: V, pc: usize) -> R<V> {
         let (lr, rr) = (self.g.rep(l), self.g.rep(r));
-        if matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64) {
-            if let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)? {
-                return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
-            }
+        if (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
+            && let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)?
+        {
+            return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
         }
         if Self::is_virtual(st, l) || Self::is_virtual(st, r) {
             return Ok(self.emit(Op::I32(i32::from(l == r)), Rep::Bool));
@@ -1550,20 +1591,16 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn prop_cell(&mut self, o: V, slot: usize) -> V {
-        if slot < Layout::INLINE_PROPS {
-            o
-        } else {
-            self.emit(Op::StoreCellAddr(o, u32::try_from(slot).unwrap_or(0)), Rep::Ptr)
-        }
+        if slot < Layout::INLINE_PROPS { o } else { self.emit(Op::StoreCellAddr(o, u32::try_from(slot).unwrap_or(0)), Rep::Ptr) }
     }
 
     fn prop_off(slot: usize) -> i32 {
         if slot < Layout::INLINE_PROPS { Self::off(Layout::OBJECT_INLINE + slot * Layout::CELL) } else { 0 }
     }
 
-    fn keep(&mut self, s: &Option<ShapeKey>) {
+    fn keep(&mut self, s: Option<ShapeKey>) {
         if let Some(s) = s {
-            self.keep.push(*s);
+            self.keep.push(s);
         }
     }
 
@@ -1613,7 +1650,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             if let Some(fb) = &fb
                 && fb.depth >= 1
-                && Self::same_shape(&o.shape, &fb.shape)
+                && Self::same_shape(o.shape, fb.shape)
                 && self.hint(act.id, pc) & HINT_GENERIC == 0
             {
                 return Ok(self.proto_load(act, st, o.proto, fb, key, pc));
@@ -1697,6 +1734,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         v
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other lowering steps")]
     fn generic_get(&mut self, act: &Act<'e>, st: &mut St, w: V, name: OperandValue, pc: usize) -> R<V> {
         if self.log {
             std::eprintln!("j8jit: generic get {} at {:?}@{pc}", act.f.name(name), act.id);
@@ -1714,7 +1752,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(o) = Self::vobj(st, obj).cloned()
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
-            && Self::same_shape(&o.shape, &fb.shape)
+            && Self::same_shape(o.shape, fb.shape)
         {
             match &fb.to {
                 Some(to) if fb.slot == o.fields.len() => {
@@ -1735,7 +1773,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                             return self.generic_set(act, st, obj, name, v, assign, pc);
                         }
                     }
-                    self.keep(&Some(*to));
+                    self.keep(Some(*to));
                     if let Some((_, x)) = st.heap.objs.iter_mut().find(|(id, _)| *id == obj) {
                         x.shape = Some(*to);
                         x.fields.push(v);
@@ -1769,12 +1807,22 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "a store's parts")]
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other lowering steps")]
     fn generic_set(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: OperandValue, v: V, assign: bool, pc: usize) -> R<()> {
         if self.log {
             std::eprintln!("j8jit: generic set {} at {:?}@{pc} (virtual {})", act.f.name(name), act.id, Self::is_virtual(st, obj));
             if let Some(fb) = act.f.property(act.f.insn(pc).operands[2]) {
                 let vo = Self::vobj(st, obj);
-                std::eprintln!("   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}", fb.shape.map(ShapeKey::id), fb.slot, fb.depth, fb.chain.len(), fb.to.map(ShapeKey::id), vo.map(|o| o.shape.map(ShapeKey::id)), vo.map(|o| o.fields.len()));
+                std::eprintln!(
+                    "   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}",
+                    fb.shape.map(ShapeKey::id),
+                    fb.slot,
+                    fb.depth,
+                    fb.chain.len(),
+                    fb.to.map(ShapeKey::id),
+                    vo.map(|o| o.shape.map(ShapeKey::id)),
+                    vo.map(|o| o.fields.len())
+                );
             }
         }
         let o = self.real(st, obj);
@@ -1799,7 +1847,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         {
             let tf = self.exe.jit_function(t);
             self.codes.push(t);
-            if tf.plain() && !tf.class_constructor()
+            if tf.plain()
+                && !tf.class_constructor()
                 && let Some(this) = self.receiver(st, tf, this)
             {
                 let p = self.checked_callee(act, st, callee, t, pc);
@@ -1922,11 +1971,11 @@ impl<'e, 'p> Builder<'e, 'p> {
         if act.depth + 1 >= INLINE_DEPTH || tf.len() > INLINE_SIZE || self.hint(act.id, pc) & HINT_NO_INLINE != 0 {
             return false;
         }
-        let mut c = act.caller.clone();
+        let mut c = act.caller.as_ref();
         let mut seen = usize::from(tf.id() == act.id);
         while let Some(x) = c {
             seen += usize::from(x.func == tf.id());
-            c = x.parent.clone();
+            c = x.parent.as_ref();
         }
         if seen > RECURSIVE_INLINE {
             return false;
@@ -1935,10 +1984,21 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
+    #[expect(clippy::too_many_lines, reason = "one inlined call, start to end")]
+    #[expect(clippy::needless_pass_by_value, reason = "the arguments are handed to the inlined frame")]
     fn inline(&mut self, act: &mut Act<'e>, st: &mut St, fp: V, tf: Function<'e>, this: V, args: Vec<V>, construct: Option<(V, V)>, pc: usize) -> R<V> {
         let cfg = self.cfg(tf);
         let fw = fp;
-        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), callee: act.callee, env: act.env, argc: act.argc, r: st.r.clone(), construct: act.construct, parent: act.caller.clone() });
+        let caller = Rc::new(Caller {
+            func: act.id,
+            pc: u32::try_from(pc + 1).unwrap_or(0),
+            callee: act.callee,
+            env: act.env,
+            argc: act.argc,
+            r: st.r.clone(),
+            construct: act.construct,
+            parent: act.caller.clone(),
+        });
         let mut params = vec![this];
         for i in 0..cfg.params.saturating_sub(1) {
             params.push(args.get(i).copied().unwrap_or(self.undef));
@@ -1957,7 +2017,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         let start = self.jump(u32::MAX);
         a.edges.entry((0, 0)).or_default().push((start, inner));
         if self.walk(&mut a).is_err() {
-            if self.log { std::eprintln!("j8jit: restart: inline restart"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: inline restart");
+            }
             self.restart = true;
             return Err(Reject::Unsupported);
         }
@@ -1971,12 +2033,15 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.retarget(*b, join);
         }
         self.g.blocks[join as usize].preds = rets.iter().map(|(b, _, _)| *b).collect();
-        let mut edges: Vec<(B, St)> = rets.iter().map(|(b, v, s)| {
-            let mut s = s.clone();
-            s.r = st.r.clone();
-            s.r.acc = *v;
-            (*b, s)
-        }).collect();
+        let mut edges: Vec<(B, St)> = rets
+            .iter()
+            .map(|(b, v, s)| {
+                let mut s = s.clone();
+                s.r = st.r.clone();
+                s.r.acc = *v;
+                (*b, s)
+            })
+            .collect();
         if edges.len() == 1 {
             let (_, s) = edges.pop().expect("one edge");
             self.cur = Some(join);
@@ -2021,7 +2086,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         let mut objs = Vec::new();
         for (id, o) in &edges[0].1.heap.objs {
-            if edges.iter().all(|(_, s)| Self::vobj(s, *id).is_some_and(|x| x.fields == o.fields && x.proto == o.proto && Self::same_shape(&x.shape, &o.shape))) {
+            if edges.iter().all(|(_, s)| Self::vobj(s, *id).is_some_and(|x| x.fields == o.fields && x.proto == o.proto && Self::same_shape(x.shape, o.shape))) {
                 objs.push((*id, o.clone()));
             }
         }
@@ -2050,7 +2115,10 @@ impl<'e, 'p> Builder<'e, 'p> {
             let tf = self.exe.jit_function(t);
             self.codes.push(t);
             let returns_undefined = (0..tf.len()).all(|i| tf.insn(i).bytecode != Bytecode::Return || (i > 0 && tf.insn(i - 1).bytecode == Bytecode::LdaUndefined));
-            if (tf.constructs() || tf.class_constructor()) && !tf.derived() && returns_undefined && self.inlinable(act, tf, pc)
+            if (tf.constructs() || tf.class_constructor())
+                && !tf.derived()
+                && returns_undefined
+                && self.inlinable(act, tf, pc)
                 && let Some(pfb) = tf.prototype()
                 && pfb.depth == 0
                 && pfb.to.is_none()
@@ -2084,6 +2152,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         Ok(v)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
     fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, d: j8executor::JitInsn<'e>) -> R<Flow> {
         use Bytecode as Bc;
         let o = d.operands;
@@ -2131,7 +2200,17 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let v = if d.bytecode == Bc::Add && self.hint(act.id, pc) & HINT_GENERIC != 0 { self.concat_values(act, st, l, st.r.acc, pc) } else { self.arith(act, st, op, l, st.r.acc, pc)? };
                 set_acc!(v);
             }
-            Bc::AddSmi | Bc::SubSmi | Bc::MulSmi | Bc::DivSmi | Bc::ModSmi | Bc::BitwiseAndSmi | Bc::BitwiseOrSmi | Bc::BitwiseXorSmi | Bc::ShiftLeftSmi | Bc::ShiftRightSmi | Bc::ShiftRightLogicalSmi => {
+            Bc::AddSmi
+            | Bc::SubSmi
+            | Bc::MulSmi
+            | Bc::DivSmi
+            | Bc::ModSmi
+            | Bc::BitwiseAndSmi
+            | Bc::BitwiseOrSmi
+            | Bc::BitwiseXorSmi
+            | Bc::ShiftLeftSmi
+            | Bc::ShiftRightSmi
+            | Bc::ShiftRightLogicalSmi => {
                 let r = self.int(i32::try_from(o[0]).unwrap_or(0));
                 let op = Self::binary_op(d.bytecode);
                 let v = if d.bytecode == Bc::AddSmi && self.hint(act.id, pc) & HINT_GENERIC != 0 { self.concat_values(act, st, acc, r, pc) } else { self.arith(act, st, op, acc, r, pc)? };
@@ -2162,11 +2241,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             Bc::TestEqual => {
                 let l = Self::reg(act, st, o[0])?;
                 let num = |r: Rep| matches!(r, Rep::I32 | Rep::F64);
-                let v = if num(self.g.rep(l)) && num(self.g.rep(acc)) {
-                    self.strict_equals(act, st, l, acc, pc)?
-                } else {
-                    self.helper_call(act, st, Helper::LooseEquals, &[l, acc], pc)
-                };
+                let v = if num(self.g.rep(l)) && num(self.g.rep(acc)) { self.strict_equals(act, st, l, acc, pc)? } else { self.helper_call(act, st, Helper::LooseEquals, &[l, acc], pc) };
                 set_acc!(v);
             }
             Bc::TestReferenceEqual => {
@@ -2258,7 +2333,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let flag = self.truthy(st, acc);
                 return Ok(Flow::Branch(flag, d.target, matches!(d.bytecode, Bc::JumpIfToBooleanTrue | Bc::JumpIfToBooleanTrueConstant)));
             }
-            Bc::JumpIfUndefined | Bc::JumpIfUndefinedConstant | Bc::JumpIfNotUndefined | Bc::JumpIfNotUndefinedConstant | Bc::JumpIfNull | Bc::JumpIfNullConstant | Bc::JumpIfNotNull | Bc::JumpIfNotNullConstant => {
+            Bc::JumpIfUndefined
+            | Bc::JumpIfUndefinedConstant
+            | Bc::JumpIfNotUndefined
+            | Bc::JumpIfNotUndefinedConstant
+            | Bc::JumpIfNull
+            | Bc::JumpIfNullConstant
+            | Bc::JumpIfNotNull
+            | Bc::JumpIfNotNullConstant => {
                 let w = if matches!(d.bytecode, Bc::JumpIfNull | Bc::JumpIfNullConstant | Bc::JumpIfNotNull | Bc::JumpIfNotNullConstant) { ValueBits::NULL } else { ValueBits::UNDEFINED };
                 let a = self.to_word(acc);
                 let k = self.word(w);
@@ -2401,7 +2483,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let callee = Self::reg(act, st, o[0])?;
                 let n = usize::try_from(o[2]).unwrap_or(0);
                 let list = (0..n).map(|i| Self::reg(act, st, o[1] + i64::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
-                let (this, args) = if d.bytecode == Bc::CallUndefinedReceiver { (self.undef, list) } else {
+                let (this, args) = if d.bytecode == Bc::CallUndefinedReceiver {
+                    (self.undef, list)
+                } else {
                     let mut l = list.into_iter();
                     (l.next().unwrap_or(self.undef), l.collect())
                 };
@@ -2456,6 +2540,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the same signature as the other lowering steps")]
     fn global(&mut self, act: &Act<'e>, st: &mut St, name: OperandValue, slot: OperandValue, pc: usize, typeof_: bool) -> R<V> {
         if self.hint(act.id, pc) & HINT_GENERIC == 0 {
             let nk = u32::try_from(name).unwrap_or(0);
@@ -2487,14 +2572,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let scope = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
                 let fs = self.state(act, st, pc);
                 let s = fb.scope;
-                self.keep(&s);
+                self.keep(s);
                 self.emit(Op::CheckShape(scope, s, fs), Rep::None);
                 let holder = match &fb.global {
                     Some(g) => {
                         let global = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
                         let fs = self.state(act, st, pc);
                         let s = Some(*g);
-                        self.keep(&s);
+                        self.keep(s);
                         self.emit(Op::CheckShape(global, s, fs), Rep::None);
                         global
                     }
@@ -2531,19 +2616,22 @@ impl<'e, 'p> Builder<'e, 'p> {
     fn object_literal(&mut self, act: &Act<'e>, st: &mut St, k: OperandValue, pc: usize) -> R<V> {
         let Some(Constant::Object(b)) = act.f.constant(k) else { return Err(Reject::Unsupported) };
         let shape = act.f.literal_shape(k);
-        let consts: Option<Vec<u64>> = b.properties.iter().map(|(_, v)| match v {
-            None => Some(ValueBits::UNDEFINED),
-            Some(LiteralValue::Number(x)) => Some(if x.is_nan() { ValueBits::CANONICAL_NAN } else { x.to_bits() }),
-            Some(LiteralValue::Bool(b)) => Some(if *b { ValueBits::TRUE } else { ValueBits::FALSE }),
-            Some(LiteralValue::Null) => Some(ValueBits::NULL),
-            Some(LiteralValue::Undefined) => Some(ValueBits::UNDEFINED),
-            _ => None,
-        }).collect();
+        let consts: Option<Vec<u64>> = b
+            .properties
+            .iter()
+            .map(|(_, v)| match v {
+                Some(LiteralValue::Number(x)) => Some(if x.is_nan() { ValueBits::CANONICAL_NAN } else { x.to_bits() }),
+                Some(LiteralValue::Bool(b)) => Some(if *b { ValueBits::TRUE } else { ValueBits::FALSE }),
+                Some(LiteralValue::Null) => Some(ValueBits::NULL),
+                None | Some(LiteralValue::Undefined) => Some(ValueBits::UNDEFINED),
+                _ => None,
+            })
+            .collect();
         let _ = pc;
         if let Some(consts) = consts
             && (b.properties.is_empty() || shape.is_some())
         {
-            self.keep(&shape);
+            self.keep(shape);
             let proto = self.emit(Op::CtxField(Ctx::OBJECT_PROTO), Rep::Ptr);
             let fields = consts.into_iter().map(|w| self.word(w)).collect();
             let id = self.emit(Op::Word(0), Rep::Ptr);

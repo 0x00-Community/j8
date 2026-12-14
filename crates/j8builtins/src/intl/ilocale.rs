@@ -246,7 +246,8 @@ impl Locales {
 
     fn calendars(region: &str) -> &'static [&'static str] {
         match region {
-            "BD" | "AL" | "AZ" | "MV" | "TJ" | "TM" | "TR" | "UZ" | "XK" | "DJ" | "DZ" | "EH" | "ER" | "IQ" | "JO" | "KM" | "LB" | "LY" | "MA" | "MR" | "OM" | "PK" | "PS" | "SD" | "SY" | "TD" | "TN" | "YE" => &["gregory", "islamic-civil", "islamic-tbla"],
+            "BD" | "AL" | "AZ" | "MV" | "TJ" | "TM" | "TR" | "UZ" | "XK" | "DJ" | "DZ" | "EH" | "ER" | "IQ" | "JO" | "KM" | "LB" | "LY" | "MA" | "MR" | "OM" | "PK" | "PS" | "SD" | "SY" | "TD"
+            | "TN" | "YE" => &["gregory", "islamic-civil", "islamic-tbla"],
             "AE" | "BH" | "KW" | "QA" => &["gregory", "islamic-umalqura", "islamic-civil", "islamic-tbla"],
             "AF" | "IR" => &["persian", "gregory", "islamic-civil", "islamic-tbla"],
             "CN" | "CX" | "HK" | "MO" | "SG" => &["gregory", "chinese"],
@@ -292,7 +293,7 @@ impl Locales {
 
     pub(crate) fn get_hour_cycles<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getHourCycles")?;
-        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map(|c| alloc::vec![String::from(c)]).unwrap_or_default());
+        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map_or_default(|c| alloc::vec![String::from(c)]));
         Ok(Self::list(a, &items))
     }
 
@@ -306,7 +307,8 @@ impl Locales {
         let l = Self::this(a, this, "Intl.Locale.prototype.getTimeZones")?;
         let Some(region) = l.id.region else { return Ok(Value::Undefined) };
         let prefix = region.as_str().to_ascii_lowercase();
-        let mut zones: Vec<String> = IanaParserExtended::new().iter().filter(|z| z.time_zone.0.as_str().starts_with(&prefix) && z.time_zone.0.as_str().len() > prefix.len()).map(|z| String::from(z.canonical)).collect();
+        let mut zones: Vec<String> =
+            IanaParserExtended::new().iter().filter(|z| z.time_zone.0.as_str().starts_with(&prefix) && z.time_zone.0.as_str().len() > prefix.len()).map(|z| String::from(z.canonical)).collect();
         zones.sort();
         zones.dedup();
         Ok(Self::list(a, &zones))

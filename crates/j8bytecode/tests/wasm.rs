@@ -1,4 +1,4 @@
-use j8bytecode::{Decoder, Encoder, OperandScale, OperandTypeInfo, OperandValue, Opcode, WasmBytecode};
+use j8bytecode::{Decoder, Encoder, Opcode, OperandScale, OperandTypeInfo, OperandValue, WasmBytecode};
 
 #[test]
 fn every_wasm_bytecode_round_trips() {
@@ -10,7 +10,18 @@ fn every_wasm_bytecode_round_trips() {
             continue;
         }
         for (wide, scale) in [(1, OperandScale::Single), (300, OperandScale::Double), (70_000, OperandScale::Quadruple)] {
-            let operands: Vec<OperandValue> = b.operand_infos().map(|t| if t.is_scalable() { wide } else if t == OperandTypeInfo::FixedUnsignedByte { 7 } else { 1 }).collect();
+            let operands: Vec<OperandValue> = b
+                .operand_infos()
+                .map(|t| {
+                    if t.is_scalable() {
+                        wide
+                    } else if t == OperandTypeInfo::FixedUnsignedByte {
+                        7
+                    } else {
+                        1
+                    }
+                })
+                .collect();
             let mut e = Encoder::default();
             e.emit(b, &operands).expect("arity");
             let d = Decoder::<WasmBytecode>::decode(&e.code, 0).expect("decodes");

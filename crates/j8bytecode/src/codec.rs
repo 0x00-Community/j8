@@ -92,7 +92,6 @@ impl OperandTypeInfo {
     }
 }
 
-
 pub type OperandValue = i64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

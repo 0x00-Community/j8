@@ -61,9 +61,7 @@ impl EvalCaller {
                 match kind {
                     AstKind::Super(_) => {
                         let allowed = match ancestors.clone().next() {
-                            Some(AstKind::CallExpression(call)) if matches!(call.callee, Expression::Super(_)) => {
-                                (self == Self::Derived).then_some((SUPER_CALL, call.span))
-                            }
+                            Some(AstKind::CallExpression(call)) if matches!(call.callee, Expression::Super(_)) => (self == Self::Derived).then_some((SUPER_CALL, call.span)),
                             Some(AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_)) => Some((SUPER_PROPERTY, span)),
                             _ => None,
                         };
@@ -71,9 +69,7 @@ impl EvalCaller {
                             inherited_super.insert(allowed);
                         }
                     }
-                    AstKind::IdentifierReference(id)
-                        if self == Self::Initializer && id.name == "arguments" && inherits_eval_context(ancestors, span) =>
-                    {
+                    AstKind::IdentifierReference(id) if self == Self::Initializer && id.name == "arguments" && inherits_eval_context(ancestors, span) => {
                         return Err(Error::Syntax(format!("{file}: 'arguments' is not allowed in class initializer eval")));
                     }
                     _ => {}

@@ -1,9 +1,9 @@
-use j8framework::ValueKind;
-use alloc::format;
 use alloc::borrow::Cow;
+use alloc::format;
 use alloc::string::String;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Error, ErrorKind, Hint, JsObject, ObjectKind, Property, Slot, Value};
+use j8framework::{Error, ErrorKind, Hint, JsObject, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 

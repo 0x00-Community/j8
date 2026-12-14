@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 use core::time::Duration;
 use std::sync::OnceLock;
 
-pub(crate) mod waiters;
 pub(crate) mod wait_async;
+pub(crate) mod waiters;
 pub use waiters::WaitResult;
 
 use crate::{Error, Termination};
@@ -202,7 +202,7 @@ impl SharedMemory {
     }
 
     pub fn grow(&self, len: usize) -> bool {
-        len <= self.cap && self.len.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+        len <= self.cap && self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
     }
 
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {

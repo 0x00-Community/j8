@@ -6,8 +6,8 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Part, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 use crate::stencil::{Hole, HoleKind, Stencil, StencilEmit};
@@ -216,6 +216,7 @@ impl Asm {
         at
     }
 
+    #[expect(clippy::cast_possible_wrap, reason = "code offsets are far below 2^63")]
     fn patch(&mut self, at: usize, target: usize) {
         let rel = i32::try_from(target as i64 - (at as i64 + 4)).unwrap_or(i32::MAX);
         self.bytes[at..at + 4].copy_from_slice(&rel.to_le_bytes());
@@ -253,8 +254,6 @@ impl Pool {
     const SCRATCH: [Gpr; 2] = [Gpr::R10, Gpr::R11];
     const XMM: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 }
-
-
 
 struct Lower<'b, 'a> {
     body: &'b SsaCfg<'a>,
@@ -440,7 +439,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             self.asm.store64(Gpr::Rbp, at, r);
         }
         let (mut ints, mut floats) = (0usize, 0u8);
-        for &arg in body.args(blocks[0]).iter() {
+        for &arg in body.args(blocks[0]) {
             let at = self.slot(arg)?;
             match self.kind(arg)? {
                 Kind::Int(_) => {
@@ -723,7 +722,6 @@ impl<'b, 'a> Lower<'b, 'a> {
         let pred = FCmpPredicate::at(self.body, op)?;
         let (a, b) = (self.operand(op, 0)?, self.operand(op, 1)?);
         let (swap, cc, extra) = match pred {
-            FCmpPredicate::False => (false, None, None),
             FCmpPredicate::True => (false, None, Some(true)),
             FCmpPredicate::Ogt => (false, Some(Cc::A), None),
             FCmpPredicate::Oge => (false, Some(Cc::AE), None),
@@ -737,7 +735,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             FCmpPredicate::Ueq => (false, Some(Cc::E), None),
             FCmpPredicate::Ord => (false, Some(Cc::NP), None),
             FCmpPredicate::Uno => (false, Some(Cc::P), None),
-            FCmpPredicate::Oeq | FCmpPredicate::Une => (false, None, None),
+            FCmpPredicate::False | FCmpPredicate::Oeq | FCmpPredicate::Une => (false, None, None),
         };
         if let Some(c) = extra {
             self.asm.mov_imm64(Gpr::Rax, u64::from(c));
@@ -851,6 +849,7 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn gep(&mut self, op: OpId) -> Result<(), Error> {
+        const DYNAMIC: i64 = i32::MIN as i64;
         let (_, at) = self.result(op)?;
         let elem = match Attrs::get(self.body, op, "elem_type") {
             Some(Attribute::Type(t)) => t.clone(),
@@ -864,7 +863,6 @@ impl<'b, 'a> Lower<'b, 'a> {
         let [index] = raw[..] else { return Err(Error("getelementptr with more than one index is not supported".into())) };
         let base = self.slot(self.operand(op, 0)?)?;
         self.get64(Gpr::Rax, base);
-        const DYNAMIC: i64 = i32::MIN as i64;
         if index == DYNAMIC {
             self.int(Gpr::Rcx, self.operand(op, 1)?, true)?;
             self.asm.rr(None, true, &[0x69], Gpr::Rcx as u8, Gpr::Rcx as u8);
@@ -1018,7 +1016,7 @@ impl StencilEmit for X86_64Emit {
         for (name, f) in Template::stencils(body) {
             let mut lower = Lower::new(body, f).map_err(|e| Error(format!("x86-64: stencil @{name}: {}", e.0)))?;
             lower.function(f).map_err(|e| Error(format!("x86-64: stencil @{name}: {}", e.0)))?;
-            let holes = lower.stencil.map(|st| st.holes).unwrap_or_default();
+            let holes = lower.stencil.map_or_default(|st| st.holes);
             out.push(Stencil { name, code: lower.asm.bytes, holes });
         }
         Ok(out)

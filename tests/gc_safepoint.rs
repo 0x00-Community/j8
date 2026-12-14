@@ -28,12 +28,7 @@ fn dictionary_properties_release_fast_slots_after_conversion() {
         a.put_named(root.into(), "drop_spilled", spilled.into(), true).unwrap();
         assert!(a.delete(root.into(), "drop_inline").unwrap());
         assert!(a.delete(root.into(), "drop_spilled").unwrap());
-        (
-            a.mc.stash::<ObjectBrand>(root),
-            a.mc.weak::<ObjectBrand>(inline),
-            a.mc.weak::<ObjectBrand>(spilled),
-            a.mc.weak::<ObjectBrand>(kept),
-        )
+        (a.mc.stash::<ObjectBrand>(root), a.mc.weak::<ObjectBrand>(inline), a.mc.weak::<ObjectBrand>(spilled), a.mc.weak::<ObjectBrand>(kept))
     });
     isolate.collect();
     isolate.enter(&cx, &executor, |a| {

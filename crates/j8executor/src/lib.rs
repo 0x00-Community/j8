@@ -8,29 +8,38 @@ use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, Operands, OperandValue, Register, Runtime, ScopeInfo, ScopeType, SharedFunction};
+use j8bytecode::{
+    Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, OperandValue, Operands, Register, Runtime, ScopeInfo, ScopeType, SharedFunction,
+};
 use j8compiler::Compile;
-use j8framework::{Scope, BinaryOp, Closure, Code, ShapeKey, SmallStr, Collect, CompareOp, ContextKind, ContextName, ContextShape, ShapeId, Env, Error, ErrorKind, FuncId, FunctionInfo, ScopeLocal, Lazy, Invoke, JsEnv, JsObject, Numbers, ObjectData, ObjectKind, Property, Resume, Slot, Step, Value, ValueKind};
+use j8framework::{
+    BinaryOp, Closure, Code, Collect, CompareOp, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, Numbers, ObjectData, ObjectKind,
+    Property, Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+};
 use j8lockfree::SegVec;
 
 mod cache;
 mod debug;
+mod event_loop;
 mod ic;
+mod interrupt;
 mod jit;
 mod module;
 mod source;
 mod threaded;
 mod wasm;
-mod event_loop;
-mod interrupt;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
-pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmCtx, WasmJitFunction, WasmScalar, WasmTier, WasmMachine};
-pub use event_loop::{EventLoop, EventLoopSet, Ticket, CHECK, SLICE};
+pub use event_loop::{CHECK, EventLoop, EventLoopSet, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
+pub use wasm::{
+    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmScalar, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue,
+    WebAssembly,
+};
 
 const STACK_LIMIT: usize = 10_000;
 
@@ -104,14 +113,19 @@ impl ExecutionData {
             *count += 1;
             i
         };
-        let feedback_slots: Box<[FeedbackSlot]> = bc.feedback.iter().map(|kind| match kind {
-            Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
-            Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
-            Kind::Call => FeedbackSlot::Call(index(&mut calls)),
-            _ => FeedbackSlot::Unused,
-        }).collect();
+        let feedback_slots: Box<[FeedbackSlot]> = bc
+            .feedback
+            .iter()
+            .map(|kind| match kind {
+                Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
+                Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
+                Kind::Call => FeedbackSlot::Call(index(&mut calls)),
+                _ => FeedbackSlot::Unused,
+            })
+            .collect();
         let insns = Loaded::decode(bc, &feedback_slots);
-        let keeps_args = insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
+        let keeps_args =
+            insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         Self {
             insns,
             feedback_slots,
@@ -185,20 +199,37 @@ impl Loaded {
     }
 
     fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
+        use FunctionKind as F;
         let bc = &func.bytecode;
-        let shapes = bc.constants.iter().enumerate().filter_map(|(index, c)| {
-            let Constant::Scope(info) = c else { return None };
-            let shape = Self::shape(info);
-            let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
-            let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
-            Some((index, id, slots))
-        }).collect();
+        let shapes = bc
+            .constants
+            .iter()
+            .enumerate()
+            .filter_map(|(index, c)| {
+                let Constant::Scope(info) = c else { return None };
+                let shape = Self::shape(info);
+                let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
+                let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
+                Some((index, id, slots))
+            })
+            .collect();
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
-        use FunctionKind as F;
-        let generator = matches!(k, F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod);
-        let asynchronous = matches!(k, F::AsyncFunction | F::AsyncArrowFunction | F::AsyncConciseMethod | F::StaticAsyncConciseMethod | F::AsyncGeneratorFunction | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod);
+        let generator = matches!(
+            k,
+            F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod
+        );
+        let asynchronous = matches!(
+            k,
+            F::AsyncFunction
+                | F::AsyncArrowFunction
+                | F::AsyncConciseMethod
+                | F::StaticAsyncConciseMethod
+                | F::AsyncGeneratorFunction
+                | F::AsyncConciseGeneratorMethod
+                | F::StaticAsyncConciseGeneratorMethod
+        );
         let class_constructor = matches!(k, F::BaseConstructor | F::DerivedConstructor | F::DefaultBaseConstructor | F::DefaultDerivedConstructor);
         let derived = matches!(k, F::DerivedConstructor | F::DefaultDerivedConstructor);
         let normal = matches!(k, F::NormalFunction);
@@ -272,7 +303,14 @@ impl Loaded {
                 };
                 Insn { handler: Cell::new(Insn::handler(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
             })
-            .chain(core::iter::once(Insn { handler: Cell::new(Insn::handler(Bytecode::Illegal)), bytecode: Bytecode::Illegal, operands: [0; Operands::MAX], start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX), target: 0, property_cache: u32::MAX }))
+            .chain(core::iter::once(Insn {
+                handler: Cell::new(Insn::handler(Bytecode::Illegal)),
+                bytecode: Bytecode::Illegal,
+                operands: [0; Operands::MAX],
+                start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX),
+                target: 0,
+                property_cache: u32::MAX,
+            }))
             .collect()
     }
 
@@ -330,16 +368,20 @@ impl Loaded {
             Some(ScopeType::ModuleScope) => ContextKind::Module,
             Some(_) => ContextKind::Block,
         };
-        let names = s.variables.iter().map(|v| ContextName {
-            name: (&*v.name).into(),
-            constant: v.mode == j8bytecode::VariableMode::Const,
-            lexical: matches!(v.mode, j8bytecode::VariableMode::Let | j8bytecode::VariableMode::Const) && v.role != j8bytecode::VariableRole::FunctionName,
-            parameter: match v.role {
-                j8bytecode::VariableRole::Parameter(p) => Some(p),
-                _ => None,
-            },
-            function_name: v.role == j8bytecode::VariableRole::FunctionName,
-        }).collect();
+        let names = s
+            .variables
+            .iter()
+            .map(|v| ContextName {
+                name: (&*v.name).into(),
+                constant: v.mode == j8bytecode::VariableMode::Const,
+                lexical: matches!(v.mode, j8bytecode::VariableMode::Let | j8bytecode::VariableMode::Const) && v.role != j8bytecode::VariableRole::FunctionName,
+                parameter: match v.role {
+                    j8bytecode::VariableRole::Parameter(p) => Some(p),
+                    _ => None,
+                },
+                function_name: v.role == j8bytecode::VariableRole::FunctionName,
+            })
+            .collect();
         ContextShape { kind, names }
     }
 }
@@ -842,7 +884,16 @@ impl Executor<'_> {
 
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     #[inline]
-    fn open<'scope>(a: &mut Scope<'scope, '_>, regs: &mut Vec<Value<'scope>>, loaded: &Loaded, closure: Closure<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>, how: Opening<'scope>) -> Frame {
+    fn open<'scope>(
+        a: &mut Scope<'scope, '_>,
+        regs: &mut Vec<Value<'scope>>,
+        loaded: &Loaded,
+        closure: Closure<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        how: Opening<'scope>,
+    ) -> Frame {
         let f = &loaded.func;
         a.profiler.enter(closure.func);
         let receiver = match this.kind() {
@@ -882,11 +933,13 @@ impl Executor<'_> {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn slot_of(f: &Frame, k: OperandValue) -> Option<usize> {
         (k > Loaded::SPECIAL_LIMIT).then(|| f.base.wrapping_add_signed(k as isize))
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn reg<'scope>(regs: &[Value<'scope>], f: &Frame, k: OperandValue) -> Value<'scope> {
         if k > Loaded::SPECIAL_LIMIT {
             return regs[f.base.wrapping_add_signed(k as isize)];
@@ -898,6 +951,7 @@ impl Executor<'_> {
     }
 
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
     fn set_reg<'scope>(regs: &mut [Value<'scope>], f: &mut Frame, k: OperandValue, v: Value<'scope>) {
         if k > Loaded::SPECIAL_LIMIT {
             regs[f.base.wrapping_add_signed(k as isize)] = v;
@@ -920,7 +974,15 @@ impl Executor<'_> {
         usize::try_from(slot).unwrap_or(0).saturating_sub(Context::MIN_SLOTS as usize)
     }
 
-    fn resolve<'a, 'scope>(&self, a: &mut Scope<'scope, '_>, regs: &[Value<'scope>], mut callee: Value<'scope>, mut this: Value<'scope>, args: Args<'a, 'scope>, level: usize) -> Result<Callee<'a, 'scope>, Error> {
+    fn resolve<'a, 'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        regs: &[Value<'scope>],
+        mut callee: Value<'scope>,
+        mut this: Value<'scope>,
+        args: Args<'a, 'scope>,
+        level: usize,
+    ) -> Result<Callee<'a, 'scope>, Error> {
         let mut args = Argv::Same(args);
         while let ValueKind::Object(o) = callee.kind() {
             let step = if let Some(c) = o.closure() {
@@ -989,7 +1051,15 @@ impl Executor<'_> {
         Ok(if v.as_object().is_some() { v } else { this })
     }
 
-    fn prepare<'scope>(&self, a: &mut Scope<'scope, '_>, regs: &mut Vec<Value<'scope>>, mut callee: Value<'scope>, mut args: Vec<Value<'scope>>, mut new_target: Value<'scope>, level: usize) -> Result<Prepared<'scope>, Error> {
+    fn prepare<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        regs: &mut Vec<Value<'scope>>,
+        mut callee: Value<'scope>,
+        mut args: Vec<Value<'scope>>,
+        mut new_target: Value<'scope>,
+        level: usize,
+    ) -> Result<Prepared<'scope>, Error> {
         while let ValueKind::Object(o) = callee.kind() {
             let step = match &o.borrow().kind {
                 ObjectKind::Function(c) => CallStep::Closure(*c),
@@ -1146,7 +1216,9 @@ impl Executor<'_> {
                 let mut flags = [0u8; REGEXP_FLAGS.len()];
                 let mut n = 0;
                 for (c, b) in REGEXP_FLAGS {
-                    if bits & b != 0 && let Some(f) = flags.get_mut(n) {
+                    if bits & b != 0
+                        && let Some(f) = flags.get_mut(n)
+                    {
                         *f = c;
                         n += 1;
                     }
@@ -1292,6 +1364,7 @@ impl Executor<'_> {
         Self::load_found(a, found, name, inside_typeof)
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "a lookup result, consumed by the match")]
     fn load_found<'scope>(a: &mut Scope<'scope, '_>, found: Found<'scope>, name: &str, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         match found {
             Found::Slot(c, i, _) => {
@@ -1385,7 +1458,9 @@ impl Executor<'_> {
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}"))),
+            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
+                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
+            }
             _ => Ok(()),
         }
     }
@@ -1436,7 +1511,9 @@ impl Executor<'_> {
                 (g.get_own(a.mc, name), !g.non_extensible())
             };
             match existing {
-                Some(p) if d.function.is_some() && !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}"))),
+                Some(p) if d.function.is_some() && !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
+                    return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")));
+                }
                 None if !extensible => return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
                 _ => {}
             }
@@ -1468,7 +1545,7 @@ impl Executor<'_> {
         if shape.kind != ContextKind::Script {
             return Ok(None);
         }
-        for n in shape.names.iter() {
+        for n in &shape.names {
             let name = &*n.name;
             let restricted = a.context.global.borrow().get_own(a.mc, name).is_some_and(|p| !p.configurable);
             if self.script_slot(a, name).is_some() || restricted {
@@ -1481,7 +1558,7 @@ impl Executor<'_> {
             v.push(env);
             v
         });
-        for n in shape.names.iter() {
+        for n in &shape.names {
             a.context.script_scope.borrow_mut(a.mc).define(&n.name, Property::data(Value::Undefined));
         }
         Ok(Some(env))
@@ -1646,7 +1723,7 @@ impl Executor<'_> {
             unsafe { a.mc.collect_here() }
         };
         let cells = self.root_cells(a);
-        let mut back = cells.0.iter().map(|c| c.get());
+        let mut back = cells.0.iter().map(j8framework::ValueCell::get);
         for st in &mut states {
             let st = unsafe { st.as_mut() };
             for (r, v) in st.regs.iter_mut().zip(&mut back) {
@@ -1773,7 +1850,9 @@ impl Executor<'_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
+    #[expect(clippy::cast_precision_loss, reason = "small integer operands and lengths, below 2^53")]
     fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+        use Bytecode as B;
         let o = &d.operands;
         let State { regs, frames, acc, message, .. } = st;
         let f = frames.last_mut().expect("a running frame");
@@ -1813,7 +1892,6 @@ impl Executor<'_> {
                 _ => a.compare(op, l, r).map(Value::Bool),
             }
         };
-        use Bytecode as B;
         match d.bytecode {
             B::LdaZero => *acc = Value::Number(0.0),
             B::LdaSmi => *acc = Value::Number(o[0] as f64),
@@ -1903,7 +1981,14 @@ impl Executor<'_> {
                 }));
                 *acc = Value::context(Env::context(0, Value::Undefined, f.env(regs), shape, obj).alloc(a.mc));
             }
-            B::LdaLookupSlot | B::LdaLookupSlotInsideTypeof | B::LdaLookupGlobalSlot | B::LdaLookupGlobalSlotInsideTypeof | B::LdaLookupContextSlot | B::LdaLookupContextSlotInsideTypeof | B::LdaLookupContextSlotNoCell | B::LdaLookupContextSlotNoCellInsideTypeof => {
+            B::LdaLookupSlot
+            | B::LdaLookupSlotInsideTypeof
+            | B::LdaLookupGlobalSlot
+            | B::LdaLookupGlobalSlotInsideTypeof
+            | B::LdaLookupContextSlot
+            | B::LdaLookupContextSlotInsideTypeof
+            | B::LdaLookupContextSlotNoCell
+            | B::LdaLookupContextSlotNoCellInsideTypeof => {
                 let name = Self::name_at(loaded, o[0]);
                 let inside = matches!(d.bytecode, B::LdaLookupSlotInsideTypeof | B::LdaLookupGlobalSlotInsideTypeof | B::LdaLookupContextSlotInsideTypeof | B::LdaLookupContextSlotNoCellInsideTypeof);
                 *acc = self.lookup_load(a, f.env(regs), name, inside)?;
@@ -2072,7 +2157,26 @@ impl Executor<'_> {
                 *acc = Value::Bool(want.get(usize::try_from(o[0]).unwrap_or(99)).is_some_and(|w| *w == t));
             }
             B::Jump | B::JumpConstant => f.pc = d.target as usize,
-            B::JumpIfTrue | B::JumpIfTrueConstant | B::JumpIfFalse | B::JumpIfFalseConstant | B::JumpIfToBooleanTrue | B::JumpIfToBooleanTrueConstant | B::JumpIfToBooleanFalse | B::JumpIfToBooleanFalseConstant | B::JumpIfNull | B::JumpIfNullConstant | B::JumpIfNotNull | B::JumpIfNotNullConstant | B::JumpIfUndefined | B::JumpIfUndefinedConstant | B::JumpIfNotUndefined | B::JumpIfNotUndefinedConstant | B::JumpIfUndefinedOrNull | B::JumpIfUndefinedOrNullConstant | B::JumpIfJSReceiver | B::JumpIfJSReceiverConstant => {
+            B::JumpIfTrue
+            | B::JumpIfTrueConstant
+            | B::JumpIfFalse
+            | B::JumpIfFalseConstant
+            | B::JumpIfToBooleanTrue
+            | B::JumpIfToBooleanTrueConstant
+            | B::JumpIfToBooleanFalse
+            | B::JumpIfToBooleanFalseConstant
+            | B::JumpIfNull
+            | B::JumpIfNullConstant
+            | B::JumpIfNotNull
+            | B::JumpIfNotNullConstant
+            | B::JumpIfUndefined
+            | B::JumpIfUndefinedConstant
+            | B::JumpIfNotUndefined
+            | B::JumpIfNotUndefinedConstant
+            | B::JumpIfUndefinedOrNull
+            | B::JumpIfUndefinedOrNullConstant
+            | B::JumpIfJSReceiver
+            | B::JumpIfJSReceiverConstant => {
                 let take = match d.bytecode {
                     B::JumpIfTrue | B::JumpIfTrueConstant => matches!(acc.kind(), ValueKind::Bool(true)),
                     B::JumpIfFalse | B::JumpIfFalseConstant => matches!(acc.kind(), ValueKind::Bool(false)),
@@ -2113,7 +2217,8 @@ impl Executor<'_> {
                     let (table, size, base) = (o[0], o[1], o[2]);
                     #[expect(clippy::cast_possible_truncation, reason = "a case index")]
                     let i = x as i64 - base;
-                    if x.fract() == 0.0 && (0..size).contains(&i)
+                    if x.fract() == 0.0
+                        && (0..size).contains(&i)
                         && let Some(Constant::Offset(off)) = loaded.func.bytecode.constants.get(usize::try_from(table + i).unwrap_or(usize::MAX))
                     {
                         f.pc = loaded.index_of(d.start as usize + *off as usize);
@@ -2606,10 +2711,16 @@ impl Executor<'_> {
         let text = |a: &mut Scope<'scope, '_>, v: Value<'scope>| -> Result<alloc::string::String, Error> { Ok(alloc::string::String::from(&**a.to_string(v)?)) };
         match rt {
             Runtime::DeclareGlobals => {
-                let decls = loaded.func.bytecode.constants.iter().find_map(|c| match c {
-                    Constant::Declarations(d) => Some(d.clone()),
-                    _ => None,
-                }).unwrap_or_default();
+                let decls = loaded
+                    .func
+                    .bytecode
+                    .constants
+                    .iter()
+                    .find_map(|c| match c {
+                        Constant::Declarations(d) => Some(d.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 self.declare_globals(a, st.f(), st.f().env(&st.regs), &decls)?;
                 Ok(Value::Undefined)
             }
@@ -2640,13 +2751,21 @@ impl Executor<'_> {
                 Ok(Value::Symbol(a.private_name(&desc)))
             }
             Runtime::CreatePrivateAccessors => Ok(ObjectData { kind: ObjectKind::AccessorPair { get: arg(0).as_object(), set: arg(1).as_object() }, ..ObjectData::default() }.alloc(a.mc).into()),
-            Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(match arg(0).as_object().map(|o| match o.borrow().kind {
-                ObjectKind::AccessorPair { get, set } => if rt == Runtime::LoadPrivateGetter { get } else { set },
-                _ => None,
-            }) {
-                Some(Some(fo)) => fo.into(),
-                _ => Value::Undefined,
-            }),
+            Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(
+                match arg(0).as_object().map(|o| match o.borrow().kind {
+                    ObjectKind::AccessorPair { get, set } => {
+                        if rt == Runtime::LoadPrivateGetter {
+                            get
+                        } else {
+                            set
+                        }
+                    }
+                    _ => None,
+                }) {
+                    Some(Some(fo)) => fo.into(),
+                    _ => Value::Undefined,
+                },
+            ),
             Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => a.super_get(arg(1), arg(2), arg(0)),
             Runtime::StoreToSuper | Runtime::StoreKeyedToSuper => {
                 a.super_set(arg(1), arg(2), arg(3), arg(0))?;
@@ -2796,7 +2915,7 @@ impl Executor<'_> {
         Ok(Resumed::Frame(regs, f, level))
     }
 
-    fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
+    fn resume_close<'scope>(a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let v = match r {
             Ok(v) => v,
@@ -2950,7 +3069,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             Resumed::Step(step) => Ok(step),
             Resumed::Frame(regs, f, level) => {
                 let r = self.run_frame(a, regs, f, level);
-                self.resume_close(a, co, r)
+                Self::resume_close(a, co, r)
             }
         }
     }
@@ -3075,7 +3194,13 @@ impl<'p> Executor<'p> {
         Job::from(Work::Drain)
     }
 
-    pub fn resume(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, job: &mut Job<'p>, quota: &mut j8framework::Quota) -> Result<Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>, Error> {
+    pub fn resume(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        job: &mut Job<'p>,
+        quota: &mut j8framework::Quota,
+    ) -> Result<Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>, Error> {
         let mut budget = Some(quota.left());
         let done = isolate.enter(cx, self, |a| self.advance(a, job, &mut budget));
         quota.spend(quota.left() - budget.unwrap_or(0));
@@ -3124,8 +3249,8 @@ impl<'p> Executor<'p> {
                     job.parked = Some(a.mc.stash::<ParkedBrand>(a.mc.alloc(j8framework::GcCell::new(a.mc, Some(Execution { state: *state, after })))));
                     return Ok(false);
                 }
-                Ok(Outcome::Return(v)) => self.finished(a, job, after, Ok(v))?,
-                Err(e) => self.finished(a, job, after, Err(e))?,
+                Ok(Outcome::Return(v)) => Self::finished(a, job, after, Ok(v))?,
+                Err(e) => Self::finished(a, job, after, Err(e))?,
             }
         }
     }
@@ -3196,28 +3321,45 @@ impl<'p> Executor<'p> {
         Ok(None)
     }
 
-    fn finished<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
+    #[expect(clippy::needless_pass_by_value, reason = "a job's continuation, consumed by the match")]
+    fn finished<'scope>(a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         match after {
             After::Script => job.value = Some(a.global(r?)),
             After::Reaction(capability) => a.reacted(capability, r)?,
             After::Await(co) => {
                 let promise = Self::coroutine(co, |c| c.promise);
-                let step = self.resume_close(a, co, r);
+                let step = Self::resume_close(a, co, r);
                 a.driven(promise, step)?;
             }
         }
         Ok(())
     }
 
-    pub fn eval(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn eval(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         self.run_to_end(isolate, cx, src, j8framework::ScriptKind::Classic)
     }
 
-    pub fn eval_module(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn eval_module(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         self.run_to_end(isolate, cx, src, j8framework::ScriptKind::Module)
     }
 
-    pub fn run_to_end(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>, kind: j8framework::ScriptKind) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn run_to_end(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+        kind: j8framework::ScriptKind,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         let mut job = self.start(src, kind)?;
         loop {
             if let Some(g) = self.resume(isolate, cx, &mut job, &mut j8framework::Quota::from(Self::SLICE))? {
@@ -3238,20 +3380,9 @@ mod tests {
 
         let mut compiled = <Module as Compile>::compile_direct(&j8framework::Source { text: "", file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
         let mut function = compiled.functions.remove(0);
-        let variable = ContextVariable {
-            name: "captured".into(),
-            mode: VariableMode::Let,
-            role: VariableRole::Local,
-        };
-        function.bytecode.constants = alloc::vec![
-            Constant::Number(7.0),
-            Constant::Scope(ScopeInfo::default()),
-            Constant::Reserved,
-            Constant::Scope(ScopeInfo {
-                variables: alloc::vec![variable],
-                ..ScopeInfo::default()
-            }),
-        ];
+        let variable = ContextVariable { name: "captured".into(), mode: VariableMode::Let, role: VariableRole::Local };
+        function.bytecode.constants =
+            alloc::vec![Constant::Number(7.0), Constant::Scope(ScopeInfo::default()), Constant::Reserved, Constant::Scope(ScopeInfo { variables: alloc::vec![variable], ..ScopeInfo::default() }),];
 
         let shapes = SegVec::default();
         let loaded = Loaded::new(0, FuncId(0), function, &shapes);
@@ -3324,7 +3455,6 @@ mod tests {
         }
         assert_eq!(named_ops, [true; 3]);
 
-
         let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
         assert!(warm.prepared.get().is_none());
         assert!(!warm.prepared().keeps_args);
@@ -3338,16 +3468,7 @@ mod tests {
             debug: None,
             parameter_count: 1,
             register_count: 0,
-            feedback: alloc::vec![
-                Kind::LoadProperty,
-                Kind::LoadGlobalNotInsideTypeof,
-                Kind::Call,
-                Kind::Invalid,
-                Kind::SetNamedSloppy,
-                Kind::StoreGlobalStrict,
-                Kind::Call,
-                Kind::Invalid,
-            ],
+            feedback: alloc::vec![Kind::LoadProperty, Kind::LoadGlobalNotInsideTypeof, Kind::Call, Kind::Invalid, Kind::SetNamedSloppy, Kind::StoreGlobalStrict, Kind::Call, Kind::Invalid,],
             new_target_or_generator: None,
         };
         let data = ExecutionData::new(&synthetic);

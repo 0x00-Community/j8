@@ -1,6 +1,6 @@
-use j8framework::ValueKind;
 use alloc::boxed::Box;
-use j8framework::{Scope, Collection, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Value};
+use j8framework::ValueKind;
+use j8framework::{Collection, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -66,11 +66,7 @@ impl Collections {
     }
 
     fn weak_key<'scope>(a: &Scope<'scope, '_>, key: Value<'scope>, what: &str) -> Result<(), Error> {
-        if a.can_be_held_weakly(key) {
-            Ok(())
-        } else {
-            Err(a.throw(ErrorKind::Type, &alloc::format!("Invalid value used {what}")))
-        }
+        if a.can_be_held_weakly(key) { Ok(()) } else { Err(a.throw(ErrorKind::Type, &alloc::format!("Invalid value used {what}"))) }
     }
 
     fn construct<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], shape: Shape, weak: bool) -> Result<Value<'scope>, Error> {
@@ -247,7 +243,11 @@ impl Collections {
         while let Some((j, k, v)) = Self::entry_from(a, o, i) {
             let all = [v, k, this];
             let args = &all[..cb.passed().map_or(3, |n| n.min(3))];
-            if quiet { cb.again(a, args)? } else { cb.call(a, args)? };
+            if quiet {
+                cb.again(a, args)?
+            } else {
+                cb.call(a, args)?
+            };
             quiet = true;
             i = j + 1;
         }

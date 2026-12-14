@@ -25,7 +25,8 @@ impl<T: Clone> Prefix<T> {
     fn with(need: usize, items: Vec<T>) -> Arc<Self> {
         let capacity = need.max(MIN_CAPACITY).next_power_of_two();
         let written = items.len();
-        let slots: Box<[UnsafeCell<MaybeUninit<T>>]> = items.into_iter().map(|t| UnsafeCell::new(MaybeUninit::new(t))).chain((written..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit()))).collect();
+        let slots: Box<[UnsafeCell<MaybeUninit<T>>]> =
+            items.into_iter().map(|t| UnsafeCell::new(MaybeUninit::new(t))).chain((written..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit()))).collect();
         Arc::new(Self { slots, written: AtomicUsize::new(written) })
     }
 

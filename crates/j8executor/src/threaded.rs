@@ -1,5 +1,5 @@
 use j8bytecode::{Bytecode, Constant, OperandValue};
-use j8framework::{Scope, Env, Error, ErrorKind, Value, ValueBits};
+use j8framework::{Env, Error, ErrorKind, Scope, Value, ValueBits};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Frame, Insn, Loaded, Opening, Outcome, State};
 
@@ -80,11 +80,7 @@ macro_rules! property_cache {
 macro_rules! reg {
     ($cx:ident, $regs:ident, $k:expr) => {{
         let k = $k;
-        if k > Loaded::SPECIAL_LIMIT {
-            unsafe { *$regs.offset(k as isize) }
-        } else {
-            Executor::reg(&$cx.st.regs, $cx.st.f(), k)
-        }
+        if k > Loaded::SPECIAL_LIMIT { unsafe { *$regs.offset(k as isize) } } else { Executor::reg(&$cx.st.regs, $cx.st.f(), k) }
     }};
 }
 
@@ -411,7 +407,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
     let l = cx.loaded;
     let n = l.calls.get().wrapping_add(1);
     l.calls.set(n);
-    if l.tier.get() == 0 && n % crate::TIER_CALLS != 0 && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
+    if l.tier.get() == 0 && !n.is_multiple_of(crate::TIER_CALLS) && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
         let base = cx.st.f().base;
         return Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined);
     }
@@ -432,7 +428,7 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
 
 #[inline]
 fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], fb: OperandValue) -> Option<Result<Value<'scope>, Error>> {
-    let Some(o) = callee.as_object() else { return None };
+    let o = callee.as_object()?;
     let n = o.native()?;
     Executor::record_native(cx.prepared, fb, n.f);
     if n.forward != j8framework::Forward::No || !cx.st.room() {

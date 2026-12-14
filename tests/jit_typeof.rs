@@ -15,11 +15,27 @@ const CASES: &[Case] = &[
     Case { what: "an undeclared name inside a function", text: "function f() { return typeof notDeclared; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: "undefined" },
     Case { what: "an undeclared name in a top-level loop", text: "let r; for (let i = 0; i < 5000; i++) r = typeof notDeclared; r", want: "undefined" },
     Case { what: "a global that exists", text: "function f() { return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = f(); r", want: "object" },
-    Case { what: "a name missing on the first call and defined before the loop gets hot", text: "function f() { return typeof later; } const a = f(); globalThis.later = 1; let b; for (let i = 0; i < 3000; i++) b = f(); [a, b].join()", want: "undefined,number" },
-    Case { what: "a plain read of an undeclared name still throws", text: "function g() { return notDeclared; } for (let i = 0; i < 3000; i++) g();", want: "Uncaught ReferenceError: notDeclared is not defined" },
-    Case { what: "typeof does not make a later plain read of the same name succeed", text: "function h() { const t = typeof notDeclared; return notDeclared; } for (let i = 0; i < 3000; i++) h();", want: "Uncaught ReferenceError: notDeclared is not defined" },
+    Case {
+        what: "a name missing on the first call and defined before the loop gets hot",
+        text: "function f() { return typeof later; } const a = f(); globalThis.later = 1; let b; for (let i = 0; i < 3000; i++) b = f(); [a, b].join()",
+        want: "undefined,number",
+    },
+    Case {
+        what: "a plain read of an undeclared name still throws",
+        text: "function g() { return notDeclared; } for (let i = 0; i < 3000; i++) g();",
+        want: "Uncaught ReferenceError: notDeclared is not defined",
+    },
+    Case {
+        what: "typeof does not make a later plain read of the same name succeed",
+        text: "function h() { const t = typeof notDeclared; return notDeclared; } for (let i = 0; i < 3000; i++) h();",
+        want: "Uncaught ReferenceError: notDeclared is not defined",
+    },
     Case { what: "a plain read, then typeof of the same global", text: "function p() { const m = Math; return typeof Math; } let r; for (let i = 0; i < 3000; i++) r = p(); r", want: "object" },
-    Case { what: "typeof of a name in its temporal dead zone throws", text: "function k() { return typeof lateLet; } for (let i = 0; i < 3000; i++) k(); let lateLet = 1;", want: "Uncaught ReferenceError: Cannot access 'lateLet' before initialization" },
+    Case {
+        what: "typeof of a name in its temporal dead zone throws",
+        text: "function k() { return typeof lateLet; } for (let i = 0; i < 3000; i++) k(); let lateLet = 1;",
+        want: "Uncaught ReferenceError: Cannot access 'lateLet' before initialization",
+    },
 ];
 
 fn outcome(jit: bool, text: &str) -> String {
@@ -28,19 +44,17 @@ fn outcome(jit: bool, text: &str) -> String {
     let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
     let cx = isolate.create_context(&Builtins);
     let r = executor.eval(&mut isolate, &cx, &Source { text, file: "typeof.js" });
-    isolate.enter(&cx, &executor, |a| {
-        match r {
-            Ok(g) => {
-                let v = a.local(&g);
-                String::from(&**a.to_string(v).expect("ToString"))
-            }
-            Err(Error::Exception) => {
-                let v = a.take_exception();
-                let s = String::from(&**a.to_string(v).expect("ToString"));
-                format!("Uncaught {s}")
-            }
-            Err(e) => panic!("not a completion: {e}"),
+    isolate.enter(&cx, &executor, |a| match r {
+        Ok(g) => {
+            let v = a.local(&g);
+            String::from(&**a.to_string(v).expect("ToString"))
         }
+        Err(Error::Exception) => {
+            let v = a.take_exception();
+            let s = String::from(&**a.to_string(v).expect("ToString"));
+            format!("Uncaught {s}")
+        }
+        Err(e) => panic!("not a completion: {e}"),
     })
 }
 

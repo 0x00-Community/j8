@@ -1,16 +1,22 @@
 use std::collections::HashSet;
 
+use j8framework::{CodeKind, CompareOp, Error, ImportEntry, ImportName, ModuleInfo, Source};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Directive, BindingIdentifier, BindingPattern, CatchClause, BlockStatement, Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey, ForStatementInit, FormalParameters, Function as AstFunction, ForInStatement, ForOfStatement, ForStatementLeft, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
+use oxc_ast::ast::{
+    BindingIdentifier, BindingPattern, BlockStatement, CatchClause, Class, ClassElement, Directive, Expression, ForInStatement, ForOfStatement, ForStatementInit, ForStatementLeft, FormalParameters,
+    Function as AstFunction, MethodDefinition, MethodDefinitionKind, Program, PropertyKey, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind,
+};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
-use j8framework::{CodeKind, CompareOp, Error, ImportEntry, ImportName, ModuleInfo, Source};
 
-use crate::eval::EvalCaller;
 use crate::builder::{Builder, JumpTable, Label, RegisterList};
-use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, Resolver, NEW_TARGET, THIS};
-use j8bytecode::{Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, MemberKind, CreateClosureFlags, FunctionKind, GlobalDeclaration, Module, Register, Runtime, ScopeInfo, ScopeType, SharedFunction, VariableMode, VariableRole, EvalDeclaration};
+use crate::eval::EvalCaller;
+use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, NEW_TARGET, Resolver, THIS};
+use j8bytecode::{
+    Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, CreateClosureFlags, EvalDeclaration, FunctionKind, GlobalDeclaration, MemberKind, Module, Register, Runtime,
+    ScopeInfo, ScopeType, SharedFunction, VariableMode, VariableRole,
+};
 
 const COMPLETION_THROW: i32 = j8bytecode::ContinuationToken::RETHROW;
 
@@ -113,11 +119,16 @@ pub enum Kind {
     Method,
     Getter,
     Setter,
-    Constructor { derived: bool },
-    Initializer { statik: bool },
+    Constructor {
+        derived: bool,
+    },
+    Initializer {
+        statik: bool,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent flags of a function")]
 pub struct Flavor {
     pub kind: Kind,
     pub generator: bool,
@@ -292,7 +303,7 @@ struct Rewriter {
 impl Rewriter {
     fn process<'a>(&mut self, stmts: impl DoubleEndedIterator<Item = &'a Statement<'a>>) {
         for s in stmts.rev() {
-            if !(self.breakable || !self.is_set) {
+            if !self.breakable && self.is_set {
                 break;
             }
             self.visit(s);
@@ -436,7 +447,28 @@ impl Compiler<'_, '_> {
         let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
         let Resolver { captured, used, eval_fns, eval_this, suspends, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
-        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, eval_this, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden, debug };
+        let mut c = Compiler {
+            src,
+            alloc: &allocator,
+            captured,
+            used,
+            class_depth: 0,
+            module: Vec::new(),
+            frames: Vec::new(),
+            levels: Vec::new(),
+            chains: Vec::new(),
+            eval_fns,
+            eval_this,
+            suspends,
+            completion_assign: HashSet::new(),
+            completion_reset: HashSet::new(),
+            for_init_text: None,
+            classes: Vec::new(),
+            next_home: None,
+            next_source: None,
+            hidden,
+            debug,
+        };
         c.script(program, local.as_ref(), strict, direct_parameters, caller)?;
         Ok(Module { functions: c.module })
     }
@@ -502,14 +534,22 @@ impl<'a> Layout<'a> {
         use oxc_ast::ast::Declaration;
         match d {
             Declaration::VariableDeclaration(v) => self.variables(v),
-            Declaration::FunctionDeclaration(f) => f.id.iter().map(|id| {
-                self.declare(id.name.as_str(), false, false);
-                id.name.as_str()
-            }).collect(),
-            Declaration::ClassDeclaration(c) => c.id.iter().map(|id| {
-                self.declare(id.name.as_str(), true, false);
-                id.name.as_str()
-            }).collect(),
+            Declaration::FunctionDeclaration(f) => {
+                f.id.iter()
+                    .map(|id| {
+                        self.declare(id.name.as_str(), false, false);
+                        id.name.as_str()
+                    })
+                    .collect()
+            }
+            Declaration::ClassDeclaration(c) => {
+                c.id.iter()
+                    .map(|id| {
+                        self.declare(id.name.as_str(), true, false);
+                        id.name.as_str()
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -545,24 +585,57 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Compiler::module_layout(program);
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let Resolver { captured, used, eval_fns, eval_this, suspends, suspend_count, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
-        let mut c = Compiler { src, alloc: &allocator, captured, used, class_depth: 0, module: Vec::new(), frames: Vec::new(), levels: Vec::new(), chains: Vec::new(), eval_fns, eval_this, suspends, completion_assign: HashSet::new(), completion_reset: HashSet::new(), for_init_text: None, classes: Vec::new(), next_home: None, next_source: None, hidden: false, debug };
+        let Resolver { captured, used, eval_fns, eval_this, suspends, suspend_count, .. } =
+            Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
+        let mut c = Compiler {
+            src,
+            alloc: &allocator,
+            captured,
+            used,
+            class_depth: 0,
+            module: Vec::new(),
+            frames: Vec::new(),
+            levels: Vec::new(),
+            chains: Vec::new(),
+            eval_fns,
+            eval_this,
+            suspends,
+            completion_assign: HashSet::new(),
+            completion_reset: HashSet::new(),
+            for_init_text: None,
+            classes: Vec::new(),
+            next_home: None,
+            next_source: None,
+            hidden: false,
+            debug,
+        };
         let bound = names
             .iter()
             .map(|&(name, n)| match n {
-                ModuleName::Slot { slot, lexical, constant } => Bound { name, binding: Binding::Context(Context::MIN_SLOTS + u32::from(slot)), constant, ready: lexical.then_some(u32::MAX), self_name: false },
+                ModuleName::Slot { slot, lexical, constant } => {
+                    Bound { name, binding: Binding::Context(Context::MIN_SLOTS + u32::from(slot)), constant, ready: lexical.then_some(u32::MAX), self_name: false }
+                }
                 ModuleName::Import(i) => Bound { name, binding: Binding::Import(-1 - i32::from(i)), constant: true, ready: None, self_name: false },
             })
             .collect();
         c.levels.push(Level { func: usize::MAX, names: bound, context: Some(Register::current_context()), scope: None, dynamic: false, mark: 0, switch: false, cells: false, locals: usize::MAX });
         // Keep names in slot order so direct eval can resolve the same bindings as module bytecode.
-        let variables = names.iter().filter_map(|&(name, binding)| match binding {
-            ModuleName::Slot { lexical, constant, .. } => {
-                let mode = if constant { VariableMode::Const } else if lexical { VariableMode::Let } else { VariableMode::Var };
-                Some(ContextVariable { name: name.into(), mode, role: VariableRole::Local })
-            }
-            ModuleName::Import(_) => None,
-        }).collect();
+        let variables = names
+            .iter()
+            .filter_map(|&(name, binding)| match binding {
+                ModuleName::Slot { lexical, constant, .. } => {
+                    let mode = if constant {
+                        VariableMode::Const
+                    } else if lexical {
+                        VariableMode::Let
+                    } else {
+                        VariableMode::Var
+                    };
+                    Some(ContextVariable { name: name.into(), mode, role: VariableRole::Local })
+                }
+                ModuleName::Import(_) => None,
+            })
+            .collect();
         let scope = ScopeInfo { scope_type: Some(ScopeType::ModuleScope), variables, has_extension: false };
         c.module_body(program, suspend_count, scope)?;
         Ok((Module { functions: c.module }, ModuleInfo { top_level_await: suspend_count > 0, ..info }))
@@ -570,7 +643,8 @@ impl Compiler<'_, '_> {
 
     fn module_layout<'a>(program: &'a Program<'a>) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
         use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
-        let mut l = Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
+        let mut l =
+            Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {
@@ -808,7 +882,7 @@ impl<'a> Compiler<'a, '_> {
             None
         };
         let bindings: Vec<Binding> = names.iter().map(|n| n.binding).collect();
-        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !(matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) && !self.used.contains(&d.key))).collect();
+        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.used.contains(&d.key)).collect();
         let locals = self.open_locals(&decls, &bindings);
         self.levels.push(Level { func, names, context, scope, dynamic: false, mark, switch: false, cells: false, locals });
         for (d, &b) in decls.iter().zip(&bindings) {
@@ -1030,11 +1104,28 @@ impl<'a> Compiler<'a, '_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "function prologue follows V8's GenerateBytecodeBody step by step")]
-    pub fn function(&mut self, name: &str, flavor: Flavor, this: Option<Key>, self_name: Option<&'a BindingIdentifier<'a>>, params: Option<&'a FormalParameters<'a>>, body: Body<'a>) -> Result<u32, Error> {
+    pub fn function(
+        &mut self,
+        name: &str,
+        flavor: Flavor,
+        this: Option<Key>,
+        self_name: Option<&'a BindingIdentifier<'a>>,
+        params: Option<&'a FormalParameters<'a>>,
+        body: Body<'a>,
+    ) -> Result<u32, Error> {
         let count = params.map_or(0, |p| p.items.len());
         let n = u16::try_from(count).map_err(|_| self.unsupported(params.map_or(Span::default(), |p| p.span), "more than 65535 parameters"))?;
         let index = self.module.len();
-        self.module.push(SharedFunction { name: "".into(), kind: FunctionKind::NormalFunction, strict: false, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
+        self.module.push(SharedFunction {
+            name: "".into(),
+            kind: FunctionKind::NormalFunction,
+            strict: false,
+            length: 0,
+            formal_parameters: 0,
+            scope: None,
+            source: None,
+            bytecode: j8bytecode::BytecodeArray::default(),
+        });
         let length = u16::try_from(params.map_or(0, |p| p.items.iter().take_while(|i| i.initializer.is_none()).count())).unwrap_or(u16::MAX);
         let strict = flavor.strict || self.class_depth > 0 || self.frames.last().is_some_and(|f| f.strict);
         let default_constructor = matches!(body, Body::DefaultConstructor { .. });
@@ -1185,39 +1276,53 @@ impl<'a> Compiler<'a, '_> {
         if flavor.generator && flavor.asynchronous {
             self.generator_object(Runtime::InlineCreateJSGeneratorObject);
             let g = self.frame().generator.expect("a generator register");
-            self.try_finally(j8bytecode::CatchPrediction::AsyncAwait, |c| c.try_catch(j8bytecode::CatchPrediction::AsyncAwait, |c| {
-                c.yield_value();
-                c.function_body(body)
-            }, |c, _| {
-                let args = c.b().new_register_list(2);
-                c.b().mov(g, args.first);
-                c.b().star(args.at(1));
-                c.b().load_the_hole();
-                c.b().plain(Bytecode::SetPendingMessage);
-                c.b().call_runtime(Runtime::InlineAsyncGeneratorReject, args);
-                c.release(args.first);
-                c.ret();
-                Ok(())
-            }), |c, _| {
-                let arg = c.temp();
-                c.b().mov(g, arg);
-                c.b().call_runtime(Runtime::InlineGeneratorClose, RegisterList { first: arg, count: 1 });
-                c.release(arg);
-                Ok(())
-            })?;
+            self.try_finally(
+                j8bytecode::CatchPrediction::AsyncAwait,
+                |c| {
+                    c.try_catch(
+                        j8bytecode::CatchPrediction::AsyncAwait,
+                        |c| {
+                            c.yield_value();
+                            c.function_body(body)
+                        },
+                        |c, _| {
+                            let args = c.b().new_register_list(2);
+                            c.b().mov(g, args.first);
+                            c.b().star(args.at(1));
+                            c.b().load_the_hole();
+                            c.b().plain(Bytecode::SetPendingMessage);
+                            c.b().call_runtime(Runtime::InlineAsyncGeneratorReject, args);
+                            c.release(args.first);
+                            c.ret();
+                            Ok(())
+                        },
+                    )
+                },
+                |c, _| {
+                    let arg = c.temp();
+                    c.b().mov(g, arg);
+                    c.b().call_runtime(Runtime::InlineGeneratorClose, RegisterList { first: arg, count: 1 });
+                    c.release(arg);
+                    Ok(())
+                },
+            )?;
         } else if flavor.asynchronous {
             self.generator_object(Runtime::InlineAsyncFunctionEnter);
-            self.try_catch(j8bytecode::CatchPrediction::AsyncAwait, |c| {
-                if let Some(p) = params {
-                    c.frame().prologue = true;
-                    c.prologue(p)?;
-                    c.frame().prologue = false;
-                }
-                c.function_body(body)
-            }, |c, _| {
-                c.reject_async_function();
-                Ok(())
-            })?;
+            self.try_catch(
+                j8bytecode::CatchPrediction::AsyncAwait,
+                |c| {
+                    if let Some(p) = params {
+                        c.frame().prologue = true;
+                        c.prologue(p)?;
+                        c.frame().prologue = false;
+                    }
+                    c.function_body(body)
+                },
+                |c, _| {
+                    c.reject_async_function();
+                    Ok(())
+                },
+            )?;
         } else {
             self.function_body(body)?;
         }
@@ -1282,7 +1387,9 @@ impl<'a> Compiler<'a, '_> {
             if !self.strict_here() && self.eval_fns.contains(&params.span.start) {
                 // Sloppy eval in a default initializer declares vars outside the parameter bindings.
                 let this = (self.frame().flavor.kind != Kind::Arrow).then_some(0);
-                let variables = Decls::function(this, None, Some(params), &[], false, None).0.into_iter()
+                let variables = Decls::function(this, None, Some(params), &[], false, None)
+                    .0
+                    .into_iter()
                     .filter(|d| matches!(d.kind, DeclKind::Param(_) | DeclKind::Var | DeclKind::Arguments))
                     .map(|d| ContextVariable { name: d.name.into(), mode: VariableMode::Let, role: VariableRole::Local })
                     .collect();
@@ -1409,7 +1516,12 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    pub fn try_catch(&mut self, prediction: j8bytecode::CatchPrediction, body: impl FnOnce(&mut Self) -> Result<(), Error>, catch: impl FnOnce(&mut Self, Register) -> Result<(), Error>) -> Result<(), Error> {
+    pub fn try_catch(
+        &mut self,
+        prediction: j8bytecode::CatchPrediction,
+        body: impl FnOnce(&mut Self) -> Result<(), Error>,
+        catch: impl FnOnce(&mut Self, Register) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let ctx = self.temp();
         self.b().mov(Register::current_context(), ctx);
         let h = self.b().new_handler(ctx, prediction);
@@ -1552,17 +1664,21 @@ impl<'a> Compiler<'a, '_> {
         let mut end = Label::default();
         self.b().ldar(Register(rec.0 + 2));
         self.b().jump(Bytecode::JumpIfTrue, &mut end);
-        let _ = self.try_catch(j8bytecode::CatchPrediction::Caught, |c| {
-            let mut skip = Label::default();
-            c.b().get_named(rec, "return");
-            c.b().jump(Bytecode::JumpIfUndefinedOrNull, &mut skip);
-            let m = c.temp();
-            c.b().star(m);
-            c.b().call_property(m, RegisterList { first: rec, count: 1 });
-            c.release(m);
-            c.b().bind(&mut skip);
-            Ok(())
-        }, |_, _| Ok(()));
+        let _ = self.try_catch(
+            j8bytecode::CatchPrediction::Caught,
+            |c| {
+                let mut skip = Label::default();
+                c.b().get_named(rec, "return");
+                c.b().jump(Bytecode::JumpIfUndefinedOrNull, &mut skip);
+                let m = c.temp();
+                c.b().star(m);
+                c.b().call_property(m, RegisterList { first: rec, count: 1 });
+                c.release(m);
+                c.b().bind(&mut skip);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
         self.b().bind(&mut end);
     }
 
@@ -1626,42 +1742,46 @@ impl<'a> Compiler<'a, '_> {
         self.b().load_bool(false);
         self.b().star(done);
         let prediction = j8bytecode::CatchPrediction::AsyncAwait;
-        self.try_finally(prediction, |c| {
-            let header = c.b().loop_header();
-            c.frame().loop_depth += 1;
-            let mut exit = Label::default();
-            c.b().load_bool(true);
-            c.b().star(done);
-            c.b().call_property(Register(rec.0 + 1), RegisterList { first: rec, count: 1 });
-            c.await_value();
-            let mut ok = Label::default();
-            c.b().jump(Bytecode::JumpIfJSReceiver, &mut ok);
-            c.b().star(next_result);
-            c.b().call_runtime(Runtime::ThrowIteratorResultNotAnObject, RegisterList { first: next_result, count: 1 });
-            c.b().bind(&mut ok);
-            c.b().star(next_result);
-            c.b().get_named(next_result, "done");
-            c.b().jump(Bytecode::JumpIfToBooleanTrue, &mut exit);
-            c.b().get_named(next_result, "value");
-            c.b().star(next_result);
-            c.b().load_bool(false);
-            c.b().star(done);
-            c.push_jump(label, true, true);
-            c.scoped(&Decls::for_head(&f.left), |c| {
-                c.for_left(&f.left, next_result)?;
-                c.statement(&f.body)
-            })?;
-            c.bind_continues();
-            let depth = c.frame().loop_depth - 1;
-            c.b().jump_loop(header, depth);
-            c.frame().loop_depth -= 1;
-            c.pop_jump();
-            c.b().bind(&mut exit);
-            Ok(())
-        }, |c, token| {
-            c.finalize_iteration(rec, done, token, prediction);
-            Ok(())
-        })?;
+        self.try_finally(
+            prediction,
+            |c| {
+                let header = c.b().loop_header();
+                c.frame().loop_depth += 1;
+                let mut exit = Label::default();
+                c.b().load_bool(true);
+                c.b().star(done);
+                c.b().call_property(Register(rec.0 + 1), RegisterList { first: rec, count: 1 });
+                c.await_value();
+                let mut ok = Label::default();
+                c.b().jump(Bytecode::JumpIfJSReceiver, &mut ok);
+                c.b().star(next_result);
+                c.b().call_runtime(Runtime::ThrowIteratorResultNotAnObject, RegisterList { first: next_result, count: 1 });
+                c.b().bind(&mut ok);
+                c.b().star(next_result);
+                c.b().get_named(next_result, "done");
+                c.b().jump(Bytecode::JumpIfToBooleanTrue, &mut exit);
+                c.b().get_named(next_result, "value");
+                c.b().star(next_result);
+                c.b().load_bool(false);
+                c.b().star(done);
+                c.push_jump(label, true, true);
+                c.scoped(&Decls::for_head(&f.left), |c| {
+                    c.for_left(&f.left, next_result)?;
+                    c.statement(&f.body)
+                })?;
+                c.bind_continues();
+                let depth = c.frame().loop_depth - 1;
+                c.b().jump_loop(header, depth);
+                c.frame().loop_depth -= 1;
+                c.pop_jump();
+                c.b().bind(&mut exit);
+                Ok(())
+            },
+            |c, token| {
+                c.finalize_iteration(rec, done, token, prediction);
+                Ok(())
+            },
+        )?;
         self.release(src);
         Ok(())
     }
@@ -1695,29 +1815,33 @@ impl<'a> Compiler<'a, '_> {
         self.b().ldar(done);
         self.b().jump(Bytecode::JumpIfToBooleanTrue, &mut is_done);
         let mut closed = Label::default();
-        let _ = self.try_catch(prediction, |c| {
-            let method = c.temp();
-            c.b().get_named(rec, "return");
-            c.b().jump(Bytecode::JumpIfUndefinedOrNull, &mut closed);
-            c.b().star(method);
-            c.b().call_property(method, RegisterList { first: rec, count: 1 });
-            c.await_value();
-            c.b().jump(Bytecode::JumpIfJSReceiver, &mut closed);
-            c.b().star(method);
-            c.b().call_runtime(Runtime::ThrowIteratorResultNotAnObject, RegisterList { first: method, count: 1 });
-            c.release(method);
-            Ok(())
-        }, |c, e| {
-            c.b().star(e);
-            let mut suppress = Label::default();
-            c.b().load_smi(COMPLETION_THROW);
-            c.b().test_reference_equal(token);
-            c.b().jump(Bytecode::JumpIfTrue, &mut suppress);
-            c.b().ldar(e);
-            c.b().plain(Bytecode::ReThrow);
-            c.b().bind(&mut suppress);
-            Ok(())
-        });
+        let _ = self.try_catch(
+            prediction,
+            |c| {
+                let method = c.temp();
+                c.b().get_named(rec, "return");
+                c.b().jump(Bytecode::JumpIfUndefinedOrNull, &mut closed);
+                c.b().star(method);
+                c.b().call_property(method, RegisterList { first: rec, count: 1 });
+                c.await_value();
+                c.b().jump(Bytecode::JumpIfJSReceiver, &mut closed);
+                c.b().star(method);
+                c.b().call_runtime(Runtime::ThrowIteratorResultNotAnObject, RegisterList { first: method, count: 1 });
+                c.release(method);
+                Ok(())
+            },
+            |c, e| {
+                c.b().star(e);
+                let mut suppress = Label::default();
+                c.b().load_smi(COMPLETION_THROW);
+                c.b().test_reference_equal(token);
+                c.b().jump(Bytecode::JumpIfTrue, &mut suppress);
+                c.b().ldar(e);
+                c.b().plain(Bytecode::ReThrow);
+                c.b().bind(&mut suppress);
+                Ok(())
+            },
+        );
         self.b().bind(&mut closed);
         self.b().bind(&mut is_done);
     }
@@ -2607,15 +2731,19 @@ impl<'a> Compiler<'a, '_> {
         self.b().switch_on_generator_state(g, &mut table);
         self.frame().resume_table = Some(table);
         self.generator_object(Runtime::InlineAsyncFunctionEnter);
-        self.try_catch(j8bytecode::CatchPrediction::AsyncAwait, |c| {
-            c.module_statements(program)?;
-            c.b().load_undefined();
-            c.ret();
-            Ok(())
-        }, |c, _| {
-            c.reject_async_function();
-            Ok(())
-        })?;
+        self.try_catch(
+            j8bytecode::CatchPrediction::AsyncAwait,
+            |c| {
+                c.module_statements(program)?;
+                c.b().load_undefined();
+                c.ret();
+                Ok(())
+            },
+            |c, _| {
+                c.reject_async_function();
+                Ok(())
+            },
+        )?;
         self.finish_module();
         Ok(())
     }
@@ -2648,7 +2776,11 @@ impl<'a> Compiler<'a, '_> {
         }
         for s in &program.body {
             match s {
-                Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) | Statement::FunctionDeclaration(_) | Statement::ExportNamedDeclaration(_) | Statement::ExportFromDeclaration(_) => {}
+                Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_) => {}
                 Statement::ExportDeclaration(e) => match &e.declaration {
                     Declaration::VariableDeclaration(v) => self.declaration(v)?,
                     Declaration::ClassDeclaration(c) => {
@@ -2680,7 +2812,16 @@ impl<'a> Compiler<'a, '_> {
 
     #[expect(clippy::too_many_lines, reason = "follows V8's GenerateBytecodeBody for a script / eval scope step by step")]
     fn script(&mut self, program: &'a Program<'a>, local: Option<&Decls<'a>>, strict: bool, direct_parameters: Option<&[ContextVariable]>, caller: EvalCaller) -> Result<(), Error> {
-        self.module.push(SharedFunction { name: "".into(), kind: FunctionKind::NormalFunction, strict, length: 0, formal_parameters: 0, scope: None, source: None, bytecode: j8bytecode::BytecodeArray::default() });
+        self.module.push(SharedFunction {
+            name: "".into(),
+            kind: FunctionKind::NormalFunction,
+            strict,
+            length: 0,
+            formal_parameters: 0,
+            scope: None,
+            source: None,
+            bytecode: j8bytecode::BytecodeArray::default(),
+        });
         let eval = local.is_some();
         let direct = direct_parameters.is_some();
         self.frames.push(Frame {
@@ -2736,8 +2877,7 @@ impl<'a> Compiler<'a, '_> {
             globals.vars(&program.body);
             globals.lexical(&program.body);
             if let Some(parameters) = direct_parameters
-                && let Some(conflict) = globals.0.iter().find(|d| matches!(d.kind, DeclKind::Var | DeclKind::Function(_))
-                    && parameters.iter().any(|parameter| *parameter.name == *d.name))
+                && let Some(conflict) = globals.0.iter().find(|d| matches!(d.kind, DeclKind::Var | DeclKind::Function(_)) && parameters.iter().any(|parameter| *parameter.name == *d.name))
             {
                 return Err(Error::Syntax(format!("Identifier '{}' has already been declared", conflict.name)));
             }
@@ -2919,7 +3059,7 @@ impl<'a> Compiler<'a, '_> {
         self.release(saved);
     }
 
-    fn enter_finally(&mut self, i: usize, token: i32) -> Result<(), Error> {
+    fn enter_finally(&mut self, i: usize, token: i32) {
         let Control::Finally(fin) = &self.frame().controls[i] else { unreachable!("a finally") };
         let (contexts, token_reg) = (fin.contexts.clone(), fin.token);
         self.leave_controls(i + 1);
@@ -2936,7 +3076,6 @@ impl<'a> Compiler<'a, '_> {
         f.b.jump(Bytecode::Jump, &mut l);
         let Control::Finally(fin) = &mut f.controls[i] else { unreachable!("a finally") };
         fin.entry = l;
-        Ok(())
     }
 
     fn exit(&mut self, span: Span, label: Option<&'a str>, cont: bool) -> Result<(), Error> {
@@ -2951,14 +3090,19 @@ impl<'a> Compiler<'a, '_> {
                 let mut l = core::mem::take(if cont { &mut j.continues } else { &mut j.breaks });
                 f.b.jump(Bytecode::Jump, &mut l);
                 let Control::Jump(j) = &mut f.controls[i] else { unreachable!("a jump target") };
-                if cont { j.continues = l } else { j.breaks = l }
+                if cont {
+                    j.continues = l;
+                } else {
+                    j.breaks = l;
+                }
                 Ok(())
             }
             Exit::Finally(i) => {
                 let Control::Finally(fin) = &mut self.frame().controls[i] else { unreachable!("a finally") };
                 let n = fin.routes.len();
                 fin.routes.push(Route { span, label, cont });
-                self.enter_finally(i, COMPLETION_ROUTE + i32::try_from(n).expect("fewer than 2^31 routes"))
+                self.enter_finally(i, COMPLETION_ROUTE + i32::try_from(n).expect("fewer than 2^31 routes"));
+                Ok(())
             }
             Exit::Function => Err(self.unsupported(span, "a jump with no target")),
         }
@@ -2970,7 +3114,7 @@ impl<'a> Compiler<'a, '_> {
                 let Control::Finally(fin) = &self.frame().controls[i] else { unreachable!("a finally") };
                 let value = fin.value;
                 self.b().star(value);
-                let _ = self.enter_finally(i, COMPLETION_RETURN);
+                self.enter_finally(i, COMPLETION_RETURN);
             }
             _ => {
                 self.leave_controls(0);
@@ -3027,10 +3171,14 @@ impl<'a> Compiler<'a, '_> {
     fn renew_context(&mut self) {
         let Some(level) = self.levels.last() else { return };
         let Some(saved) = level.context else { return };
-        let slots: Vec<u32> = level.names.iter().filter_map(|n| match n.binding {
-            Binding::Context(s) => Some(s),
-            _ => None,
-        }).collect();
+        let slots: Vec<u32> = level
+            .names
+            .iter()
+            .filter_map(|n| match n.binding {
+                Binding::Context(s) => Some(s),
+                _ => None,
+            })
+            .collect();
         let Some(scope) = level.scope else { return };
         let n = u32::try_from(slots.len()).unwrap_or(0);
         let tmp = self.b().new_register_list(n);
@@ -3059,7 +3207,12 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    pub fn try_finally(&mut self, prediction: j8bytecode::CatchPrediction, body: impl FnOnce(&mut Self) -> Result<(), Error>, finalizer: impl FnOnce(&mut Self, Register) -> Result<(), Error>) -> Result<(), Error> {
+    pub fn try_finally(
+        &mut self,
+        prediction: j8bytecode::CatchPrediction,
+        body: impl FnOnce(&mut Self) -> Result<(), Error>,
+        finalizer: impl FnOnce(&mut Self, Register) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let token = self.temp();
         let value = self.temp();
         let contexts = self.frame().contexts.clone();
@@ -3114,7 +3267,11 @@ impl<'a> Compiler<'a, '_> {
         };
         let func = self.frames.len() - 1;
         let mark = self.b().mark();
-        let info = ScopeInfo { scope_type: Some(ScopeType::CatchScope), variables: alloc::vec![ContextVariable { name: name.into(), mode: VariableMode::Var, role: VariableRole::Local }], has_extension: false };
+        let info = ScopeInfo {
+            scope_type: Some(ScopeType::CatchScope),
+            variables: alloc::vec![ContextVariable { name: name.into(), mode: VariableMode::Var, role: VariableRole::Local }],
+            has_extension: false,
+        };
         let k = self.constant(Constant::Scope(info));
         let e = self.temp();
         self.b().star(e);
@@ -3256,7 +3413,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     _ => None,
                 };
-                self.for_init_text = init_text.map(|t| &*t);
+                self.for_init_text = init_text;
                 let decls = Decls::for_init(f.init.as_ref());
                 self.enter(&decls, ScopeType::BlockScope)?;
                 self.for_init_text = None;
@@ -3308,7 +3465,15 @@ impl<'a> Compiler<'a, '_> {
             }
             Statement::LabeledStatement(l) => {
                 let name = l.label.name.as_str();
-                if matches!(l.body, Statement::WhileStatement(_) | Statement::DoWhileStatement(_) | Statement::ForStatement(_) | Statement::ForOfStatement(_) | Statement::ForInStatement(_) | Statement::SwitchStatement(_)) {
+                if matches!(
+                    l.body,
+                    Statement::WhileStatement(_)
+                        | Statement::DoWhileStatement(_)
+                        | Statement::ForStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::SwitchStatement(_)
+                ) {
                     self.frame().label = Some(name);
                     self.statement(&l.body)?;
                 } else {

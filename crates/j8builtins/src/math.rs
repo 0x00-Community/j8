@@ -1,4 +1,4 @@
-use j8framework::{Scope, Error, Value};
+use j8framework::{Error, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -149,7 +149,16 @@ impl Installer<'_, '_> {
         self.direct(Math::max, j8framework::FastCall::A2(Math::max2), j8framework::FastOut::Number);
         self.direct(Math::min, j8framework::FastCall::A2(Math::min2), j8framework::FastOut::Number);
         self.method(m, "hypot", Math::hypot, 2);
-        for (name, v) in [("PI", core::f64::consts::PI), ("E", core::f64::consts::E), ("LN2", core::f64::consts::LN_2), ("LN10", core::f64::consts::LN_10), ("LOG2E", core::f64::consts::LOG2_E), ("LOG10E", core::f64::consts::LOG10_E), ("SQRT2", core::f64::consts::SQRT_2), ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2)] {
+        for (name, v) in [
+            ("PI", core::f64::consts::PI),
+            ("E", core::f64::consts::E),
+            ("LN2", core::f64::consts::LN_2),
+            ("LN10", core::f64::consts::LN_10),
+            ("LOG2E", core::f64::consts::LOG2_E),
+            ("LOG10E", core::f64::consts::LOG10_E),
+            ("SQRT2", core::f64::consts::SQRT_2),
+            ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
+        ] {
             self.set(m, name, v.into());
         }
         self.set(self.context.global, "Math", m.into());

@@ -2,10 +2,10 @@ use crate::ValueKind;
 use alloc::format;
 use alloc::vec::Vec;
 
-use crate::{ScopeLocal};
+use crate::ScopeLocal;
 
 use crate::ops::index_of_str;
-use crate::{Scope, Error, ErrorKind, JsObject, JsString, JsSymbol, ObjectKind, Property, Slot, Value};
+use crate::{Error, ErrorKind, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Key<'k, 'scope> {

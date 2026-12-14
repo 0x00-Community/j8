@@ -52,13 +52,7 @@ impl BlockedWait {
 }
 
 impl WaitQueues {
-    pub(super) fn wait(
-        self: &Arc<Self>,
-        at: usize,
-        matches: impl FnOnce() -> bool,
-        timeout: Option<Duration>,
-        stop: &Termination,
-    ) -> Result<WaitResult, Error> {
+    pub(super) fn wait(self: &Arc<Self>, at: usize, matches: impl FnOnce() -> bool, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
         let mut queues = self.0.lock().expect("waiter queues are unpoisoned");
         if !matches() {
             return Ok(WaitResult::NotEqual);
@@ -68,10 +62,7 @@ impl WaitQueues {
         }
 
         let waiter = Arc::new(Waiter::default());
-        let _blocked = stop.blocked_wait(BlockedWait {
-            queues: Arc::downgrade(self),
-            waiter: Arc::downgrade(&waiter),
-        });
+        let _blocked = stop.blocked_wait(BlockedWait { queues: Arc::downgrade(self), waiter: Arc::downgrade(&waiter) });
         queues.entry(at).or_default().push_back(Entry::Blocking(Arc::clone(&waiter)));
         let start = Instant::now();
         let result = loop {
@@ -86,16 +77,9 @@ impl WaitQueues {
                 if remaining.is_zero() {
                     break Ok(WaitResult::TimedOut);
                 }
-                waiter
-                    .ready
-                    .wait_timeout(queues, remaining)
-                    .expect("waiter queues are unpoisoned")
-                    .0
+                waiter.ready.wait_timeout(queues, remaining).expect("waiter queues are unpoisoned").0
             } else {
-                waiter
-                    .ready
-                    .wait(queues)
-                    .expect("waiter queues are unpoisoned")
+                waiter.ready.wait(queues).expect("waiter queues are unpoisoned")
             };
         };
 
@@ -108,13 +92,7 @@ impl WaitQueues {
         result
     }
 
-    pub(super) fn register_async(
-        self: &Arc<Self>,
-        at: usize,
-        matches: impl FnOnce() -> bool,
-        timeout: Option<Duration>,
-        key: WaitKey,
-    ) -> Result<AsyncRegistration, WaitResult> {
+    pub(super) fn register_async(self: &Arc<Self>, at: usize, matches: impl FnOnce() -> bool, timeout: Option<Duration>, key: WaitKey) -> Result<AsyncRegistration, WaitResult> {
         let mut queues = self.0.lock().expect("waiter queues are unpoisoned");
         if !matches() {
             return Err(WaitResult::NotEqual);
@@ -179,14 +157,7 @@ mod tests {
     fn await_entry(mem: &SharedMemory, expected: usize) {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
-            if mem.waiters.get().is_some_and(|queues| {
-                queues
-                    .0
-                    .lock()
-                    .unwrap()
-                    .get(&0)
-                    .is_some_and(|waiters| waiters.len() == expected)
-            }) {
+            if mem.waiters.get().is_some_and(|queues| queues.0.lock().unwrap().get(&0).is_some_and(|waiters| waiters.len() == expected)) {
                 return;
             }
             assert!(Instant::now() < until, "waiters did not register");
@@ -213,10 +184,7 @@ mod tests {
             assert_eq!(memory.notify(4, usize::MAX), 0);
             for index in 0..3 {
                 assert_eq!(memory.notify(0, 1), 1);
-                assert_eq!(
-                    results.recv_timeout(Duration::from_secs(1)).unwrap(),
-                    (index, WaitResult::Ok)
-                );
+                assert_eq!(results.recv_timeout(Duration::from_secs(1)).unwrap(), (index, WaitResult::Ok));
             }
             assert_eq!(memory.notify(0, usize::MAX), 0);
             assert!(memory.waiters.get().unwrap().0.lock().unwrap().is_empty());
@@ -235,15 +203,7 @@ mod tests {
                 // an actual waiter must be paired with exactly one successful wait.
                 let join = scope.spawn(move || {
                     start.wait();
-                    shared
-                        .wait(
-                            0,
-                            4,
-                            0,
-                            Some(Duration::from_millis(2)),
-                            &Termination::default(),
-                        )
-                        .unwrap()
+                    shared.wait(0, 4, 0, Some(Duration::from_millis(2)), &Termination::default()).unwrap()
                 });
                 start.wait();
                 if i % 2 == 0 {
@@ -253,14 +213,7 @@ mod tests {
                 }
                 let count = memory.notify(0, 1);
                 let outcome = join.join().unwrap();
-                assert_eq!(
-                    outcome,
-                    if count == 0 {
-                        WaitResult::TimedOut
-                    } else {
-                        WaitResult::Ok
-                    }
-                );
+                assert_eq!(outcome, if count == 0 { WaitResult::TimedOut } else { WaitResult::Ok });
                 assert_eq!(memory.notify(0, 1), 0);
             });
         }
@@ -272,14 +225,10 @@ mod tests {
         let stop = Arc::new(Termination::default());
         let (send, result) = mpsc::channel();
         let (shared, termination) = (Arc::clone(&memory), Arc::clone(&stop));
-        let job =
-            thread::spawn(move || send.send(shared.wait(0, 8, 0, None, &termination)).unwrap());
+        let job = thread::spawn(move || send.send(shared.wait(0, 8, 0, None, &termination)).unwrap());
         await_entry(&memory, 1);
         stop.request();
-        assert!(matches!(
-            result.recv_timeout(Duration::from_secs(1)),
-            Ok(Err(Error::Terminated))
-        ));
+        assert!(matches!(result.recv_timeout(Duration::from_secs(1)), Ok(Err(Error::Terminated))));
         job.join().unwrap();
         assert_eq!(memory.notify(0, usize::MAX), 0);
     }

@@ -3,7 +3,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use std::collections::HashMap;
 
-use j8bytecode::{Bytecode, BytecodeArray, CatchPrediction, Constant, DebugTable, Encoder, FeedbackSlotKind, HandlerEntry, Intrinsic, LocalVariable, NativeContextIndex, OperandScale, OperandValue, Register, Runtime, SourcePosition};
+use j8bytecode::{
+    Bytecode, BytecodeArray, CatchPrediction, Constant, DebugTable, Encoder, FeedbackSlotKind, HandlerEntry, Intrinsic, LocalVariable, NativeContextIndex, OperandScale, OperandValue, Register,
+    Runtime, SourcePosition,
+};
 use j8framework::{BinaryOp, CompareOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +185,28 @@ pub struct Builder {
 
 impl Builder {
     pub fn new(parameter_count: u16, locals: i32) -> Self {
-        Self { enc: Encoder::default(), constants: Pool::default(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), feedback: Vec::new(), parameter_count, locals, next: locals, max: locals, unbound: 0, slot_cache: Vec::new(), boolean: false, stored: None, dead: false, new_target_or_generator: None }
+        Self {
+            enc: Encoder::default(),
+            constants: Pool::default(),
+            handlers: Vec::new(),
+            positions: Vec::new(),
+            latent: None,
+            statements: Vec::new(),
+            latent_statement: None,
+            latent_is_statement: false,
+            variables: Vec::new(),
+            feedback: Vec::new(),
+            parameter_count,
+            locals,
+            next: locals,
+            max: locals,
+            unbound: 0,
+            slot_cache: Vec::new(),
+            boolean: false,
+            stored: None,
+            dead: false,
+            new_target_or_generator: None,
+        }
     }
 
     pub fn finish(self) -> BytecodeArray {
@@ -220,7 +244,26 @@ impl Builder {
             self.positions.push(SourcePosition { offset, source });
         }
         self.latent_is_statement = false;
-        self.boolean = matches!(b, Bytecode::TestEqual | Bytecode::TestEqualStrict | Bytecode::TestLessThan | Bytecode::TestGreaterThan | Bytecode::TestLessThanOrEqual | Bytecode::TestGreaterThanOrEqual | Bytecode::TestReferenceEqual | Bytecode::TestInstanceOf | Bytecode::TestIn | Bytecode::TestUndetectable | Bytecode::TestNull | Bytecode::TestUndefined | Bytecode::TestTypeOf | Bytecode::LogicalNot | Bytecode::ToBooleanLogicalNot | Bytecode::LdaTrue | Bytecode::LdaFalse);
+        self.boolean = matches!(
+            b,
+            Bytecode::TestEqual
+                | Bytecode::TestEqualStrict
+                | Bytecode::TestLessThan
+                | Bytecode::TestGreaterThan
+                | Bytecode::TestLessThanOrEqual
+                | Bytecode::TestGreaterThanOrEqual
+                | Bytecode::TestReferenceEqual
+                | Bytecode::TestInstanceOf
+                | Bytecode::TestIn
+                | Bytecode::TestUndetectable
+                | Bytecode::TestNull
+                | Bytecode::TestUndefined
+                | Bytecode::TestTypeOf
+                | Bytecode::LogicalNot
+                | Bytecode::ToBooleanLogicalNot
+                | Bytecode::LdaTrue
+                | Bytecode::LdaFalse
+        );
         self.stored = None;
         self.dead = matches!(b, Bytecode::Return | Bytecode::Throw | Bytecode::ReThrow | Bytecode::Jump | Bytecode::JumpConstant | Bytecode::JumpLoop | Bytecode::Abort);
         at
@@ -600,16 +643,19 @@ impl Builder {
         self.out(b, &[]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToNumeric")]
     pub fn to_numeric(&mut self) {
         let s = self.slot(FeedbackSlotKind::BinaryOp);
         self.out(Bytecode::ToNumeric, &[s as OperandValue]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToNumber")]
     pub fn to_number(&mut self) {
         let s = self.slot(FeedbackSlotKind::BinaryOp);
         self.out(Bytecode::ToNumber, &[s as OperandValue]);
     }
 
+    #[expect(clippy::wrong_self_convention, reason = "emits ToObject")]
     pub fn to_object(&mut self, out: Register) {
         self.out(Bytecode::ToObject, &[i32::from(out).into()]);
     }

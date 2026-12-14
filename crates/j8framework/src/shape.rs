@@ -1,14 +1,14 @@
 use alloc::vec::Vec;
 use core::hash::BuildHasherDefault;
 
-use j8lockfree::{AtomicRefCell, OnceBox};
 use crate::{Handle, HandleSlot, Weak};
+use j8lockfree::{AtomicRefCell, OnceBox};
 
 use crate::Collect;
 use rustc_hash::FxHasher;
 
 use crate::store::Store;
-use crate::{Erased, ScopeLocal, GcCell, GcSlot, IsoCell, Mutation, Property, SmallStr, Slot, Value, ValueCell};
+use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Property, ScopeLocal, Slot, SmallStr, Value, ValueCell};
 
 const LINEAR: usize = 8;
 
@@ -344,12 +344,7 @@ pub struct Props<'scope> {
 
 impl Default for Props<'_> {
     fn default() -> Self {
-        Self {
-            shape: HandleSlot::default(),
-            store: GcSlot::default(),
-            dict: GcSlot::default(),
-            inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)),
-        }
+        Self { shape: HandleSlot::default(), store: GcSlot::default(), dict: GcSlot::default(), inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)) }
     }
 }
 

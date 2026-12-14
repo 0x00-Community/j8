@@ -1,10 +1,10 @@
 use alloc::sync::Arc;
-use core::num::NonZeroUsize;
 use core::cell::{Cell, RefCell};
+use core::num::NonZeroUsize;
 
 use j8lockfree::Fifo;
 
-use crate::{AsyncJob, Heap, Scope, IsolateHandle, Mutation, Platform, Profiler, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
+use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 use crate::{Erased, ScopeLocal, erase};
 
@@ -190,11 +190,11 @@ impl<'p> Isolate<'p> {
     }
 
     pub fn take_timers(&self) -> Vec<crate::TimerRequest<'p>> {
-        self.timers.as_ref().map(crate::Timers::take).unwrap_or_default()
+        self.timers.as_ref().map_or_default(crate::Timers::take)
     }
 
     pub fn take_spawned(&self) -> Vec<AsyncJob<'p>> {
-        self.spawned.as_ref().map(|q| core::iter::from_fn(|| q.pop()).collect()).unwrap_or_default()
+        self.spawned.as_ref().map_or_default(|q| core::iter::from_fn(|| q.pop()).collect())
     }
 
     pub fn create_context(&mut self, intrinsics: &dyn crate::Intrinsics) -> ScopeGlobal<'p, crate::ContextBrand> {

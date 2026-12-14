@@ -39,8 +39,8 @@ fn decodes_v8_output() {
             _ => {}
         }
         let printed: Vec<_> = args.split(", ").filter_map(printed_register).collect();
-        let ours: Vec<_> = d.bytecode.operand_types().iter().zip(d.operands.iter()).filter(|(t, _)| t.is_register())
-            .map(|(_, &v)| Register::from(i32::try_from(v).expect("register operand"))).collect();
+        let ours: Vec<_> =
+            d.bytecode.operand_types().iter().zip(d.operands.iter()).filter(|(t, _)| t.is_register()).map(|(_, &v)| Register::from(i32::try_from(v).expect("register operand"))).collect();
         assert_eq!(printed, ours, "{line}");
         registers += printed.len();
     }

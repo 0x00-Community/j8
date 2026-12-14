@@ -369,7 +369,6 @@ impl Ic {
         let slot = to.map_or(self.slot.get() as usize, |t| unsafe { t.shape() }.len() - 1);
         Some(PropertyFeedback { shape, slot, depth, chain, to })
     }
-
 }
 
 #[derive(Clone)]

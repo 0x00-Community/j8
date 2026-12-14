@@ -8,14 +8,17 @@ use core::ptr::NonNull;
 
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8compiler::{CompileWasm, WasmError};
-use j8framework::{Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Tracer, Trace, Value, ValueCell, ValueKind, WordSlot};
+use j8framework::{
+    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace,
+    Tracer, Value, ValueCell, ValueKind, WordSlot,
+};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
 use super::types::Hierarchy;
-use super::{WasmTier, WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes};
+use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
 
 type Tier = Arc<dyn WasmTier + Send + Sync>;
 
@@ -335,7 +338,8 @@ natives! {
 
 impl<'scope> Api<'_, 'scope> {
     fn closure(&self, f: j8framework::ClosureFn, realm: Value<'scope>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
+        let o =
+            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
         self.cx.name_function(self.mc, o, name, Some(length));
         o
     }
@@ -596,7 +600,7 @@ impl Js {
         let ObjectKind::ArrayBuffer(data) = &b.kind else { return None };
         let bytes = data.bytes().map_or(&[][..], |bytes| bytes);
         let len = len.unwrap_or_else(|| bytes.len().saturating_sub(view.offset));
-        Some(bytes.get(view.offset..view.offset + len).map(<[u8]>::to_vec).unwrap_or_default())
+        Some(bytes.get(view.offset..view.offset + len).map_or_default(<[u8]>::to_vec))
     }
 
     fn options<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Options, Error> {
@@ -696,7 +700,12 @@ impl Js {
             Ok(Self::module_object(a, realm, m).into())
         })();
         let compiled = Self::settle(a, r)?;
-        let later = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let later = ObjectData {
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false }),
+            proto: Some(a.context.function_proto),
+            ..ObjectData::default()
+        }
+        .alloc(a.mc);
         if Self::seen(source, Kind::Module).is_some() {
             return Ok(compiled);
         }
@@ -764,7 +773,8 @@ impl Js {
 
     fn module_imports<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let m = Self::module_arg(a, Self::arg(args, 0))?;
-        let rows: Vec<(Option<&str>, &str, WasmExternKind)> = m.code.module.imports.iter().filter(|i| !m.options.hidden(i)).map(|i| (Some(&*i.module), &*i.name, WasmExternKind::from(&i.kind))).collect();
+        let rows: Vec<(Option<&str>, &str, WasmExternKind)> =
+            m.code.module.imports.iter().filter(|i| !m.options.hidden(i)).map(|i| (Some(&*i.module), &*i.name, WasmExternKind::from(&i.kind))).collect();
         Ok(Self::descriptors(a, &rows))
     }
 
@@ -778,7 +788,8 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "customSections requires a section name"));
         }
         let name = a.to_string(Self::arg(args, 1))?.units().to_vec();
-        let items: Vec<Value<'scope>> = m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
+        let items: Vec<Value<'scope>> =
+            m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
         Ok(a.array_from_slice(&items).into())
     }
 
@@ -921,7 +932,12 @@ impl Js {
         let name = format!("{}", f.get().index);
         Self::cached(a, &f.get().js, || {
             let target = Self::wrap(mc, Kind::Func, Ptr::of(f), None, &[], None);
-            let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false }), proto: Some(cx.function_proto), ..ObjectData::default() }.alloc(mc);
+            let o = ObjectData {
+                kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false }),
+                proto: Some(cx.function_proto),
+                ..ObjectData::default()
+            }
+            .alloc(mc);
             cx.name_function(mc, o, &name, Some(u32::try_from(params).unwrap_or(0)));
             o
         })
@@ -1532,7 +1548,7 @@ impl Js {
     }
 
     fn tag_params(realm: Realm<'_>, tag: &WasmTag<'_>) -> Vec<WasmValType> {
-        realm.types.get().0.borrow().get(tag.canon).sub.func().map(|f| f.params.to_vec()).unwrap_or_default()
+        realm.types.get().0.borrow().get(tag.canon).sub.func().map_or_default(|f| f.params.to_vec())
     }
 
     fn new_exception<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

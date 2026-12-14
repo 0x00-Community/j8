@@ -7,7 +7,7 @@ use core::ffi::c_void;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use j8framework::{Scope, Error, GcCell, Host, HostObject, JsObject, JsSymbol, ObjectData, ObjectKind, Property, ScopeGlobal, SymbolData, Tracer, Value, ValueBrand, ValueKind};
+use j8framework::{Error, GcCell, Host, HostObject, JsObject, JsSymbol, ObjectData, ObjectKind, Property, Scope, ScopeGlobal, SymbolData, Tracer, Value, ValueBrand, ValueKind};
 use j8lockfree::Fifo;
 
 use crate::{Finalize, Handle, Status};

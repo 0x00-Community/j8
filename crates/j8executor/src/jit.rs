@@ -3,10 +3,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Bytecode, Constant, OperandValue, SharedFunction};
-use j8framework::{Scope, Closure, Error, FuncId, JsEnv, JsObject, ShapeKey, Value};
+use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{GlobalFeedback, PropertyFeedback, StringFeedback};
-use crate::{Args, Budget, Executor, Frame, Loaded, State, STACK_LIMIT, WasmTier};
+use crate::{Args, Budget, Executor, Frame, Loaded, State, WasmTier};
 
 pub trait Tier {
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered;
@@ -379,6 +379,7 @@ impl Executor<'_> {
         Function(self.code(c), core::marker::PhantomData)
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "the deopt frame is handed over")]
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
         let Some(c) = d.callee.as_object().and_then(|o| o.closure()) else { unreachable!("a deopt frame of a closure") };
         let l = self.code(&c);

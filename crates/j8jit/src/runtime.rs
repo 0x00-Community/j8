@@ -3,12 +3,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use j8executor::{DeoptFrame, Entry, Executor};
-use j8framework::{Scope, Error, ObjectData, Slot as PropSlot, Value, ValueBits};
+use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
-use crate::build::{CONTEXT_TAG, OBJECT_TAG};
-use crate::ir::{Helper, Rep, Slot};
-use crate::codegen::{Reason, RESUMED, THREW};
 use crate::Jit;
+use crate::build::{CONTEXT_TAG, OBJECT_TAG};
+use crate::codegen::{RESUMED, Reason, THREW};
+use crate::ir::{Helper, Rep, Slot};
 
 pub const BUF_WORDS: usize = 2048;
 
@@ -180,7 +180,7 @@ unsafe fn val<'scope>(w: u64) -> Value<'scope> {
 #[expect(clippy::cast_possible_truncation, reason = "an i32 sign-extended to 64 bits")]
 unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
     match rep {
-        Rep::I32 => Value::Number(f64::from(bits as i64 as i32)),
+        Rep::I32 => Value::Number(f64::from(bits.cast_signed() as i32)),
         Rep::F64 => Value::Number(f64::from_bits(bits)),
         Rep::Bool => Value::Bool(bits & 1 != 0),
         Rep::Ptr => unsafe { val(bits | OBJECT_TAG) },
@@ -198,7 +198,6 @@ sysv! {
         dispatch(ctx, id, a, b, c, d)
     }
 }
-
 
 fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -219,7 +218,20 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more back edges
         ctx.budget = 0;
     }
-    if !keep && !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::StoreCell | Helper::Alloc(_) | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..) | Helper::GlobalProbe(_)) {
+    if !keep
+        && !matches!(
+            h,
+            Helper::ModF
+                | Helper::ToBoolean
+                | Helper::StoreCell
+                | Helper::Alloc(_)
+                | Helper::CreateClosure(..)
+                | Helper::CreateContext(..)
+                | Helper::ObjectLiteral(..)
+                | Helper::Constant(..)
+                | Helper::GlobalProbe(_)
+        )
+    {
         ctx.epoch = jit.bump();
     }
     if let (Helper::GlobalProbe(_), Ok(GLOBAL_MISS)) = (h, &r) {
@@ -271,9 +283,7 @@ fn direct<'scope>(a: &mut Scope<'scope, '_>, index: u32, out: j8framework::FastO
     Ok(pack(out, value))
 }
 
-
-
-
+#[expect(clippy::cast_possible_truncation, reason = "64-bit targets only: JIT words hold pointers")]
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
@@ -318,7 +328,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             let (value, keep_epoch) = a.concat_add(v(0), v(1))?;
             *keep = keep_epoch;
             value.bits()
-        },
+        }
         Helper::ModF => (f64::from_bits(ops[0]) % f64::from_bits(ops[1])).to_bits(),
         Helper::ToBoolean => u64::from(a.to_boolean(v(0))),
         Helper::StoreCell => {
@@ -374,6 +384,7 @@ sysv! {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "a small constant budget chunk")]
 fn poll(ctx: *mut Ctx) -> u64 {
     let ctx = unsafe { &mut *ctx };
     ctx.budget = BUDGET_CHUNK;
@@ -402,6 +413,7 @@ impl Ret {
     pub const INT: u64 = 1 << 32;
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "64-bit targets only: frame pointers are words")]
 fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
@@ -481,25 +493,30 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &crate::Deopt) -> Vec
             j8framework::Env::set(env, a.mc, *idx as usize, slot(s));
         }
     }
-    st.frames.iter().map(|f| DeoptFrame {
-        func: f.func,
-        callee: slot(&f.callee),
-        params: f.params.iter().map(slot).collect(),
-        argc: if f.argc == u32::MAX { f.params.len().saturating_sub(1) } else { f.argc as usize },
-        regs: f.regs.iter().map(slot).collect(),
-        context: {
-            let c = slot(&f.context);
-            if c.as_context().is_some() || c.bits() == ValueBits::UNDEFINED || c.bits() == ValueBits::UNINIT { c } else if c.bits() & ValueBits::PAYLOAD == 0 {
-                // No context (see `boxed`): never a context word with a null address, which the collector would follow
-                Value::Undefined
-            } else {
-                unsafe { val::<'scope>((c.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }
-            }
-        },
-        acc: slot(&f.acc),
-        pc: f.pc as usize,
-        construct: f.construct.as_ref().map(|(n, t)| (slot(n), slot(t))),
-    }).collect()
+    st.frames
+        .iter()
+        .map(|f| DeoptFrame {
+            func: f.func,
+            callee: slot(&f.callee),
+            params: f.params.iter().map(slot).collect(),
+            argc: if f.argc == u32::MAX { f.params.len().saturating_sub(1) } else { f.argc as usize },
+            regs: f.regs.iter().map(slot).collect(),
+            context: {
+                let c = slot(&f.context);
+                if c.as_context().is_some() || c.bits() == ValueBits::UNDEFINED || c.bits() == ValueBits::UNINIT {
+                    c
+                } else if c.bits() & ValueBits::PAYLOAD == 0 {
+                    // No context (see `boxed`): never a context word with a null address, which the collector would follow
+                    Value::Undefined
+                } else {
+                    unsafe { val::<'scope>((c.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }
+                }
+            },
+            acc: slot(&f.acc),
+            pc: f.pc as usize,
+            construct: f.construct.as_ref().map(|(n, t)| (slot(n), slot(t))),
+        })
+        .collect()
 }
 
 sysv! {
@@ -640,6 +657,7 @@ impl Trampolines {
         self.set(i, target);
     }
 
+    #[expect(clippy::cast_ptr_alignment, reason = "trampoline slots are 8-byte aligned")]
     fn set(&self, i: usize, target: usize) {
         Code::writable(|| unsafe { core::ptr::write_volatile(self.base().add(Self::PAGE + i * 8).cast::<usize>(), target) });
     }

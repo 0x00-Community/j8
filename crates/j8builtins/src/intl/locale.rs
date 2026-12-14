@@ -7,7 +7,6 @@ use icu_locale_core::extensions::unicode::{Key, Keywords, Value as Keyword};
 use icu_locale_core::{LanguageIdentifier, Locale};
 use j8framework::{Error, ErrorKind, JsObject, Key as PropertyKey, Scope, Value, ValueKind};
 
-
 macro_rules! choices {
     ($($name:ident { $($variant:ident = $text:literal),* $(,)? })*) => {$(
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,13 +116,8 @@ impl<'scope> Options<'scope> {
 
 const FALLBACK_LOCALE: &str = "en-US";
 
-const KEYWORD_ALIASES: [(&str, &str, &str); 5] = [
-    ("ca", "ethiopic-amete-alem", "ethioaa"),
-    ("ca", "islamicc", "islamic-civil"),
-    ("ks", "primary", "level1"),
-    ("ks", "tertiary", "level3"),
-    ("ms", "imperial", "uksystem"),
-];
+const KEYWORD_ALIASES: [(&str, &str, &str); 5] =
+    [("ca", "ethiopic-amete-alem", "ethioaa"), ("ca", "islamicc", "islamic-civil"), ("ks", "primary", "level1"), ("ks", "tertiary", "level3"), ("ms", "imperial", "uksystem")];
 
 const BOOLEAN_KEYS: [&str; 5] = ["kb", "kc", "kh", "kk", "kn"];
 

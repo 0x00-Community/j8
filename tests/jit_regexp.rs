@@ -161,7 +161,7 @@ fn completion(text: &str, tier: Tier) -> String {
             Ok(g) => a.local(g),
             Err(e) => {
                 let thrown = a.take_exception();
-                let thrown = a.to_string(thrown).map(|s| String::from(&**s)).unwrap_or_default();
+                let thrown = a.to_string(thrown).map_or_default(|s| String::from(&**s));
                 panic!("script failed ({}): {e:?} {thrown}\n{text}", tier.label())
             }
         };
