@@ -467,6 +467,7 @@ struct Reenter;
 
 #[j8::object("reenter")]
 impl Reenter {
+    #[expect(clippy::needless_pass_by_value, reason = "binding arguments arrive owned")]
     fn sync_require(a: &mut j8::frame::Scope<'_, '_>, path: String, text: String) -> Result<bool, j8::frame::Error> {
         a.require_module(&path, &text)?;
         Ok(true)
@@ -598,6 +599,7 @@ impl j8::frame::Platform for CachedPlatform {
         self.inner.print(line);
     }
 
+    #[expect(clippy::too_many_lines, reason = "one host serving every module case")]
     fn load_module_with_cache(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, cached: &j8::frame::ModuleLookup<'_>) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
         let fp1 = [1u8; 32];
         let fp2 = [2u8; 32];

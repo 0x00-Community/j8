@@ -83,6 +83,7 @@ pub(super) fn install_main(a: &mut Scope<'_, '_>, asynchronous: bool) -> Result<
 pub(super) const TIMERS: &str =
     "((timer) => { globalThis.setTimeout = (callback, ms, ...args) => timer(ms).then(() => callback(...args)); })(globalThis.__j8Test262Timer); delete globalThis.__j8Test262Timer;\n";
 
+#[expect(clippy::needless_pass_by_value, reason = "the error is consumed")]
 fn thrown(a: &mut Scope<'_, '_>, code: Error) -> String {
     if matches!(code, Error::Exception) {
         let value = a.take_exception();
@@ -129,6 +130,7 @@ pub(super) fn finish_main(join: bool) -> Result<(), String> {
     failure.map_or(Ok(()), Err)
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "the worker owns its channels")]
 fn run_async_worker(host: Host, platform: &Capture, bootstrap: &Source<'_>, script: &Source<'_>, ready: mpsc::SyncSender<()>, exit: Receiver<()>) -> Result<(), String> {
     let Role::Worker { shutdown: Some(shutdown), .. } = &host.role else { unreachable!() };
     let shutdown = shutdown.clone();
@@ -283,11 +285,13 @@ fn timer<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'sco
     Ok(promise.into())
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "a native function's signature")]
 fn now<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     let elapsed = HOST.with_borrow(|host| host.as_ref().unwrap().origin.elapsed().as_secs_f64());
     Ok(Value::from(elapsed * 1_000.0))
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "a native function's signature")]
 fn leaving<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
     HOST.with_borrow_mut(|host| {
         let Role::Worker { incoming, shutdown } = &mut host.as_mut().unwrap().role else { unreachable!() };
