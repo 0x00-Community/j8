@@ -71,25 +71,22 @@ impl Par<'_> {
 
     pub fn find_str(self, hay: &str, needle: &str) -> Option<usize> {
         const PAR_FIND_MIN: usize = 1 << 20;
+        // Both sides are UTF-8, so a byte match always starts on a char boundary
+        let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
         if hay.len() < PAR_FIND_MIN || self.0.threads() == 1 || needle.is_empty() {
-            return hay.find(needle);
+            return memchr::memmem::find(hay, needle);
         }
+        let finder = memchr::memmem::Finder::new(needle);
+        let finder = &finder;
         let size = hay.len().div_ceil(self.0.threads() * CHUNKS_PER_THREAD);
-        let boundary = |mut i: usize| {
-            while i < hay.len() && !hay.is_char_boundary(i) {
-                i += 1;
-            }
-            i.min(hay.len())
-        };
-        let starts: Vec<usize> = (0..hay.len()).step_by(size).map(boundary).collect();
-        let mut found: Vec<Option<usize>> = starts.iter().map(|_| None).collect();
+        let mut found: Vec<Option<usize>> = (0..hay.len()).step_by(size).map(|_| None).collect();
         let jobs: Vec<Job<'_>> = found
             .iter_mut()
-            .zip(&starts)
-            .map(|(o, &s)| {
+            .zip((0..hay.len()).step_by(size))
+            .map(|(o, s)| {
                 Box::new(move || {
-                    let end = boundary((s + size + needle.len() - 1).min(hay.len()));
-                    *o = hay[s..end].find(needle).filter(|&i| i < size).map(|i| s + i);
+                    let end = (s + size + needle.len() - 1).min(hay.len());
+                    *o = finder.find(&hay[s..end]).filter(|&i| i < size).map(|i| s + i);
                 }) as Job<'_>
             })
             .collect();
