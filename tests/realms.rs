@@ -530,3 +530,27 @@ fn the_first_collection_after_a_realm_is_forgotten_frees_it() {
     }
     isolate.enter(&cx, &executor, |a| assert_eq!(a.realm_count(), 1, "the one collection that ran after it was forgotten freed it"));
 }
+
+/// WeakRef targets kept to the end of the job and FinalizationRegistries are the agent's (ECMA-262 §9.7, §9.10), not
+/// a realm's. When a collection runs is up to the engine, so Chrome cannot check this case.
+#[test]
+fn weak_references_and_finalization_are_the_agents_across_realms() {
+    for jit in [false, true] {
+        // the run collects after every second step: the WeakRef's target is kept until its job ends, then goes; the
+        // registry made in the other realm runs its cleanup there once its target is gone
+        let got = run(
+            &DefaultPlatform::default(),
+            jit,
+            &[
+                "var r = createRealm(); var seen = []; \
+                 var fr = r.eval('(function (push) { return new FinalizationRegistry(h => push([h, here(), [] instanceof Array].join())) })')(x => seen.push(x)); \
+                 (function () { fr.register(new r.Object(), 'gone') })(); \
+                 var wr = new r.WeakRef(new r.Object()); var kept = wr.deref() !== undefined; [kept, wr instanceof r.WeakRef].join()",
+                "0",
+                "0",
+                "[seen.join(';'), wr.deref() === undefined].join('|')",
+            ],
+        );
+        assert_eq!(got, "gone,1,true|true", "jit {jit}");
+    }
+}
