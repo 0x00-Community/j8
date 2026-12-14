@@ -810,6 +810,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
+ "rustc-hash",
  "ryu-js",
  "wasmparser",
 ]
