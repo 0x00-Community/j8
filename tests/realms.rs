@@ -301,7 +301,12 @@ fn install_lifetime(a: &mut Scope<'_, '_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn text_of<'p>(isolate: &mut Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, executor: &Executor<'_>, r: Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error>) -> String {
+fn text_of<'p>(
+    isolate: &mut Isolate<'p>,
+    cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+    executor: &Executor<'_>,
+    r: Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error>,
+) -> String {
     isolate.enter(cx, executor, |a| match r {
         Ok(g) => {
             let v = a.local(&g);
@@ -351,7 +356,11 @@ fn a_function_alone_keeps_its_forgotten_realm() {
     let mut isolate = Isolate::new(&platform, CreateParams::default());
     let cx = isolate.create_context(&Builtins);
     isolate.enter(&cx, &executor, install_lifetime).expect("installed");
-    let r = executor.eval(&mut isolate, &cx, &Source { text: "var f = createRealm().eval('(function () { return [here(), [] instanceof Array, typeof globalThis.createRealm].join() })'); forgetRealm(f); 'ok'", file: "realms.js" });
+    let r = executor.eval(
+        &mut isolate,
+        &cx,
+        &Source { text: "var f = createRealm().eval('(function () { return [here(), [] instanceof Array, typeof globalThis.createRealm].join() })'); forgetRealm(f); 'ok'", file: "realms.js" },
+    );
     assert_eq!(text_of(&mut isolate, &cx, &executor, r), "ok");
     isolate.collect();
     let r = executor.eval(&mut isolate, &cx, &Source { text: "f()", file: "realms.js" });
