@@ -7,16 +7,16 @@
 **A bytecode interpreter, a JIT and a parallel garbage-collected heap ([paragc](https://crates.io/crates/paragc)).**
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
-[![test262](https://img.shields.io/badge/test262-43%2C983%20passing-success?style=for-the-badge)](#-test262)
-[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-license)
+[![test262](https://img.shields.io/badge/test262-43%2C983%20passing-success?style=for-the-badge)](#test262)
+[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#license)
 
-**🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md)
+English · [简体中文](README.zh-CN.md)
 
 </div>
 
 ---
 
-## ⚡ What is j8
+## What is j8
 
 A JavaScript engine in Rust, layered like V8:
 
@@ -34,7 +34,7 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 | vs V8 jitless | **0.4×** the time (geometric mean over 11 benchmarks) |
 | vs V8 (with JIT) | **1.1×** the time, see [benchmark.md](samples/benchv8/benchmark.md) |
 
-## 📦 Install
+## Install
 
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
@@ -63,7 +63,7 @@ isolate.enter(&cx, &executor, |scope| {
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/macros/USAGE.md](crates/macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
 
-## 🚀 Quick start
+## Quick start
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
@@ -71,7 +71,7 @@ cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10
 cd samples/benchv8 && cargo run --release                   # benchmarks against V8
 ```
 
-## 🧱 Crates
+## Crates
 
 | crate | Role |
 |---|---|
@@ -89,7 +89,7 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 
 `samples/*` are separate packages that depend on the published `j8`. dune, the Node-compatible runtime built on j8, lives in its own repository: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 
-## 📜 test262
+## test262
 
 ```sh
 git submodule update --init
@@ -100,7 +100,7 @@ J8_TEST262_VERBOSE=1  cargo test --release --test test262 -- <path>   # why each
 J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # write results back to the baseline
 ```
 
-## 🧪 WebAssembly spec tests
+## WebAssembly spec tests
 
 `tests/wasm-testsuite` is the [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) submodule; its top-level
 `.wast` files are WebAssembly 3.0 core (65,244 directives). The interpreter (#70) passes all of them: SIMD and relaxed SIMD, GC
@@ -127,19 +127,19 @@ J8_WASMJSAPI_UPDATE=1  cargo test --release --test wasmjsapi   # write results b
 J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # with the wasm JIT
 ```
 
-## ✍️ Conventions
+## Conventions
 
-- Private `mod`s, flat `pub use` exports; ⛔ `pub mod`
-- ⛔ `static` / `'static` (except `&'static str` in enums)
+- Private `mod`s, flat `pub use` exports; no `pub mod`
+- No `static` / `'static` (except `&'static str` in enums)
 - Strings become enums right after deserialization; conversions go through `From` / `TryFrom`
 - No comments in source files; documentation lives in the READMEs and the book
 
-## 📄 License
+## License
 
 MIT.
 
 <div align="center">
 
-[⬆️ Back to top](#top) · [🇨🇳 简体中文](README.zh-CN.md)
+[Back to top](#top) · [简体中文](README.zh-CN.md)
 
 </div>
