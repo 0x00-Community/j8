@@ -53,6 +53,14 @@ impl Arrays {
             return Ok((Self::create(a, len, None)?, true));
         }
         let mut c = a.get_named(original.into(), "constructor")?;
+        // another realm's %Array% stands for this realm's (ECMA-262 §10.4.2.3 step 4)
+        if let Some(ctor) = c.as_object()
+            && a.is_constructor(c)
+            && ctor.native().is_some_and(|n| core::ptr::fn_addr_eq(n.f, Self::array as j8framework::NativeFn))
+            && a.function_realm(ctor)? != a.realm()
+        {
+            c = Value::Undefined;
+        }
         if c.as_object().is_some() {
             c = a.get_symbol(c, a.context.symbols.species, c)?;
             if c == Value::Null {
@@ -95,7 +103,7 @@ impl Arrays {
 
     fn array<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
-        let proto = a.proto_from_ctor(new_target, a.context.array_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.array_proto)?;
         match *args {
             [] => Ok(Self::create(a, 0.0, Some(proto))?.into()),
             [v] if let Some(n) = v.as_number() => {

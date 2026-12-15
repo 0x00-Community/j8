@@ -223,6 +223,7 @@ struct Pending<'p> {
     future: Pin<Box<dyn Future<Output = Settle> + Send>>,
     waker: Waker,
     keep_alive: bool,
+    realm: u32,
 }
 
 struct JsState<'p> {
@@ -291,17 +292,19 @@ impl<'p> JsState<'p> {
             self.due.pop_first();
             if let Some((_, resolve, keep_alive)) = self.armed.remove(&id) {
                 let js = Arc::clone(js);
-                self.chain(&mut add, |after| Box::new(SettleTask { js, after, resolve, reject: None, settle: Some(Box::new(|_| Ok(Value::Bool(true)))), checkpoint: None, keep_alive }));
+                self.chain(&mut add, |after| {
+                    Box::new(SettleTask { js, after, resolve, reject: None, settle: Some(Box::new(|_| Ok(Value::Bool(true)))), checkpoint: None, keep_alive, realm: j8framework::NO_REALM })
+                });
             }
         }
     }
 
     fn adopt(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>)) {
         self.take_timers();
-        for AsyncJob { resolve, reject, future, keep_alive } in self.isolate.take_spawned() {
+        for AsyncJob { resolve, reject, future, keep_alive, realm } in self.isolate.take_spawned() {
             let job = self.holes.pop().unwrap_or(self.pending.len());
             let waker = Waker::from(Arc::new(JobWaker { job, bell: Arc::clone(&self.bell) }));
-            let p = Some(Pending { resolve, reject, future, waker, keep_alive });
+            let p = Some(Pending { resolve, reject, future, waker, keep_alive, realm });
             match self.pending.get_mut(job) {
                 Some(hole) => *hole = p,
                 None => self.pending.push(p),
@@ -322,23 +325,25 @@ impl<'p> JsState<'p> {
         }
     }
 
-    fn settle(&mut self, resolve: &ScopeGlobal<'p, ValueBrand>, reject: Option<&ScopeGlobal<'p, ValueBrand>>, settle: Settle) -> Result<(), Error> {
+    fn settle(&mut self, resolve: &ScopeGlobal<'p, ValueBrand>, reject: Option<&ScopeGlobal<'p, ValueBrand>>, settle: Settle, realm: u32) -> Result<(), Error> {
         self.enter(|a| {
-            let (target, value) = match settle(a) {
-                Ok(v) => (resolve, v),
-                Err(Error::Exception) => (reject.ok_or(Error::Exception)?, a.take_exception()),
-                Err(Error::Parked(ticket)) => {
-                    let _ = a.unpark(ticket);
-                    (reject.ok_or(Error::Exception)?, a.take_exception())
-                }
-                Err(e) => {
-                    let message = alloc::string::ToString::to_string(&e);
-                    let _ = a.throw(ErrorKind::Error, &message);
-                    (reject.ok_or(Error::Exception)?, a.take_exception())
-                }
-            };
-            let f = a.local(target);
-            a.call(f, Value::Undefined, &[value]).map(drop)
+            a.in_realm(realm, |a| {
+                let (target, value) = match settle(a) {
+                    Ok(v) => (resolve, v),
+                    Err(Error::Exception) => (reject.ok_or(Error::Exception)?, a.take_exception()),
+                    Err(Error::Parked(ticket)) => {
+                        let _ = a.unpark(ticket);
+                        (reject.ok_or(Error::Exception)?, a.take_exception())
+                    }
+                    Err(e) => {
+                        let message = alloc::string::ToString::to_string(&e);
+                        let _ = a.throw(ErrorKind::Error, &message);
+                        (reject.ok_or(Error::Exception)?, a.take_exception())
+                    }
+                };
+                let f = a.local(target);
+                a.call(f, Value::Undefined, &[value]).map(drop)
+            })
         })
     }
 
@@ -411,6 +416,7 @@ struct SettleTask<'p> {
     settle: Option<Settle>,
     checkpoint: Option<Job<'p>>,
     keep_alive: bool,
+    realm: u32,
 }
 
 impl<'p> ITask<'p> for SettleTask<'p> {
@@ -426,7 +432,7 @@ impl<'p> ITask<'p> for SettleTask<'p> {
         let st = unsafe { self.js.state() };
         if let Some(settle) = self.settle.take() {
             quota.spend(1);
-            match st.settle(&self.resolve, self.reject.as_ref(), settle) {
+            match st.settle(&self.resolve, self.reject.as_ref(), settle, self.realm) {
                 Ok(()) => self.checkpoint = Some(Executor::checkpoint()),
                 Err(e) => st.bell.fault_unless_terminated(e),
             }
@@ -467,11 +473,11 @@ impl<'p> ITask<'p> for PollTask<'p> {
         let Some(Some(p)) = st.pending.get_mut(self.job) else { return Flow::Done };
         let ready = p.future.as_mut().poll(&mut Context::from_waker(&p.waker));
         if let Poll::Ready(settle) = ready
-            && let Some(Pending { resolve, reject, keep_alive, .. }) = st.pending[self.job].take()
+            && let Some(Pending { resolve, reject, keep_alive, realm, .. }) = st.pending[self.job].take()
         {
             st.holes.push(self.job);
             let js = Arc::clone(&self.js);
-            st.chain(add_to(poll), |after| Box::new(SettleTask { js, after, resolve, reject: Some(reject), settle: Some(settle), checkpoint: None, keep_alive }));
+            st.chain(add_to(poll), |after| Box::new(SettleTask { js, after, resolve, reject: Some(reject), settle: Some(settle), checkpoint: None, keep_alive, realm }));
         }
         Flow::Done
     }

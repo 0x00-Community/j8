@@ -57,6 +57,16 @@ pub trait Invoke<'scope> {
 
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
 
+    /// The realm a closure's code was loaded in ([`crate::NO_REALM`] when the executor does not track realms)
+    fn closure_realm(&self, _closure: &crate::Closure<'scope>) -> u32 {
+        crate::NO_REALM
+    }
+
+    /// The realm of the `depth`-th running JavaScript frame counted from the innermost (0), if there is one
+    fn frame_realm(&self, _agent: &Scope<'scope, '_>, _depth: usize) -> Option<u32> {
+        None
+    }
+
     fn resume(&self, agent: &mut Scope<'scope, '_>, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error>;
 
     fn callback(&self, _agent: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> Callback<'scope> {
@@ -152,6 +162,7 @@ pub struct Scope<'scope, 'x> {
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
     pub handles: Vec<Value<'scope>>,
+    pub(crate) realms: &'x crate::realm::Realms<'x>,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     pub shares: &'x mut crate::Shares<'x>,
 }
@@ -261,7 +272,10 @@ impl<'scope> Scope<'scope, '_> {
         &mut self.joining
     }
 
-    pub fn spawn<'i>(&self, job: crate::AsyncJob<'i>) -> Result<(), crate::AsyncJob<'i>> {
+    pub fn spawn<'i>(&self, mut job: crate::AsyncJob<'i>) -> Result<(), crate::AsyncJob<'i>> {
+        if job.realm == crate::NO_REALM {
+            job.realm = self.context.realm;
+        }
         match self.spawned {
             Some(q) => {
                 q.push(unsafe { crate::rebrand(job) });
@@ -341,22 +355,36 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn proto_from_ctor(&mut self, new_target: Value<'scope>, fallback: JsObject<'scope>) -> Result<JsObject<'scope>, Error> {
+    /// GetPrototypeFromConstructor: `new_target.prototype`, or when that is not an object the intrinsic `fallback`
+    /// picks out of the realm `new_target` belongs to (ECMA-262 §10.1.14)
+    pub fn proto_from_ctor(&mut self, new_target: Value<'scope>, fallback: impl FnOnce(&crate::Context<'scope>) -> JsObject<'scope>) -> Result<JsObject<'scope>, Error> {
         if new_target == Value::Undefined {
-            return Ok(fallback);
+            return Ok(fallback(&self.context));
         }
-        match (self.get_named(new_target, "prototype")?).kind() {
-            ValueKind::Object(p) => Ok(p),
-            _ => Ok(fallback),
+        if let ValueKind::Object(p) = (self.get_named(new_target, "prototype")?).kind() {
+            return Ok(p);
         }
+        let realm = match new_target.as_object() {
+            Some(f) => self.function_realm(f)?,
+            None => crate::NO_REALM,
+        };
+        Ok(match self.realm_context(realm) {
+            Some(cx) if realm != self.context.realm => fallback(&cx),
+            _ => fallback(&self.context),
+        })
     }
 
-    pub fn create_from_ctor(&mut self, new_target: Value<'scope>, fallback: JsObject<'scope>, kind: crate::ObjectKind<'scope>) -> Result<JsObject<'scope>, Error> {
+    pub fn create_from_ctor(
+        &mut self,
+        new_target: Value<'scope>,
+        fallback: impl FnOnce(&crate::Context<'scope>) -> JsObject<'scope>,
+        kind: crate::ObjectKind<'scope>,
+    ) -> Result<JsObject<'scope>, Error> {
         let proto = self.proto_from_ctor(new_target, fallback)?;
         Ok(crate::ObjectData { kind, proto: Some(proto), ..crate::ObjectData::default() }.alloc(self.mc))
     }
 
-    pub fn wrap_primitive(&mut self, new_target: Value<'scope>, v: Value<'scope>, fallback: JsObject<'scope>) -> Result<Value<'scope>, Error> {
+    pub fn wrap_primitive(&mut self, new_target: Value<'scope>, v: Value<'scope>, fallback: impl FnOnce(&crate::Context<'scope>) -> JsObject<'scope>) -> Result<Value<'scope>, Error> {
         if new_target == Value::Undefined {
             return Ok(v);
         }

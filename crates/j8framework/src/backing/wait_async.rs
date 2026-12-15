@@ -119,11 +119,13 @@ impl<'scope> Scope<'scope, '_> {
             self.cancel_after(timer);
         }
         let realm = self.mc.stash::<ContextBrand>(self.context);
-        self.context = self.mc.fetch(&root.realm);
+        let target = self.mc.fetch(&root.realm);
+        self.set_context(target);
         let resolver = self.local(&root.resolve);
         let result = self.string(result.text()).into();
         let outcome = self.call(resolver, Value::Undefined, &[result]).map(drop);
-        self.context = self.mc.fetch(&realm);
+        let back = self.mc.fetch(&realm);
+        self.set_context(back);
         outcome
     }
 

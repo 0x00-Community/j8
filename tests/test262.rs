@@ -275,6 +275,9 @@ impl Case {
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
+        if let Err(e) = isolate.enter(&cx, &executor, install_realm_maker) {
+            return (Outcome::Fail, format!("install createRealm: {e:?}"));
+        }
         if uses_agents && let Err(e) = isolate.enter(&cx, &executor, |a| agent::install_main(a, false)) {
             return (Outcome::Fail, format!("install main agent: {e:?}"));
         }
@@ -342,6 +345,7 @@ impl Case {
             let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
             loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
             loop_.enter(agent::install_gc).map_err(|e| format!("install $262.gc: {e:?}"))?;
+            loop_.enter(install_realm_maker).map_err(|e| format!("install createRealm: {e:?}"))?;
             let execute = || {
                 agent::eval(&loop_, &Source { text: agent::TIMERS, file: "[agent timers]" }, ScriptKind::Classic)?;
                 let file = self.path.display().to_string();
@@ -374,10 +378,27 @@ impl Case {
     }
 }
 
-const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: (function (collect) { return collect ? function () { collect(); } : function () {}; })(globalThis.__j8Test262Gc), evalScript: function (s) { return (0, eval)(s); }, \
-createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
-detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply);\n\
-delete globalThis.__j8Test262Agent;\ndelete globalThis.__j8Test262Gc;\n";
+const HOST_262: &str = "var $262 = (function (transfer, detached, apply, realm) { return { global: globalThis, gc: (function (collect) { return collect ? function () { collect(); } : function () {}; })(globalThis.__j8Test262Gc), evalScript: function (s) { return (0, eval)(s); }, \
+createRealm: function () { return realm(); }, \
+detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply, globalThis.__j8Test262Realm);\n\
+delete globalThis.__j8Test262Agent;\ndelete globalThis.__j8Test262Gc;\ndelete globalThis.__j8Test262Realm;\n";
+
+/// Puts `__j8Test262Realm` on the running realm's global; the harness turns it into `$262.createRealm`
+fn install_realm_maker(a: &mut Scope<'_, '_>) -> Result<(), Error> {
+    let maker = a.context.native(a.mc, create_realm);
+    a.set_named(a.context.global.into(), "__j8Test262Realm", maker.into())
+}
+
+/// `$262.createRealm()`: a new realm in the same agent, with its own `$262`
+fn create_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let cx = a.create_realm(&Builtins);
+    a.enter_realm(cx, |a| {
+        install_realm_maker(a)?;
+        agent::install_gc(a)?;
+        a.eval_code(HOST_262, j8framework::CodeKind::Script)?;
+        a.get_named(a.context.global.into(), "$262")
+    })
+}
 
 struct Ran {
     rel: String,

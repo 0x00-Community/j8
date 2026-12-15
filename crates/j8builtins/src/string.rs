@@ -165,7 +165,7 @@ impl Strings {
             (Some(&v), ValueKind::Undefined) if let ValueKind::Symbol(s) = v.kind() => a.symbol_descriptive(s).into(),
             (Some(&v), _) => a.to_string(v)?.into(),
         };
-        a.wrap_primitive(new_target, s, a.context.string_proto)
+        a.wrap_primitive(new_target, s, |c| c.string_proto)
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -435,7 +435,7 @@ impl Strings {
                 j8framework::Numeric::BigInt(b) => num_traits::ToPrimitive::to_f64(&b.0).unwrap_or(f64::NAN),
             },
         };
-        a.wrap_primitive(new_target, n.into(), a.context.number_proto)
+        a.wrap_primitive(new_target, n.into(), |c| c.number_proto)
     }
 
     fn is_integer<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

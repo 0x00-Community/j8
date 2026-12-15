@@ -2,6 +2,10 @@ use core::fmt;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// The realm of something made outside any registered realm (a context made with [`Context::create`], a native made
+/// without one): calling it never changes the running realm
+pub const NO_REALM: u32 = u32::MAX;
+
 use crate::GcSlot as Slot;
 use crate::{Collect, Cow, GcCell, GcQueue, Mutation, ScopeLocal};
 
@@ -45,6 +49,69 @@ impl<'scope> WellKnown<'scope> {
     }
 }
 
+/// What the realms of one agent share (ECMA-262 9.7 Agents): the well-known symbols, the `Symbol.for` registry, the job
+/// queue and the queue of rejections still to report
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct Agent<'scope> {
+    pub symbols: WellKnown<'scope>,
+    pub symbol_registry: Cow<'scope, alloc::vec::Vec<(JsString<'scope>, JsSymbol<'scope>)>>,
+    pub jobs: GcQueue<'scope, Job<'scope>>,
+    pub rejections: GcQueue<'scope, Rejection<'scope>>,
+    /// What the agent keeps alive until its job ends (WeakRef targets) and its FinalizationRegistries
+    pub weak: GcCell<'scope, crate::WeakState<'scope>>,
+    /// The number of the agent's first realm, which names the agent in its isolate ([`NO_REALM`] for an agent of a
+    /// context registered in no isolate)
+    #[collect(require_static)]
+    pub first_realm: u32,
+}
+
+/// The realm code is loaded in, and its agent (by the number of the agent's first realm)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRealm {
+    pub realm: u32,
+    pub agent: u32,
+}
+
+/// A promise rejected without a handler, with the realm that was running when it was rejected
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+pub struct Rejection<'scope> {
+    pub promise: JsObject<'scope>,
+    #[collect(require_static)]
+    pub realm: u32,
+}
+
+impl<'scope> Agent<'scope> {
+    fn new(mc: &Mutation<'scope>, first_realm: u32) -> ScopeLocal<'scope, Self> {
+        let symbol = |d: &str| mc.alloc(SymbolData { description: Some(alloc::format!("Symbol.{d}").into()), private: false });
+        mc.alloc(Self {
+            symbols: WellKnown {
+                iterator: symbol("iterator"),
+                async_iterator: symbol("asyncIterator"),
+                has_instance: symbol("hasInstance"),
+                to_primitive: symbol("toPrimitive"),
+                to_string_tag: symbol("toStringTag"),
+                species: symbol("species"),
+                unscopables: symbol("unscopables"),
+                is_concat_spreadable: symbol("isConcatSpreadable"),
+                match_: symbol("match"),
+                match_all: symbol("matchAll"),
+                replace: symbol("replace"),
+                search: symbol("search"),
+                split: symbol("split"),
+            },
+            symbol_registry: Cow::new(mc, alloc::vec::Vec::new()),
+            jobs: GcQueue::new(mc),
+            rejections: GcQueue::new(mc),
+            weak: GcCell::new(mc, crate::WeakState::default()),
+            first_realm,
+        })
+    }
+}
+
+/// A realm (ECMA-262 9.3): a global object, its intrinsics, its module map and script scope. Realms made with
+/// [`crate::Scope::create_realm`] share the [`Agent`] of the realm that made them.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Context<'scope> {
@@ -97,12 +164,9 @@ pub struct Context<'scope> {
     pub typed_protos: [JsObject<'scope>; 12],
     pub script_scope: JsObject<'scope>,
     pub symbols: WellKnown<'scope>,
+    pub agent: ScopeLocal<'scope, Agent<'scope>>,
     pub(crate) modules: GcCell<'scope, alloc::vec::Vec<crate::ModuleRecord<'scope>>>,
-    pub symbol_registry: Cow<'scope, alloc::vec::Vec<(JsString<'scope>, JsSymbol<'scope>)>>,
     pub random_state: AtomicU64,
-    pub jobs: GcQueue<'scope, Job<'scope>>,
-    pub rejections: GcQueue<'scope, JsObject<'scope>>,
-    pub weak: GcCell<'scope, crate::WeakState<'scope>>,
     pub templates: Cow<'scope, alloc::collections::BTreeMap<(u32, u32), JsObject<'scope>>>,
     pub string_constants: Cow<'scope, alloc::collections::BTreeMap<(u32, u32), JsString<'scope>>>,
     pub script_contexts: Cow<'scope, Vec<crate::JsEnv<'scope>>>,
@@ -114,6 +178,11 @@ pub struct Context<'scope> {
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
     pub indexed_cache: AtomicU64,
     pub async_evaluation_order: AtomicU64,
+    /// This realm's number in its isolate ([`NO_REALM`] when it is not registered there)
+    #[collect(require_static)]
+    pub realm: u32,
+    /// The embedder's word for this realm (`Scope::realm_host` / `set_realm_host`)
+    pub host: AtomicU64,
 }
 
 #[derive(Clone, Collect)]
@@ -243,16 +312,15 @@ impl<'scope> Context<'scope> {
         self.modules.borrow()
     }
 
-    fn new(mc: &Mutation<'scope>) -> Self {
+    fn new(mc: &Mutation<'scope>, realm: u32, agent: ScopeLocal<'scope, Agent<'scope>>) -> Self {
         let object_proto = ObjectData::default().alloc(mc);
         let derived = |proto: JsObject<'scope>| ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(mc);
         let error = derived(object_proto);
         let error_protos = ErrorKind::ALL.map(|k| if k == ErrorKind::Error { error } else { derived(error) });
-        let symbol = |d: &str| mc.alloc(SymbolData { description: Some(alloc::format!("Symbol.{d}").into()), private: false });
         let iterator_proto = derived(object_proto);
         let async_iterator_proto = derived(object_proto);
         let function_proto = derived(object_proto);
-        let placeholder = |proto: JsObject<'scope>| ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp)), proto: Some(proto), ..ObjectData::default() }.alloc(mc);
+        let placeholder = |proto: JsObject<'scope>| ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp).of_realm(realm)), proto: Some(proto), ..ObjectData::default() }.alloc(mc);
         let typed_array_ctor = placeholder(function_proto);
         let typed_array_proto = derived(object_proto);
         let array_proto = derived(object_proto);
@@ -285,8 +353,8 @@ impl<'scope> Context<'scope> {
             promise_ctor: placeholder(function_proto),
             error_ctor: placeholder(function_proto),
             regexp_proto: derived(object_proto),
-            regexp_ctor: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp)), ..ObjectData::default() }.alloc(mc),
-            eval: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_eval)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
+            regexp_ctor: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp).of_realm(realm)), ..ObjectData::default() }.alloc(mc),
+            eval: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_eval).of_realm(realm)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
             bigint_proto: derived(object_proto),
             map_proto: derived(object_proto),
             set_proto: derived(object_proto),
@@ -297,23 +365,10 @@ impl<'scope> Context<'scope> {
             iterator_helper_proto: derived(iterator_proto),
             wrap_iterator_proto: derived(iterator_proto),
             script_scope: Self::wide(ObjectData::default().alloc(mc)),
-            symbols: WellKnown {
-                iterator: symbol("iterator"),
-                async_iterator: symbol("asyncIterator"),
-                has_instance: symbol("hasInstance"),
-                to_primitive: symbol("toPrimitive"),
-                to_string_tag: symbol("toStringTag"),
-                species: symbol("species"),
-                unscopables: symbol("unscopables"),
-                is_concat_spreadable: symbol("isConcatSpreadable"),
-                match_: symbol("match"),
-                match_all: symbol("matchAll"),
-                replace: symbol("replace"),
-                search: symbol("search"),
-                split: symbol("split"),
-            },
-            jobs: GcQueue::new(mc),
-            rejections: GcQueue::new(mc),
+            symbols: agent.get().symbols,
+            agent,
+            realm,
+            host: AtomicU64::new(0),
             regexp_cache: core::array::from_fn(|_| Slot::default()),
             regexp_literals: core::array::from_fn(|_| Slot::default()),
             regexp_pristine: Cow::new(mc, None),
@@ -322,9 +377,7 @@ impl<'scope> Context<'scope> {
             builtin_nexts: Cow::new(mc, [None, None]),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
-            symbol_registry: Cow::new(mc, alloc::vec::Vec::new()),
             modules: GcCell::new(mc, alloc::vec::Vec::new()),
-            weak: GcCell::new(mc, crate::WeakState::default()),
             random_state: AtomicU64::new(0),
             templates: Cow::new(mc, alloc::collections::BTreeMap::new()),
             string_constants: Cow::new(mc, alloc::collections::BTreeMap::new()),
@@ -360,7 +413,7 @@ impl<'scope> Context<'scope> {
     }
 
     pub fn native(&self, mc: &Mutation<'scope>, f: NativeFn) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::Native(Native::function(f)), proto: Some(self.function_proto), ..ObjectData::default() }.alloc(mc)
+        ObjectData { kind: ObjectKind::Native(Native::function(f).of_realm(self.realm)), proto: Some(self.function_proto), ..ObjectData::default() }.alloc(mc)
     }
 
     pub fn name_function(&self, mc: &Mutation<'scope>, f: JsObject<'scope>, name: &str, length: Option<u32>) {
@@ -434,8 +487,15 @@ pub trait Intrinsics {
 }
 
 impl<'scope> Context<'scope> {
+    /// A context of its own agent, registered in no isolate ([`NO_REALM`]): code loaded in it never switches realms
     pub fn create(mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics) -> ScopeLocal<'scope, Self> {
-        let context = mc.alloc(Self::new(mc));
+        Self::create_in(mc, intrinsics, NO_REALM, None)
+    }
+
+    /// A context numbered `realm`, sharing `agent` (a new agent when `None`)
+    pub fn create_in(mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics, realm: u32, agent: Option<ScopeLocal<'scope, Agent<'scope>>>) -> ScopeLocal<'scope, Self> {
+        let agent = agent.unwrap_or_else(|| Agent::new(mc, realm));
+        let context = mc.alloc(Self::new(mc, realm, agent));
         intrinsics.install(mc, context.get());
         context
     }

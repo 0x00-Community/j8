@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{CodeKind, Error, Native, ObjectKind, Property, Scope, Slot, Value};
+use j8framework::{CodeKind, Error, JsObject, Native, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
@@ -35,7 +35,15 @@ impl Functions {
             && new_target != Value::Undefined
         {
             let fallback = fo.borrow().proto().unwrap_or(a.context.function_proto);
-            let proto = a.proto_from_ctor(new_target, fallback)?;
+            let r = a.context;
+            let same = |o: JsObject<'scope>| j8framework::ScopeLocal::ptr_eq(fallback, o);
+            let pick: fn(&j8framework::Context<'scope>) -> JsObject<'scope> = match () {
+                () if same(r.generator_function_proto) => |c| c.generator_function_proto,
+                () if same(r.async_function_proto) => |c| c.async_function_proto,
+                () if same(r.async_generator_function_proto) => |c| c.async_generator_function_proto,
+                () => |c| c.function_proto,
+            };
+            let proto = a.proto_from_ctor(new_target, pick)?;
             fo.borrow_mut(a.mc).set_proto(Some(proto));
         }
         Ok(f)
@@ -93,7 +101,7 @@ impl<'scope> Installer<'_, 'scope> {
                 i.borrow_mut(self.mc).define("constructor", Property { writable: false, ..Property::hidden(proto.into()) });
             }
         }
-        r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval));
+        r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval).of_realm(r.realm));
         r.name_function(self.mc, r.eval, "eval", Some(1));
         r.global.borrow_mut(self.mc).define("eval", Property::hidden(r.eval.into()));
     }
