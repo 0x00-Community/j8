@@ -208,6 +208,10 @@ path = "tests/jit_mod.rs"
 name = "param_tdz"
 path = "tests/param_tdz.rs"
 
+[[test]]
+name = "references"
+path = "tests/references.rs"
+
 [lints]
 workspace = true
 

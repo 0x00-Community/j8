@@ -235,7 +235,8 @@ impl<'a> Compiler<'a, '_> {
             Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::Delete => return self.delete(&u.argument),
                 UnaryOperator::Typeof => {
-                    match &u.argument {
+                    // `typeof (x)` reads the same reference as `typeof x`, so an unresolvable name gives "undefined"
+                    match u.argument.without_parentheses() {
                         Expression::Identifier(id) => self.load_typeof(id.name.as_str()),
                         a => self.expr(a)?,
                     }
@@ -349,12 +350,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     ChainElement::TSNonNullExpression(e) => return Err(self.unsupported(e.span, "optional chain element")),
                 }
-                let mut nullish = self.chains.pop().expect("this chain");
-                let mut end = Label::default();
-                self.b().jump(Bytecode::Jump, &mut end);
-                self.b().bind(&mut nullish);
-                self.b().load_undefined();
-                self.b().bind(&mut end);
+                self.close_chain(None);
             }
             Expression::ObjectExpression(o) => self.object(o)?,
             Expression::ArrayExpression(a) => self.array(&a.elements, a.span)?,
@@ -411,32 +407,9 @@ impl<'a> Compiler<'a, '_> {
         let subs = &t.quasi.expressions;
         let argc = u32::try_from(subs.len() + 1).map_err(|_| self.unsupported(t.span, "too many substitutions"))?;
         let callee = self.temp();
-        let receiver = match &t.tag {
-            Expression::StaticMemberExpression(m) => {
-                let list = self.b().new_register_list(1 + argc);
-                self.expr(&m.object)?;
-                self.b().star(list.first);
-                self.b().get_named(list.first, m.property.name.as_str());
-                Some(list)
-            }
-            Expression::ComputedMemberExpression(m) => {
-                let list = self.b().new_register_list(1 + argc);
-                self.expr(&m.object)?;
-                self.b().star(list.first);
-                self.expr(&m.expression)?;
-                self.b().get_keyed(list.first);
-                Some(list)
-            }
-            tag => {
-                self.expr(tag)?;
-                None
-            }
-        };
+        let receiver = self.callee(&t.tag)?;
         self.b().star(callee);
-        let args = match receiver {
-            Some(l) => RegisterList { first: l.at(1), count: argc },
-            None => self.b().new_register_list(argc),
-        };
+        let args = self.b().new_register_list(argc);
         let mut cooked = Vec::new();
         let mut raw = Vec::new();
         for q in &t.quasi.quasis {
@@ -450,8 +423,9 @@ impl<'a> Compiler<'a, '_> {
             self.expr(e)?;
             self.b().star(args.at(i));
         }
+        self.b().at(t.quasi.span.start);
         match receiver {
-            Some(l) => self.b().call_property(callee, RegisterList { first: l.first, count: argc + 1 }),
+            Some(r) => self.b().call_property(callee, RegisterList { first: r, count: argc + 1 }),
             None => self.b().call_undefined_receiver(callee, args),
         }
         self.release(callee);
@@ -673,12 +647,13 @@ impl<'a> Compiler<'a, '_> {
                 _ => {}
             }
         }
+        let name = Self::identifier_ref(a.span.start, &a.left);
         let t = self.target(t)?;
         match Self::assign_kind(a.operator) {
             Assign::Plain => {
-                match &t {
-                    Target::Name(n, _) => self.expr_named(&a.right, n)?,
-                    _ => self.expr(&a.right)?,
+                match name {
+                    Some(n) => self.expr_named(&a.right, n)?,
+                    None => self.expr(&a.right)?,
                 }
                 self.target_store(&t);
             }
@@ -699,9 +674,9 @@ impl<'a> Compiler<'a, '_> {
                 self.target_load(&t);
                 let mut end = Label::default();
                 self.logical_skip(op, &mut end);
-                match &t {
-                    Target::Name(n, _) => self.expr_named(&a.right, n)?,
-                    _ => self.expr(&a.right)?,
+                match name {
+                    Some(n) => self.expr_named(&a.right, n)?,
+                    None => self.expr(&a.right)?,
                 }
                 self.target_store(&t);
                 self.b().bind(&mut end);
@@ -709,6 +684,17 @@ impl<'a> Compiler<'a, '_> {
         }
         self.target_release(&t);
         Ok(())
+    }
+
+    /// The name an anonymous function takes when it is assigned to `t`, in an assignment or a destructuring default
+    /// that starts at `start`: the target's, if it is an identifier reference. A parenthesized identifier is none
+    /// (IsIdentifierRef is false for it), so `(f) = function () {}` leaves the function unnamed. oxc drops those
+    /// parentheses from assignment targets, and only the identifier's position after `start` still shows them.
+    fn identifier_ref(start: u32, t: &'a AssignmentTarget<'a>) -> Option<&'a str> {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) if id.span.start == start => Some(id.name.as_str()),
+            _ => None,
+        }
     }
 
     pub fn effect(&mut self, e: &'a Expression<'a>) -> Result<(), Error> {
@@ -867,57 +853,19 @@ impl<'a> Compiler<'a, '_> {
         Ok((out, if spread_at.is_some() { Spread::Last } else { Spread::None }))
     }
 
-    #[expect(clippy::too_many_lines, reason = "one match over the callee forms")]
-    fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
-        if let Expression::Super(_) = &c.callee {
-            return self.super_call(c);
+    /// Evaluates a callee or tag into the accumulator. For a property reference, or a name found through `with`, returns
+    /// the register that holds the reference's this value, as the last register allocated. Parentheses keep the
+    /// reference, so `(o.m)()` and `(o?.m)()` call with `o` as this; a comma, logical or assignment expression is a value.
+    fn callee(&mut self, callee: &'a Expression<'a>) -> Result<Option<Register>, Error> {
+        let callee = callee.without_parentheses();
+        if let Some(m) = callee.as_member_expression() {
+            return self.member_callee(m).map(Some);
         }
-        let callee = self.temp();
-        let receiver = match &c.callee {
-            Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                let r = self.temp();
-                self.expr(&m.object)?;
-                self.b().star(r);
-                self.optional(m.optional, m.span)?;
-                self.b().at(m.property.span.start);
-                self.b().get_named(r, m.property.name.as_str());
-                Some(r)
-            }
-            Expression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                let r = self.temp();
-                self.expr(&m.object)?;
-                self.b().star(r);
-                self.optional(m.optional, m.span)?;
-                self.expr(&m.expression)?;
-                self.b().at(m.expression.span().start);
-                self.b().get_keyed(r);
-                Some(r)
-            }
-            Expression::StaticMemberExpression(m) => {
-                let r = self.temp();
-                self.load(THIS);
-                self.b().star(r);
-                self.load_home();
-                self.b().get_named_from_super(r, m.property.name.as_str());
-                Some(r)
-            }
-            Expression::ComputedMemberExpression(m) => {
-                let r = self.temp();
-                self.load(THIS);
-                self.b().star(r);
-                self.expr(&m.expression)?;
-                let key = self.temp();
-                self.b().star(key);
-                self.super_keyed_get(r, key);
-                self.release(key);
-                Some(r)
-            }
-            Expression::PrivateFieldExpression(p) => {
-                let r = self.temp();
-                self.expr(&p.object)?;
-                self.b().star(r);
-                self.optional(p.optional, p.span)?;
-                self.private_get(r, Hidden::private(self.alloc, &p.field));
+        Ok(match callee {
+            Expression::ChainExpression(c) if let Some(m) = c.expression.as_member_expression() => {
+                self.chains.push(Label::default());
+                let r = self.member_callee(m)?;
+                self.close_chain(Some(r));
                 Some(r)
             }
             Expression::Identifier(id) if id.name != "eval" && matches!(self.resolve(id.name.as_str()).place, Place::Lookup(_)) => {
@@ -929,11 +877,84 @@ impl<'a> Compiler<'a, '_> {
                 self.b().ldar(pair.first);
                 Some(pair.at(1))
             }
-            f => {
-                self.expr(f)?;
+            e => {
+                self.expr(e)?;
                 None
             }
-        };
+        })
+    }
+
+    fn member_callee(&mut self, m: &'a MemberExpression<'a>) -> Result<Register, Error> {
+        Ok(match m {
+            MemberExpression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
+                let r = self.temp();
+                self.expr(&m.object)?;
+                self.b().star(r);
+                self.optional(m.optional, m.span)?;
+                self.b().at(m.property.span.start);
+                self.b().get_named(r, m.property.name.as_str());
+                r
+            }
+            MemberExpression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
+                let r = self.temp();
+                self.expr(&m.object)?;
+                self.b().star(r);
+                self.optional(m.optional, m.span)?;
+                self.expr(&m.expression)?;
+                self.b().at(m.expression.span().start);
+                self.b().get_keyed(r);
+                r
+            }
+            MemberExpression::StaticMemberExpression(m) => {
+                let r = self.temp();
+                self.load(THIS);
+                self.b().star(r);
+                self.load_home();
+                self.b().get_named_from_super(r, m.property.name.as_str());
+                r
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                let r = self.temp();
+                self.load(THIS);
+                self.b().star(r);
+                self.expr(&m.expression)?;
+                let key = self.temp();
+                self.b().star(key);
+                self.super_keyed_get(r, key);
+                self.release(key);
+                r
+            }
+            MemberExpression::PrivateFieldExpression(p) => {
+                let r = self.temp();
+                self.expr(&p.object)?;
+                self.b().star(r);
+                self.optional(p.optional, p.span)?;
+                self.private_get(r, Hidden::private(self.alloc, &p.field));
+                r
+            }
+        })
+    }
+
+    /// Ends the optional chain whose label is on top of `chains`. Where it short-circuits, the value is `undefined`, and
+    /// so is `receiver`.
+    fn close_chain(&mut self, receiver: Option<Register>) {
+        let mut nullish = self.chains.pop().expect("this chain");
+        let mut end = Label::default();
+        self.b().jump(Bytecode::Jump, &mut end);
+        self.b().bind(&mut nullish);
+        self.b().load_undefined();
+        if let Some(r) = receiver {
+            self.b().star(r);
+        }
+        self.b().bind(&mut end);
+    }
+
+    fn call(&mut self, c: &'a CallExpression<'a>) -> Result<(), Error> {
+        if let Expression::Super(_) = &c.callee {
+            return self.super_call(c);
+        }
+        let callee = self.temp();
+        let receiver = self.callee(&c.callee)?;
         self.optional(c.optional, c.span)?;
         self.b().star(callee);
         let receiver = match receiver {
@@ -1253,18 +1274,14 @@ impl<'a> Compiler<'a, '_> {
                     c.iterator_next(iter);
                     continue;
                 };
-                let (binding, default) = match e {
-                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init)),
-                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None),
+                let (binding, default, name) = match e {
+                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init), Self::identifier_ref(d.span.start, &d.binding)),
+                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None, None),
                 };
                 let pre = c.pre_target(binding)?;
                 c.iterator_next(iter);
                 let v = c.temp();
                 c.b().star(v);
-                let name = match binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
                 let v2 = match default {
                     Some(d) => c.with_default(v, d, name)?,
                     None => v,
@@ -1316,11 +1333,7 @@ impl<'a> Compiler<'a, '_> {
     fn assign_maybe_default(&mut self, e: &'a AssignmentTargetMaybeDefault<'a>, value: Register) -> Result<(), Error> {
         match e {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let name = match &d.binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
-                let v = self.with_default(value, &d.init, name)?;
+                let v = self.with_default(value, &d.init, Self::identifier_ref(d.span.start, &d.binding))?;
                 self.assign_target(&d.binding, v)?;
                 self.release(v);
                 Ok(())
@@ -1330,35 +1343,20 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn delete(&mut self, e: &'a Expression<'a>) -> Result<(), Error> {
-        if let Expression::ParenthesizedExpression(p) = e {
-            return self.delete(&p.expression);
+        let e = e.without_parentheses();
+        if let Some(m) = e.as_member_expression() {
+            return self.delete_member(m);
         }
-        let strict = self.strict_here();
         match e {
-            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
-                self.load(THIS);
-                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
-            }
-            Expression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
-                self.load(THIS);
-                self.expr(&m.expression)?;
-                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
-            }
-            Expression::StaticMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                self.expr(&m.object)?;
-                let obj = self.temp();
-                self.b().star(obj);
-                self.b().load_string(m.property.name.as_str());
-                self.b().delete_property(obj, strict);
-                self.release(obj);
-            }
-            Expression::ComputedMemberExpression(m) if !matches!(m.object, Expression::Super(_)) => {
-                self.expr(&m.object)?;
-                let obj = self.temp();
-                self.b().star(obj);
-                self.expr(&m.expression)?;
-                self.b().delete_property(obj, strict);
-                self.release(obj);
+            Expression::ChainExpression(c) if let Some(m) = c.expression.as_member_expression() => {
+                self.chains.push(Label::default());
+                self.delete_member(m)?;
+                let mut nullish = self.chains.pop().expect("this chain");
+                let mut end = Label::default();
+                self.b().jump(Bytecode::Jump, &mut end);
+                self.b().bind(&mut nullish);
+                self.b().load_bool(true);
+                self.b().bind(&mut end);
             }
             Expression::Identifier(id) => match self.lookup(id.name.as_str()).0 {
                 Place::Global(_) | Place::Lookup(_) => {
@@ -1374,6 +1372,41 @@ impl<'a> Compiler<'a, '_> {
                 self.effect(e)?;
                 self.b().load_bool(true);
             }
+        }
+        Ok(())
+    }
+
+    fn delete_member(&mut self, m: &'a MemberExpression<'a>) -> Result<(), Error> {
+        let strict = self.strict_here();
+        match m {
+            MemberExpression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
+                self.load(THIS);
+                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
+            }
+            MemberExpression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
+                self.load(THIS);
+                self.expr(&m.expression)?;
+                self.b().call_runtime(Runtime::ThrowUnsupportedSuperError, RegisterList::EMPTY);
+            }
+            MemberExpression::StaticMemberExpression(m) => {
+                self.expr(&m.object)?;
+                self.optional(m.optional, m.span)?;
+                let obj = self.temp();
+                self.b().star(obj);
+                self.b().load_string(m.property.name.as_str());
+                self.b().delete_property(obj, strict);
+                self.release(obj);
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                self.expr(&m.object)?;
+                self.optional(m.optional, m.span)?;
+                let obj = self.temp();
+                self.b().star(obj);
+                self.expr(&m.expression)?;
+                self.b().delete_property(obj, strict);
+                self.release(obj);
+            }
+            MemberExpression::PrivateFieldExpression(p) => return Err(self.unsupported(p.span, "delete of a private field")),
         }
         Ok(())
     }

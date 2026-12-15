@@ -91,6 +91,19 @@ fn calls_whose_callee_is_not_a_name_point_at_the_arguments() {
     assert_eq!(frames(computed), format!("    at f (stack.js:1:19)\n    at stack.js:2:{}", column(computed.lines().nth(1).expect("line 2"), "*/ (")));
     let curried = "function f() { return () => { notDefined; }; }\nf()();";
     assert_eq!(frames(curried), "    at stack.js:1:31\n    at stack.js:2:4");
+    // a parenthesized callee keeps its this value but, as in V8, the call is placed at its arguments
+    let method = "var o = { m() { notDefined; } };\n";
+    assert_eq!(frames(&format!("{method}(o.m)();")), "    at m (stack.js:1:17)\n    at stack.js:2:6");
+    assert_eq!(frames(&format!("{method}(o?.m)();")), "    at m (stack.js:1:17)\n    at stack.js:2:7");
+    assert_eq!(frames("function m() { notDefined; }\n(m)();"), "    at m (stack.js:1:16)\n    at stack.js:2:4");
+}
+
+#[test]
+fn a_tag_call_is_placed_at_its_template() {
+    let method = "var o = { m() { notDefined; } };\n";
+    assert_eq!(frames(&format!("{method}o.m`t`;")), "    at m (stack.js:1:17)\n    at stack.js:2:4");
+    assert_eq!(frames(&format!("{method}o.m  `t`;")), "    at m (stack.js:1:17)\n    at stack.js:2:6");
+    assert_eq!(frames("function m() { notDefined; }\nm`t`;"), "    at m (stack.js:1:16)\n    at stack.js:2:2");
 }
 
 #[test]
