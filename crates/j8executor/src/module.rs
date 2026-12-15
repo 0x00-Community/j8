@@ -34,7 +34,7 @@ impl Executor<'_> {
             Some(cache) => cache.module(&src, self.debug_info())?,
             None => <j8bytecode::Module as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
-        let main = self.load(a.mc, module, alloc::sync::Arc::from(text), a.realm());
+        let main = self.load(a.mc, module, alloc::sync::Arc::from(text), a.code_realm());
         let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
         for &s in &info.lexical {
             Env::set(env, a.mc, usize::from(s), Value::Uninit);
@@ -171,8 +171,8 @@ impl Executor<'_> {
         Ok(())
     }
 
-    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Module, file: &str, text: alloc::sync::Arc<str>, realm: u32) -> j8framework::FuncId {
-        let main = self.load(mc, module, text, realm);
+    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Module, file: &str, text: alloc::sync::Arc<str>, at: j8framework::CodeRealm) -> j8framework::FuncId {
+        let main = self.load(mc, module, text, at);
         self.script_files.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, file.into());
         main
     }

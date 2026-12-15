@@ -94,6 +94,12 @@ impl<'scope> Scope<'scope, '_> {
         self.context.realm
     }
 
+    /// The running realm and its agent, for code loaded in it
+    #[inline]
+    pub fn code_realm(&self) -> crate::CodeRealm {
+        crate::CodeRealm { realm: self.context.realm, agent: self.context.agent.first_realm }
+    }
+
     /// How many realms of the isolate are alive: the registered ones and the forgotten ones not collected yet
     pub fn realm_count(&self) -> usize {
         self.realms.len()

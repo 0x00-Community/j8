@@ -37,7 +37,9 @@ mod weak;
 
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use bigint::Numeric;
-pub use context::{Agent, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, NO_REALM, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
+pub use context::{
+    Agent, CodeRealm, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, NO_REALM, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown,
+};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub use gc::{

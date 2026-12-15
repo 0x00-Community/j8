@@ -745,9 +745,10 @@ pub struct Executor<'p> {
     realms: LoadedRealms,
 }
 
+/// The realms code was loaded in, by agent: the first of each agent's
 #[derive(Default)]
 struct LoadedRealms {
-    first: Cell<Option<u32>>,
+    first: RefCell<alloc::collections::BTreeMap<u32, u32>>,
     several: Cell<bool>,
 }
 
@@ -815,8 +816,10 @@ impl Executor<'_> {
         self
     }
 
-    /// The compiled tier, while the code loaded so far belongs to one realm: compiled code keeps that realm's
-    /// pointers, so once a second realm loads code every function runs in the interpreter
+    /// The compiled tier, while the code each agent loaded so far belongs to one of its realms: compiled code keeps
+    /// that realm's pointers and calls into other realms' functions as its own, so once a second realm of an agent
+    /// (`Scope::create_realm`) loads code every function runs in the interpreter. Contexts of agents of their own
+    /// (`Isolate::create_context`) share no objects, and keep the tier.
     #[inline]
     fn tier(&self) -> Option<&(dyn Tier + Send)> {
         if self.realms.several.get() {
@@ -825,13 +828,14 @@ impl Executor<'_> {
         self.tier.as_deref()
     }
 
-    fn note_loaded(&self, realm: u32) {
-        if realm == j8framework::NO_REALM || self.realms.several.get() {
+    fn note_loaded(&self, at: j8framework::CodeRealm) {
+        if at.realm == j8framework::NO_REALM || self.realms.several.get() {
             return;
         }
-        match self.realms.first.get() {
-            None => self.realms.first.set(Some(realm)),
-            Some(first) if first != realm => self.realms.several.set(true),
+        let mut first = self.realms.first.borrow_mut();
+        match first.get(&at.agent) {
+            None => _ = first.insert(at.agent, at.realm),
+            Some(&realm) if realm != at.realm => self.realms.several.set(true),
             Some(_) => {}
         }
     }
@@ -871,9 +875,10 @@ impl Executor<'_> {
         r
     }
 
-    /// Load compiled code into `realm`: its functions run there whoever calls them
-    pub fn load(&self, mc: &j8framework::Mutation<'_>, module: Module, text: Arc<str>, realm: u32) -> FuncId {
-        self.note_loaded(realm);
+    /// Load compiled code into a realm (`Scope::code_realm`): its functions run there whoever calls them
+    pub fn load(&self, mc: &j8framework::Mutation<'_>, module: Module, text: Arc<str>, at: j8framework::CodeRealm) -> FuncId {
+        self.note_loaded(at);
+        let realm = at.realm;
         let m = mc.gc_scope();
         let base = u32::try_from(self.code.len()).expect("fewer than 2^32 functions");
         let mut codes = Vec::with_capacity(module.functions.len());
@@ -2871,7 +2876,7 @@ impl Executor<'_> {
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),
                 };
-                let main = self.load(a.mc, module, Arc::from(&*src), a.realm());
+                let main = self.load(a.mc, module, Arc::from(&*src), a.code_realm());
                 let closure = Closure::new(main, st.f().env(&st.regs));
                 Ok(self.function_object(a, closure).into())
             }
@@ -3153,7 +3158,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
             Err(e) => return Err(e),
         };
-        let main = self.load_script(a.mc, module, file, Arc::from(src), a.realm());
+        let main = self.load_script(a.mc, module, file, Arc::from(src), a.code_realm());
         let level = self.deeper(a)?;
         self.note_user();
         self.deep(level, || self.run_script_from(a, main, safe))
@@ -3358,7 +3363,7 @@ impl<'p> Executor<'p> {
             match &mut job.work {
                 Work::Script { .. } => {
                     let Work::Script { module, file, text } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a script") };
-                    let main = self.load_script(a.mc, module, &file, text, a.realm());
+                    let main = self.load_script(a.mc, module, &file, text, a.code_realm());
                     return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Script }));
                 }
                 Work::Module { .. } => {

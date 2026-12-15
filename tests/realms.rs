@@ -563,3 +563,60 @@ fn weak_references_and_finalization_are_the_agents_across_realms() {
         assert_eq!(got, "gone,1,true|true", "jit {jit}");
     }
 }
+
+/// A tier that compiles nothing and counts what the interpreter offers it (function entries, loop back edges)
+#[derive(Clone, Default)]
+struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Counting {
+    fn offered(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl j8executor::Tier for Counting {
+    fn enter(&self, _: &mut j8executor::Entry<'_, '_, '_, '_, '_>) -> j8executor::Tiered {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        j8executor::Tiered::Interpret
+    }
+    fn osr(&self, _: &mut j8executor::Entry<'_, '_, '_, '_, '_>, _: usize) -> j8executor::Tiered {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        j8executor::Tiered::Interpret
+    }
+    fn resume(&self, _: &mut j8executor::Entry<'_, '_, '_, '_, '_>, _: usize) -> j8executor::Tiered {
+        j8executor::Tiered::Interpret
+    }
+    /// Offered every function as it is entered, not every 64th call
+    fn eager(&self) -> bool {
+        true
+    }
+    fn call<'scope>(&self, _: &Executor, _: &mut Scope<'scope, '_>, _: j8framework::FuncId, _: Value<'scope>, _: Value<'scope>, _: &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>> {
+        None
+    }
+}
+
+const HOT: &str = "(function () { function f(x) { return x + 1 } let s = 0; for (let i = 0; i < 10; i++) s = f(s); return s })()";
+
+/// How much running HOT in `cx` offers the tier
+fn offered<'p>(tier: &Counting, executor: &Executor<'p>, isolate: &mut Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>) -> usize {
+    let before = tier.offered();
+    executor.eval(isolate, cx, &Source { text: HOT, file: "hot.js" }).expect("ran");
+    tier.offered() - before
+}
+
+#[test]
+fn the_compiled_tier_stays_on_for_contexts_of_their_own_agents_and_goes_off_for_a_second_realm_of_one() {
+    let platform = DefaultPlatform::default();
+    let tier = Counting::default();
+    let executor = Executor::default().with_tier(tier.clone());
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let first = isolate.create_context(&Builtins);
+    assert!(offered(&tier, &executor, &mut isolate, &first) > 0, "one realm: functions go to the tier");
+    let second = isolate.create_context(&Builtins);
+    assert!(offered(&tier, &executor, &mut isolate, &second) > 0, "a context of an agent of its own keeps the tier, as before realms");
+    assert!(offered(&tier, &executor, &mut isolate, &first) > 0);
+    isolate.enter(&second, &executor, install).expect("installed");
+    executor.eval(&mut isolate, &second, &Source { text: "createRealm().eval('1 + 1')", file: "realm.js" }).expect("ran");
+    assert_eq!(offered(&tier, &executor, &mut isolate, &second), 0, "a second realm of one agent loaded code: everything runs in the interpreter");
+    assert_eq!(offered(&tier, &executor, &mut isolate, &first), 0);
+}

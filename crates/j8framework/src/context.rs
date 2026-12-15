@@ -60,6 +60,17 @@ pub struct Agent<'scope> {
     pub rejections: GcQueue<'scope, Rejection<'scope>>,
     /// What the agent keeps alive until its job ends (WeakRef targets) and its FinalizationRegistries
     pub weak: GcCell<'scope, crate::WeakState<'scope>>,
+    /// The number of the agent's first realm, which names the agent in its isolate ([`NO_REALM`] for an agent of a
+    /// context registered in no isolate)
+    #[collect(require_static)]
+    pub first_realm: u32,
+}
+
+/// The realm code is loaded in, and its agent (by the number of the agent's first realm)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRealm {
+    pub realm: u32,
+    pub agent: u32,
 }
 
 /// A promise rejected without a handler, with the realm that was running when it was rejected
@@ -72,7 +83,7 @@ pub struct Rejection<'scope> {
 }
 
 impl<'scope> Agent<'scope> {
-    fn new(mc: &Mutation<'scope>) -> ScopeLocal<'scope, Self> {
+    fn new(mc: &Mutation<'scope>, first_realm: u32) -> ScopeLocal<'scope, Self> {
         let symbol = |d: &str| mc.alloc(SymbolData { description: Some(alloc::format!("Symbol.{d}").into()), private: false });
         mc.alloc(Self {
             symbols: WellKnown {
@@ -94,6 +105,7 @@ impl<'scope> Agent<'scope> {
             jobs: GcQueue::new(mc),
             rejections: GcQueue::new(mc),
             weak: GcCell::new(mc, crate::WeakState::default()),
+            first_realm,
         })
     }
 }
@@ -482,7 +494,7 @@ impl<'scope> Context<'scope> {
 
     /// A context numbered `realm`, sharing `agent` (a new agent when `None`)
     pub fn create_in(mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics, realm: u32, agent: Option<ScopeLocal<'scope, Agent<'scope>>>) -> ScopeLocal<'scope, Self> {
-        let agent = agent.unwrap_or_else(|| Agent::new(mc));
+        let agent = agent.unwrap_or_else(|| Agent::new(mc, realm));
         let context = mc.alloc(Self::new(mc, realm, agent));
         intrinsics.install(mc, context.get());
         context
