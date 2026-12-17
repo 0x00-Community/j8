@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**.md', 'mdbook/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rust:
+    uses: caonimaces/ci/.github/workflows/rust.yml@v1
+    with:
+      # mlirpass passes safe extern functions as closures: 1.100.1 and nightly-2026-11-01 refuse that, nightlies from
+      # 2026-11-20 on compile it. The repository names no date; not beta, as j8executor's build.rs turns on tail calls for nightly
+      toolchain: nightly-2026-12-17
+      clippy-args: ''
+      # the conformance suites are programs of their own (harness = false), run by hand in a release build
+      nextest-args: -E 'not (binary(test262) + binary(wasmspec) + binary(wasmjsapi))'
+    secrets: inherit
