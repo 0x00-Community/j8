@@ -10,15 +10,6 @@ J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
 J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 ```
 
-`samples/j8bcdbg` is built against the published j8 0.4 and lists that version's bytecode:
-
-```sh
-cd samples/j8bcdbg
-cargo run -- compile a.js                 # `-` reads stdin
-cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
-cargo run -- compile a.js -o a.txt        # write to a file
-```
-
 ## JIT switches
 
 | Variable | Effect |

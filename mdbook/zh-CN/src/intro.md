@@ -35,7 +35,7 @@ j8 的主线是 [test262](https://github.com/tc39/test262) 通过率。基线 `t
 | `crates/` | 引擎本身，十几个 crate（见[总体架构](architecture.md)） |
 | `src/` | 门面包 `j8`：按 feature 汇总各 crate，导出绑定宏 |
 | `dune/` | 对标 Node 与 Bun 的运行时，附带 `dunx`（对标 npx / bunx） |
-| `samples/` | 样例宿主与工具：workerd、jumpheap、j8bcdbg、三组基准 |
+| `samples/` | 样例宿主与工具：workerd、jumpheap、三组基准 |
 | `tests/` | 集成测试与 test262 运行器 |
 | `mdbook/` | 本书 |
 

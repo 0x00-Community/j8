@@ -37,7 +37,7 @@ Every commit must keep it with zero regressions, and the same baseline runs with
 | `crates/` | the engine itself, a dozen crates (see [Architecture](architecture.md)) |
 | `src/` | the facade crate `j8`: re-exports the crates by feature, exports the binding macros |
 | `dune/` | a runtime on par with Node and Bun, plus `dunx` (npx / bunx) |
-| `samples/` | sample hosts and tools: workerd, jumpheap, j8bcdbg, three benchmark suites |
+| `samples/` | sample hosts and tools: workerd, jumpheap, three benchmark suites |
 | `tests/` | integration tests and the test262 runner |
 | `mdbook/` | this book |
 

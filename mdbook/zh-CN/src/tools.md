@@ -9,15 +9,6 @@ J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
 J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 ```
 
-`samples/j8bcdbg` 依赖已发布的 j8 0.4，列出的是那个版本的字节码：
-
-```sh
-cd samples/j8bcdbg
-cargo run -- compile a.js                 # `-` 读标准输入
-cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
-cargo run -- compile a.js -o a.txt        # 写到文件
-```
-
 ## JIT 的调试开关
 
 | 环境变量 | 作用 |
