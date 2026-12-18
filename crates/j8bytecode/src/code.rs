@@ -1,5 +1,5 @@
-//! A function in the new instruction set: the counterpart of `SharedFunction` / `BytecodeArray` while the
-//! migration runs (Discussion #153, topic 9).
+//! Compiled functions: a function's code, and the unit of functions one source compiles to (Discussion #153,
+//! topic 9).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -76,7 +76,7 @@ impl Code {
     }
 }
 
-/// A JS function in the new instruction set.
+/// A compiled JS function.
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: Box<str>,

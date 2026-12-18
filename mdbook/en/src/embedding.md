@@ -206,7 +206,7 @@ Error: boom
 - `a.stack_trace(limit)` gives the running JS frames, innermost first, as `CallSite { function, script, line, column,
   constructor }` (1-based, columns in UTF-16 units; `Display` prints the frame as `stack` does). `a.stack_text(v)` is a
   thrown value's `stack`, or its ToString without one; `Runtime::exception_text` uses it.
-- Positions come from a table the compiler writes next to the bytecode (`BytecodeArray::positions`, bytecode offset
+- Positions come from a table the compiler writes next to the bytecode (`Code::positions`, instruction index
   ⇒ byte offset in the source), marked at statements, calls, `new` and property loads, as V8 does. Compiling works out
   no line or column: each loaded script keeps its source text next to its code (one `Arc<str>`, freed with the
   script's functions), and the first time a position in it is asked for, its line starts are indexed with a checkpoint

@@ -1,4 +1,4 @@
-//! Emitting the new instruction set (Discussion #153): registers in the function's window, labels, the constant
+//! Emitting the instruction set (Discussion #153): registers in the function's window, labels, the constant
 //! pool, handlers and source positions. The compiler decides where every value goes; this only encodes.
 //!
 //! Branches are emitted with 16-bit offsets. A function whose forward branches outgrow them is compiled again in
@@ -177,11 +177,6 @@ impl Emitter {
         self.next = mark;
     }
 
-    /// The first local register.
-    pub fn local(&self, i: u16) -> Reg {
-        Reg(2 + self.params + i)
-    }
-
     // ---- the pool ----
 
     fn index(&mut self, i: usize) -> u16 {
@@ -224,11 +219,6 @@ impl Emitter {
     /// `U`: `op d, imm32` in the generic tier.
     pub fn wide(&mut self, op: Op, d: Reg, imm: u32) -> u32 {
         self.push(Insn::wide(op, Tier::Generic, d.0, imm))
-    }
-
-    /// Any instruction, already encoded.
-    pub fn insn(&mut self, w: Insn) -> u32 {
-        self.push(w)
     }
 
     pub fn mov(&mut self, d: Reg, a: Reg) {
@@ -439,7 +429,7 @@ mod tests {
     #[test]
     fn forward_and_backward_branches() {
         let mut e = Emitter::new(1, 1, false);
-        let i = e.local(0);
+        let i = Reg::param(1); // the one local, after the one parameter
         e.wide(Op::LoadInt, i, 0);
         let head = e.loop_header();
         let mut out = Label::default();
@@ -486,7 +476,6 @@ mod tests {
     #[test]
     fn temporaries_and_pool() {
         let mut e = Emitter::new(2, 1, false);
-        assert_eq!(e.local(0), Reg(4));
         let m = e.mark();
         assert_eq!(e.temps(3), Reg(5));
         e.release_to(m);

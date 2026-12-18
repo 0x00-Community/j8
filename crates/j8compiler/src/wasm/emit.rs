@@ -1,4 +1,4 @@
-//! Emitting WebAssembly function bodies in the new instruction set (Discussion #153): raw-tier instructions over
+//! Emitting WebAssembly function bodies in the instruction set (Discussion #153): raw-tier instructions over
 //! registers, forward labels, the constant pool and the `try_table` handlers.
 //!
 //! Registers: the parameters from `r0`, then the locals, then the operand stack. A value takes its natural width: a
@@ -137,14 +137,6 @@ impl Emitter {
             }
         };
         u32::try_from(i).unwrap_or(u32::MAX)
-    }
-
-    fn same(x: &Constant, y: &Constant) -> bool {
-        match (x, y) {
-            (Constant::Bits(a), Constant::Bits(b)) => a == b,
-            (Constant::V128(a), Constant::V128(b)) => a == b,
-            _ => false,
-        }
     }
 
     // ---- branches ----

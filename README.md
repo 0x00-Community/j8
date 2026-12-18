@@ -20,7 +20,7 @@
 
 A JavaScript engine in Rust, layered like V8:
 
-- **Bytecode:** all JS (including `eval` and `Function`) compiles to V8 Ignition bytecode, byte for byte. There is no AST interpreter.
+- **Bytecode:** all JS (including `eval` and `Function`) compiles to fixed-width three-address bytecode, the same instruction set WebAssembly compiles to. There is no AST interpreter.
 - **JIT:** hot functions and loops become a speculative SSA graph, emitted as x86-64 or AArch64 machine code.
 - **Heap:** [paragc](https://crates.io/crates/paragc). There is no `'static` and no global state.
 - **Parsing:** oxc.
@@ -77,7 +77,7 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 |---|---|
 | `j8` | Root package: re-exports the crates below by feature, plus the binding macros |
 | `j8framework` | Core types and traits: `Isolate`, `Scope`, `Context`, `Value`, `Platform`, `Intrinsics`, JS operation semantics |
-| `j8bytecode` | Ignition bytecode, encoder / decoder (tables generated from V8's headers) |
+| `j8bytecode` | The instruction set shared by JS and WebAssembly, text assembler / printer |
 | `j8compiler` | JS ⇒ bytecode |
 | `j8executor` | Bytecode executor, event loops |
 | `j8jit` | The JIT tier |

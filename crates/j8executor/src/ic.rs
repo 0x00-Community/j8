@@ -66,11 +66,6 @@ impl Ic {
     }
 
     #[inline]
-    pub fn names_length(&self) -> bool {
-        self.string_kind.get() == STRING_LENGTH
-    }
-
-    #[inline]
     pub fn note_length(&self) {
         if self.string_kind.get() == STRING_LENGTH {
             return;

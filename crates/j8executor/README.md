@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-The bytecode executor of [j8](https://github.com/0x00-Community/j8): it runs the accumulator-style register
+The bytecode executor of [j8](https://github.com/0x00-Community/j8): it runs the three-address register
 bytecode of `j8bytecode` (`Executor<'p>`: `eval`, resumable `start` / `resume`) and drives the JS event loops
 (`EventLoop` / `EventLoopSet`).
 

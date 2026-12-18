@@ -34,7 +34,7 @@ j8napi = { workspace = true, optional = true }
 default = ["runtime"]
 # Everything to run JS: executor + built-ins + standard platform
 runtime = ["executor", "builtins", "platform"]
-# j8::bytecode: the bytecode (V8 Ignition, tables generated from V8's headers), encoder / decoder
+# j8::bytecode: the instruction set shared by JS and WebAssembly (Discussion #153), text assembler / printer
 bytecode = ["dep:j8bytecode"]
 # j8::compiler: JS ⇒ bytecode (oxc parses)
 compiler = ["dep:j8compiler", "bytecode"]

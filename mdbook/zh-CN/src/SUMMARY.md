@@ -11,7 +11,7 @@
 
 # 引擎内部
 
-- [字节码：与 V8 Ignition 逐字节一致](bytecode.md)
+- [字节码：JS 与 WebAssembly 共用的一套指令](bytecode.md)
 - [编译器：JS ⇒ 字节码](compiler.md)
 - [执行器：解释字节码](executor.md)
 - [JIT：推测式优化层](jit.md)

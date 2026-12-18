@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[j8](https://github.com/0x00-Community/j8) 的字节码执行器：执行 `j8bytecode` 的累加器式寄存器字节码（`Executor<'p>`：`eval`，可续跑的
+[j8](https://github.com/0x00-Community/j8) 的字节码执行器：执行 `j8bytecode` 的三地址寄存器字节码（`Executor<'p>`：`eval`，可续跑的
 `start` / `resume`），并驱动 JS 事件循环（`EventLoop` / `EventLoopSet`）。
 
 `WasmStore` 运行 WebAssembly：宿主函数 / 表 / 内存 / 全局、`instantiate`（导入链接、全局、表、内存、元素段和数据段、

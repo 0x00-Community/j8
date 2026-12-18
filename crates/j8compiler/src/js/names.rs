@@ -291,17 +291,6 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    /// A register holding the name's value: its own register when that is safe, otherwise `scratch`.
-    pub(super) fn name_value(&mut self, name: &'a str, pos: u32, scratch: Reg) -> Reg {
-        match self.register_of(name, pos) {
-            Some(r) => r,
-            None => {
-                self.load_at(name, pos, scratch);
-                scratch
-            }
-        }
-    }
-
     pub(super) fn store(&mut self, name: &'a str, init: bool, v: Reg) {
         self.store_at(name, init, 0, v);
     }

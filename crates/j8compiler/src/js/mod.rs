@@ -1,4 +1,4 @@
-//! The compiler for the new instruction set (Discussion #153): three-address code, no accumulator.
+//! JS ⇒ the instruction set of Discussion #153: three-address code, no accumulator.
 //!
 //! Destination-driven: `expr(e, dst)` leaves the value of `e` in `dst`, `value(e)` in a register of its choice,
 //! `effect(e)` nowhere. Contexts live in registers like everything else: entering a scope with a context puts the new
@@ -6,8 +6,8 @@
 //!
 //! Calls use the Lua window: the callee in `base`, the receiver in `base + 1`, the arguments after them.
 //!
-//! The scope analysis (`crate::scope`), the completion rewriter, the module layout and the function flavors are shared
-//! with the old compiler, which this one replaces on branch 0.7.
+//! The scope analysis (`crate::scope`), the completion rewriter, the module layout and the function flavors live
+//! beside it in the crate.
 
 mod call;
 mod class;
@@ -175,7 +175,6 @@ struct Frame<'a> {
     flavor: Flavor,
     default_constructor: bool,
     length: u16,
-    formals: u16,
     scope: Option<ScopeInfo>,
     /// The context the function's closure was created in (`ctx.of r0`).
     outer: Reg,
@@ -212,7 +211,6 @@ impl Frame<'_> {
             flavor,
             default_constructor: false,
             length: 0,
-            formals,
             scope: None,
             outer,
             controls: Vec::new(),

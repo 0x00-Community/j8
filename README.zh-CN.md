@@ -20,7 +20,7 @@
 
 用 Rust 写的 JavaScript 引擎, 分层同 V8:
 
-- **字节码:** 所有 JS (含 `eval`、`Function`) 先编成 V8 Ignition 字节码, 逐字节一致; 没有 AST 解释层.
+- **字节码:** 所有 JS (含 `eval`、`Function`) 先编成定长三地址字节码, 与 WebAssembly 共用同一套指令; 没有 AST 解释层.
 - **JIT:** 热函数和热循环建成推测式 SSA 图, 出 x86-64 / AArch64 机器码.
 - **堆:** [paragc](https://crates.io/crates/paragc); 没有 `'static`, 没有全局状态.
 - **解析:** oxc.
@@ -77,7 +77,7 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 |---|---|
 | `j8` | 根包: 按 feature 重新导出下面各 crate, 以及绑定宏 |
 | `j8framework` | 核心类型与 trait: `Isolate`、`Scope`、`Context`、`Value`、`Platform`、`Intrinsics`, JS 运算语义 |
-| `j8bytecode` | Ignition 字节码, 编码 / 解码 (表格从 V8 头文件生成) |
+| `j8bytecode` | JS 与 WebAssembly 共用的指令集, 文本汇编 / 打印 |
 | `j8compiler` | JS ⇒ 字节码 |
 | `j8executor` | 字节码执行器、事件循环 |
 | `j8jit` | JIT 层 |

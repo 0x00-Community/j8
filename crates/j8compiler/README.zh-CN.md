@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[j8](https://github.com/0x00-Community/j8) 的编译器：JavaScript ⇒ j8 字节码（`j8bytecode::Module`），用
+[j8](https://github.com/0x00-Community/j8) 的编译器：JavaScript ⇒ j8 字节码（`j8bytecode::Unit`），用
 [oxc](https://oxc.rs) 解析。所有 JS 运行前都先过这里——脚本、ES 模块、动态代码（`eval`、`Function`）；不设 AST 解释层。
 
 WebAssembly 走同一条路：`CompileWasm::compile_wasm` 用 [wasmparser](https://crates.io/crates/wasmparser)
@@ -21,12 +21,12 @@ WebAssembly 走同一条路：`CompileWasm::compile_wasm` 用 [wasmparser](https
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CodeKind, Source};
 
-let module = j8bytecode::Module::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
-let (module, info) = j8bytecode::Module::compile_module(&source, DebugInfo::Omit)?;  // ES 模块，连同导入 / 导出信息
+let unit = j8bytecode::Unit::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
+let (unit, info) = j8bytecode::Unit::compile_module(&source, DebugInfo::Omit)?;  // ES 模块，连同导入 / 导出信息
 ```
 
 `Compile::compile_direct` 按调用点的作用域表编直接 eval 的代码。`DebugInfo::Record` 另外为调试器记下语句位置和局部变量名
-（`BytecodeArray::debug`）。这些都由 `j8executor` 自己调用，宿主一般不直接用。
+（`Code::debug`）。这些都由 `j8executor` 自己调用，宿主一般不直接用。
 
 ## 许可
 

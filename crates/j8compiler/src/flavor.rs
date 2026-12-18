@@ -1,4 +1,4 @@
-//! What kind of function is being compiled, shared by both compilers while branch 0.7 replaces the old one.
+//! What kind of function is being compiled.
 
 use oxc_ast::ast::{Class, Directive, Expression, Function as AstFunction, Statement};
 use j8bytecode::FunctionKind;

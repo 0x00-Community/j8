@@ -20,8 +20,8 @@
 | crate | Role |
 |---|---|
 | `j8framework` | the core: the traits each layer implements (`Platform`, `Invoke`, `Intrinsics`) and the shared structs (`Isolate`, `Scope`, `Scope`, `Context`, `Value`, the object model, host objects). JS operation semantics hang off `Scope`. Depends on no other layer |
-| `j8bytecode` | bytecode definitions, byte for byte V8 Ignition's; the dependency root, depends on no other j8 crate |
-| `j8compiler` | JS ⇒ bytecode (oxc parses; code generation after V8's `BytecodeGenerator`) |
+| `j8bytecode` | the instruction set shared by JS and WebAssembly; the dependency root, depends on no other j8 crate |
+| `j8compiler` | JS / WebAssembly ⇒ bytecode (oxc parses JS; destination-driven code generation) |
 | `j8executor` | the bytecode executor `Executor<'p>` (`eval`, resumable `start` / `resume`), with inline caches, sliced execution, the JIT hook and the event loops that drive it |
 | `j8jit` | the speculative JIT (x86-64 Unix and Windows): implements the executor's `Tier` |
 | `j8builtins` | the standard built-in objects: implements `Intrinsics` |
@@ -57,11 +57,11 @@ Take `dune -p 'let s = 0; for (let i = 0; i < 1e6; i++) s += i; s'`:
    preludes ([Building a host](embedding.md)).
 2. **Compile.** The executor hands the source to `j8compiler`: oxc parses and checks it (early errors are
    `SyntaxError`s here), scope analysis decides whether each variable lives in a register, a context slot or on the
-   global object, and the generator emits bytecode after V8's `BytecodeGenerator`. The result is a
-   `j8bytecode::Module` (a list of `SharedFunction`s, each with a `BytecodeArray`). When many runtimes run the same
+   global object, and the code generator emits three-address instructions. The result is a
+   `j8bytecode::Unit` (a list of `Function`s, each with its `Code`). When many runtimes run the same
    preludes, a `CodeCache` compiles each source once ([Executor](executor.md)).
-3. **Interpret.** The executor decodes the bytecode into threaded code: every instruction carries the handler that runs
-   it, and handlers jump straight to each other. Property accesses hit inline caches keyed by shape. Every thousand or
+3. **Interpret.** The executor runs the instructions one 64-bit word at a time, reading registers from the frame's
+   window. Property accesses hit inline caches keyed by shape. Every thousand or
    so instructions it checks the event queue, every ten thousand it yields (slicing), giving the heap a chance to
    collect.
 4. **Tier up.** Every backward jump of the loop is counted. Past the threshold the executor asks the `Tier`: the JIT

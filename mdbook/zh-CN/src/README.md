@@ -1,7 +1,7 @@
 # 前言
 
 这本书完整讲解 [j8](https://github.com/0x00-Community/j8)：一个用 Rust 从头写的 JavaScript 引擎，照着 V8 的分层来——
-JS 先编成与 V8 Ignition 逐字节一致的字节码，由执行器解释，热函数和热循环交给推测式 JIT 出 x86-64 机器码；堆是
+JS 先编成与 WebAssembly 共用的定长寄存器字节码，由执行器解释，热函数和热循环交给推测式 JIT 出 x86-64 机器码；堆是
 [paragc](https://crates.io/crates/paragc)。
 
 ## 安装 dune
@@ -28,7 +28,7 @@ npm install -g @jabberwocky238/dune                              # 有 npm 的�
 
 - 路径都相对 j8 仓库根，如 `crates/j8executor/src/ic.rs`。
 - 文中「V8」指 V8 引擎本身；j8 对齐的版本是 rusty_v8 152.2.0 里的 V8 15.2.124。
-- 本书描述的是仓库 **main 分支**（2026 年 11 月）。crates.io 上的 j8 0.4.0 早于 V8 字节码与推测式 JIT，下一个版本才包含它们。
+- 本书描述的是仓库的开发分支；crates.io 上的版本可能落后于它。
 - 数字（test262 通过数、基准耗时）写的是本书编写时的状态，以仓库为准。
 
 本书源码在仓库的 `mdbook/` 目录，发现错误欢迎直接提 PR。
