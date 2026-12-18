@@ -83,8 +83,11 @@ struct ExecutionData {
     generator: Option<u16>,
     /// Instructions a debugger breaks at.
     armed: Box<[Cell<bool>]>,
-    /// Each instruction's handler (direct threading).
-    handlers: Box<[interp::Handler]>,
+    /// Each instruction's handler (direct threading), rewritten in place: see `record_types`.
+    handlers: Box<[Cell<interp::Handler>]>,
+    /// The handlers record type histories. Only a tier reads them, so the handlers start without and an executor with
+    /// a tier rewrites them before it interprets the code ([`ExecutionData::record_types`]).
+    records: Cell<bool>,
 }
 
 impl ExecutionData {
@@ -120,7 +123,18 @@ impl ExecutionData {
             keeps_args,
             generator,
             armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
-            handlers: code.insns.iter().map(|&w| interp::handler_of(w)).collect(),
+            handlers: code.insns.iter().map(|&w| Cell::new(interp::handler_of(w, false))).collect(),
+            records: Cell::new(false),
+        }
+    }
+
+    /// From now on the instructions record their type histories, for a tier.
+    #[inline]
+    fn record_types(&self, code: &j8bytecode::Code) {
+        if !self.records.replace(true) {
+            for (h, &w) in self.handlers.iter().zip(&code.insns) {
+                h.set(interp::handler_of(w, true));
+            }
         }
     }
 
@@ -1488,6 +1502,9 @@ impl Executor<'_> {
             let generation = a.mc.generation();
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let prepared = loaded.prepared();
+            if self.tier.is_some() {
+                prepared.record_types(&loaded.func.code);
+            }
             let insns = &loaded.func.code.insns;
             loop {
                 let f = st.f_mut();
@@ -1498,7 +1515,7 @@ impl Executor<'_> {
                 if self.debug.is_some() && prepared.armed[at].get() {
                     self.debug_break(a, st, st.level(), false);
                 }
-                let Some(&h) = prepared.handlers.get(at) else { unreachable!("one handler per instruction") };
+                let Some(h) = prepared.handlers.get(at).map(Cell::get) else { unreachable!("one handler per instruction") };
                 match h(self, a, st, loaded, prepared, w, budget, generation)? {
                     Flow::Next if a.mc.generation() == generation => {}
                     Flow::Next | Flow::Frame => break,

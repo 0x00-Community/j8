@@ -725,7 +725,7 @@ fn handler<'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool>(exe: &Executor
     if matches!(flow, Flow::Next) && a.mc.generation() == generation {
         let f = st.f_mut();
         let at = f.pc;
-        if let (Some(&w), Some(&h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at))
+        if let (Some(&w), Some(h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at).map(core::cell::Cell::get))
             && !(exe.debug.is_some() && prepared.armed[at].get())
         {
             f.insn = at;
@@ -1063,8 +1063,8 @@ const RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
     .with(Op::ReThrow.code() as usize, handler::<{ Op::ReThrow.code() }, false>)
     .with(Op::SwapPendingMessage.code() as usize, handler::<{ Op::SwapPendingMessage.code() }, false>);
 
-/// The handler of instruction `w`.
-pub(crate) fn handler_of(w: Insn) -> Handler {
+/// The handler of instruction `w`; `record`: a tier reads the type histories.
+pub(crate) fn handler_of(w: Insn, record: bool) -> Handler {
     let code = ((w.bits() >> 4) & 0xFFF) as usize;
-    if w.tier() == Tier::Raw { RAW[code] } else { RECORDING[code] }
+    if record && w.tier() != Tier::Raw { RECORDING[code] } else { RAW[code] }
 }
