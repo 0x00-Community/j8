@@ -353,6 +353,11 @@ impl<'a> Compiler<'a, '_> {
                     Some(init) => self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?,
                     None => {}
                 }
+                if let Some((i, limit)) = self.counter(f) {
+                    self.counted_loop(f, label, i, limit)?;
+                    self.leave();
+                    return Ok(());
+                }
                 let header = self.e().loop_header();
                 self.push_jump(label, true, true);
                 let mut exit = Label::default();
@@ -490,6 +495,62 @@ impl<'a> Compiler<'a, '_> {
 
     pub(super) fn push_jump(&mut self, label: Option<&'a str>, breakable: bool, continuable: bool) {
         self.frame().controls.push(Control::Jump(Jump { label, breakable, continuable, breaks: Label::default(), continues: Label::default() }));
+    }
+
+    /// `for (let i = <number>; i < n; i++)` where nothing else assigns `i` and `i` lives in a register: `i` is always a
+    /// number, so `i++; i < n` is `loopinc`. `n` is a number literal or a register variable (read after the body,
+    /// as the test would).
+    fn counter(&self, f: &'a oxc_ast::ast::ForStatement<'a>) -> Option<(Reg, Option<Reg>)> {
+        use oxc_ast::ast::{BinaryOperator, Expression, SimpleAssignmentTarget, UpdateOperator};
+        let Some(ForStatementInit::VariableDeclaration(d)) = &f.init else { return None };
+        let [decl] = d.declarations.as_slice() else { return None };
+        let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
+        if d.kind != VariableDeclarationKind::Let || !matches!(decl.init, Some(Expression::NumericLiteral(_))) || !self.written_once.contains(&id.symbol_id.get()?) {
+            return None;
+        }
+        let Some(Expression::UpdateExpression(u)) = &f.update else { return None };
+        let SimpleAssignmentTarget::AssignmentTargetIdentifier(target) = &u.argument else { return None };
+        let Some(Expression::BinaryExpression(b)) = &f.test else { return None };
+        let Expression::Identifier(left) = &b.left else { return None };
+        if u.operator != UpdateOperator::Increment || b.operator != BinaryOperator::LessThan || target.name != id.name || left.name != id.name {
+            return None;
+        }
+        let i = self.register_of(id.name.as_str(), b.span.start)?;
+        let limit = match &b.right {
+            Expression::NumericLiteral(_) => None,
+            Expression::Identifier(n) if n.name != id.name => Some(self.register_of(n.name.as_str(), b.span.start)?),
+            _ => return None,
+        };
+        Some((i, limit))
+    }
+
+    /// The body of a `for` loop `counter` matched: `jnlt i, n, exit; body: …; loopinc i, n, body`.
+    fn counted_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, label: Option<&'a str>, i: Reg, limit: Option<Reg>) -> Result<(), Error> {
+        use oxc_ast::ast::Expression;
+        let (Some(Expression::BinaryExpression(b)), Some(u)) = (&f.test, &f.update) else { unreachable!("a counter loop has a test and an update") };
+        self.push_jump(label, true, true);
+        let n = match limit {
+            Some(n) => n,
+            None => {
+                let t = self.temp();
+                self.expr(&b.right, t)?;
+                t
+            }
+        };
+        let mut exit = Label::default();
+        self.at(b.span.start);
+        self.e().branch(Op::JumpIfNotLt, i.0, n.0, &mut exit);
+        let header = self.e().loop_header();
+        self.statement(&f.body)?;
+        self.bind_continues();
+        self.at(u.span().start);
+        self.e().branch_back(Op::LoopInc, Tier::Generic, i.0, n.0, header);
+        self.bind(&mut exit);
+        if limit.is_none() {
+            self.release(n);
+        }
+        self.pop_jump();
+        Ok(())
     }
 
     pub(super) fn bind_continues(&mut self) {

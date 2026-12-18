@@ -263,6 +263,8 @@ pub(crate) struct Compiler<'a, 's> {
     suspends: HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
     completion_reset: HashSet<u32>,
+    /// The symbols assigned in exactly one place.
+    written_once: HashSet<oxc_syntax::symbol::SymbolId>,
     for_init_text: Option<&'a str>,
     classes: Vec<ClassInfo<'a>>,
     next_home: Option<&'static str>,
@@ -282,7 +284,7 @@ fn pending() -> Function {
 
 impl<'a, 's> Compiler<'a, 's> {
     fn new(src: &'s Source<'s>, alloc: &'a Allocator, r: Resolver<'a>, hidden: bool, debug: DebugInfo, long: bool) -> Self {
-        let Resolver { captured, used, eval_fns, eval_this, suspends, .. } = r;
+        let Resolver { captured, used, eval_fns, eval_this, suspends, written_once, .. } = r;
         Self {
             src,
             alloc,
@@ -298,6 +300,7 @@ impl<'a, 's> Compiler<'a, 's> {
             suspends,
             completion_assign: HashSet::new(),
             completion_reset: HashSet::new(),
+            written_once,
             for_init_text: None,
             classes: Vec::new(),
             next_home: None,
@@ -360,10 +363,16 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
-        let r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
+        let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
+        r.written_once = Self::written_once(scoping);
         let mut c = Compiler::new(src, &allocator, r, hidden, debug, long);
         c.script(program, local.as_ref(), strict, direct_parameters, caller)?;
         Ok((!c.overflow).then_some(Unit { functions: c.unit }))
+    }
+
+    /// The symbols with exactly one write reference.
+    fn written_once(scoping: &oxc_semantic::Scoping) -> HashSet<oxc_syntax::symbol::SymbolId> {
+        scoping.symbol_ids().filter(|&id| scoping.get_resolved_references(id).filter(|r| r.is_write()).count() == 1).collect()
     }
 
     pub(crate) fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Unit, ModuleInfo), Error> {
@@ -393,7 +402,8 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Layout::of(program);
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
+        let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
+        r.written_once = Self::written_once(scoping);
         let suspend_count = r.suspend_count;
         let mut c = Compiler::new(src, &allocator, r, false, debug, long);
         let bound = names
