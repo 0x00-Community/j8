@@ -2144,9 +2144,13 @@ impl<'e, 'p> Builder<'e, 'p> {
             Bc::Sne | Bc::JumpIfNe | Bc::JumpIfNeImm | Bc::FNe | Bc::JumpIfFNe => (CompareOp::StrictEq, true),
             Bc::LooseEq => (CompareOp::Eq, false),
             Bc::Slt | Bc::JumpIfLt | Bc::JumpIfLtImm | Bc::FLt | Bc::JumpIfFLt => (CompareOp::Lt, false),
+            Bc::JumpIfNotLt | Bc::JumpIfNotLtImm => (CompareOp::Lt, true),
             Bc::Sle | Bc::JumpIfLe | Bc::JumpIfLeImm | Bc::FLe | Bc::JumpIfFLe => (CompareOp::Le, false),
+            Bc::JumpIfNotLe | Bc::JumpIfNotLeImm => (CompareOp::Le, true),
             Bc::Sgt | Bc::JumpIfGt | Bc::JumpIfGtImm | Bc::FGt | Bc::JumpIfFGt => (CompareOp::Gt, false),
+            Bc::JumpIfNotGt | Bc::JumpIfNotGtImm => (CompareOp::Gt, true),
             Bc::Sge | Bc::JumpIfGe | Bc::JumpIfGeImm | Bc::FGe | Bc::JumpIfFGe => (CompareOp::Ge, false),
+            Bc::JumpIfNotGe | Bc::JumpIfNotGeImm => (CompareOp::Ge, true),
             _ => return None,
         })
     }
@@ -2265,18 +2269,20 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let v = self.comparison(act, st, cmp, negate, l, r, pc)?;
                 Self::set_reg(st, d, v)?;
             }
-            Bc::JumpIfEq | Bc::JumpIfNe | Bc::JumpIfLt | Bc::JumpIfLe | Bc::JumpIfGt | Bc::JumpIfGe | Bc::JumpIfFEq | Bc::JumpIfFNe | Bc::JumpIfFLt | Bc::JumpIfFLe | Bc::JumpIfFGt | Bc::JumpIfFGe => {
+            Bc::JumpIfEq | Bc::JumpIfNe | Bc::JumpIfLt | Bc::JumpIfLe | Bc::JumpIfGt | Bc::JumpIfGe | Bc::JumpIfFEq | Bc::JumpIfFNe | Bc::JumpIfFLt | Bc::JumpIfFLe | Bc::JumpIfFGt | Bc::JumpIfFGe | Bc::JumpIfNotLt | Bc::JumpIfNotLe | Bc::JumpIfNotGt | Bc::JumpIfNotGe => {
                 let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
-                let flag = self.comparison(act, st, cmp, negate, l, r, pc)?;
-                return Ok(Flow::Branch(flag, branch_to, true));
+                // A negated compare branches on the compare being false: no `not`.
+                let flag = self.comparison(act, st, cmp, false, l, r, pc)?;
+                return Ok(Flow::Branch(flag, branch_to, !negate));
             }
-            Bc::JumpIfEqImm | Bc::JumpIfNeImm | Bc::JumpIfLtImm | Bc::JumpIfLeImm | Bc::JumpIfGtImm | Bc::JumpIfGeImm => {
+            Bc::JumpIfEqImm | Bc::JumpIfNeImm | Bc::JumpIfLtImm | Bc::JumpIfLeImm | Bc::JumpIfGtImm | Bc::JumpIfGeImm | Bc::JumpIfNotLtImm | Bc::JumpIfNotLeImm | Bc::JumpIfNotGtImm | Bc::JumpIfNotGeImm => {
                 let l = Self::reg(st, a)?;
                 let r = self.int(i32::from(b.cast_signed()));
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
-                let flag = self.comparison(act, st, cmp, negate, l, r, pc)?;
-                return Ok(Flow::Branch(flag, branch_to, true));
+                // A negated compare branches on the compare being false: no `not`.
+                let flag = self.comparison(act, st, cmp, false, l, r, pc)?;
+                return Ok(Flow::Branch(flag, branch_to, !negate));
             }
             Bc::Jump => return Ok(Flow::Jump(branch_to)),
             Bc::JumpLong => return Ok(Flow::Jump(target(i64::from(w.imm32().cast_signed())))),

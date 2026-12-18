@@ -136,6 +136,14 @@ impl Executor<'_> {
             Op::JumpIfLeImm => branch(st, Self::compare(a, CompareOp::Le, st.regs[x], Self::imm(w))?),
             Op::JumpIfGtImm => branch(st, Self::compare(a, CompareOp::Gt, st.regs[x], Self::imm(w))?),
             Op::JumpIfGeImm => branch(st, Self::compare(a, CompareOp::Ge, st.regs[x], Self::imm(w))?),
+            Op::JumpIfNotLt => branch(st, !Self::compare(a, CompareOp::Lt, st.regs[x], st.regs[y])?),
+            Op::JumpIfNotLe => branch(st, !Self::compare(a, CompareOp::Le, st.regs[x], st.regs[y])?),
+            Op::JumpIfNotGt => branch(st, !Self::compare(a, CompareOp::Gt, st.regs[x], st.regs[y])?),
+            Op::JumpIfNotGe => branch(st, !Self::compare(a, CompareOp::Ge, st.regs[x], st.regs[y])?),
+            Op::JumpIfNotLtImm => branch(st, !Self::compare(a, CompareOp::Lt, st.regs[x], Self::imm(w))?),
+            Op::JumpIfNotLeImm => branch(st, !Self::compare(a, CompareOp::Le, st.regs[x], Self::imm(w))?),
+            Op::JumpIfNotGtImm => branch(st, !Self::compare(a, CompareOp::Gt, st.regs[x], Self::imm(w))?),
+            Op::JumpIfNotGeImm => branch(st, !Self::compare(a, CompareOp::Ge, st.regs[x], Self::imm(w))?),
             Op::JumpTable => {
                 if let Some(n) = st.regs[x].as_number()
                     && n.fract() == 0.0
@@ -803,6 +811,14 @@ const RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Ha
     .with(Op::JumpIfLeImm.code() as usize, handler::<{ Op::JumpIfLeImm.code() }, true>)
     .with(Op::JumpIfGtImm.code() as usize, handler::<{ Op::JumpIfGtImm.code() }, true>)
     .with(Op::JumpIfGeImm.code() as usize, handler::<{ Op::JumpIfGeImm.code() }, true>)
+    .with(Op::JumpIfNotLt.code() as usize, handler::<{ Op::JumpIfNotLt.code() }, true>)
+    .with(Op::JumpIfNotLe.code() as usize, handler::<{ Op::JumpIfNotLe.code() }, true>)
+    .with(Op::JumpIfNotGt.code() as usize, handler::<{ Op::JumpIfNotGt.code() }, true>)
+    .with(Op::JumpIfNotGe.code() as usize, handler::<{ Op::JumpIfNotGe.code() }, true>)
+    .with(Op::JumpIfNotLtImm.code() as usize, handler::<{ Op::JumpIfNotLtImm.code() }, true>)
+    .with(Op::JumpIfNotLeImm.code() as usize, handler::<{ Op::JumpIfNotLeImm.code() }, true>)
+    .with(Op::JumpIfNotGtImm.code() as usize, handler::<{ Op::JumpIfNotGtImm.code() }, true>)
+    .with(Op::JumpIfNotGeImm.code() as usize, handler::<{ Op::JumpIfNotGeImm.code() }, true>)
     .with(Op::JumpTable.code() as usize, handler::<{ Op::JumpTable.code() }, true>)
     .with(Op::Return.code() as usize, handler::<{ Op::Return.code() }, true>)
     .with(Op::Debugger.code() as usize, handler::<{ Op::Debugger.code() }, true>)
@@ -961,6 +977,14 @@ const RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
     .with(Op::JumpIfLeImm.code() as usize, handler::<{ Op::JumpIfLeImm.code() }, false>)
     .with(Op::JumpIfGtImm.code() as usize, handler::<{ Op::JumpIfGtImm.code() }, false>)
     .with(Op::JumpIfGeImm.code() as usize, handler::<{ Op::JumpIfGeImm.code() }, false>)
+    .with(Op::JumpIfNotLt.code() as usize, handler::<{ Op::JumpIfNotLt.code() }, false>)
+    .with(Op::JumpIfNotLe.code() as usize, handler::<{ Op::JumpIfNotLe.code() }, false>)
+    .with(Op::JumpIfNotGt.code() as usize, handler::<{ Op::JumpIfNotGt.code() }, false>)
+    .with(Op::JumpIfNotGe.code() as usize, handler::<{ Op::JumpIfNotGe.code() }, false>)
+    .with(Op::JumpIfNotLtImm.code() as usize, handler::<{ Op::JumpIfNotLtImm.code() }, false>)
+    .with(Op::JumpIfNotLeImm.code() as usize, handler::<{ Op::JumpIfNotLeImm.code() }, false>)
+    .with(Op::JumpIfNotGtImm.code() as usize, handler::<{ Op::JumpIfNotGtImm.code() }, false>)
+    .with(Op::JumpIfNotGeImm.code() as usize, handler::<{ Op::JumpIfNotGeImm.code() }, false>)
     .with(Op::JumpTable.code() as usize, handler::<{ Op::JumpTable.code() }, false>)
     .with(Op::Return.code() as usize, handler::<{ Op::Return.code() }, false>)
     .with(Op::Debugger.code() as usize, handler::<{ Op::Debugger.code() }, false>)

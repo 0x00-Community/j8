@@ -316,6 +316,30 @@ pub enum Op {
     /// Branch when `a >= imm16`.
     #[op(code = 0x061, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jge.ri", args = [reg, imm, off])]
     JumpIfGeImm,
+    /// Branch unless `a < b`: also when either is NaN.
+    #[op(code = 0x078, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnlt")]
+    JumpIfNotLt,
+    /// Branch unless `a <= b`: also when either is NaN.
+    #[op(code = 0x079, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnle")]
+    JumpIfNotLe,
+    /// Branch unless `a > b`: also when either is NaN.
+    #[op(code = 0x07a, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jngt")]
+    JumpIfNotGt,
+    /// Branch unless `a >= b`: also when either is NaN.
+    #[op(code = 0x07b, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnge")]
+    JumpIfNotGe,
+    /// Branch unless `a < imm16`: also when `a` is NaN.
+    #[op(code = 0x07c, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnlt.ri", args = [reg, imm, off])]
+    JumpIfNotLtImm,
+    /// Branch unless `a <= imm16`: also when `a` is NaN.
+    #[op(code = 0x07d, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnle.ri", args = [reg, imm, off])]
+    JumpIfNotLeImm,
+    /// Branch unless `a > imm16`: also when `a` is NaN.
+    #[op(code = 0x07e, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jngt.ri", args = [reg, imm, off])]
+    JumpIfNotGtImm,
+    /// Branch unless `a >= imm16`: also when `a` is NaN.
+    #[op(code = 0x07f, fmt = B, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "jnge.ri", args = [reg, imm, off])]
+    JumpIfNotGeImm,
     /// Branch on unsigned i32 `lt`.
     #[op(code = 0x062, fmt = B, ext = Base, tiers = [raw], asm = "jltu")]
     JumpIfLtU,

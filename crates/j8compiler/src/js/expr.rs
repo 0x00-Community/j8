@@ -113,6 +113,15 @@ impl<'a> Compiler<'a, '_> {
             Op::JumpIfNe => Some(Op::JumpIfEq),
             Op::JumpIfEqImm => Some(Op::JumpIfNeImm),
             Op::JumpIfNeImm => Some(Op::JumpIfEqImm),
+            // `!(a < b)` is not `a >= b` (NaN): its own instruction
+            Op::JumpIfLt => Some(Op::JumpIfNotLt),
+            Op::JumpIfLe => Some(Op::JumpIfNotLe),
+            Op::JumpIfGt => Some(Op::JumpIfNotGt),
+            Op::JumpIfGe => Some(Op::JumpIfNotGe),
+            Op::JumpIfLtImm => Some(Op::JumpIfNotLtImm),
+            Op::JumpIfLeImm => Some(Op::JumpIfNotLeImm),
+            Op::JumpIfGtImm => Some(Op::JumpIfNotGtImm),
+            Op::JumpIfGeImm => Some(Op::JumpIfNotGeImm),
             _ => None,
         }
     }
