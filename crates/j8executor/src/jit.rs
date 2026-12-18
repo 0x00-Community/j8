@@ -461,6 +461,12 @@ impl Executor<'_> {
     pub(crate) fn tier_enter<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<bool, Error> {
         let Some(t) = &self.tier else { return Ok(false) };
         let l: &Loaded = unsafe { st.f().loaded.get() };
+        // The top level of a script, module or eval stays interpreted, as it did when only calls entered the tier: a
+        // native it calls (eval, a host's runScript) would otherwise run under the tier's raw frame for as long as it
+        // runs, and its safe calls could never collect.
+        if l.id.0 == l.base + j8bytecode::Unit::MAIN {
+            return Ok(false);
+        }
         let n = l.calls.get().saturating_add(1);
         l.calls.set(n);
         if l.tier.get() == 0 && n < t.threshold() {
