@@ -170,7 +170,8 @@ struct Loaded {
     no_prototype: bool,
     wraps_this: bool,
     instance_size: Cell<u8>,
-    prototype: ic::Ic,
+    /// The `prototype` load of `new`, made on the first construction: most functions are never constructed.
+    prototype: OnceCell<Box<ic::Ic>>,
     /// Calls since the tier last looked at the function.
     calls: Cell<u32>,
     /// The tier's word (see `JitFunction::tier_word`).
@@ -230,7 +231,7 @@ impl Loaded {
             no_prototype: !normal && !generator,
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
-            prototype: ic::Ic::default(),
+            prototype: OnceCell::new(),
             calls: Cell::new(0),
             tier: Cell::new(0),
             jit_shapes: RefCell::new(Vec::new()),
@@ -337,7 +338,9 @@ unsafe impl j8framework::Trace for Loaded {
             prepared.globals.iter().for_each(|ic| ic.trace_keys(t));
             prepared.literals.iter().filter_map(Cell::get).for_each(|k| k.trace(t));
         }
-        self.prototype.trace_keys(t);
+        if let Some(prototype) = self.prototype.get() {
+            prototype.trace_keys(t);
+        }
         let cells = [&self.function_shape, &self.prototype_shape].into_iter();
         cells.filter_map(Cell::get).for_each(|k| k.trace(t));
         if let Some(u) = self.unit.get() {
@@ -938,14 +941,17 @@ impl Executor<'_> {
 
     fn create_this<'scope>(a: &mut Scope<'scope, '_>, ctor: &Loaded, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let proto = match new_target.kind() {
-            ValueKind::Object(o) => match ctor.prototype.get(o) {
-                Some(v) => v,
-                None => {
-                    let v = a.get_named(new_target, "prototype")?;
-                    ctor.prototype.fill_get(a.mc, o, "prototype");
-                    v
+            ValueKind::Object(o) => {
+                let prototype = ctor.prototype.get_or_init(Box::default);
+                match prototype.get(o) {
+                    Some(v) => v,
+                    None => {
+                        let v = a.get_named(new_target, "prototype")?;
+                        prototype.fill_get(a.mc, o, "prototype");
+                        v
+                    }
                 }
-            },
+            }
             _ => a.get_named(new_target, "prototype")?,
         };
         let proto = proto.as_object().unwrap_or(a.context.object_proto);

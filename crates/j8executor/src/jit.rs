@@ -169,7 +169,7 @@ impl<'e> Function<'e> {
 
     /// The feedback of `prototype` loads from the function: what `new` reads.
     pub fn prototype(self) -> Option<PropertyFeedback> {
-        self.0.prototype.feedback()
+        self.0.prototype.get()?.feedback()
     }
 
     pub fn instance_size(self) -> usize {
