@@ -195,9 +195,6 @@ impl Collators {
         settings.resolved(a)
     }
 
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
-    }
 
     pub(crate) fn locale_compare<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if this.is_nullish() {

@@ -86,31 +86,31 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(intl, "getCanonicalLocales", Intl::get_canonical_locales, 1);
         self.method(intl, "supportedValuesOf", Intl::supported_values_of, 1);
 
-        let collator = self.service(intl, "Collator", Collators::construct, Some(Collators::supported_locales_of), "Intl.Collator", 0);
+        let collator = self.service(intl, "Collator", Collators::construct, Some(Tags::supported_locales_of), "Intl.Collator", 0);
         self.getter(collator, "compare", Collators::compare);
         self.method(collator, "resolvedOptions", Collators::resolved_options, 0);
 
-        let number = self.service(intl, "NumberFormat", NumberFormats::construct, Some(NumberFormats::supported_locales_of), "Intl.NumberFormat", 0);
+        let number = self.service(intl, "NumberFormat", NumberFormats::construct, Some(Tags::supported_locales_of), "Intl.NumberFormat", 0);
         self.getter(number, "format", NumberFormats::format);
         self.method(number, "formatToParts", NumberFormats::format_to_parts, 1);
         self.method(number, "resolvedOptions", NumberFormats::resolved_options, 0);
 
-        let date = self.service(intl, "DateTimeFormat", DateTimeFormats::construct, Some(DateTimeFormats::supported_locales_of), "Intl.DateTimeFormat", 0);
+        let date = self.service(intl, "DateTimeFormat", DateTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.DateTimeFormat", 0);
         self.getter(date, "format", DateTimeFormats::format);
         self.method(date, "formatToParts", DateTimeFormats::format_to_parts, 1);
         self.method(date, "resolvedOptions", DateTimeFormats::resolved_options, 0);
 
-        let plural = self.service(intl, "PluralRules", PluralRulesBuiltins::construct, Some(PluralRulesBuiltins::supported_locales_of), "Intl.PluralRules", 0);
+        let plural = self.service(intl, "PluralRules", PluralRulesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.PluralRules", 0);
         self.method(plural, "select", PluralRulesBuiltins::select, 1);
         self.method(plural, "selectRange", PluralRulesBuiltins::select_range, 2);
         self.method(plural, "resolvedOptions", PluralRulesBuiltins::resolved_options, 0);
 
-        let list = self.service(intl, "ListFormat", ListFormats::construct, Some(ListFormats::supported_locales_of), "Intl.ListFormat", 0);
+        let list = self.service(intl, "ListFormat", ListFormats::construct, Some(Tags::supported_locales_of), "Intl.ListFormat", 0);
         self.method(list, "format", ListFormats::format, 1);
         self.method(list, "formatToParts", ListFormats::format_to_parts, 1);
         self.method(list, "resolvedOptions", ListFormats::resolved_options, 0);
 
-        let segmenter = self.service(intl, "Segmenter", Segmenters::construct, Some(Segmenters::supported_locales_of), "Intl.Segmenter", 0);
+        let segmenter = self.service(intl, "Segmenter", Segmenters::construct, Some(Tags::supported_locales_of), "Intl.Segmenter", 0);
         let segments = self.plain();
         self.method(segments, "containing", Segmenters::containing, 1);
         let iterator = ObjectData { proto: Some(r.iterator_proto), ..ObjectData::default() }.alloc(self.mc);
@@ -127,16 +127,16 @@ impl<'scope> Installer<'_, 'scope> {
         self.set(segmenter, "segment", segment.into());
         self.method(segmenter, "resolvedOptions", Segmenters::resolved_options, 0);
 
-        let relative = self.service(intl, "RelativeTimeFormat", RelativeTimeFormats::construct, Some(RelativeTimeFormats::supported_locales_of), "Intl.RelativeTimeFormat", 0);
+        let relative = self.service(intl, "RelativeTimeFormat", RelativeTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.RelativeTimeFormat", 0);
         self.method(relative, "format", RelativeTimeFormats::format, 2);
         self.method(relative, "formatToParts", RelativeTimeFormats::format_to_parts, 2);
         self.method(relative, "resolvedOptions", RelativeTimeFormats::resolved_options, 0);
 
-        let names = self.service(intl, "DisplayNames", DisplayNamesBuiltins::construct, Some(DisplayNamesBuiltins::supported_locales_of), "Intl.DisplayNames", 2);
+        let names = self.service(intl, "DisplayNames", DisplayNamesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.DisplayNames", 2);
         self.method(names, "of", DisplayNamesBuiltins::of, 1);
         self.method(names, "resolvedOptions", DisplayNamesBuiltins::resolved_options, 0);
 
-        let duration = self.service(intl, "DurationFormat", DurationFormats::construct, Some(DurationFormats::supported_locales_of), "Intl.DurationFormat", 0);
+        let duration = self.service(intl, "DurationFormat", DurationFormats::construct, Some(Tags::supported_locales_of), "Intl.DurationFormat", 0);
         self.method(duration, "format", DurationFormats::format, 1);
         self.method(duration, "formatToParts", DurationFormats::format_to_parts, 1);
         self.method(duration, "resolvedOptions", DurationFormats::resolved_options, 0);

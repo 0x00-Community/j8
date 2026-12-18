@@ -239,7 +239,4 @@ impl RelativeTimeFormats {
         Ok(o.into())
     }
 
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
-    }
 }
