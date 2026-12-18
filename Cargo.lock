@@ -285,6 +285,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "functable"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3880b6c71830d7238e74cebd6a228b6290f83d67fb4bdded34ff1b419c77a8e0"
+dependencies = [
+ "functable-macros",
+]
+
+[[package]]
+name = "functable-macros"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e272afb3406bfe19f5a949b0fc7ac7c28781e4201d866d7f4c0585569fd83d20"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -820,6 +840,7 @@ dependencies = [
 name = "j8executor"
 version = "0.6.3"
 dependencies = [
+ "functable",
  "j8builtins",
  "j8bytecode",
  "j8compiler",

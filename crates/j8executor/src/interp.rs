@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime, Tier};
 use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
@@ -14,10 +15,13 @@ use crate::{ic, Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded
 const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
 
 impl Executor<'_> {
-    /// Runs one instruction of the running frame; `f.insn` is its index and `f.pc` the next one.
+    /// Runs one instruction of the running frame, operation `OP`; `f.insn` is its index and `f.pc` the next one.
+    /// Monomorphised per operation (see [`HANDLERS`]): the `match` below folds to the one arm, and the operation's
+    /// spec is a constant. `RECORD`: the instruction records its type history (any tier but raw).
     #[expect(clippy::too_many_lines, reason = "one arm per operation")]
-    pub(crate) fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
-        let Some(op) = w.op() else { return Err(a.throw(ErrorKind::Syntax, "an invalid instruction")) };
+    #[inline(always)]
+    fn step_op<'scope, const OP: u16, const RECORD: bool>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+        let op = const { Self::op_of(OP) };
         let f = *st.f();
         let base = f.base;
         let (d, x, y) = (base + usize::from(w.d()), base + usize::from(w.a()), base + usize::from(w.b()));
@@ -27,12 +31,13 @@ impl Executor<'_> {
             st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
         };
         // The type history (Discussion #153, 6a): the operand types now, the result type after the instruction.
-        let history = op.spec().feedback() == FeedbackKind::TypeHistory && w.tier() != Tier::Raw;
+        let history = RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory) };
+        let branchy = const { matches!(Self::op_of(OP).spec().fmt(), Fmt::B) };
         let mut operands = 0;
         if history {
             // `B` names `a, b, off`; the others `d, a, b`.
-            let [p, q, r] = op.spec().args();
-            let (first, second) = if op.spec().fmt() == Fmt::B { (p, q) } else { (q, r) };
+            let [p, q, r] = const { Self::op_of(OP).spec().args() };
+            let (first, second) = if branchy { (p, q) } else { (q, r) };
             let reg = |arg: Arg, i: usize| if arg == Arg::Reg { ic::TypeHistory::of(st.regs[i]) } else { 0 };
             operands = reg(first, x) | reg(second, y);
             prepared.type_history(f.insn).record(operands);
@@ -540,7 +545,7 @@ impl Executor<'_> {
             }
             op => return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic()))),
         }
-        if history && op.spec().fmt() != Fmt::B {
+        if history && !branchy {
             let result = ic::TypeHistory::of(st.regs[d]);
             let overflow = operands == ic::TypeHistory::INT32 && result == ic::TypeHistory::F64;
             prepared.type_history(f.insn).record(result | if overflow { ic::TypeHistory::OVERFLOW } else { 0 });
@@ -686,4 +691,380 @@ impl Executor<'_> {
         args.extend(Self::spread(a, last)?);
         Ok(args)
     }
+}
+
+impl Executor<'_> {
+    /// The operation of code `code`, at compile time.
+    const fn op_of(code: u16) -> Op {
+        match Op::from_code(code) {
+            Some(op) => op,
+            None => panic!("an operation code"),
+        }
+    }
+}
+
+/// `become`: a macro, as the feature gate is checked when the code is parsed, before `cfg` removes it.
+#[cfg(tail_calls)]
+macro_rules! tail {
+    ($call:expr) => {
+        become $call
+    };
+}
+
+/// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
+/// tier, or [`unsupported`]. `generation` is the collector's generation the loop loaded the code at.
+pub(crate) type Handler = for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, Insn, &mut Budget<'b>, u64) -> Result<Flow<'scope>, Error>;
+
+/// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler while the
+/// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
+/// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
+#[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
+fn handler<'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool>(exe: &Executor<'p>, a: &mut Scope<'scope, 'x>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'b>, generation: u64) -> Result<Flow<'scope>, Error> {
+    let flow = exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?;
+    #[cfg(tail_calls)]
+    if matches!(flow, Flow::Next) && a.mc.generation() == generation {
+        let f = st.f_mut();
+        let at = f.pc;
+        if let (Some(&w), Some(&h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at))
+            && !(exe.debug.is_some() && prepared.armed[at].get())
+        {
+            f.insn = at;
+            f.pc = at + 1;
+            tail!(h(exe, a, st, loaded, prepared, w, budget, generation));
+        }
+    }
+    Ok(flow)
+}
+
+/// An instruction the interpreter does not run: an invalid code, or an operation only compiled code has.
+#[cold]
+fn unsupported<'scope>(_: &Executor<'_>, a: &mut Scope<'scope, '_>, _: &mut State<'scope>, _: &Loaded, _: &ExecutionData, w: Insn, _: &mut Budget<'_>, _: u64) -> Result<Flow<'scope>, Error> {
+    Err(match w.op() {
+        Some(op) => a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
+        None => a.throw(ErrorKind::Syntax, "an invalid instruction"),
+    })
+}
+
+const CODES: usize = 1 << 12;
+
+/// The handlers by operation code: generic and guarded instructions record their type history.
+const RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
+    .with(Op::Mov.code() as usize, handler::<{ Op::Mov.code() }, true>)
+    .with(Op::LoadInt.code() as usize, handler::<{ Op::LoadInt.code() }, true>)
+    .with(Op::LoadConst.code() as usize, handler::<{ Op::LoadConst.code() }, true>)
+    .with(Op::LoadUndefined.code() as usize, handler::<{ Op::LoadUndefined.code() }, true>)
+    .with(Op::LoadNull.code() as usize, handler::<{ Op::LoadNull.code() }, true>)
+    .with(Op::LoadTrue.code() as usize, handler::<{ Op::LoadTrue.code() }, true>)
+    .with(Op::LoadFalse.code() as usize, handler::<{ Op::LoadFalse.code() }, true>)
+    .with(Op::LoadHole.code() as usize, handler::<{ Op::LoadHole.code() }, true>)
+    .with(Op::Add.code() as usize, handler::<{ Op::Add.code() }, true>)
+    .with(Op::Sub.code() as usize, handler::<{ Op::Sub.code() }, true>)
+    .with(Op::Mul.code() as usize, handler::<{ Op::Mul.code() }, true>)
+    .with(Op::Div.code() as usize, handler::<{ Op::Div.code() }, true>)
+    .with(Op::FDiv.code() as usize, handler::<{ Op::FDiv.code() }, true>)
+    .with(Op::Mod.code() as usize, handler::<{ Op::Mod.code() }, true>)
+    .with(Op::FRem.code() as usize, handler::<{ Op::FRem.code() }, true>)
+    .with(Op::Exp.code() as usize, handler::<{ Op::Exp.code() }, true>)
+    .with(Op::And.code() as usize, handler::<{ Op::And.code() }, true>)
+    .with(Op::Or.code() as usize, handler::<{ Op::Or.code() }, true>)
+    .with(Op::Xor.code() as usize, handler::<{ Op::Xor.code() }, true>)
+    .with(Op::Shl.code() as usize, handler::<{ Op::Shl.code() }, true>)
+    .with(Op::Sar.code() as usize, handler::<{ Op::Sar.code() }, true>)
+    .with(Op::Shr.code() as usize, handler::<{ Op::Shr.code() }, true>)
+    .with(Op::AddImm.code() as usize, handler::<{ Op::AddImm.code() }, true>)
+    .with(Op::AndImm.code() as usize, handler::<{ Op::AndImm.code() }, true>)
+    .with(Op::OrImm.code() as usize, handler::<{ Op::OrImm.code() }, true>)
+    .with(Op::XorImm.code() as usize, handler::<{ Op::XorImm.code() }, true>)
+    .with(Op::ShlImm.code() as usize, handler::<{ Op::ShlImm.code() }, true>)
+    .with(Op::SarImm.code() as usize, handler::<{ Op::SarImm.code() }, true>)
+    .with(Op::ShrImm.code() as usize, handler::<{ Op::ShrImm.code() }, true>)
+    .with(Op::Neg.code() as usize, handler::<{ Op::Neg.code() }, true>)
+    .with(Op::Not.code() as usize, handler::<{ Op::Not.code() }, true>)
+    .with(Op::Seq.code() as usize, handler::<{ Op::Seq.code() }, true>)
+    .with(Op::Sne.code() as usize, handler::<{ Op::Sne.code() }, true>)
+    .with(Op::LooseEq.code() as usize, handler::<{ Op::LooseEq.code() }, true>)
+    .with(Op::Slt.code() as usize, handler::<{ Op::Slt.code() }, true>)
+    .with(Op::Sle.code() as usize, handler::<{ Op::Sle.code() }, true>)
+    .with(Op::Sgt.code() as usize, handler::<{ Op::Sgt.code() }, true>)
+    .with(Op::Sge.code() as usize, handler::<{ Op::Sge.code() }, true>)
+    .with(Op::Jump.code() as usize, handler::<{ Op::Jump.code() }, true>)
+    .with(Op::JumpLong.code() as usize, handler::<{ Op::JumpLong.code() }, true>)
+    .with(Op::JumpLoop.code() as usize, handler::<{ Op::JumpLoop.code() }, true>)
+    .with(Op::LoopInc.code() as usize, handler::<{ Op::LoopInc.code() }, true>)
+    .with(Op::JumpIfEq.code() as usize, handler::<{ Op::JumpIfEq.code() }, true>)
+    .with(Op::JumpIfNe.code() as usize, handler::<{ Op::JumpIfNe.code() }, true>)
+    .with(Op::JumpIfLt.code() as usize, handler::<{ Op::JumpIfLt.code() }, true>)
+    .with(Op::JumpIfLe.code() as usize, handler::<{ Op::JumpIfLe.code() }, true>)
+    .with(Op::JumpIfGt.code() as usize, handler::<{ Op::JumpIfGt.code() }, true>)
+    .with(Op::JumpIfGe.code() as usize, handler::<{ Op::JumpIfGe.code() }, true>)
+    .with(Op::JumpIfEqImm.code() as usize, handler::<{ Op::JumpIfEqImm.code() }, true>)
+    .with(Op::JumpIfNeImm.code() as usize, handler::<{ Op::JumpIfNeImm.code() }, true>)
+    .with(Op::JumpIfLtImm.code() as usize, handler::<{ Op::JumpIfLtImm.code() }, true>)
+    .with(Op::JumpIfLeImm.code() as usize, handler::<{ Op::JumpIfLeImm.code() }, true>)
+    .with(Op::JumpIfGtImm.code() as usize, handler::<{ Op::JumpIfGtImm.code() }, true>)
+    .with(Op::JumpIfGeImm.code() as usize, handler::<{ Op::JumpIfGeImm.code() }, true>)
+    .with(Op::JumpTable.code() as usize, handler::<{ Op::JumpTable.code() }, true>)
+    .with(Op::Return.code() as usize, handler::<{ Op::Return.code() }, true>)
+    .with(Op::Debugger.code() as usize, handler::<{ Op::Debugger.code() }, true>)
+    .with(Op::Unreachable.code() as usize, handler::<{ Op::Unreachable.code() }, true>)
+    .with(Op::Abort.code() as usize, handler::<{ Op::Abort.code() }, true>)
+    .with(Op::NewClosure.code() as usize, handler::<{ Op::NewClosure.code() }, true>)
+    .with(Op::NewObject.code() as usize, handler::<{ Op::NewObject.code() }, true>)
+    .with(Op::NewObjectEmpty.code() as usize, handler::<{ Op::NewObjectEmpty.code() }, true>)
+    .with(Op::NewArray.code() as usize, handler::<{ Op::NewArray.code() }, true>)
+    .with(Op::NewArrayEmpty.code() as usize, handler::<{ Op::NewArrayEmpty.code() }, true>)
+    .with(Op::NewRegExp.code() as usize, handler::<{ Op::NewRegExp.code() }, true>)
+    .with(Op::GetTemplateObject.code() as usize, handler::<{ Op::GetTemplateObject.code() }, true>)
+    .with(Op::NewMappedArguments.code() as usize, handler::<{ Op::NewMappedArguments.code() }, true>)
+    .with(Op::NewUnmappedArguments.code() as usize, handler::<{ Op::NewUnmappedArguments.code() }, true>)
+    .with(Op::NewRestParameter.code() as usize, handler::<{ Op::NewRestParameter.code() }, true>)
+    .with(Op::GetNamed.code() as usize, handler::<{ Op::GetNamed.code() }, true>)
+    .with(Op::SetNamed.code() as usize, handler::<{ Op::SetNamed.code() }, true>)
+    .with(Op::SetNamedSloppy.code() as usize, handler::<{ Op::SetNamedSloppy.code() }, true>)
+    .with(Op::DefineNamed.code() as usize, handler::<{ Op::DefineNamed.code() }, true>)
+    .with(Op::GetNamedSuper.code() as usize, handler::<{ Op::GetNamedSuper.code() }, true>)
+    .with(Op::GetKeyed.code() as usize, handler::<{ Op::GetKeyed.code() }, true>)
+    .with(Op::SetKeyed.code() as usize, handler::<{ Op::SetKeyed.code() }, true>)
+    .with(Op::SetKeyedSloppy.code() as usize, handler::<{ Op::SetKeyedSloppy.code() }, true>)
+    .with(Op::DefineKeyed.code() as usize, handler::<{ Op::DefineKeyed.code() }, true>)
+    .with(Op::DefineInLiteral.code() as usize, handler::<{ Op::DefineInLiteral.code() }, true>)
+    .with(Op::SetInArrayLiteral.code() as usize, handler::<{ Op::SetInArrayLiteral.code() }, true>)
+    .with(Op::DefineInLiteralNamed.code() as usize, handler::<{ Op::DefineInLiteralNamed.code() }, true>)
+    .with(Op::DefineKeyedNamed.code() as usize, handler::<{ Op::DefineKeyedNamed.code() }, true>)
+    .with(Op::DeleteStrict.code() as usize, handler::<{ Op::DeleteStrict.code() }, true>)
+    .with(Op::DeleteSloppy.code() as usize, handler::<{ Op::DeleteSloppy.code() }, true>)
+    .with(Op::In.code() as usize, handler::<{ Op::In.code() }, true>)
+    .with(Op::InstanceOf.code() as usize, handler::<{ Op::InstanceOf.code() }, true>)
+    .with(Op::LoadGlobal.code() as usize, handler::<{ Op::LoadGlobal.code() }, true>)
+    .with(Op::LoadGlobalTypeof.code() as usize, handler::<{ Op::LoadGlobalTypeof.code() }, true>)
+    .with(Op::StoreGlobal.code() as usize, handler::<{ Op::StoreGlobal.code() }, true>)
+    .with(Op::StoreGlobalSloppy.code() as usize, handler::<{ Op::StoreGlobalSloppy.code() }, true>)
+    .with(Op::LoadLookup.code() as usize, handler::<{ Op::LoadLookup.code() }, true>)
+    .with(Op::LoadLookupTypeof.code() as usize, handler::<{ Op::LoadLookupTypeof.code() }, true>)
+    .with(Op::StoreLookupStrict.code() as usize, handler::<{ Op::StoreLookupStrict.code() }, true>)
+    .with(Op::StoreLookupSloppy.code() as usize, handler::<{ Op::StoreLookupSloppy.code() }, true>)
+    .with(Op::StoreLookupHoisting.code() as usize, handler::<{ Op::StoreLookupHoisting.code() }, true>)
+    .with(Op::InitializeLookupThis.code() as usize, handler::<{ Op::InitializeLookupThis.code() }, true>)
+    .with(Op::DeleteLookup.code() as usize, handler::<{ Op::DeleteLookup.code() }, true>)
+    .with(Op::LoadModule.code() as usize, handler::<{ Op::LoadModule.code() }, true>)
+    .with(Op::StoreModule.code() as usize, handler::<{ Op::StoreModule.code() }, true>)
+    .with(Op::LoadContext.code() as usize, handler::<{ Op::LoadContext.code() }, true>)
+    .with(Op::StoreContext.code() as usize, handler::<{ Op::StoreContext.code() }, true>)
+    .with(Op::ContextUp.code() as usize, handler::<{ Op::ContextUp.code() }, true>)
+    .with(Op::NewFunctionContext.code() as usize, handler::<{ Op::NewFunctionContext.code() }, true>)
+    .with(Op::NewBlockContext.code() as usize, handler::<{ Op::NewBlockContext.code() }, true>)
+    .with(Op::NewCatchContext.code() as usize, handler::<{ Op::NewCatchContext.code() }, true>)
+    .with(Op::NewWithContext.code() as usize, handler::<{ Op::NewWithContext.code() }, true>)
+    .with(Op::ContextOf.code() as usize, handler::<{ Op::ContextOf.code() }, true>)
+    .with(Op::LoadNewTarget.code() as usize, handler::<{ Op::LoadNewTarget.code() }, true>)
+    .with(Op::CheckHole.code() as usize, handler::<{ Op::CheckHole.code() }, true>)
+    .with(Op::CheckSuperCalled.code() as usize, handler::<{ Op::CheckSuperCalled.code() }, true>)
+    .with(Op::CheckSuperNotCalled.code() as usize, handler::<{ Op::CheckSuperNotCalled.code() }, true>)
+    .with(Op::CheckSuperConstructor.code() as usize, handler::<{ Op::CheckSuperConstructor.code() }, true>)
+    .with(Op::TypeOf.code() as usize, handler::<{ Op::TypeOf.code() }, true>)
+    .with(Op::TestTypeOf.code() as usize, handler::<{ Op::TestTypeOf.code() }, true>)
+    .with(Op::TestNull.code() as usize, handler::<{ Op::TestNull.code() }, true>)
+    .with(Op::TestUndefined.code() as usize, handler::<{ Op::TestUndefined.code() }, true>)
+    .with(Op::TestUndetectable.code() as usize, handler::<{ Op::TestUndetectable.code() }, true>)
+    .with(Op::ToBoolean.code() as usize, handler::<{ Op::ToBoolean.code() }, true>)
+    .with(Op::LogicalNot.code() as usize, handler::<{ Op::LogicalNot.code() }, true>)
+    .with(Op::ToNumber.code() as usize, handler::<{ Op::ToNumber.code() }, true>)
+    .with(Op::ToNumeric.code() as usize, handler::<{ Op::ToNumeric.code() }, true>)
+    .with(Op::ToString.code() as usize, handler::<{ Op::ToString.code() }, true>)
+    .with(Op::ToName.code() as usize, handler::<{ Op::ToName.code() }, true>)
+    .with(Op::ToObject.code() as usize, handler::<{ Op::ToObject.code() }, true>)
+    .with(Op::JumpIfTrue.code() as usize, handler::<{ Op::JumpIfTrue.code() }, true>)
+    .with(Op::JumpIfFalse.code() as usize, handler::<{ Op::JumpIfFalse.code() }, true>)
+    .with(Op::JumpIfUndefined.code() as usize, handler::<{ Op::JumpIfUndefined.code() }, true>)
+    .with(Op::JumpIfNotUndefined.code() as usize, handler::<{ Op::JumpIfNotUndefined.code() }, true>)
+    .with(Op::JumpIfNull.code() as usize, handler::<{ Op::JumpIfNull.code() }, true>)
+    .with(Op::JumpIfNotNull.code() as usize, handler::<{ Op::JumpIfNotNull.code() }, true>)
+    .with(Op::JumpIfNullish.code() as usize, handler::<{ Op::JumpIfNullish.code() }, true>)
+    .with(Op::JumpIfNotNullish.code() as usize, handler::<{ Op::JumpIfNotNullish.code() }, true>)
+    .with(Op::JumpIfReceiver.code() as usize, handler::<{ Op::JumpIfReceiver.code() }, true>)
+    .with(Op::Call.code() as usize, handler::<{ Op::Call.code() }, true>)
+    .with(Op::CallNamed.code() as usize, handler::<{ Op::CallNamed.code() }, true>)
+    .with(Op::CallGlobal.code() as usize, handler::<{ Op::CallGlobal.code() }, true>)
+    .with(Op::CallSpread.code() as usize, handler::<{ Op::CallSpread.code() }, true>)
+    .with(Op::Construct.code() as usize, handler::<{ Op::Construct.code() }, true>)
+    .with(Op::ConstructSpread.code() as usize, handler::<{ Op::ConstructSpread.code() }, true>)
+    .with(Op::ConstructForward.code() as usize, handler::<{ Op::ConstructForward.code() }, true>)
+    .with(Op::FindConstructor.code() as usize, handler::<{ Op::FindConstructor.code() }, true>)
+    .with(Op::CallRuntime.code() as usize, handler::<{ Op::CallRuntime.code() }, true>)
+    .with(Op::CallIntrinsic.code() as usize, handler::<{ Op::CallIntrinsic.code() }, true>)
+    .with(Op::CallJsRuntime.code() as usize, handler::<{ Op::CallJsRuntime.code() }, true>)
+    .with(Op::GetIterator.code() as usize, handler::<{ Op::GetIterator.code() }, true>)
+    .with(Op::ForInEnumerate.code() as usize, handler::<{ Op::ForInEnumerate.code() }, true>)
+    .with(Op::ForInPrepare.code() as usize, handler::<{ Op::ForInPrepare.code() }, true>)
+    .with(Op::ForInNext.code() as usize, handler::<{ Op::ForInNext.code() }, true>)
+    .with(Op::JumpIfForInDone.code() as usize, handler::<{ Op::JumpIfForInDone.code() }, true>)
+    .with(Op::SuspendGenerator.code() as usize, handler::<{ Op::SuspendGenerator.code() }, true>)
+    .with(Op::ResumeGenerator.code() as usize, handler::<{ Op::ResumeGenerator.code() }, true>)
+    .with(Op::GeneratorSwitch.code() as usize, handler::<{ Op::GeneratorSwitch.code() }, true>)
+    .with(Op::Throw.code() as usize, handler::<{ Op::Throw.code() }, true>)
+    .with(Op::ReThrow.code() as usize, handler::<{ Op::ReThrow.code() }, true>)
+    .with(Op::SwapPendingMessage.code() as usize, handler::<{ Op::SwapPendingMessage.code() }, true>);
+
+/// The handlers of raw instructions: no feedback.
+const RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
+    .with(Op::Mov.code() as usize, handler::<{ Op::Mov.code() }, false>)
+    .with(Op::LoadInt.code() as usize, handler::<{ Op::LoadInt.code() }, false>)
+    .with(Op::LoadConst.code() as usize, handler::<{ Op::LoadConst.code() }, false>)
+    .with(Op::LoadUndefined.code() as usize, handler::<{ Op::LoadUndefined.code() }, false>)
+    .with(Op::LoadNull.code() as usize, handler::<{ Op::LoadNull.code() }, false>)
+    .with(Op::LoadTrue.code() as usize, handler::<{ Op::LoadTrue.code() }, false>)
+    .with(Op::LoadFalse.code() as usize, handler::<{ Op::LoadFalse.code() }, false>)
+    .with(Op::LoadHole.code() as usize, handler::<{ Op::LoadHole.code() }, false>)
+    .with(Op::Add.code() as usize, handler::<{ Op::Add.code() }, false>)
+    .with(Op::Sub.code() as usize, handler::<{ Op::Sub.code() }, false>)
+    .with(Op::Mul.code() as usize, handler::<{ Op::Mul.code() }, false>)
+    .with(Op::Div.code() as usize, handler::<{ Op::Div.code() }, false>)
+    .with(Op::FDiv.code() as usize, handler::<{ Op::FDiv.code() }, false>)
+    .with(Op::Mod.code() as usize, handler::<{ Op::Mod.code() }, false>)
+    .with(Op::FRem.code() as usize, handler::<{ Op::FRem.code() }, false>)
+    .with(Op::Exp.code() as usize, handler::<{ Op::Exp.code() }, false>)
+    .with(Op::And.code() as usize, handler::<{ Op::And.code() }, false>)
+    .with(Op::Or.code() as usize, handler::<{ Op::Or.code() }, false>)
+    .with(Op::Xor.code() as usize, handler::<{ Op::Xor.code() }, false>)
+    .with(Op::Shl.code() as usize, handler::<{ Op::Shl.code() }, false>)
+    .with(Op::Sar.code() as usize, handler::<{ Op::Sar.code() }, false>)
+    .with(Op::Shr.code() as usize, handler::<{ Op::Shr.code() }, false>)
+    .with(Op::AddImm.code() as usize, handler::<{ Op::AddImm.code() }, false>)
+    .with(Op::AndImm.code() as usize, handler::<{ Op::AndImm.code() }, false>)
+    .with(Op::OrImm.code() as usize, handler::<{ Op::OrImm.code() }, false>)
+    .with(Op::XorImm.code() as usize, handler::<{ Op::XorImm.code() }, false>)
+    .with(Op::ShlImm.code() as usize, handler::<{ Op::ShlImm.code() }, false>)
+    .with(Op::SarImm.code() as usize, handler::<{ Op::SarImm.code() }, false>)
+    .with(Op::ShrImm.code() as usize, handler::<{ Op::ShrImm.code() }, false>)
+    .with(Op::Neg.code() as usize, handler::<{ Op::Neg.code() }, false>)
+    .with(Op::Not.code() as usize, handler::<{ Op::Not.code() }, false>)
+    .with(Op::Seq.code() as usize, handler::<{ Op::Seq.code() }, false>)
+    .with(Op::Sne.code() as usize, handler::<{ Op::Sne.code() }, false>)
+    .with(Op::LooseEq.code() as usize, handler::<{ Op::LooseEq.code() }, false>)
+    .with(Op::Slt.code() as usize, handler::<{ Op::Slt.code() }, false>)
+    .with(Op::Sle.code() as usize, handler::<{ Op::Sle.code() }, false>)
+    .with(Op::Sgt.code() as usize, handler::<{ Op::Sgt.code() }, false>)
+    .with(Op::Sge.code() as usize, handler::<{ Op::Sge.code() }, false>)
+    .with(Op::Jump.code() as usize, handler::<{ Op::Jump.code() }, false>)
+    .with(Op::JumpLong.code() as usize, handler::<{ Op::JumpLong.code() }, false>)
+    .with(Op::JumpLoop.code() as usize, handler::<{ Op::JumpLoop.code() }, false>)
+    .with(Op::LoopInc.code() as usize, handler::<{ Op::LoopInc.code() }, false>)
+    .with(Op::JumpIfEq.code() as usize, handler::<{ Op::JumpIfEq.code() }, false>)
+    .with(Op::JumpIfNe.code() as usize, handler::<{ Op::JumpIfNe.code() }, false>)
+    .with(Op::JumpIfLt.code() as usize, handler::<{ Op::JumpIfLt.code() }, false>)
+    .with(Op::JumpIfLe.code() as usize, handler::<{ Op::JumpIfLe.code() }, false>)
+    .with(Op::JumpIfGt.code() as usize, handler::<{ Op::JumpIfGt.code() }, false>)
+    .with(Op::JumpIfGe.code() as usize, handler::<{ Op::JumpIfGe.code() }, false>)
+    .with(Op::JumpIfEqImm.code() as usize, handler::<{ Op::JumpIfEqImm.code() }, false>)
+    .with(Op::JumpIfNeImm.code() as usize, handler::<{ Op::JumpIfNeImm.code() }, false>)
+    .with(Op::JumpIfLtImm.code() as usize, handler::<{ Op::JumpIfLtImm.code() }, false>)
+    .with(Op::JumpIfLeImm.code() as usize, handler::<{ Op::JumpIfLeImm.code() }, false>)
+    .with(Op::JumpIfGtImm.code() as usize, handler::<{ Op::JumpIfGtImm.code() }, false>)
+    .with(Op::JumpIfGeImm.code() as usize, handler::<{ Op::JumpIfGeImm.code() }, false>)
+    .with(Op::JumpTable.code() as usize, handler::<{ Op::JumpTable.code() }, false>)
+    .with(Op::Return.code() as usize, handler::<{ Op::Return.code() }, false>)
+    .with(Op::Debugger.code() as usize, handler::<{ Op::Debugger.code() }, false>)
+    .with(Op::Unreachable.code() as usize, handler::<{ Op::Unreachable.code() }, false>)
+    .with(Op::Abort.code() as usize, handler::<{ Op::Abort.code() }, false>)
+    .with(Op::NewClosure.code() as usize, handler::<{ Op::NewClosure.code() }, false>)
+    .with(Op::NewObject.code() as usize, handler::<{ Op::NewObject.code() }, false>)
+    .with(Op::NewObjectEmpty.code() as usize, handler::<{ Op::NewObjectEmpty.code() }, false>)
+    .with(Op::NewArray.code() as usize, handler::<{ Op::NewArray.code() }, false>)
+    .with(Op::NewArrayEmpty.code() as usize, handler::<{ Op::NewArrayEmpty.code() }, false>)
+    .with(Op::NewRegExp.code() as usize, handler::<{ Op::NewRegExp.code() }, false>)
+    .with(Op::GetTemplateObject.code() as usize, handler::<{ Op::GetTemplateObject.code() }, false>)
+    .with(Op::NewMappedArguments.code() as usize, handler::<{ Op::NewMappedArguments.code() }, false>)
+    .with(Op::NewUnmappedArguments.code() as usize, handler::<{ Op::NewUnmappedArguments.code() }, false>)
+    .with(Op::NewRestParameter.code() as usize, handler::<{ Op::NewRestParameter.code() }, false>)
+    .with(Op::GetNamed.code() as usize, handler::<{ Op::GetNamed.code() }, false>)
+    .with(Op::SetNamed.code() as usize, handler::<{ Op::SetNamed.code() }, false>)
+    .with(Op::SetNamedSloppy.code() as usize, handler::<{ Op::SetNamedSloppy.code() }, false>)
+    .with(Op::DefineNamed.code() as usize, handler::<{ Op::DefineNamed.code() }, false>)
+    .with(Op::GetNamedSuper.code() as usize, handler::<{ Op::GetNamedSuper.code() }, false>)
+    .with(Op::GetKeyed.code() as usize, handler::<{ Op::GetKeyed.code() }, false>)
+    .with(Op::SetKeyed.code() as usize, handler::<{ Op::SetKeyed.code() }, false>)
+    .with(Op::SetKeyedSloppy.code() as usize, handler::<{ Op::SetKeyedSloppy.code() }, false>)
+    .with(Op::DefineKeyed.code() as usize, handler::<{ Op::DefineKeyed.code() }, false>)
+    .with(Op::DefineInLiteral.code() as usize, handler::<{ Op::DefineInLiteral.code() }, false>)
+    .with(Op::SetInArrayLiteral.code() as usize, handler::<{ Op::SetInArrayLiteral.code() }, false>)
+    .with(Op::DefineInLiteralNamed.code() as usize, handler::<{ Op::DefineInLiteralNamed.code() }, false>)
+    .with(Op::DefineKeyedNamed.code() as usize, handler::<{ Op::DefineKeyedNamed.code() }, false>)
+    .with(Op::DeleteStrict.code() as usize, handler::<{ Op::DeleteStrict.code() }, false>)
+    .with(Op::DeleteSloppy.code() as usize, handler::<{ Op::DeleteSloppy.code() }, false>)
+    .with(Op::In.code() as usize, handler::<{ Op::In.code() }, false>)
+    .with(Op::InstanceOf.code() as usize, handler::<{ Op::InstanceOf.code() }, false>)
+    .with(Op::LoadGlobal.code() as usize, handler::<{ Op::LoadGlobal.code() }, false>)
+    .with(Op::LoadGlobalTypeof.code() as usize, handler::<{ Op::LoadGlobalTypeof.code() }, false>)
+    .with(Op::StoreGlobal.code() as usize, handler::<{ Op::StoreGlobal.code() }, false>)
+    .with(Op::StoreGlobalSloppy.code() as usize, handler::<{ Op::StoreGlobalSloppy.code() }, false>)
+    .with(Op::LoadLookup.code() as usize, handler::<{ Op::LoadLookup.code() }, false>)
+    .with(Op::LoadLookupTypeof.code() as usize, handler::<{ Op::LoadLookupTypeof.code() }, false>)
+    .with(Op::StoreLookupStrict.code() as usize, handler::<{ Op::StoreLookupStrict.code() }, false>)
+    .with(Op::StoreLookupSloppy.code() as usize, handler::<{ Op::StoreLookupSloppy.code() }, false>)
+    .with(Op::StoreLookupHoisting.code() as usize, handler::<{ Op::StoreLookupHoisting.code() }, false>)
+    .with(Op::InitializeLookupThis.code() as usize, handler::<{ Op::InitializeLookupThis.code() }, false>)
+    .with(Op::DeleteLookup.code() as usize, handler::<{ Op::DeleteLookup.code() }, false>)
+    .with(Op::LoadModule.code() as usize, handler::<{ Op::LoadModule.code() }, false>)
+    .with(Op::StoreModule.code() as usize, handler::<{ Op::StoreModule.code() }, false>)
+    .with(Op::LoadContext.code() as usize, handler::<{ Op::LoadContext.code() }, false>)
+    .with(Op::StoreContext.code() as usize, handler::<{ Op::StoreContext.code() }, false>)
+    .with(Op::ContextUp.code() as usize, handler::<{ Op::ContextUp.code() }, false>)
+    .with(Op::NewFunctionContext.code() as usize, handler::<{ Op::NewFunctionContext.code() }, false>)
+    .with(Op::NewBlockContext.code() as usize, handler::<{ Op::NewBlockContext.code() }, false>)
+    .with(Op::NewCatchContext.code() as usize, handler::<{ Op::NewCatchContext.code() }, false>)
+    .with(Op::NewWithContext.code() as usize, handler::<{ Op::NewWithContext.code() }, false>)
+    .with(Op::ContextOf.code() as usize, handler::<{ Op::ContextOf.code() }, false>)
+    .with(Op::LoadNewTarget.code() as usize, handler::<{ Op::LoadNewTarget.code() }, false>)
+    .with(Op::CheckHole.code() as usize, handler::<{ Op::CheckHole.code() }, false>)
+    .with(Op::CheckSuperCalled.code() as usize, handler::<{ Op::CheckSuperCalled.code() }, false>)
+    .with(Op::CheckSuperNotCalled.code() as usize, handler::<{ Op::CheckSuperNotCalled.code() }, false>)
+    .with(Op::CheckSuperConstructor.code() as usize, handler::<{ Op::CheckSuperConstructor.code() }, false>)
+    .with(Op::TypeOf.code() as usize, handler::<{ Op::TypeOf.code() }, false>)
+    .with(Op::TestTypeOf.code() as usize, handler::<{ Op::TestTypeOf.code() }, false>)
+    .with(Op::TestNull.code() as usize, handler::<{ Op::TestNull.code() }, false>)
+    .with(Op::TestUndefined.code() as usize, handler::<{ Op::TestUndefined.code() }, false>)
+    .with(Op::TestUndetectable.code() as usize, handler::<{ Op::TestUndetectable.code() }, false>)
+    .with(Op::ToBoolean.code() as usize, handler::<{ Op::ToBoolean.code() }, false>)
+    .with(Op::LogicalNot.code() as usize, handler::<{ Op::LogicalNot.code() }, false>)
+    .with(Op::ToNumber.code() as usize, handler::<{ Op::ToNumber.code() }, false>)
+    .with(Op::ToNumeric.code() as usize, handler::<{ Op::ToNumeric.code() }, false>)
+    .with(Op::ToString.code() as usize, handler::<{ Op::ToString.code() }, false>)
+    .with(Op::ToName.code() as usize, handler::<{ Op::ToName.code() }, false>)
+    .with(Op::ToObject.code() as usize, handler::<{ Op::ToObject.code() }, false>)
+    .with(Op::JumpIfTrue.code() as usize, handler::<{ Op::JumpIfTrue.code() }, false>)
+    .with(Op::JumpIfFalse.code() as usize, handler::<{ Op::JumpIfFalse.code() }, false>)
+    .with(Op::JumpIfUndefined.code() as usize, handler::<{ Op::JumpIfUndefined.code() }, false>)
+    .with(Op::JumpIfNotUndefined.code() as usize, handler::<{ Op::JumpIfNotUndefined.code() }, false>)
+    .with(Op::JumpIfNull.code() as usize, handler::<{ Op::JumpIfNull.code() }, false>)
+    .with(Op::JumpIfNotNull.code() as usize, handler::<{ Op::JumpIfNotNull.code() }, false>)
+    .with(Op::JumpIfNullish.code() as usize, handler::<{ Op::JumpIfNullish.code() }, false>)
+    .with(Op::JumpIfNotNullish.code() as usize, handler::<{ Op::JumpIfNotNullish.code() }, false>)
+    .with(Op::JumpIfReceiver.code() as usize, handler::<{ Op::JumpIfReceiver.code() }, false>)
+    .with(Op::Call.code() as usize, handler::<{ Op::Call.code() }, false>)
+    .with(Op::CallNamed.code() as usize, handler::<{ Op::CallNamed.code() }, false>)
+    .with(Op::CallGlobal.code() as usize, handler::<{ Op::CallGlobal.code() }, false>)
+    .with(Op::CallSpread.code() as usize, handler::<{ Op::CallSpread.code() }, false>)
+    .with(Op::Construct.code() as usize, handler::<{ Op::Construct.code() }, false>)
+    .with(Op::ConstructSpread.code() as usize, handler::<{ Op::ConstructSpread.code() }, false>)
+    .with(Op::ConstructForward.code() as usize, handler::<{ Op::ConstructForward.code() }, false>)
+    .with(Op::FindConstructor.code() as usize, handler::<{ Op::FindConstructor.code() }, false>)
+    .with(Op::CallRuntime.code() as usize, handler::<{ Op::CallRuntime.code() }, false>)
+    .with(Op::CallIntrinsic.code() as usize, handler::<{ Op::CallIntrinsic.code() }, false>)
+    .with(Op::CallJsRuntime.code() as usize, handler::<{ Op::CallJsRuntime.code() }, false>)
+    .with(Op::GetIterator.code() as usize, handler::<{ Op::GetIterator.code() }, false>)
+    .with(Op::ForInEnumerate.code() as usize, handler::<{ Op::ForInEnumerate.code() }, false>)
+    .with(Op::ForInPrepare.code() as usize, handler::<{ Op::ForInPrepare.code() }, false>)
+    .with(Op::ForInNext.code() as usize, handler::<{ Op::ForInNext.code() }, false>)
+    .with(Op::JumpIfForInDone.code() as usize, handler::<{ Op::JumpIfForInDone.code() }, false>)
+    .with(Op::SuspendGenerator.code() as usize, handler::<{ Op::SuspendGenerator.code() }, false>)
+    .with(Op::ResumeGenerator.code() as usize, handler::<{ Op::ResumeGenerator.code() }, false>)
+    .with(Op::GeneratorSwitch.code() as usize, handler::<{ Op::GeneratorSwitch.code() }, false>)
+    .with(Op::Throw.code() as usize, handler::<{ Op::Throw.code() }, false>)
+    .with(Op::ReThrow.code() as usize, handler::<{ Op::ReThrow.code() }, false>)
+    .with(Op::SwapPendingMessage.code() as usize, handler::<{ Op::SwapPendingMessage.code() }, false>);
+
+/// The handler of instruction `w`.
+pub(crate) fn handler_of(w: Insn) -> Handler {
+    let code = ((w.bits() >> 4) & 0xFFF) as usize;
+    if w.tier() == Tier::Raw { RAW[code] } else { RECORDING[code] }
 }

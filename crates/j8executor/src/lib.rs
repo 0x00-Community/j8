@@ -1,3 +1,5 @@
+#![cfg_attr(tail_calls, feature(explicit_tail_calls))]
+#![cfg_attr(tail_calls, expect(incomplete_features, reason = "explicit tail calls are what threaded dispatch needs"))]
 extern crate alloc;
 
 use alloc::boxed::Box;
@@ -81,6 +83,8 @@ struct ExecutionData {
     generator: Option<u16>,
     /// Instructions a debugger breaks at.
     armed: Box<[Cell<bool>]>,
+    /// Each instruction's handler (direct threading).
+    handlers: Box<[interp::Handler]>,
 }
 
 impl ExecutionData {
@@ -116,6 +120,7 @@ impl ExecutionData {
             keeps_args,
             generator,
             armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
+            handlers: code.insns.iter().map(|&w| interp::handler_of(w)).collect(),
         }
     }
 
@@ -1493,7 +1498,8 @@ impl Executor<'_> {
                 if self.debug.is_some() && prepared.armed[at].get() {
                     self.debug_break(a, st, st.level(), false);
                 }
-                match self.step(a, st, loaded, prepared, w, budget)? {
+                let Some(&h) = prepared.handlers.get(at) else { unreachable!("one handler per instruction") };
+                match h(self, a, st, loaded, prepared, w, budget, generation)? {
                     Flow::Next if a.mc.generation() == generation => {}
                     Flow::Next | Flow::Frame => break,
                     Flow::Pause => return Ok(None),

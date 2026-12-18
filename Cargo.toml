@@ -267,6 +267,7 @@ moremath = { version = "=0.2.4", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.7.5"
+functable = { version = "=0.3.0", default-features = false }
 j8lockfree = { version = "=0.6.3", path = "crates/j8lockfree" }
 j8taskqueue = { version = "=0.6.3", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
