@@ -1143,7 +1143,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 }
 
-pub struct WasmScalar;
+struct WasmScalar;
 
 trait Truncate: Copy + PartialOrd {
     fn nan(self) -> bool;
@@ -1171,10 +1171,6 @@ impl Truncate for f64 {
 }
 
 impl WasmScalar {
-    pub fn handles(op: Op) -> bool {
-        !matches!(Self::eval(op, 0, 1), Ok(None) | Err(WasmTrap::Unsupported))
-    }
-
     fn trunc<T: Truncate>(x: T, lo: T, hi: T, out: impl FnOnce(T) -> u64) -> Result<u64, WasmTrap> {
         if x.nan() {
             return Err(WasmTrap::InvalidConversion);
@@ -1188,7 +1184,7 @@ impl WasmScalar {
 
     #[inline]
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::float_cmp, reason = "one arm per scalar bytecode, with WebAssembly's wrapping and bit-level numeric semantics")]
-    pub fn eval(op: Op, x0: u64, y0: u64) -> Result<Option<u64>, WasmTrap> {
+    fn eval(op: Op, x0: u64, y0: u64) -> Result<Option<u64>, WasmTrap> {
         let i32s = |v: i32| u64::from(v.cast_unsigned());
         let u32s = |v: u32| u64::from(v);
         let f32s = |v: f32| u64::from(v.to_bits());

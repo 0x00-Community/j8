@@ -30,6 +30,8 @@ pub struct Code {
     pub imports: u32,
     /// The module's machine entries (`WasmCompiled::entries`), by defined function.
     pub entries: u64,
+    /// The type of each global of the module.
+    pub globals: Arc<[j8bytecode::WasmValType]>,
     /// This function's machine entry in `entries`, if it is a defined function.
     entry: Option<usize>,
     /// The machine code, once compiled (zero entries if it could not be).
@@ -39,7 +41,7 @@ pub struct Code {
 }
 
 impl Code {
-    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], index: Option<usize>) -> Self {
+    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], globals: &Arc<[j8bytecode::WasmValType]>, index: Option<usize>) -> Self {
         let outputs = f.code.insns.iter().filter(|w| w.op() == Some(j8bytecode::Op::ReturnN)).map(|w| u32::from(w.b())).max().unwrap_or(0);
         Self {
             code: f.code.clone(),
@@ -51,6 +53,7 @@ impl Code {
             memory64,
             imports,
             entries: entries.as_ptr() as usize as u64,
+            globals: Arc::clone(globals),
             entry: index.filter(|&i| i < entries.len()).map(|i| core::ptr::from_ref(&entries[i]) as usize),
             machine: OnceBox::default(),
             calls: AtomicU32::new(0),
@@ -72,6 +75,8 @@ pub struct WasmCompiled {
     /// The machine entry of each defined function, zero until it has one.
     entries: Box<[AtomicU64]>,
     imports: u32,
+    /// The type of each global, imported ones first.
+    globals: Arc<[j8bytecode::WasmValType]>,
 }
 
 impl From<WasmModule> for WasmCompiled {
@@ -80,7 +85,9 @@ impl From<WasmModule> for WasmCompiled {
         let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
         let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
         let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
-        Self { module, code, inits, entries, imports }
+        let imported = module.imports.iter().filter_map(|i| if let j8bytecode::WasmImportKind::Global(g) = &i.kind { Some(g.content) } else { None });
+        let globals = imported.chain(module.globals.iter().map(|g| g.ty.content)).collect();
+        Self { module, code, inits, entries, imports, globals }
     }
 }
 
@@ -91,11 +98,11 @@ impl WasmCompiled {
     }
 
     pub fn code(&self, index: u32) -> Arc<Code> {
-        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, Some(index as usize)))).clone()
+        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, &self.globals, Some(index as usize)))).clone()
     }
 
     pub fn init(&self, index: u32) -> Arc<Code> {
-        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &self.entries, None))).clone()
+        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &self.entries, &self.globals, None))).clone()
     }
 }
 

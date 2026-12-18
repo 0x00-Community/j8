@@ -7,6 +7,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(target_arch = "aarch64")]
+mod a64;
+
 use mliruno::context::Context;
 use mliruno::format::dialects::func::FuncOp;
 use mliruno::format::{Dialects, SsaCfg, Target};
@@ -43,7 +46,11 @@ impl Backend {
             .add(CommonSubexpressionElimination::new())
             .add(LoopInvariantCodeMotion::new())
             .add(Canonicalize::new())
-            .add(mliruno::pass::LlvmToAarch64::new())
+            .add({
+                let mut lower = mliruno::pass::LlvmToAarch64::new();
+                a64::register(lower.rules_mut());
+                lower
+            })
             .add(mliruno::pass::Aarch64RegAlloc::new());
         let mut f = FuncDialect::default();
         f.register_op::<FuncOp>();

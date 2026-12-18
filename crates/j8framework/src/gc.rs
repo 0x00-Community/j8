@@ -177,6 +177,12 @@ impl<T: Copy> IsoCell<T> {
     pub fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
+
+    /// Where the value is, for machine code that reads and writes it in place.
+    #[inline]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
 }
 
 unsafe impl<T: Copy + Send + 'static> Trace for IsoCell<T> {

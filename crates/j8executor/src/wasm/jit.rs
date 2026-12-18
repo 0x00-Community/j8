@@ -1,7 +1,8 @@
 //! The machine-code tier of WebAssembly: what the executor gives a JIT (`WasmTier`) and how it runs what comes back.
 //!
 //! Machine code keeps a function's registers in its own native frame. It takes its inputs from an `io` buffer (the
-//! parameter words on a call, every register on OSR) and leaves the result words there. Whatever it does not
+//! parameter words on a call, every register on OSR), the first `WasmCtx::PARAMS` parameter words also in
+//! registers, and leaves the result words in `io`. Whatever it does not
 //! compile itself it hands back through the callbacks below, `step` above all: the interpreter runs that one
 //! instruction over the registers, which the machine code passes by address.
 
@@ -9,10 +10,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use j8bytecode::Op;
 
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
-use super::{Activation, WasmScalar, WasmStore, WasmTrap};
+use super::{Activation, WasmStore, WasmTrap};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 macro_rules! native {
@@ -26,20 +26,25 @@ macro_rules! native {
     (type $name:ident = fn($($p:ty),*) -> $ret:ty;) => { type $name = unsafe extern "C" fn($($p),*) -> $ret; };
 }
 
-native! { type Entry = fn(*mut u8, *mut u64) -> u64; }
+native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u64; }
 
-/// The state machine code reads and writes through its first argument. The fields up to `osr` are at the offsets
-/// the `WasmCtx::…` constants give.
+/// The state machine code reads and writes through its first argument. The fields up to `globals` are at the
+/// offsets the `WasmCtx::…` constants give.
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
     mem_base: u64,
     mem_len: u64,
     status: u64,
     trap: u64,
-    depth: u64,
+    /// The lowest native stack address machine code calls machine code from (0 outside machine code).
+    limit: u64,
     osr: u64,
+    globals: u64,
     store: *mut WasmStore<'a, 'scope>,
     instance: *const WasmInstance<'scope>,
+    /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
+    /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
+    cells: Vec<u64>,
 }
 
 /// The layout of `WasmCtx` and the statuses machine code returns.
@@ -48,21 +53,25 @@ impl WasmCtx<'_, '_> {
     pub const MEM_LEN: i32 = 8;
     pub const STATUS: i32 = 16;
     pub const TRAP: i32 = 24;
-    pub const DEPTH: i32 = 32;
+    pub const LIMIT: i32 = 32;
     pub const OSR: i32 = 40;
+    pub const GLOBALS: i32 = 48;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
     pub const OUT_OF_BOUNDS: u64 = WasmTrap::OutOfBoundsMemory as u64;
     pub const UNSUPPORTED: u64 = WasmTrap::Unsupported as u64;
-    /// How deep machine code may call machine code before calls go through the interpreter.
-    pub const NEST: u64 = 96;
+    /// How much native stack machine code may take below the outermost entry before calls go through the
+    /// interpreter.
+    const BUDGET: u64 = 256 * 1024;
+    /// The parameter words an entry also takes in registers.
+    pub const PARAMS: usize = 6;
     const INLINE_IO: usize = 16;
 }
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, depth: 0, osr: u64::MAX, store: core::ptr::null_mut(), instance: core::ptr::null() }
+        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new() }
     }
 
     /// The store running the machine code.
@@ -86,18 +95,30 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         self.refresh();
     }
 
-    /// Reloads memory 0's base and length, which a call may have grown.
+    /// Reloads memory 0's base and length, which a call may have grown, and where the globals are.
     fn refresh(&mut self) {
         if self.instance.is_null() {
             return;
         }
-        let m = unsafe { self.instance() }.memories.first().and_then(j8framework::GcSlot::get);
+        let instance = unsafe { self.instance() };
+        self.cells.clear();
+        self.cells.extend(instance.globals.iter().map(|g| match g.get().map(|g| g.get()) {
+            Some(g) if !matches!(g.ty.content, j8bytecode::WasmValType::Ref(_) | j8bytecode::WasmValType::V128) => g.value.as_ptr() as usize as u64,
+            _ => 0,
+        }));
+        self.globals = self.cells.as_ptr() as usize as u64;
+        let m = instance.memories.first().and_then(j8framework::GcSlot::get);
         let (base, len) = m.map_or((0, 0), |m| {
             let d = m.get().data();
             (d.as_mut_ptr() as usize as u64, d.len() as u64)
         });
         self.mem_base = base;
         self.mem_len = len;
+    }
+
+    /// Whether the native stack is too deep to enter machine code.
+    fn deep(&self) -> bool {
+        self.limit != 0 && here() < self.limit
     }
 
     fn status(&mut self, r: Result<(), WasmTrap>) -> u64 {
@@ -116,6 +137,24 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     }
 }
 
+/// About where the native stack is.
+fn here() -> u64 {
+    let x = 0u8;
+    core::hint::black_box(&raw const x) as usize as u64
+}
+
+/// Runs machine code `entry` over `io`, of which `inputs` words are set.
+///
+/// # Safety
+/// `entry` is an entry of machine code and `io` holds what it reads and writes.
+unsafe fn enter(entry: u64, ctx: *mut WasmCtx<'_, '_>, io: *mut u64, inputs: usize) -> u64 {
+    let mut p = [0u64; WasmCtx::PARAMS];
+    let n = inputs.min(WasmCtx::PARAMS);
+    p[..n].copy_from_slice(unsafe { core::slice::from_raw_parts(io, n) });
+    let run: Entry = unsafe { core::mem::transmute::<usize, Entry>(usize::try_from(entry).unwrap_or(0)) };
+    unsafe { run(ctx.cast(), io, p[0], p[1], p[2], p[3], p[4], p[5]) }
+}
+
 /// A function as a JIT sees it, with the addresses of the callbacks its machine code may call.
 pub struct WasmJitFunction<'a> {
     pub code: &'a j8bytecode::Code,
@@ -129,18 +168,19 @@ pub struct WasmJitFunction<'a> {
     /// `entries[i - imports]`, a word holding its machine entry once it has one.
     pub imports: u32,
     pub entries: u64,
+    /// The type of each global of the module.
+    pub globals: &'a [j8bytecode::WasmValType],
     /// The function's `Code`, which `step` takes.
     pub this: u64,
     pub step: u64,
-    pub scalar: u64,
     pub call: u64,
     pub global: u64,
     pub indirect: u64,
     pub call_ref: u64,
 }
 
-/// The entries of a compiled function: `call` with the parameter words in `io`, `osr` with every register in `io`
-/// and the instruction to resume at in `WasmCtx::osr`.
+/// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
+/// them in registers), `osr` with every register in `io` and the instruction to resume at in `WasmCtx::osr`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WasmMachine {
     pub call: u64,
@@ -205,20 +245,6 @@ impl WasmJit {
             store.truncate(fp);
             ctx.refresh();
             ctx.status(r)
-        }
-    }
-
-    native! {
-        /// A scalar operation by opcode; a trap is left in `ctx`.
-        fn scalar<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, op: u64, a: u64, b: u64) -> u64 {
-            let op = u16::try_from(op).ok().and_then(Op::from_code);
-            match op.map_or(Err(WasmTrap::Unsupported), |op| WasmScalar::eval(op, a, b).and_then(|v| v.ok_or(WasmTrap::Unsupported))) {
-                Ok(v) => v,
-                Err(t) => {
-                    unsafe { &mut *ctx }.status(Err(t));
-                    0
-                }
-            }
         }
     }
 
@@ -294,10 +320,7 @@ impl WasmJit {
             let code = instance.module.code(callee.index);
             if let Some(m) = Self::jitted(store, &code) {
                 ctx.enter(instance);
-                ctx.depth += 1;
-                let run: Entry = unsafe { core::mem::transmute::<usize, Entry>(usize::try_from(m.call).unwrap_or(0)) };
-                let status = unsafe { run(core::ptr::from_mut(ctx).cast(), args) };
-                ctx.depth -= 1;
+                let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
                 ctx.instance = caller;
                 ctx.refresh();
                 return status;
@@ -329,7 +352,7 @@ impl WasmJit {
 
     fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
-        if !code.handlers.is_empty() || store.ctx.depth >= WasmCtx::NEST {
+        if !code.handlers.is_empty() || store.ctx.deep() {
             return None;
         }
         if let Some(&m) = code.machine.get() {
@@ -346,9 +369,9 @@ impl WasmJit {
             memory64: code.memory64,
             imports: code.imports,
             entries: code.entries,
+            globals: &code.globals,
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
-            scalar: Self::scalar as *const () as usize as u64,
             call: Self::call as *const () as usize as u64,
             global: Self::global as *const () as usize as u64,
             indirect: Self::indirect as *const () as usize as u64,
@@ -399,11 +422,14 @@ impl WasmJit {
         store.ctx.store = this;
         store.ctx.status = WasmCtx::RETURNED;
         store.ctx.enter(instance);
-        store.ctx.depth += 1;
-        let run: Entry = unsafe { core::mem::transmute::<usize, Entry>(usize::try_from(entry).unwrap_or(0)) };
-        let ctx = core::ptr::from_mut(&mut *store.ctx).cast();
-        let status = unsafe { run(ctx, io.as_mut_ptr()) };
-        store.ctx.depth -= 1;
+        let outer = store.ctx.limit == 0;
+        if outer {
+            store.ctx.limit = here().saturating_sub(WasmCtx::BUDGET);
+        }
+        let status = unsafe { enter(entry, core::ptr::from_mut(&mut *store.ctx), io.as_mut_ptr(), inputs) };
+        if outer {
+            store.ctx.limit = 0;
+        }
         store.ctx.instance = caller;
         store.ctx.refresh();
         match status {
