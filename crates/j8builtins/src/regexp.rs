@@ -352,7 +352,7 @@ impl Regexps {
     }
 
     fn alloc<'scope>(a: &mut Scope<'scope, '_>, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
-        let proto = a.proto_from_ctor(new_target, a.context.regexp_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.regexp_proto)?;
         let legacy = new_target == Value::Undefined || Self::is_regexp_ctor(new_target);
         let empty = a.string("");
         let compiled = Self::compiled(a, "", "")?;
@@ -1938,7 +1938,7 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(ctor, "escape", Regexps::escape, 1);
         let species = r.named_native(self.mc, Regexps::species, "get [Symbol.species]", 0);
         ctor.borrow_mut(self.mc).define_symbol(r.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });
-        r.regexp_ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Regexps::construct));
+        r.regexp_ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Regexps::construct).of_realm(r.realm));
         self.method(proto, "exec", Regexps::exec, 1);
         self.method(proto, "test", Regexps::test, 1);
         self.method(proto, "toString", Regexps::to_string, 0);

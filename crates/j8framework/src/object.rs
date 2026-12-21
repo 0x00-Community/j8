@@ -165,11 +165,14 @@ pub struct Closure<'scope> {
     pub func: FuncId,
     pub env: Option<JsEnv<'scope>>,
     pub code: Option<Code>,
+    /// The realm the function was made in, so a function keeps its realm alive (after `Scope::forget_realm`) while
+    /// it can still be called
+    pub realm: Option<ScopeLocal<'scope, crate::Context<'scope>>>,
 }
 
 impl<'scope> Closure<'scope> {
     pub fn new(func: FuncId, env: Option<JsEnv<'scope>>) -> Self {
-        Self { func, env, code: None }
+        Self { func, env, code: None, realm: None }
     }
 }
 
@@ -281,6 +284,8 @@ pub struct Native {
     pub f: NativeFn,
     pub constructor: bool,
     pub forward: Forward,
+    /// The realm the function belongs to; calling it runs it there ([`crate::context::NO_REALM`]: in the caller's)
+    pub realm: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -293,11 +298,16 @@ pub enum Forward {
 
 impl Native {
     pub fn function(f: NativeFn) -> Self {
-        Self { f, constructor: false, forward: Forward::No }
+        Self { f, constructor: false, forward: Forward::No, realm: crate::context::NO_REALM }
     }
 
     pub fn constructor(f: NativeFn) -> Self {
-        Self { f, constructor: true, forward: Forward::No }
+        Self { f, constructor: true, forward: Forward::No, realm: crate::context::NO_REALM }
+    }
+
+    #[must_use]
+    pub fn of_realm(self, realm: u32) -> Self {
+        Self { realm, ..self }
     }
 }
 
@@ -463,6 +473,9 @@ pub enum Job<'scope> {
         #[collect(require_static)]
         module: u32,
         promise: JsObject<'scope>,
+        /// The realm whose module map holds `module`
+        #[collect(require_static)]
+        realm: u32,
     },
     Cleanup {
         registry: JsObject<'scope>,
@@ -684,6 +697,9 @@ pub struct NativeClosure<'scope> {
     pub slots: Vec<Value<'scope>>,
     #[collect(require_static)]
     pub constructor: bool,
+    /// As [`Native::realm`]
+    #[collect(require_static)]
+    pub realm: u32,
 }
 
 impl fmt::Debug for NativeClosure<'_> {

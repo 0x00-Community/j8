@@ -16,7 +16,7 @@ impl Weaks {
             return Err(a.throw(ErrorKind::Type, "WeakRef: target must be an object or a non-registered symbol"));
         }
         let Some(weak) = WeakTarget::new(a.mc, target) else { unreachable!("checked to be held weakly") };
-        let o = a.create_from_ctor(new_target, a.context.weak_ref_proto, ObjectKind::WeakRef(weak))?;
+        let o = a.create_from_ctor(new_target, |c| c.weak_ref_proto, ObjectKind::WeakRef(weak))?;
         a.keep_during_job(target);
         Ok(o.into())
     }
@@ -46,7 +46,7 @@ impl Weaks {
         if !a.is_callable(cleanup) {
             return Err(a.throw(ErrorKind::Type, "FinalizationRegistry: cleanup must be callable"));
         }
-        let o = a.create_from_ctor(new_target, a.context.finalization_registry_proto, ObjectKind::FinalizationRegistry { cleanup, cells: alloc::vec::Vec::new() })?;
+        let o = a.create_from_ctor(new_target, |c| c.finalization_registry_proto, ObjectKind::FinalizationRegistry { cleanup, cells: alloc::vec::Vec::new() })?;
         a.track_registry(o);
         Ok(o.into())
     }

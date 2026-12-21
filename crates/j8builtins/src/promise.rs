@@ -30,7 +30,8 @@ impl Promises {
     }
 
     fn closure<'scope>(a: &Scope<'scope, '_>, f: j8framework::ClosureFn, slots: Vec<Value<'scope>>, length: u32) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false, realm: a.context.realm }), proto: Some(a.context.function_proto), ..ObjectData::default() }
+            .alloc(a.mc);
         a.context.name_function(a.mc, o, "", Some(length));
         o
     }
@@ -98,7 +99,7 @@ impl Promises {
             let what = a.describe(executor);
             return Err(a.throw(ErrorKind::Type, &alloc::format!("Promise resolver {what} is not a function")));
         }
-        let proto = a.proto_from_ctor(new_target, a.context.promise_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.promise_proto)?;
         let p = a.new_promise();
         p.borrow_mut(a.mc).set_proto(Some(proto));
         let (resolve, reject) = a.promise_resolvers(p);
@@ -402,7 +403,7 @@ impl Installer<'_, '_> {
         let r = self.context;
         let proto = r.promise_proto;
         let ctor = r.promise_ctor;
-        ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Promises::construct));
+        ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Promises::construct).of_realm(r.realm));
         r.name_function(self.mc, ctor, "Promise", Some(1));
         ctor.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());

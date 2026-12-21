@@ -1121,7 +1121,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn can_be_held_weakly(&self, v: Value<'scope>) -> bool {
         match v.kind() {
             ValueKind::Object(_) => true,
-            ValueKind::Symbol(s) => !self.context.symbol_registry.get().iter().any(|(_, x)| ScopeLocal::ptr_eq(*x, s)),
+            ValueKind::Symbol(s) => !self.context.agent.symbol_registry.get().iter().any(|(_, x)| ScopeLocal::ptr_eq(*x, s)),
             _ => false,
         }
     }

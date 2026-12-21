@@ -19,6 +19,7 @@ impl<'r> Cx<'r, '_, '_, '_, '_> {
     fn set_loaded(&mut self, loaded: &'r Loaded) {
         self.loaded = loaded;
         self.prepared = loaded.prepared();
+        self.a.switch_realm(loaded.realm);
     }
 }
 
@@ -377,7 +378,7 @@ fn enter<'r, 'scope>(cx: &mut Cx<'r, 'scope, '_, '_, '_>, pc: *const Insn, calle
     f.insn = at;
     f.pc = at + 1;
     if l.tier.get() != 0
-        && let Some(t) = &cx.exe.tier
+        && let Some(t) = cx.exe.tier()
         && let Args::Values(vals) = args
     {
         let r = cx.exe.deep(cx.st.level() + 1, || {
@@ -397,7 +398,7 @@ fn enter<'r, 'scope>(cx: &mut Cx<'r, 'scope, '_, '_, '_>, pc: *const Insn, calle
     let next = Executor::open(cx.a, &mut cx.st.regs, l, c, callee, this, args, Opening::Call);
     let base = cx.st.push(next);
     cx.set_loaded(l);
-    if cx.exe.tier.is_some() {
+    if cx.exe.tier().is_some() {
         return tier_enter(cx);
     }
     Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined)
@@ -408,11 +409,11 @@ fn tier_enter<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Entered<'scope> {
     let l = cx.loaded;
     let n = l.calls.get().wrapping_add(1);
     l.calls.set(n);
-    if l.tier.get() == 0 && !n.is_multiple_of(crate::TIER_CALLS) && !cx.exe.tier.as_ref().is_some_and(|t| t.eager()) {
+    if l.tier.get() == 0 && !n.is_multiple_of(crate::TIER_CALLS) && !cx.exe.tier().is_some_and(super::jit::Tier::eager) {
         let base = cx.st.f().base;
         return Entered::At(cx.prepared.insns.as_ptr(), cx.st.regs.as_mut_ptr().wrapping_add(base), Value::Undefined);
     }
-    let Some(t) = &cx.exe.tier else { unreachable!("checked by the caller") };
+    let Some(t) = cx.exe.tier() else { unreachable!("checked by the caller") };
     let raw = cx.exe.raw_frame(cx.a.stop);
     let r = t.enter(&mut crate::Entry { exe: cx.exe, a: cx.a, st: cx.st, budget: cx.budget });
     drop(raw);
@@ -436,7 +437,7 @@ fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: 
         return None;
     }
     sync(cx, pc);
-    Some(cx.exe.native_at(cx.a, cx.st.level() + 1, Value::Undefined, |a| (n.f)(a, this, args)))
+    Some(cx.exe.native_at(cx.a, cx.st.level() + 1, Value::Undefined, n.realm, |a| (n.f)(a, this, args)))
 }
 
 #[inline]
@@ -532,7 +533,7 @@ handlers! {
         let next = Executor::open(cx.a, &mut cx.st.regs, l, c, callee, this, args, Opening::Construct(acc));
         let base = cx.st.push(next);
         cx.set_loaded(l);
-        if cx.exe.tier.is_some() {
+        if cx.exe.tier().is_some() {
             match tier_enter(cx) {
                 Entered::At(pc, regs, acc) => next!(cx, pc, regs, acc),
                 Entered::Throw(e) => return Exit::Throw(e),
@@ -849,13 +850,13 @@ impl Executor<'_> {
     #[cfg_attr(target_os = "linux", unsafe(link_section = "j8hot"))]
     #[cfg_attr(target_os = "windows", unsafe(link_section = ".text$j8b"))]
     pub fn threaded<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>) -> Exit<'scope> {
-        if cx.exe.tier.is_some() {
+        if cx.exe.tier().is_some() {
             if cx.st.f().pc == 0 {
                 if let Entered::Throw(e) = tier_enter(cx) {
                     return Exit::Throw(e);
                 }
             } else if cx.loaded.tier.get() != 0
-                && let Some(t) = &cx.exe.tier
+                && let Some(t) = cx.exe.tier()
             {
                 let pc = cx.st.f().pc;
                 let raw = cx.exe.raw_frame(cx.a.stop);
