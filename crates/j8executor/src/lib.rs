@@ -3010,7 +3010,13 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let (closure, callee, this, args) = match direct {
             Some(c) => (c, callee, this, Args::Values(args)),
             None => {
-                resolved = self.resolve(a, &[], callee, this, Args::Values(args), level)?;
+                // A native callee runs inside `resolve`. Its Rust caller keeps values across a plain call, so the
+                // native is a raw frame unless the call is a safe one: a safe call the native makes (Array iteration,
+                // an embedder's eval_code_safe) then waits, as it does beneath an execute entered with a plain call.
+                let raw = (!safe).then(|| self.raw_frame(a.stop));
+                let r = self.resolve(a, &[], callee, this, Args::Values(args), level);
+                drop(raw);
+                resolved = r?;
                 match &resolved {
                     Callee::Done(v) => return Ok(*v),
                     Callee::Closure { closure, callee, this, args } => (*closure, *callee, *this, args.args()),
@@ -3108,7 +3114,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut regs = Vec::new();
-        match self.prepare(a, &mut regs, callee, args.to_vec(), new_target, level)? {
+        // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
+        let raw = self.raw_frame(a.stop);
+        let prepared = self.prepare(a, &mut regs, callee, args.to_vec(), new_target, level);
+        drop(raw);
+        match prepared? {
             Prepared::Done(v) => Ok(v),
             Prepared::Frame(f) => {
                 self.note_user();

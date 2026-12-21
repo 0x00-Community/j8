@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::task::Waker;
 use std::sync::Mutex;
 
 use crate::backing::waiters::BlockedWait;
@@ -9,6 +10,7 @@ pub struct Termination {
     state: AtomicU8,
     full: AtomicBool,
     blocked: Mutex<Option<BlockedWait>>,
+    exited: Mutex<Option<Waker>>,
 }
 
 pub(crate) struct Blocked<'a>(&'a Termination);
@@ -24,6 +26,11 @@ const UNWINDING: u8 = 2;
 const TERMINATE: u8 = REQUESTED | UNWINDING;
 const INTERRUPT: u8 = 4;
 const COLLECT: u8 = 8;
+const EXIT: u8 = 16;
+
+fn rearmed(s: u8) -> u8 {
+    if s & EXIT == 0 { s & !TERMINATE } else { s & !TERMINATE | REQUESTED }
+}
 
 impl Termination {
     pub(crate) fn blocked_wait(&self, wait: BlockedWait) -> Blocked<'_> {
@@ -42,7 +49,29 @@ impl Termination {
     }
 
     pub fn cancel(&self) {
-        self.state.fetch_and(!TERMINATE, Ordering::SeqCst);
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
+    }
+
+    /// The agent exits, as `process.exit` does: what runs unwinds, whatever runs on it later unwinds too, and its event
+    /// loop stops waiting for work still out (timers, host jobs) and returns at once.
+    pub fn exit(&self) {
+        self.state.fetch_or(EXIT, Ordering::SeqCst);
+        self.request();
+        let waker = self.exited.lock().expect("exit waker is unpoisoned").clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.state.load(Ordering::Acquire) & EXIT != 0
+    }
+
+    pub fn on_exit(&self, waker: Waker) {
+        *self.exited.lock().expect("exit waker is unpoisoned") = Some(waker.clone());
+        if self.has_exited() {
+            waker.wake();
+        }
     }
 
     pub fn is_set(&self) -> bool {
@@ -62,7 +91,7 @@ impl Termination {
     }
 
     pub fn finish(&self) {
-        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(rearmed(s)));
     }
 
     pub fn interrupt(&self) {
@@ -113,5 +142,13 @@ impl IsolateHandle {
 
     pub fn is_terminating(&self) -> bool {
         self.0.is_terminating()
+    }
+
+    pub fn exit(&self) {
+        self.0.exit();
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.0.has_exited()
     }
 }

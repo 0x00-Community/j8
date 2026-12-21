@@ -147,7 +147,21 @@ impl Bell {
     }
 
     fn quiet(&self) -> bool {
-        self.outstanding.load(Ordering::Acquire) == 0 || !self.faults.is_empty()
+        self.outstanding.load(Ordering::Acquire) == 0 || !self.faults.is_empty() || self.handle.0.has_exited()
+    }
+}
+
+struct ExitWaker(alloc::sync::Weak<Bell>);
+
+impl Wake for ExitWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(bell) = self.0.upgrade() {
+            bell.wake_idle();
+        }
     }
 }
 
@@ -501,6 +515,7 @@ impl<'p> Lane<'p> {
             spent: AtomicU64::new(0),
             handle: isolate.handle(),
         });
+        bell.handle.0.on_exit(Waker::from(Arc::new(ExitWaker(Arc::downgrade(&bell)))));
         let state = JsState { bell: Arc::clone(&bell), isolate, engine, cx, pending: Vec::new(), holes: Vec::new(), last: None, platform, due: BTreeSet::new(), armed: BTreeMap::new() };
         Box::new(Self { tasks: Queue::default(), js: Arc::new(Js { state: UnsafeCell::new(state) }), bell, submitted: Arc::default() })
     }
