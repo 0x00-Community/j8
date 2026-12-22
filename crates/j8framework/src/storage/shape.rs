@@ -408,6 +408,20 @@ impl<'scope> Props<'scope> {
         }
     }
 
+    /// Whether keys may be array indices, which come before the others whenever properties are listed.
+    pub fn may_have_indices(&self) -> bool {
+        self.shape_ref().is_none_or(Shape::digit_keys)
+    }
+
+    /// The positions of the properties in the order they are listed in: array indices from the lowest, then the others as they were added.
+    pub fn listed(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        if self.may_have_indices() {
+            order.sort_by_cached_key(|&i| crate::index_of_str(&self.key(i)).map_or((true, 0), |n| (false, n)));
+        }
+        order
+    }
+
     pub fn attrs(&self, i: usize) -> Attrs {
         match self.dict_cell() {
             Some(d) => d.borrow().keys[i].1,
