@@ -88,6 +88,11 @@ const CASES: &[Case] = &[
         text: "function show(x) { if (Object.is(x, -0)) return '-0'; if (Number.isNaN(x)) return 'NaN'; return String(x); } function loop(a, b) { let r = 0; for (let i = 0; i < 80; i++) r = a % b; return show(r); } const pairs = [[5, 2 ** 63], [5, -(2 ** 63)], [-5, 2 ** 63], [2 ** 62, 2 ** 63], [-(2 ** 62), 2 ** 63], [2 ** 62, -(2 ** 63)], [2 ** 61 + 2048, 2 ** 63 + 2048], [5, 2 ** 62 + 1024], [2 ** 62, 2 ** 62 + 1024], [2 ** 62, 2 ** 62 - 1024], [-(2 ** 62), 2 ** 62 - 1024], [2 ** 62, 2 ** 62], [-(2 ** 62), 2 ** 62], [7, 2 ** 64], [2 ** 62, 2 ** 100], [2 ** 62 - 1024, 2 ** 63 - 2048], [2 ** 60 + 1024, 2 ** 53 + 2], [2 ** 62, 2 ** 53 - 1], [-(2 ** 62), -(2 ** 53 - 1)], [2 ** 62, 1], [2 ** 62, -1], [-(2 ** 62), -1], [2 ** 62, 0.5], [2 ** 62, 1.5], [-(2 ** 62), 2 ** 63 - 1024], [2 ** 62 - 512, -(2 ** 63 + 2048)]]; pairs.map(([a, b]) => loop(a, b)).join('|')",
         want: "5|5|-5|4611686018427388000|-4611686018427388000|4611686018427388000|2305843009213696000|5|4611686018427388000|1024|-1024|0|-0|7|4611686018427388000|4611686018427387000|768|512|-512|0|0|-0|0|1|-4611686018427388000|4611686018427387400",
     },
+    Case {
+        what: "a constant divisor, integral and not, of every kind of dividend",
+        text: "function show(x) { return Object.is(x, -0) ? '-0' : String(x); } const xs = [0, -0, 5, -5, 7, -7, 2.5, -2.5, 2 ** 31, 2 ** 53, 2 ** 62, 2 ** 63, 2 ** 64, -(2 ** 63), Infinity, NaN]; function by7(x) { return x % 7; } function by0(x) { return x % 0; } function byNeg(x) { return x % -7; } function byHalf(x) { return x % 1.5; } const out = []; for (const f of [by7, by0, byNeg, byHalf]) for (let i = 0; i < 100; i++) { const r = xs.map(x => show(f(x))).join(); if (i === 0 || i === 99) out.push(r); } out.join('|')",
+        want: "0,-0,5,-5,0,-0,2.5,-2.5,2,4,4,1,2,-1,NaN,NaN|0,-0,5,-5,0,-0,2.5,-2.5,2,4,4,1,2,-1,NaN,NaN|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|0,-0,5,-5,0,-0,2.5,-2.5,2,4,4,1,2,-1,NaN,NaN|0,-0,5,-5,0,-0,2.5,-2.5,2,4,4,1,2,-1,NaN,NaN|0,-0,0.5,-0.5,1,-1,1,-1,0.5,0.5,1,0.5,1,-0.5,NaN,NaN|0,-0,0.5,-0.5,1,-1,1,-1,0.5,0.5,1,0.5,1,-0.5,NaN,NaN",
+    },
 ];
 
 fn completion(text: &str, tier: Tier) -> String {

@@ -799,7 +799,63 @@ impl<'g> Lower<'g> {
         self.call_text(host.helper, &words)
     }
 
+    /// `x % y` of floats: an integer remainder when `x` is an integer from +0 and `y` one from 1, both below 2^63, else the
+    /// runtime's. A remainder below zero may be -0, which no integer is.
+    fn remainder(&mut self, v: V, x: V, y: V, host: &Host<'_>) -> Lowering<()> {
+        const END: u64 = i64::MAX as u64;
+        let raw = self.word(x);
+        // Out of range the conversion gives an end of the integers, or (x86-64) the least one: neither is let through
+        let (a, exact) = self.whole(x, &raw);
+        let small = self.icmp64("ult", &a, END);
+        let mut fits = self.temp(&format!("llvm.and {exact}, {small} : i1"));
+        let b = match *self.g.op(y) {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an integer in range")]
+            Op::F64(k) if k >= 1.0 && k < 9_007_199_254_740_992.0 && k.fract() == 0.0 => self.int(Rep::I64, k as u64),
+            _ => {
+                let raw = self.word(y);
+                let (b, exact) = self.whole(y, &raw);
+                let one = self.int(Rep::I64, 1);
+                let less = self.temp(&format!("llvm.sub {b}, {one} : i64"));
+                let small = self.icmp64("ult", &less, END - 1);
+                let good = self.temp(&format!("llvm.and {exact}, {small} : i1"));
+                fits = self.temp(&format!("llvm.and {fits}, {good} : i1"));
+                b
+            }
+        };
+        let words = alloc::vec![raw, self.word(y)];
+        let (fast, slow, done) = (self.label(), self.label(), self.label());
+        self.stmt(&format!("llvm.cond_br {fits}, {fast}, {slow}"));
+        self.aside(|me| {
+            me.start(&slow);
+            let id = me.helper_id(Helper::ModF, 2, host);
+            let call = me.helper_text(id, words, host);
+            let w = me.temp(&call);
+            let r = me.temp(&format!("llvm.bitcast {w} : i64 to f64"));
+            me.stmt(&format!("llvm.br {done}({r} : f64)"));
+            Ok(())
+        })?;
+        self.start(&fast);
+        let rem = self.temp(&format!("llvm.srem {a}, {b} : i64"));
+        let r = self.temp(&format!("llvm.sitofp {rem} : i64 to f64"));
+        self.stmt(&format!("llvm.br {done}({r} : f64)"));
+        let _ = writeln!(self.out, "  {done}(%v{v}: f64):");
+        Ok(())
+    }
+
+    /// The float `x`, its bits in `raw`, as an `i64`, and whether it is that integer; -0 is none.
+    fn whole(&mut self, x: V, raw: &str) -> (String, String) {
+        let f = self.f64(x);
+        let i = self.temp(&format!("llvm.fptosi {f} : f64 to i64"));
+        let back = self.temp(&format!("llvm.sitofp {i} : i64 to f64"));
+        let back = self.temp(&format!("llvm.bitcast {back} : f64 to i64"));
+        let exact = self.temp(&format!("llvm.icmp \"eq\" {back}, {raw} : i64"));
+        (i, exact)
+    }
+
     fn helper(&mut self, v: V, h: Helper, args: &[V], fs: Option<Fs>, host: &Host<'_>) -> Lowering<()> {
+        if let (Helper::ModF, &[x, y]) = (h, args) {
+            return self.remainder(v, x, y, host);
+        }
         let id = self.helper_id(h, args.len(), host);
         let mut words: Vec<String> = args.iter().map(|&x| self.word(x)).collect();
         if words.len() > Host::HELPER_ARGS {

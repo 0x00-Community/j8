@@ -912,18 +912,19 @@ impl Executor<'_> {
         }
         let params = usize::from(code.params);
         let top = base + usize::from(code.registers).max(2 + params);
-        let in_place = matches!(args, Args::Regs { first, .. } if first == base + 2);
         let passed = argc.min(params);
-        let copied: Vec<Value<'scope>> = if in_place { Vec::new() } else { (0..passed).map(|i| args.get(&st.regs, i)).collect() };
         if st.regs.len() < top {
             st.regs.resize(top, Value::Undefined);
+        }
+        // Before the rest is written or cut off: the arguments may be in it
+        match args {
+            Args::Values(v) => st.regs[base + 2..base + 2 + passed].copy_from_slice(&v[..passed]),
+            Args::Regs { first, .. } if first == base + 2 => {}
+            Args::Regs { first, .. } => st.regs.copy_within(first..first + passed, base + 2),
         }
         st.regs.truncate(top);
         st.regs[base] = callee;
         st.regs[base + 1] = receiver;
-        for (r, v) in st.regs[base + 2..].iter_mut().zip(copied) {
-            *r = v;
-        }
         st.regs[base + 2 + passed..top].fill(Value::Undefined);
         Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) }
     }
@@ -2248,7 +2249,9 @@ impl Executor<'_> {
         let frames = self.spare_frames.borrow_mut().pop().unwrap_or_else(|| Vec::with_capacity(FRAMES_RESERVED));
         let mut regs = a.take_regs();
         regs.clear();
-        State { regs, side: Vec::new(), frames, ..State::default() }
+        let mut side = a.take_regs();
+        side.clear();
+        State { regs, side, frames, ..State::default() }
     }
 
     /// An execution of `closure`, called (or resumed) with `this` and `args`.
@@ -2295,7 +2298,8 @@ impl Executor<'_> {
     }
 
     fn recycle<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>) {
-        let State { regs, mut frames, .. } = st;
+        let State { regs, side, mut frames, .. } = st;
+        a.give_regs(side);
         a.give_regs(regs);
         frames.clear();
         let mut spare = self.spare_frames.borrow_mut();
