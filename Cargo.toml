@@ -166,6 +166,26 @@ path = "tests/globals.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "wasm_stop"
+path = "tests/wasm_stop.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "meter"
+path = "tests/meter.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "extreme"
+path = "tests/extreme.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_background"
+path = "tests/jit_background.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_top_level"
 path = "tests/jit_top_level.rs"
 required-features = ["jit"]
@@ -265,7 +285,10 @@ j8bytecode = { version = "=0.7.0", path = "crates/j8bytecode" }
 j8executor = { version = "=0.7.0", path = "crates/j8executor" }
 j8compiler = { version = "=0.7.0", path = "crates/j8compiler" }
 j8jit = { version = "=0.7.0", path = "crates/j8jit" }
-mliruno = "0.3.0"
+j8ir = { version = "=0.7.0", path = "crates/j8ir" }
+j8graph = { version = "=0.7.0", path = "crates/j8graph" }
+j8codegen = { version = "=0.7.0", path = "crates/j8codegen" }
+mliruno = { version = "=0.3.22", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
@@ -273,11 +296,11 @@ dunce = "1"
 j8macros = { version = "=0.7.0", path = "crates/j8macros" }
 j8binding = { version = "=0.7.0", path = "crates/j8binding" }
 j8napi = { version = "=0.7.0", path = "crates/j8napi" }
-moremath = { version = "=0.2.4", default-features = false }
+moremath = { version = "=0.2.14", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.7.5"
-functable = { version = "=0.3.0", default-features = false }
+functable = { version = "=0.3.1", default-features = false }
 j8lockfree = { version = "=0.7.0", path = "crates/j8lockfree" }
 j8taskqueue = { version = "=0.7.0", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }

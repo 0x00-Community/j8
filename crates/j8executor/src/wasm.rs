@@ -19,10 +19,10 @@ use j8bytecode::{
     Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
-use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
-pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
+pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
 pub use js::WebAssembly;
 use types::{Hierarchy, Layout, Types};
 
@@ -46,6 +46,8 @@ pub enum WasmTrap {
     OutOfBoundsArray,
     Exception,
     Unsupported,
+    /// The agent is being terminated: no handler catches it.
+    Terminated,
 }
 
 impl WasmTrap {
@@ -69,6 +71,7 @@ impl WasmTrap {
             Self::OutOfBoundsArray => "out of bounds array access",
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
+            Self::Terminated => "terminated",
         }
     }
 }
@@ -204,6 +207,14 @@ impl From<WasmTrap> for WasmInstantiateError {
 pub trait WasmHost<'scope> {
     fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow>;
 
+    /// `WasmStore::with_stop`'s flag asks running code to stop: serve what waits; an error ends the code.
+    fn halted(&mut self) -> Result<(), WasmThrow> {
+        Ok(())
+    }
+
+    /// Pay for `n` instructions that ran.
+    fn spent(&mut self, _n: usize) {}
+
     /// Count `bytes` a linear memory is about to take in the heap's use, or refuse them (None) when the host's heap limit has no room for them.
     fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
         Some(mc.gc_scope().charge_external(bytes))
@@ -235,13 +246,54 @@ pub struct WasmStore<'a, 'scope> {
     stack: Vec<u64>,
     thrown: u64,
     /// The JIT hot functions go to, if any.
-    tier: Option<&'a dyn WasmTier>,
+    tier: Option<&'a dyn crate::Tier>,
+    /// What other threads stop running code by.
+    stop: Option<&'a Termination>,
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, ctx: Self::new_ctx() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx() }
+    }
+
+    /// Has code look at `stop` every `WasmCtx::CHUNK` instructions, at a call or a back edge (see `WasmHost::halted`).
+    #[must_use]
+    pub fn with_stop(mut self, stop: &'a Termination) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// Stops for a termination or an interrupt when one waits.
+    #[inline]
+    fn poll(&mut self) -> Result<(), WasmTrap> {
+        if self.ctx.is_spent() { self.spent() } else { Ok(()) }
+    }
+
+    /// Has the host pay for what ran since the last time.
+    fn settle(&mut self) {
+        let n = self.ctx.take_used();
+        self.host.spent(n);
+    }
+
+    #[cold]
+    fn spent(&mut self) -> Result<(), WasmTrap> {
+        self.settle();
+        if !self.stop.is_some_and(Termination::halts) {
+            return Ok(());
+        }
+        self.host.halted().map_err(|t| self.fault(t))
+    }
+
+    /// The trap that unwinds for what a host threw.
+    fn fault(&mut self, t: WasmThrow) -> WasmTrap {
+        match t {
+            WasmThrow::Trap(t) => t,
+            WasmThrow::Exception(w) => {
+                self.thrown = w;
+                WasmTrap::Exception
+            }
+        }
     }
 
     fn registry(&self) -> j8lockfree::AtomicRef<'_, Types> {
@@ -535,6 +587,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         self.reserve(fp + Self::words(&ty.results));
         let r = self.enter(func.get(), fp);
+        self.settle();
         let out = r.map(|()| {
             let mut at = fp;
             ty.results
@@ -552,6 +605,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn enter(&mut self, func: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
+        self.poll()?;
         match func.instance.get() {
             Some(inst) => {
                 let instance = inst.get();
@@ -578,14 +632,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 v
             })
             .collect();
-        let results = match self.host.call(self.mc, func, &ty, &args) {
-            Ok(r) => r,
-            Err(WasmThrow::Trap(t)) => return Err(t),
-            Err(WasmThrow::Exception(w)) => {
-                self.thrown = w;
-                return Err(WasmTrap::Exception);
-            }
-        };
+        self.settle();
+        let results = self.host.call(self.mc, func, &ty, &args).map_err(|t| self.fault(t))?;
+        if self.stop.is_some_and(Termination::halts) {
+            self.ctx.poll_soon();
+        }
         let mut at = fp;
         for (&t, v) in ty.results.iter().zip(results) {
             at += self.put(at, t, v);
@@ -754,6 +805,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Runs the one instruction `act` is at, for machine code.
     fn step(&mut self, act: Activation<'scope>) -> Result<(), WasmTrap> {
         let start = act.pc;
+        // Machine code charges it
+        self.ctx.refund();
         let mut frames: Vec<Activation<'scope>> = vec![act];
         loop {
             match self.run(&mut frames, Some(start)) {
@@ -923,6 +976,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             let Some(op) = w.op() else { return Err(WasmTrap::Unsupported) };
             let at = f.pc;
             f.pc += 1;
+            self.ctx.charge();
             let fp = f.fp;
             let (d, a, b) = (fp + usize::from(w.d()), fp + usize::from(w.a()), fp + usize::from(w.b()));
             let target = |off: i64| usize::try_from(i64::try_from(at).unwrap_or(0) + off).unwrap_or(usize::MAX);
@@ -957,7 +1011,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                         f.pc = target(i64::from(w.off()));
                     }
                 }
-                Op::JumpTable => {
+                Op::JumpTable32 => {
                     let Some(Constant::JumpTable(cases)) = f.code.code.constants.get(usize::from(w.b())) else { return Err(WasmTrap::Unsupported) };
                     let i = u32s(self.stack[a]) as usize;
                     if let Some(&o) = cases.get(i)
@@ -974,6 +1028,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     frames.pop();
                 }
                 Op::CallFunction | Op::ReturnCall | Op::CallIndirect | Op::ReturnCallIndirect | Op::CallRef | Op::ReturnCallRef => {
+                    self.poll()?;
                     let inst = f.instance;
                     let argc = usize::from(w.a());
                     let base = b;
@@ -1043,6 +1098,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let t = f.instance.table(usize::from(w.b()));
                     let (init, n) = (self.stack[d], t.index(self.stack[a]));
                     let old = Self::grow_table(mc, t, init, n);
+                    if old != u64::MAX {
+                        self.ctx.work(usize::try_from(n).unwrap_or(0));
+                    }
                     self.stack[d] = t.index(old);
                 }
                 Op::TableFill => {
@@ -1053,6 +1111,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if i.checked_add(n).is_none_or(|e| e > cells.len()) {
                         return Err(WasmTrap::OutOfBoundsTable);
                     }
+                    self.ctx.work(n);
                     for c in &cells[i..i + n] {
                         c.set(mc.gc_scope(), v);
                     }
@@ -1066,6 +1125,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if s.checked_add(n).is_none_or(|e| e > src.len()) || dd.checked_add(n).is_none_or(|e| e > dst.len()) {
                         return Err(WasmTrap::OutOfBoundsTable);
                     }
+                    self.ctx.work(n);
                     let words: Vec<u64> = src[s..s + n].iter().map(WordSlot::get).collect();
                     for (c, x) in dst[dd..dd + n].iter().zip(words) {
                         c.set(mc.gc_scope(), x);
@@ -1075,6 +1135,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let t = f.instance.table(usize::from(w.d()));
                     let (dd, s, n) = (t.index(self.stack[b]), u32s(self.stack[b + 1]), u32s(self.stack[b + 2]));
                     Self::table_init(mc, f.instance, u32::from(w.d()), u32::from(w.a()), dd, u64::from(s), u64::from(n))?;
+                    self.ctx.work(n as usize);
                 }
                 Op::ElemDrop => f.instance.elems[w.imm32() as usize].set(mc.gc_scope(), None),
                 Op::DataDrop => f.instance.data[w.imm32() as usize].set(true),
@@ -1093,6 +1154,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 Op::MemoryInit => {
                     let (dd, s, n) = (self.stack[b], u32s(self.stack[b + 1]), u32s(self.stack[b + 2]));
                     Self::memory_init(f.instance, u32::from(w.d()), u32::from(w.a()), dd, u64::from(s), u64::from(n))?;
+                    self.ctx.work(n as usize / WasmCtx::BYTES);
                 }
                 Op::MemoryCopy => {
                     let (dm, sm) = (f.instance.memory(usize::from(w.d())), f.instance.memory(usize::from(w.a())));
@@ -1102,6 +1164,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if s.checked_add(n).is_none_or(|e| e > sm.data().len()) || dd.checked_add(n).is_none_or(|e| e > dm.data().len()) {
                         return Err(WasmTrap::OutOfBoundsMemory);
                     }
+                    self.ctx.work(n / WasmCtx::BYTES);
                     if core::ptr::eq(dm, sm) {
                         dm.data().copy_within(s..s + n, dd);
                     } else {
@@ -1117,6 +1180,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
                         return Err(WasmTrap::OutOfBoundsMemory);
                     }
+                    self.ctx.work(n / WasmCtx::BYTES);
                     mem[dd..dd + n].fill(v);
                 }
                 Op::MemorySize => self.stack[d] = f.instance.memory(w.imm32() as usize).pages(),
@@ -1127,9 +1191,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let old = Self::grow_memory(mc, m, n, |bytes| host.charge(mc, bytes));
                     self.stack[d] = m.index(old);
                 }
-                Op::LoadInt => self.stack[d] = u64::from(w.imm32()),
+                Op::LoadInt32 => self.stack[d] = u64::from(w.imm32()),
                 Op::LoadInt64 => self.stack[d] = i64::from(w.imm32().cast_signed()).cast_unsigned(),
-                Op::LoadConst => {
+                Op::LoadBits => {
                     let Some(&Constant::Bits(v)) = f.code.code.constants.get(w.imm32() as usize) else { return Err(WasmTrap::Unsupported) };
                     self.stack[d] = v;
                 }
@@ -1211,9 +1275,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     None => return Err(WasmTrap::Unsupported),
                 },
             }
-            // A back edge: continue a hot loop in machine code.
-            if matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero) && single.is_none() && self.tier.is_some() && frames.last().is_some_and(|f| f.pc <= at) {
-                WasmJit::osr(self, frames)?;
+            // A back edge.
+            let jumps = matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero);
+            let jumps_too = || matches!(op, Op::JumpTable32 | Op::BrOnNull | Op::BrOnNonNull | Op::BrOnCast | Op::BrOnCastFail);
+            if (jumps || jumps_too()) && single.is_none() && frames.last().is_some_and(|f| f.pc <= at) {
+                self.poll()?;
+                // Machine code is entered at the loops of these.
+                if self.tier.is_some() && jumps {
+                    WasmJit::osr(self, frames)?;
+                }
             }
         }
         Ok(())
@@ -1284,15 +1354,15 @@ impl WasmScalar {
                 }
                 v
             }
-            Op::Add => {
+            Op::Add32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_add(y))
             }
-            Op::Sub => {
+            Op::Sub32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_sub(y))
             }
-            Op::Mul => {
+            Op::Mul32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_mul(y))
             }
@@ -1317,27 +1387,27 @@ impl WasmScalar {
                 }
                 i32s(x.wrapping_rem(y))
             }
-            Op::And => {
+            Op::And32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x & y)
             }
-            Op::Or => {
+            Op::Or32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x | y)
             }
-            Op::Xor => {
+            Op::Xor32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x ^ y)
             }
-            Op::Shl => {
+            Op::Shl32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x.wrapping_shl(y))
             }
-            Op::Sar => {
+            Op::Sar32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_shr(y.cast_unsigned()))
             }
-            Op::Shr => {
+            Op::Shr32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x.wrapping_shr(y))
             }
@@ -1365,15 +1435,15 @@ impl WasmScalar {
                 let x = Slot(x0).u32();
                 b(x == 0)
             }
-            Op::Seq => {
+            Op::Seq32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x == y)
             }
-            Op::Sne => {
+            Op::Sne32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x != y)
             }
-            Op::Slt => {
+            Op::Slt32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x < y)
             }
@@ -1381,7 +1451,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x < y)
             }
-            Op::Sgt => {
+            Op::Sgt32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x > y)
             }
@@ -1389,7 +1459,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x > y)
             }
-            Op::Sle => {
+            Op::Sle32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x <= y)
             }
@@ -1397,7 +1467,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x <= y)
             }
-            Op::Sge => {
+            Op::Sge32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x >= y)
             }

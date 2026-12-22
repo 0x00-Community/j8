@@ -17,7 +17,7 @@ source ─ oxc parse + semantic checks ─▶ AST ─ scope resolution ─▶ js
 | `js/stmt.rs`, `expr.rs`, `call.rs`, `class.rs`, `func.rs`, `iter.rs`, `pattern.rs`, `names.rs` | statements, expressions, calls, classes, function bodies and generators, iteration, destructuring, name resolution |
 | `emit.rs` | encoding one function: registers, labels, the constant pool, handlers, positions |
 | `completion.rs`, `layout.rs`, `flavor.rs`, `eval.rs` | the completion value, module variable layout, function flavors, direct eval call sites |
-| `wasm.rs`, `wasm/` | WebAssembly ⇒ the same instruction set, raw tier |
+| `wasm.rs`, `wasm/` | WebAssembly ⇒ the same instruction set |
 
 Code generation is **destination-driven**: `expr(e, dst)` leaves the value of `e` in `dst`, `value(e)` in a register of
 its choice, `effect(e)` nowhere.

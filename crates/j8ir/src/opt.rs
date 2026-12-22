@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ir::{B, Graph, Helper, Op, Slot, V};
+use crate::{B, Graph, Helper, Op, Slot, V};
 
 pub fn simplify(g: &mut Graph) {
     trivial_phis(g);
@@ -90,7 +90,7 @@ fn dominates(idom: &[Option<B>], a: B, mut b: B) -> bool {
 fn clobbers(op: &Op) -> bool {
     match op {
         Op::Call(h, ..) => !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::Alloc(_) | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..)),
-        Op::CallJit(..) | Op::StoreCell(..) | Op::GlobalStored => true,
+        Op::CallJit(..) | Op::StoreCell(..) | Op::GlobalStored | Op::Store(..) | Op::CallAddress(..) => true,
         _ => false,
     }
 }
@@ -212,7 +212,7 @@ fn hoist(g: &mut Graph) {
     }
 }
 
-fn set_frame_state(op: &mut Op, to: crate::ir::Fs) {
+fn set_frame_state(op: &mut Op, to: crate::Fs) {
     match op {
         Op::UnboxInt(_, fs)
         | Op::UnboxFloat(_, fs)

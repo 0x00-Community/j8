@@ -1,4 +1,4 @@
-//! The interpreter of the instruction set of Discussion #153: one arm per operation, generic tier.
+//! The interpreter of the instruction set of Discussion #153: one arm per operation.
 //!
 //! Registers are read and written through the running frame's `base`. A call's window is the caller's topmost live
 //! registers; the callee's frame starts at the window, and its result goes to the register the instruction names.
@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use functable::JumpTable;
-use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime, Tier};
+use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
 use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic};
@@ -17,7 +17,7 @@ const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint"
 impl Executor<'_> {
     /// Runs one instruction of the running frame, operation `OP`; `f.insn` is its index and `f.pc` the next one.
     /// Monomorphised per operation (see [`HANDLERS`]): the `match` below folds to the one arm, and the operation's
-    /// spec is a constant. `RECORD`: the instruction records its type history (any tier but raw).
+    /// spec is a constant. `RECORD`: the instruction records its type history.
     #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
     #[inline(always)]
@@ -71,8 +71,8 @@ impl Executor<'_> {
             Op::Add => st.regs[d] = Self::binary(a, BinaryOp::Add, st.regs[x], st.regs[y])?,
             Op::Sub => st.regs[d] = Self::binary(a, BinaryOp::Sub, st.regs[x], st.regs[y])?,
             Op::Mul => st.regs[d] = Self::binary(a, BinaryOp::Mul, st.regs[x], st.regs[y])?,
-            Op::Div | Op::FDiv => st.regs[d] = Self::binary(a, BinaryOp::Div, st.regs[x], st.regs[y])?,
-            Op::Mod | Op::FRem => st.regs[d] = Self::binary(a, BinaryOp::Rem, st.regs[x], st.regs[y])?,
+            Op::Div => st.regs[d] = Self::binary(a, BinaryOp::Div, st.regs[x], st.regs[y])?,
+            Op::Mod => st.regs[d] = Self::binary(a, BinaryOp::Rem, st.regs[x], st.regs[y])?,
             Op::Exp => st.regs[d] = Self::binary(a, BinaryOp::Exp, st.regs[x], st.regs[y])?,
             Op::And => st.regs[d] = Self::binary(a, BinaryOp::BitAnd, st.regs[x], st.regs[y])?,
             Op::Or => st.regs[d] = Self::binary(a, BinaryOp::BitOr, st.regs[x], st.regs[y])?,
@@ -756,6 +756,7 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
         {
             f.insn = at;
             f.pc = at + 1;
+            budget.tick -= 1;
             tail!(h(exe, a, st, loaded, prepared, w, budget, generation));
         }
     }
@@ -787,9 +788,7 @@ static RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as H
     .with(Op::Sub.code() as usize, handler::<{ Op::Sub.code() }, true>)
     .with(Op::Mul.code() as usize, handler::<{ Op::Mul.code() }, true>)
     .with(Op::Div.code() as usize, handler::<{ Op::Div.code() }, true>)
-    .with(Op::FDiv.code() as usize, handler::<{ Op::FDiv.code() }, true>)
     .with(Op::Mod.code() as usize, handler::<{ Op::Mod.code() }, true>)
-    .with(Op::FRem.code() as usize, handler::<{ Op::FRem.code() }, true>)
     .with(Op::Exp.code() as usize, handler::<{ Op::Exp.code() }, true>)
     .with(Op::And.code() as usize, handler::<{ Op::And.code() }, true>)
     .with(Op::Or.code() as usize, handler::<{ Op::Or.code() }, true>)
@@ -953,9 +952,7 @@ static RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler
     .with(Op::Sub.code() as usize, handler::<{ Op::Sub.code() }, false>)
     .with(Op::Mul.code() as usize, handler::<{ Op::Mul.code() }, false>)
     .with(Op::Div.code() as usize, handler::<{ Op::Div.code() }, false>)
-    .with(Op::FDiv.code() as usize, handler::<{ Op::FDiv.code() }, false>)
     .with(Op::Mod.code() as usize, handler::<{ Op::Mod.code() }, false>)
-    .with(Op::FRem.code() as usize, handler::<{ Op::FRem.code() }, false>)
     .with(Op::Exp.code() as usize, handler::<{ Op::Exp.code() }, false>)
     .with(Op::And.code() as usize, handler::<{ Op::And.code() }, false>)
     .with(Op::Or.code() as usize, handler::<{ Op::Or.code() }, false>)
@@ -1108,5 +1105,5 @@ static RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler
 /// The handler of instruction `w`; `record`: a tier reads the type histories.
 pub(crate) fn handler_of(w: Insn, record: bool) -> Handler {
     let code = ((w.bits() >> 4) & 0xFFF) as usize;
-    if record && w.tier() != Tier::Raw { RECORDING[code] } else { RAW[code] }
+    if record { RECORDING[code] } else { RAW[code] }
 }

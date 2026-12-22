@@ -14,9 +14,10 @@ pub struct SymbolData {
 
 pub type JsSymbol<'scope> = ScopeLocal<'scope, SymbolData>;
 
+/// A BigInt and what the heap counts for its digits.
 #[derive(Debug, Collect)]
 #[collect(require_static)]
-pub struct BigIntData(pub num_bigint::BigInt);
+pub struct BigIntData(pub num_bigint::BigInt, #[expect(dead_code, reason = "held for what dropping it gives back")] pub(crate) Option<crate::ExternalCharge>);
 
 pub type JsBigInt<'scope> = ScopeLocal<'scope, BigIntData>;
 

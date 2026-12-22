@@ -102,29 +102,27 @@ impl<'p> Runtime<'p> {
         H::preludes(&mut preludes);
         for (name, text) in preludes {
             let prelude = rt.js.eval(&Source { text, file: name }, ScriptKind::Shared)?;
-            rt.enter(|a| {
+            rt.js.call(|a| {
                 let prelude = a.local(&prelude);
                 if !a.is_callable(prelude) {
                     return Err(a.throw(ErrorKind::Type, &format!("{name}: a prelude is a function expression; j8 calls it with the native registry")));
                 }
-                let natives = crate::Glue::natives(a);
-                a.call(prelude, Value::Undefined, &[natives.into()]).map(drop)
+                Ok((prelude, vec![crate::Glue::natives(a).into()]))
             })?;
         }
         Ok(rt)
     }
 
-    /// Call `name` on the native registry with one argument: how a host starts what its prelude put there.
+    /// Call `name` on the native registry with one argument: how a host starts what its prelude put there. As `eval`, it returns once the microtasks
+    /// have run, among them the imports the call started.
     pub fn call_native<A: for<'g> crate::IntoJs<'g> + Send>(&self, name: &str, arg: A) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        self.enter(|a| {
+        self.js.call(|a| {
             let natives = crate::Glue::natives(a);
             let f = a.get_named(natives.into(), name)?;
             if !a.is_callable(f) {
                 return Err(a.throw(ErrorKind::Type, &format!("the native registry has no function {name}")));
             }
-            let arg = arg.into_js(a)?;
-            let out = a.call(f, Value::Undefined, &[arg])?;
-            Ok(a.global(out))
+            Ok((f, vec![arg.into_js(a)?]))
         })
     }
 
@@ -185,6 +183,15 @@ impl<'p> Runtime<'p> {
 
     pub fn interrupter(&self) -> j8executor::Interrupter<'p> {
         self.js.interrupter()
+    }
+
+    /// See [`EventLoop::set_meter`].
+    pub fn set_meter(&self, meter: Option<Box<dyn crate::Meter + Send + 'p>>) {
+        self.js.set_meter(meter);
+    }
+
+    pub fn purse(&self) -> crate::Purse {
+        self.js.purse()
     }
 
     pub fn set_heap_limit(&self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>) {

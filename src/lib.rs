@@ -9,7 +9,7 @@ pub use j8macros::{Trace, class, function, module, object};
 #[cfg(all(feature = "executor", feature = "builtins"))]
 mod runtime;
 #[cfg(all(feature = "executor", feature = "builtins"))]
-pub use j8executor::{EventLoop, EventLoopSet, Reclaimer};
+pub use j8executor::{EventLoop, EventLoopSet, Meter, Purse, Reclaimer, Usage, Verdict};
 #[cfg(all(feature = "executor", feature = "builtins"))]
 pub use runtime::{Host, HostPlatform, Runtime};
 

@@ -98,6 +98,7 @@ git submodule update --init
 cargo test --release --test test262                          # 跑基线 (tests/test262.passing), 掉一条就失败
 cargo test --release --test test262 -- built-ins/Math         # 只跑某些目录
 J8_TEST262_JIT=1      cargo test --release --test test262     # 每个函数都走 JIT
+J8_TEST262_JIT=bg64   cargo test --release --test test262     # 调用或循环满 64 次后在后台编译
 J8_TEST262_VERBOSE=1  cargo test --release --test test262 -- <path>   # 列出失败原因
 J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # 结果写回基线
 ```
@@ -113,7 +114,7 @@ cargo test --release --test wasmspec -- simd_ i32            # 只跑文件名�
 J8_WASMSPEC_VERBOSE=1 cargo test --release --test wasmspec   # 列出失败的条目
 J8_WASMSPEC_UPDATE=1  cargo test --release --test wasmspec   # 结果写回基线
 J8_WASMSPEC_COLLECT=1 cargo test --release --test wasmspec   # 每条指令后做一次全量回收（检查 GC 根）
-J8_WASMSPEC_JIT=1     cargo test --release --test wasmspec   # 每个函数第一次调用就走 wasm JIT
+J8_WASM_JIT=1         cargo test --release --test wasmspec   # 每个函数第一次调用就走 wasm JIT
 ```
 
 `WebAssembly` JS API 用 `tests/wasm-jsapi` 检查，这是 [WebAssembly/spec](https://github.com/WebAssembly/spec/tree/main/test/js-api)

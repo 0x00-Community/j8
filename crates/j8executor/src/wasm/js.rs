@@ -15,36 +15,27 @@ use j8framework::{
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
+use crate::Executor;
+
 use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
 use super::types::Hierarchy;
-use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
-
-type Tier = Arc<dyn WasmTier + Send + Sync>;
+use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes};
 
 pub struct WebAssembly<I> {
     intrinsics: I,
-    tier: Option<Tier>,
 }
 
 impl<I> From<I> for WebAssembly<I> {
     fn from(intrinsics: I) -> Self {
-        Self { intrinsics, tier: None }
-    }
-}
-
-impl<I> WebAssembly<I> {
-    #[must_use]
-    pub fn with_tier(mut self, tier: Tier) -> Self {
-        self.tier = Some(tier);
-        self
+        Self { intrinsics }
     }
 }
 
 impl<I: Intrinsics> Intrinsics for WebAssembly<I> {
     fn install<'scope>(&self, mc: &Mutation<'scope>, context: &Context<'scope>) {
         self.intrinsics.install(mc, context);
-        Api { mc, cx: context }.install(self.tier.clone());
+        Api { mc, cx: context }.install();
     }
 }
 
@@ -86,7 +77,6 @@ struct Wrapped<'scope> {
     word: WordSlot<'scope>,
     module: Option<Compiled>,
     values: Box<[ValueCell<'scope>]>,
-    tier: Option<Tier>,
 }
 
 unsafe impl<'scope> HostObject<'scope> for Wrapped<'scope> {
@@ -247,19 +237,12 @@ impl Seen<'_> {
 struct Realm<'scope> {
     object: JsObject<'scope>,
     types: ScopeLocal<'scope, WasmTypes>,
-    tier: Option<&'scope (dyn WasmTier + Send + Sync)>,
 }
 
 impl<'scope> Realm<'scope> {
     fn of(o: JsObject<'scope>) -> Option<Self> {
         let s = Seen::of(o)?;
-        let ObjectKind::Host(h) = o.borrow().kind else { return None };
-        let tier = h.get().try_borrow().and_then(|cell| {
-            let p = cell.find(TypeId::of::<Marker>())?;
-            let w = unsafe { p.cast::<Wrapped<'scope>>().as_ref() };
-            w.tier.as_deref().map(|t| unsafe { &*core::ptr::from_ref(t) })
-        });
-        (s.kind == Kind::Realm).then(|| Self { object: o, types: Ptr::local(s.word).unwrap_or_else(|| unreachable!("a realm always holds its type registry")), tier })
+        (s.kind == Kind::Realm).then(|| Self { object: o, types: Ptr::local(s.word).unwrap_or_else(|| unreachable!("a realm always holds its type registry")) })
     }
 
     fn value(self, i: usize) -> Value<'scope> {
@@ -378,16 +361,10 @@ impl<'scope> Api<'_, 'scope> {
         (ctor, proto)
     }
 
-    fn install(&self, tier: Option<Tier>) {
+    fn install(&self) {
         let mc = self.mc;
         let types = WasmTypes::alloc(mc);
         let realm_obj = Js::wrap(mc, Kind::Realm, Ptr::of(types), None, &[Value::Undefined; REALM_LEN], None);
-        if let ObjectKind::Host(h) = realm_obj.borrow().kind
-            && let Some(mut cell) = h.get().try_borrow_mut(mc)
-            && let Some(p) = cell.find_mut(TypeId::of::<Marker>())
-        {
-            unsafe { p.cast::<Wrapped<'scope>>().as_mut() }.tier = tier;
-        }
         let realm: Value<'scope> = realm_obj.into();
         let ns = self.plain();
         self.tag(ns, "WebAssembly");
@@ -495,6 +472,20 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         r.map_err(|e| Js::catch(a, realm, &e))
     }
 
+    fn halted(&mut self) -> Result<(), WasmThrow> {
+        let a = &mut *self.a;
+        if let Some(e) = Executor::running(a.invoke) {
+            e.serve_interrupts(a);
+        }
+        if a.stop.observe() { Err(WasmThrow::Trap(WasmTrap::Terminated)) } else { Ok(()) }
+    }
+
+    fn spent(&mut self, n: usize) {
+        if let Some(e) = Executor::running(self.a.invoke) {
+            e.owe_nested(self.a, n);
+        }
+    }
+
     fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
         self.a.try_charge_external(bytes)
     }
@@ -509,7 +500,7 @@ pub struct Js;
 
 impl Js {
     fn wrap<'scope>(mc: &Mutation<'scope>, kind: Kind, word: u64, module: Option<Compiled>, values: &[Value<'scope>], proto: Option<JsObject<'scope>>) -> JsObject<'scope> {
-        let w = Wrapped { kind, word: WordSlot::new(word), module, values: values.iter().map(|&v| ValueCell::new(v)).collect(), tier: None };
+        let w = Wrapped { kind, word: WordSlot::new(word), module, values: values.iter().map(|&v| ValueCell::new(v)).collect() };
         let data = mc.alloc(j8framework::GcCell::new(mc, Host::new(w)));
         ObjectData { kind: ObjectKind::Host(data), proto, ..ObjectData::default() }.alloc(mc)
     }
@@ -802,9 +793,10 @@ impl Js {
 
     fn store<'a, 'scope, 'x>(a: &'a mut Scope<'scope, 'x>, realm: Realm<'scope>, host: &'a mut Option<JsHost<'a, 'scope, 'x>>) -> WasmStore<'a, 'scope> {
         let mc: &'x Mutation<'scope> = a.mc;
+        let (tier, stop) = (Executor::running(a.invoke).and_then(Executor::tier), a.stop);
         let h = host.insert(JsHost { a, realm });
-        let store = WasmStore::new(mc, realm.types, h);
-        match realm.tier {
+        let store = WasmStore::new(mc, realm.types, h).with_stop(stop);
+        match tier {
             Some(t) => store.with_tier(t),
             None => store,
         }
@@ -1104,6 +1096,7 @@ impl Js {
 
     fn raise<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, t: WasmThrow) -> Error {
         match t {
+            WasmThrow::Trap(WasmTrap::Terminated) => Error::Terminated,
             WasmThrow::Trap(WasmTrap::CallStackExhausted) => a.throw(ErrorKind::Range, "Maximum call stack size exceeded"),
             WasmThrow::Trap(t) => Self::error(a, realm, ERROR_RUNTIME, t.message()),
             WasmThrow::Exception(w) => {
@@ -1140,6 +1133,7 @@ impl Js {
                 let store = Self::store(a, realm, &mut host);
                 WasmThrow::Exception(store.exception(realm.jstag(), &[(payload, 0)]))
             }
+            Error::Terminated => WasmThrow::Trap(WasmTrap::Terminated),
             _ => WasmThrow::Trap(WasmTrap::Unsupported),
         }
     }

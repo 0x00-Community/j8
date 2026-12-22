@@ -1,4 +1,4 @@
-//! The machine-code tier of WebAssembly: what the executor gives a JIT (`WasmTier`) and how it runs what comes back.
+//! The machine-code tier of WebAssembly: what the executor gives a JIT (`Tier::wasm`) and how it runs what comes back.
 //!
 //! Machine code keeps a function's registers in its own native frame. It takes its inputs from an `io` buffer (the
 //! parameter words on a call, every register on OSR), the first `WasmCtx::PARAMS` parameter words also in
@@ -9,6 +9,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::{Compiled, Tier};
 
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
 use super::{Activation, WasmStore, WasmTrap};
@@ -31,6 +33,9 @@ native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u6
 /// offsets the `WasmCtx::…` constants give.
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
+    /// The instructions left to run until the next look at what was used; below zero when more ran. First, as in
+    /// `j8ir::Shared`.
+    budget: i64,
     mem_base: u64,
     mem_len: u64,
     status: u64,
@@ -44,17 +49,21 @@ pub struct WasmCtx<'a, 'scope> {
     /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
     /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
     cells: Vec<u64>,
+    /// What `budget` was when what was used was last taken.
+    granted: i64,
 }
+
+const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, globals) == 56);
 
 /// The layout of `WasmCtx` and the statuses machine code returns.
 impl WasmCtx<'_, '_> {
-    pub const MEM_BASE: i32 = 0;
-    pub const MEM_LEN: i32 = 8;
-    pub const STATUS: i32 = 16;
-    pub const TRAP: i32 = 24;
-    pub const LIMIT: i32 = 32;
-    pub const OSR: i32 = 40;
-    pub const GLOBALS: i32 = 48;
+    pub const MEM_BASE: i32 = 8;
+    pub const MEM_LEN: i32 = 16;
+    pub const STATUS: i32 = 24;
+    pub const TRAP: i32 = 32;
+    pub const LIMIT: i32 = 40;
+    pub const OSR: i32 = 48;
+    pub const GLOBALS: i32 = 56;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
@@ -65,12 +74,65 @@ impl WasmCtx<'_, '_> {
     const BUDGET: u64 = 256 * 1024;
     /// The parameter words an entry also takes in registers.
     pub const PARAMS: usize = 6;
+    /// The instructions that run between two looks at what was used.
+    const CHUNK: i64 = 8192;
+    /// The bytes an instruction on a stretch of memory moves for the price of one more instruction.
+    pub(super) const BYTES: usize = 16;
     const INLINE_IO: usize = 16;
 }
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new() }
+        Self {
+            budget: Self::CHUNK,
+            mem_base: 0,
+            mem_len: 0,
+            status: 0,
+            trap: 0,
+            limit: 0,
+            osr: 0,
+            globals: 0,
+            store: core::ptr::null_mut(),
+            instance: core::ptr::null(),
+            cells: Vec::new(),
+            granted: Self::CHUNK,
+        }
+    }
+
+    /// Charges the instruction about to run.
+    #[inline]
+    pub(super) fn charge(&mut self) {
+        self.budget -= 1;
+    }
+
+    /// Takes a charge back.
+    pub(super) fn refund(&mut self) {
+        self.budget += 1;
+    }
+
+    #[inline]
+    pub(super) fn is_spent(&self) -> bool {
+        self.budget <= 0
+    }
+
+    /// Charges work worth `n` instructions.
+    pub(super) fn work(&mut self, n: usize) {
+        self.budget = self.budget.saturating_sub_unsigned(n as u64);
+    }
+
+    /// Has the next look at the budget find it spent; what was used stays noted.
+    pub(super) fn poll_soon(&mut self) {
+        if self.budget > 0 {
+            self.granted -= self.budget;
+            self.budget = 0;
+        }
+    }
+
+    /// The instructions that ran since the last call.
+    pub(super) fn take_used(&mut self) -> usize {
+        let used = self.granted.saturating_sub(self.budget);
+        (self.budget, self.granted) = (Self::CHUNK, Self::CHUNK);
+        usize::try_from(used).unwrap_or(0)
     }
 
     /// The store running the machine code.
@@ -157,6 +219,9 @@ unsafe fn enter(entry: u64, ctx: *mut WasmCtx<'_, '_>, io: *mut u64, inputs: usi
 /// A function as a JIT sees it, with the addresses of the callbacks its machine code may call.
 pub struct WasmJitFunction<'a> {
     pub code: &'a j8bytecode::Code,
+    /// Keeps the function, whose address is `this`, and all this refers to: held while it is compiled elsewhere, so that no other
+    /// function takes the address.
+    pub owner: Arc<dyn core::any::Any + Send + Sync>,
     /// Parameter words.
     pub params: u32,
     /// Result words.
@@ -176,6 +241,7 @@ pub struct WasmJitFunction<'a> {
     pub global: u64,
     pub indirect: u64,
     pub call_ref: u64,
+    pub poll: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -186,15 +252,7 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-/// A JIT for WebAssembly.
-pub trait WasmTier {
-    /// How many calls or loop iterations make a function hot.
-    fn threshold(&self) -> u32;
-
-    fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine>;
-}
-
-const TRAPS: [WasmTrap; 18] = [
+const TRAPS: [WasmTrap; 19] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
@@ -213,6 +271,7 @@ const TRAPS: [WasmTrap; 18] = [
     WasmTrap::OutOfBoundsArray,
     WasmTrap::Exception,
     WasmTrap::Unsupported,
+    WasmTrap::Terminated,
 ];
 
 impl From<u64> for WasmTrap {
@@ -225,6 +284,16 @@ impl From<u64> for WasmTrap {
 pub struct WasmJit;
 
 impl WasmJit {
+    native! {
+        /// Stops for what `WasmCtx::STOP` asks.
+        fn poll<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            let r = unsafe { ctx.store() }.poll();
+            ctx.refresh();
+            ctx.status(r)
+        }
+    }
+
     native! {
         /// Runs instruction `pc` of `code` over the registers at `regs`.
         fn step<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
@@ -362,6 +431,7 @@ impl WasmJit {
         }
         let f = WasmJitFunction {
             code: &code.code,
+            owner: Arc::clone(code) as Arc<dyn core::any::Any + Send + Sync>,
             params: u32::from(code.code.params),
             results: code.outputs,
             registers: code.registers,
@@ -375,14 +445,18 @@ impl WasmJit {
             global: Self::global as *const () as usize as u64,
             indirect: Self::indirect as *const () as usize as u64,
             call_ref: Self::call_ref as *const () as usize as u64,
+            poll: Self::poll as *const () as usize as u64,
         };
-        let m = *code.machine.get_or_init(|| {
-            let m = tier.compile(&f).unwrap_or_default();
-            if let Some(cell) = code.entry() {
-                cell.store(m.call, Ordering::Release);
-            }
-            m
-        });
+        let m = match tier.wasm(&f) {
+            Compiled::Ready(m) => m,
+            Compiled::Later => return None,
+            Compiled::Never => WasmMachine::default(),
+        };
+        // Another isolate may have been first: the module is shared.
+        let m = *code.machine.get_or_init(|| m);
+        if let Some(cell) = code.entry() {
+            cell.store(m.call, Ordering::Release);
+        }
         (m.call != 0).then_some(m)
     }
 
@@ -445,7 +519,7 @@ impl WasmJit {
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Runs hot functions through `tier`'s machine code.
     #[must_use]
-    pub fn with_tier(mut self, tier: &'a dyn WasmTier) -> Self {
+    pub fn with_tier(mut self, tier: &'a dyn Tier) -> Self {
         self.tier = Some(tier);
         self
     }

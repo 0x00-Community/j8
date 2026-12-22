@@ -950,6 +950,7 @@ struct Json;
 impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
+        a.work(text.len() / 4)?;
         let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
         let v = p.value()?;
         if p.pos != text.len() {

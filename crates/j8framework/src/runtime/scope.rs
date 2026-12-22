@@ -80,6 +80,14 @@ pub trait Invoke<'scope> {
     fn collect(&self, _agent: &mut Scope<'scope, '_>, _held: &mut [Value<'scope>]) -> bool {
         false
     }
+
+    /// Pay for work of a native worth `units` bytecode instructions.
+    fn spend(&self, _a: &Scope<'scope, '_>, _units: usize) {}
+
+    /// What the implementation keeps under `brand`, for the natives that come with it: as `HostObject::find`.
+    fn find(&self, _brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>> {
+        None
+    }
 }
 
 pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callback<'scope>, &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>>;
@@ -182,6 +190,23 @@ impl<'scope> Visiting<'scope> {
 impl<'scope> Scope<'scope, '_> {
     pub fn can_block(&self) -> bool {
         self.allow_atomics_wait
+    }
+
+    /// Pays for work of a native worth `units` bytecode instructions, before doing it: fails when the isolate is terminating.
+    pub fn work(&self, units: usize) -> Result<(), Error> {
+        self.invoke.spend(self, units);
+        if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
+    }
+
+    /// As [`Scope::work`] for going once over `bytes` of text or numbers.
+    pub fn work_on(&self, bytes: usize) -> Result<(), Error> {
+        self.work(bytes / Self::BYTES_PER_UNIT)
+    }
+
+    const BYTES_PER_UNIT: usize = 16;
+
+    pub fn heap_used(&self) -> usize {
+        self.mc.gc_scope().used()
     }
 
     pub fn check_heap_limit(&self) {

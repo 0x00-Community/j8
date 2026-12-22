@@ -1,9 +1,8 @@
-//! What a compiled function hands back to the scheduler: its code, relocations and exits. The code
-//! itself only comes from stitching mliruno-compiled stencils (`stitch.rs`).
+//! What compiling a JavaScript function gives besides its code: where it leaves for the interpreter and what it calls.
 
 use alloc::vec::Vec;
 
-use crate::ir::{Fs, Helper, V};
+use j8ir::{Fs, Helper, V};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
@@ -21,7 +20,7 @@ pub enum Reason {
 pub struct Exit {
     pub fs: Fs,
     pub reason: Reason,
-    pub op: u32,
+    pub op: V,
     pub hint: Option<Fs>,
 }
 
@@ -29,19 +28,13 @@ pub const RETURNED: i64 = 0;
 pub const RESUMED: i64 = 1;
 pub const THREW: i64 = 2;
 
-#[derive(Clone, Copy, Debug)]
-pub enum Sym {
-    Deopt,
-    Poll,
-    Helper,
-    Target(u32),
-}
-
+#[derive(Default)]
 pub struct Generated {
     pub bytes: Vec<u8>,
-    pub relocs: Vec<(usize, Sym)>,
     pub exits: Vec<Exit>,
+    /// For each exit, the word of `Shared::buf` each value of its frame state is in.
     pub values: Vec<Vec<(V, u32)>>,
+    /// The helper calls, and how many operands each has.
     pub calls: Vec<Helper>,
     pub arity: Vec<usize>,
 }

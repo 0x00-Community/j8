@@ -94,6 +94,11 @@ impl Termination {
         }
     }
 
+    /// Has every termination asked for from now on call `wake`.
+    pub fn on_request(&self, wake: Wake) {
+        self.waits.push(Arc::new(Wait { wake, over: AtomicBool::new(false) }));
+    }
+
     pub fn cancel(&self) {
         let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
     }
@@ -128,6 +133,15 @@ impl Termination {
 
     pub fn is_terminating(&self) -> bool {
         self.state.load(Ordering::Relaxed) & TERMINATE != 0
+    }
+
+    /// The bits of the byte at `as_ptr` that running code is to stop for: a termination or an interrupt.
+    pub const HALTS: u8 = TERMINATE | INTERRUPT;
+
+    /// Whether code that cannot collect has to stop (`HALTS`).
+    #[inline]
+    pub fn halts(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & Self::HALTS != 0
     }
 
     /// A collection or a termination is waiting: what a native call may have made due. An interrupt is not: it is
@@ -208,10 +222,6 @@ impl Termination {
         let answers = self.reclaims.seal();
         self.state.fetch_and(!RECLAIM, Ordering::SeqCst);
         drop(answers);
-    }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.state.as_ptr().cast_const()
     }
 }
 

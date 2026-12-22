@@ -805,7 +805,7 @@ impl<'a> Compiler<'a, '_> {
                     self.branch_if(Op::JumpIfTrue, iter.offset(2), &mut done);
                     self.op(Op::SetInArrayLiteral, v, arr, index);
                     self.op_n(Op::AddImm, index, index, 1);
-                    self.e().branch_back(Op::JumpLoop, j8bytecode::Tier::Generic, 0, 0, header);
+                    self.e().branch_back(Op::JumpLoop, 0, 0, header);
                     self.bind(&mut done);
                     self.release(iter);
                 }

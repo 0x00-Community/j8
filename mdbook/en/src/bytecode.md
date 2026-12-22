@@ -14,7 +14,7 @@ Every instruction is one 64-bit word (`Insn`); the fields never move:
 
 ```text
 63          48 47          32 31          16 15    4 3   2 1    0
-[     b:16    ][     a:16    ][     d:16    ][op:12 ][fmt ][tier ]
+[     b:16    ][     a:16    ][     d:16    ][op:12 ][fmt ][  0  ]
 ```
 
 The format only says whether a field is a register or part of an immediate:
@@ -31,7 +31,7 @@ Where an operation needs one more input than its format has fields, `d` is that 
 ## Opcodes and extensions
 
 `Op` lists every operation by hand in `src/isa.rs`, one variant each; `#[j8macros::isa]` turns the `#[op(...)]` on each
-variant into its table (`Op::spec()`: format, extension, tiers, feedback kind, whether it is a safepoint, mnemonic,
+variant into its table (`Op::spec()`: format, extension, feedback kind, whether it is a safepoint, mnemonic,
 operand kinds) and `Op::from_wasm()`, the operation a WebAssembly opcode becomes. Opcodes are stable across versions and
 each extension owns a block of them (`Ext`):
 
@@ -45,17 +45,10 @@ each extension owns a block of them (`Ext`):
 | `V` | `0xc00–0xeff` | SIMD |
 | `E` | `0xf00–0xfff` | exceptions |
 
-## Tiers
+## One meaning each
 
-The two low bits say which semantics an instruction runs with; rewriting a guarded instruction changes only this field.
-
-| Tier | Suffix | Semantics |
-|---|---|---|
-| generic | none | full JS semantics |
-| guarded | `.g` | a speculation with a fallback; a failed guard rewrites the instruction |
-| raw | `.r` | the types are proven, no guard; shared with WebAssembly (`add.r` is `i32.add`) |
-
-The JS compiler emits the generic tier, the WebAssembly compiler the raw tier.
+An instruction means one thing, whichever language its code comes from: `add` adds JS values (and may concatenate), `add32`
+adds i32s, `add64` i64s and `fadd` f64s. The two low bits of the word are zero.
 
 ## Registers and the frame
 
@@ -80,8 +73,7 @@ transition), `Global`, `Call`, `TypeHistory` (operand and result types, overflow
 entries are not stored in the code: the executor allocates them when it loads a function, and the [JIT](jit.md)
 speculates on them.
 
-A safepoint is an instruction that can allocate, call, throw or deoptimize in its generic and guarded tiers (the raw
-tier never does). `Code::kinds` lists the safepoints where some register holds an unboxed scalar, so the GC skips it.
+A safepoint is an instruction that can allocate, call or throw. `Code::kinds` lists the safepoints where some register holds an unboxed scalar, so the GC skips it.
 
 ## The shape of compiled code
 
@@ -98,7 +90,7 @@ notions the compiler and executor still share, listed by hand, only what j8 uses
 
 ## The text form
 
-`Asm::print` and `Asm::parse` round-trip. The tier is a mnemonic suffix; operands are written by kind (`Arg`): `r12`,
+`Asm::print` and `Asm::parse` round-trip. Operands are written by kind (`Arg`): `r12`,
 `-5`, `#12` (a pool index), `2` (a count), and branch targets as a label or `.+3` / `.-2`.
 
 ```js

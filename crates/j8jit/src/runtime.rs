@@ -1,20 +1,18 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use j8codegen::sysv;
 
 use j8executor::{DeoptFrame, Entry, Executor};
 use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
-use crate::build::{CONTEXT_TAG, OBJECT_TAG};
-use crate::codegen::{RESUMED, Reason, THREW};
-use crate::ir::{Helper, Rep, Slot, Store};
 use crate::js::{Deopt, Jit, Src};
+use j8codegen::{RESUMED, Reason, THREW};
+use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Shared};
+use j8ir::{Helper, Rep, Slot, Store};
 
-pub const BUF_WORDS: usize = 2048;
-
-pub const ARGS_WORDS: usize = 16;
-
-pub const BUDGET_CHUNK: i64 = 1024;
+/// The bytecode instructions machine code runs before it asks the runtime again.
+pub const BUDGET_CHUNK: i64 = 8192;
 
 pub const DEPTH_LIMIT: u64 = 2000;
 
@@ -25,26 +23,8 @@ pub(crate) const STACK_MARGIN: u64 = NATIVE_STACK / 4;
 
 #[repr(C)]
 pub struct Ctx {
-    pub budget: i64,
-    pub pending: u64,
-    pub global: u64,
-    pub script_scope: u64,
-    pub object_proto: u64,
-    pub ret: u64,
-    pub ret_pc: u64,
-    pub acc: u64,
-    pub depth: u64,
-    pub limit: u64,
-    pub epoch: u64,
-    pub miss: u64,
-    pub stack_floor: u64,
-    pub array_proto: u64,
-    pub indexed_cache: u64,
-    pub string_proto: u64,
-    pub chars: u64,
-    pub empty: u64,
-    pub args: [u64; ARGS_WORDS],
-    pub buf: [u64; BUF_WORDS],
+    /// What machine code reads and writes, at the offsets it names.
+    shared: Shared,
     pub entry: *mut core::ffi::c_void,
     pub exe: *const core::ffi::c_void,
     pub scope: *mut core::ffi::c_void,
@@ -53,24 +33,29 @@ pub struct Ctx {
     /// Set when a deopt of the outermost native frame handed its frames back to the interpreter that entered it,
     /// so `run_native` resumes there instead of taking the native code's return value.
     pub resumed: bool,
+    /// The frame of the outermost native function, once it is entered.
+    outermost: u64,
+    /// What the budget was when what machine code used was last settled.
+    granted: i64,
 }
 
 impl Ctx {
-    pub const BUDGET: i32 = 0;
-    pub const PENDING: i32 = 8;
-    pub const GLOBAL: i32 = 16;
-    pub const SCRIPT_SCOPE: i32 = 24;
-    pub const OBJECT_PROTO: i32 = 32;
-    pub const RET: i32 = 40;
-    pub const RET_PC: i32 = 48;
-    pub const EPOCH: i32 = 80;
-    pub const MISS: i32 = 88;
-    pub const STACK_FLOOR: i32 = 96;
-    pub const STRING_PROTO: i32 = 120;
-    pub const CHARS: i32 = 128;
-    pub const EMPTY: i32 = 136;
-    pub const ARGS: i32 = 144;
-    pub const BUF: i32 = 272;
+    /// Hands what machine code used to the executor, which charges it to the running execution.
+    pub fn settle(&mut self, exe: &Executor) {
+        exe.owe(usize::try_from(self.granted - self.budget).unwrap_or(0));
+        self.granted = self.budget;
+    }
+
+    fn grant(&mut self) {
+        self.budget = BUDGET_CHUNK;
+        self.granted = BUDGET_CHUNK;
+    }
+
+    /// Has the next poll ask the runtime; what was used stays noted.
+    fn poll_soon(&mut self) {
+        self.granted -= self.budget;
+        self.budget = 0;
+    }
 
     pub fn new(e: &mut Entry<'_, '_, '_, '_, '_>, jit: &Jit) -> Box<Ctx> {
         let entry: *mut core::ffi::c_void = core::ptr::from_mut(e).cast();
@@ -84,7 +69,7 @@ impl Ctx {
         let exe: *const core::ffi::c_void = core::ptr::from_ref(exe).cast();
         let agent: *mut core::ffi::c_void = core::ptr::from_mut(a).cast();
         if let Some(mut c) = jit.spare_ctx() {
-            c.budget = BUDGET_CHUNK;
+            c.grant();
             c.pending = 0;
             c.refresh_ptrs(a);
             c.acc = ValueBits::UNDEFINED;
@@ -96,38 +81,49 @@ impl Ctx {
             c.scope = agent;
             c.error = None;
             c.resumed = false;
+            c.outermost = 0;
             return c;
         }
         let mut c = Box::new(Ctx {
-            budget: BUDGET_CHUNK,
-            pending: 0,
-            global: 0,
-            script_scope: 0,
-            object_proto: 0,
-            ret: 0,
-            ret_pc: 0,
-            acc: ValueBits::UNDEFINED,
-            depth: 0,
-            limit: DEPTH_LIMIT,
-            epoch: jit.bump(),
-            miss: 0,
-            stack_floor: jit.stack_floor(),
-            array_proto: 0,
-            indexed_cache: 0,
-            string_proto: 0,
-            chars: 0,
-            empty: 0,
-            args: [0; ARGS_WORDS],
-            buf: [0; BUF_WORDS],
+            shared: Shared {
+                budget: BUDGET_CHUNK,
+                pending: 0,
+                global: 0,
+                script_scope: 0,
+                object_proto: 0,
+                ret: 0,
+                ret_pc: 0,
+                acc: ValueBits::UNDEFINED,
+                exit: 0,
+                limit: DEPTH_LIMIT,
+                epoch: jit.bump(),
+                miss: 0,
+                stack_floor: jit.stack_floor(),
+                array_proto: 0,
+                indexed_cache: 0,
+                string_proto: 0,
+                chars: 0,
+                empty: 0,
+                args: [0; ARGS_WORDS],
+                buf: [0; BUF_WORDS],
+            },
             entry: core::ptr::null_mut(),
             exe,
             scope: agent,
             jit,
             error: None,
             resumed: false,
+            outermost: 0,
+            granted: BUDGET_CHUNK,
         });
         c.refresh_ptrs(a);
         c
+    }
+
+    /// Has the next native function to be entered noted as the outermost one: no frame is above this floor, so its
+    /// stack check asks `j8_enter`.
+    pub fn expect_outermost(&mut self) {
+        self.stack_floor = u64::MAX;
     }
 
     pub fn refresh_ptrs(&mut self, a: &Scope<'_, '_>) {
@@ -161,14 +157,19 @@ impl Ctx {
     }
 }
 
-const _: () = assert!(core::mem::offset_of!(Ctx, args) == 144);
-const _: () = assert!(core::mem::offset_of!(Ctx, buf) == 272);
-const _: () = assert!(core::mem::offset_of!(Ctx, array_proto) == 104);
-const _: () = assert!(core::mem::offset_of!(Ctx, indexed_cache) == 112);
-const _: () = assert!(core::mem::offset_of!(Ctx, string_proto) == 120);
-const _: () = assert!(core::mem::offset_of!(Ctx, chars) == 128);
-const _: () = assert!(core::mem::offset_of!(Ctx, empty) == 136);
-const _: () = assert!(Ctx::ARGS == 144 && Ctx::BUF == 272 && Ctx::STRING_PROTO == 120 && Ctx::CHARS == 128 && Ctx::EMPTY == 136);
+impl core::ops::Deref for Ctx {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+impl core::ops::DerefMut for Ctx {
+    fn deref_mut(&mut self) -> &mut Shared {
+        &mut self.shared
+    }
+}
 
 unsafe fn val<'scope>(w: u64) -> Value<'scope> {
     unsafe { Value::from_bits(w) }
@@ -186,6 +187,7 @@ unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
         Rep::Ctx if bits & ValueBits::PAYLOAD == 0 => Value::Undefined,
         Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
         Rep::Word | Rep::None => unsafe { val(bits) },
+        Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
     }
 }
 
@@ -211,10 +213,10 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = helper(jit, exe, a, h, ops, ctx.epoch, &mut keep);
-    if a.stop.is_set() {
+    if a.stop.is_set() || exe.owes_much() {
         // As in the interpreter: what the helper allocated may have asked for a collection or crossed the heap
-        // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more back edges
-        ctx.budget = 0;
+        // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more instructions
+        ctx.poll_soon();
     }
     if !keep
         && !matches!(
@@ -322,7 +324,10 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             *keep = keep_epoch;
             value.bits()
         }
-        Helper::ModF => (f64::from_bits(ops[0]) % f64::from_bits(ops[1])).to_bits(),
+        Helper::ModF => {
+            let (x, y) = (Value::Number(f64::from_bits(ops[0])), Value::Number(f64::from_bits(ops[1])));
+            a.binary(j8framework::BinaryOp::Rem, x, y)?.as_number().unwrap_or(f64::NAN).to_bits()
+        }
         Helper::ToBoolean => u64::from(a.to_boolean(v(0))),
         Helper::StoreCell => {
             let cell = unsafe { &*(ops[0] as usize as *const j8framework::ValueCell<'scope>) };
@@ -388,47 +393,57 @@ sysv! {
 
 fn poll(ctx: *mut Ctx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    ctx.budget = BUDGET_CHUNK;
+    let (exe, a) = unsafe { ctx.parts() };
+    ctx.settle(exe);
+    ctx.grant();
     if ctx.entry.is_null() {
-        let (_, a) = unsafe { ctx.parts() };
+        exe.owe_nested(a, 0);
         return u64::from(a.stop.is_set());
     }
     let e = unsafe { ctx.entry() };
-    u64::from(e.spend(BUDGET_CHUNK as usize))
+    u64::from(e.halts())
 }
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_deopt(ctx: *mut Ctx, id: u64, fp: u64) -> Ret {
-        Ret { value: deopt(ctx, id, fp), int: 0 }
+    pub fn j8_enter(ctx: *mut Ctx, frame: u64) -> u64 {
+        enter(ctx, frame)
     }
 }
 
-#[repr(C)]
-pub struct Ret {
-    pub value: u64,
-    pub int: u64,
+/// A native function whose frame is below the stack's floor: whether it is too deep.
+fn enter(ctx: *mut Ctx, frame: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.stack_floor == u64::MAX {
+        ctx.outermost = frame;
+        ctx.stack_floor = ctx.jit().stack_floor();
+    }
+    u64::from(frame < ctx.stack_floor)
 }
 
-impl Ret {
-    pub const INT: u64 = 1 << 32;
+sysv! {
+    #[unsafe(no_mangle)]
+    pub fn j8_deopt(ctx: *mut Ctx, frame: u64) -> u64 {
+        deopt(ctx, frame)
+    }
 }
 
-fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
+fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
-    let d = jit.deopt(id);
+    let d = jit.deopt(ctx.exit);
     jit.learn(&d, ctx.budget != BUDGET_CHUNK);
+    // An instruction that threw has run; one that machine code leaves at runs again and is charged then.
+    ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
     let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };
-    // The frame that deopts is the outermost native one when Rust called it (its return address, kept above its
-    // frame pointer by both backends, is outside the JIT's code) and an interpreter entered it. Its frames then go
+    // When the frame that deopts is the outermost native one, an interpreter entered it. Its frames then go
     // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
     // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
-    if d.native && !ctx.entry.is_null() && fp != 0 && !jit.owns_code(unsafe { *((fp as usize + 8) as *const usize) }) {
+    if d.native && !ctx.entry.is_null() && frame == ctx.outermost {
         let e = unsafe { ctx.entry() };
         e.resume(frames);
         ctx.resumed = true;
@@ -507,8 +522,8 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptF
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> Ret {
-        Ret { value: interp(ctx, callee, this, a0, a1, a2), int: 0 }
+    pub fn j8_interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+        interp(ctx, callee, this, a0, a1, a2)
     }
 }
 
@@ -523,9 +538,9 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
     let r = a.call(f, t, &args[..n]);
-    if a.stop.is_set() {
+    if a.stop.is_set() || exe.owes_much() {
         // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
-        ctx.budget = 0;
+        ctx.poll_soon();
     }
     ctx.epoch = jit.bump();
     match r {

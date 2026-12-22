@@ -21,11 +21,13 @@ impl<'scope> Scope<'scope, '_> {
     /// A string from text a program built (it may be arbitrarily long): a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap
     /// cannot hold it, where [`Scope::string`] would panic.
     pub fn try_string(&self, s: &str) -> Result<JsString<'scope>, Error> {
+        self.work_on(s.len())?;
         crate::JsStr::try_alloc(self.mc, s).map_err(|crate::StringTooLong| self.string_too_long())
     }
 
     /// As [`Scope::try_string`] for UTF-16 code units.
     pub fn try_string_units(&self, units: &[u16]) -> Result<JsString<'scope>, Error> {
+        self.work_on(size_of_val(units))?;
         crate::JsStr::try_alloc_units(self.mc, units).map_err(|crate::StringTooLong| self.string_too_long())
     }
 

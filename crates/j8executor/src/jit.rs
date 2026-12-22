@@ -1,10 +1,9 @@
-//! The interface of an optimizing tier for JS functions: when the interpreter enters it, the view of a function and
-//! its feedback it compiles from, and the frames it hands back when it deoptimizes.
+//! The interface of an optimizing tier: when the interpreters of JavaScript and WebAssembly ask it, the view of a
+//! JavaScript function and its feedback it compiles from, and the frames it hands back when it deoptimizes.
 //!
 //! Registers are the frame's window (Discussion #153, 5a): compiled code reads `r0…` from it when it is entered and,
 //! when it deoptimizes, writes every register of every frame it had inlined back into windows of the value stack.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -12,9 +11,12 @@ use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmTier};
+use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
 
-/// An optimizing tier.
+/// An optimizing tier, for JavaScript and WebAssembly.
+///
+/// A JavaScript function's machine code runs on the interpreter's frame and may give it back at any instruction, so the
+/// tier runs it itself; a WebAssembly function's is a plain function, which the executor calls.
 pub trait Tier {
     /// The number of calls or loop back-edges after which a function is compiled.
     fn threshold(&self) -> u32;
@@ -26,10 +28,20 @@ pub trait Tier {
     /// compiled code from the loop's header, or decline.
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered;
 
-    /// The tier for WebAssembly functions.
-    fn wasm(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
-        None
+    /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
+    /// be.
+    fn wasm(&self, _f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        Compiled::Never
     }
+}
+
+/// What there is of a piece of machine code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compiled<T> {
+    Ready(T),
+    /// It is being compiled.
+    Later,
+    Never,
 }
 
 /// What the tier did with a frame.
@@ -288,29 +300,11 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         self.st.level()
     }
 
-    /// Spends `n` steps of the budget; true when the execution has to stop for an interrupt, a collection or a
+    /// Charges what is owed (`Executor::owe`); true when the execution has to stop for an interrupt, a collection or a
     /// pause.
-    pub fn spend(&mut self, n: usize) -> bool {
-        let b = &mut *self.budget;
-        if b.stop.is_set() {
-            b.tick = 0;
-            return b.refill();
-        }
-        if n <= b.tick {
-            b.tick -= n;
-            return false;
-        }
-        let mut left = n - b.tick;
-        b.tick = 0;
-        while left > 0 {
-            if b.refill() {
-                return true;
-            }
-            let t = left.min(b.tick + 1);
-            b.tick -= t - 1;
-            left -= t;
-        }
-        false
+    pub fn halts(&mut self) -> bool {
+        self.exe.charge_owed(self.a, self.budget);
+        if self.budget.stop.is_set() { self.budget.refill() } else { self.budget.spent() }
     }
 
     /// The running frame returned `v` at its `return` instruction `pc`: the interpreter runs that instruction with
@@ -324,6 +318,8 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         let top = self.st.f_mut();
         top.pc = pc;
         top.insn = pc;
+        // Machine code has charged it
+        self.budget.tick += 1;
     }
 
     /// Continues the running frame as `frames[0]` and pushes the frames it had inlined, innermost last.

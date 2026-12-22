@@ -39,24 +39,19 @@ impl Arena {
         Some((Mapped { at, len }, Mapped { at, len }))
     }
 
-    pub fn owns(&self, addr: usize) -> bool {
-        self.chunks.iter().any(|(_, x)| (x.at as usize..x.at as usize + x.len).contains(&addr))
-    }
-
-    pub fn place(&mut self, bytes: &[u8], patch: impl FnOnce(&mut [u8], usize)) -> Option<usize> {
+    pub fn place(&mut self, bytes: &[u8]) -> Option<usize> {
         let len = bytes.len().max(1);
         let at = self.used.next_multiple_of(Self::ALIGN);
         if self.chunks.last().is_none_or(|(w, _)| at + len > w.len) {
             self.chunks.push(Self::chunk(len.next_multiple_of(Self::CHUNK))?);
             self.used = 0;
-            return self.place(bytes, patch);
+            return self.place(bytes);
         }
         let (w, x) = self.chunks.last()?;
         let buf = unsafe { core::slice::from_raw_parts_mut(w.at.add(at), len) };
         let addr = x.at as usize + at;
         Code::writable(|| {
             buf[..bytes.len()].copy_from_slice(bytes);
-            patch(buf, addr);
         });
         Code::sync(addr, len);
         self.used = at + len;

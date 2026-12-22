@@ -1,7 +1,7 @@
 //! `#[isa]`: the instruction set enum of j8bytecode becomes `Op` with its opcode tables.
 //!
 //! Every variant carries one `#[op(...)]`:
-//! `code = 0x010, fmt = R, ext = Base, tiers = [generic, guarded, raw], feedback = TypeHistory, safepoint, asm = "add"`,
+//! `code = 0x010, fmt = R, ext = Base, feedback = TypeHistory, safepoint, asm = "add"`,
 //! and optionally `args = [reg, reg, imm]` (the text operands in print order, see `j8bytecode::Arg`) and
 //! `wasm = 0xfd_000e` (the WebAssembly operator it implements: its opcode, a prefixed one as `prefix << 16 | index`).
 
@@ -13,7 +13,6 @@ use syn::{Expr, ExprArray, Ident, ItemEnum, LitInt, LitStr};
 
 const FORMATS: [&str; 4] = ["R", "I", "B", "U"];
 const EXTENSIONS: [&str; 7] = ["Base", "J", "F", "M", "G", "V", "E"];
-const TIERS: [&str; 3] = ["generic", "guarded", "raw"];
 const FEEDBACK: [&str; 7] = ["None", "Property", "Global", "Call", "TypeHistory", "LoopCounter", "Allocation"];
 const ARGS: [&str; 6] = ["none", "reg", "imm", "off", "pool", "count"];
 
@@ -22,7 +21,6 @@ struct Spec {
     code: u16,
     fmt: Ident,
     ext: Ident,
-    tiers: [bool; 3],
     feedback: Ident,
     safepoint: bool,
     asm: LitStr,
@@ -54,7 +52,7 @@ impl Spec {
         if !matches!(variant.fields, syn::Fields::Unit) || variant.discriminant.is_some() {
             return Err(syn::Error::new_spanned(variant, "an instruction is a unit variant; its number is `code`"));
         }
-        let (mut code, mut fmt, mut ext, mut tiers, mut asm, mut args) = (None, None, None, None, None, None);
+        let (mut code, mut fmt, mut ext, mut asm, mut args) = (None, None, None, None, None);
         let mut feedback = Ident::new("None", Span::call_site());
         let mut safepoint = false;
         let mut wasm = None;
@@ -68,7 +66,6 @@ impl Spec {
                 "asm" => asm = Some(m.value()?.parse::<LitStr>()?),
                 "safepoint" => safepoint = true,
                 "wasm" => wasm = Some(m.value()?.parse::<LitInt>()?.base10_parse::<u32>()?),
-                "tiers" => tiers = Some(idents(&m.value()?.parse::<ExprArray>()?)?),
                 "args" => args = Some(idents(&m.value()?.parse::<ExprArray>()?)?),
                 _ => return Err(m.error(format!("unknown key `{key}`"))),
             }
@@ -86,20 +83,8 @@ impl Spec {
         one_of(&feedback, &FEEDBACK, "feedback kind")?;
         let asm = asm.ok_or_else(|| missing("asm"))?;
         let text = asm.value();
-        if text.is_empty() || matches!(text.rsplit('.').next(), Some("g" | "r")) && text.contains('.') || text.chars().any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.')) {
-            return Err(syn::Error::new_spanned(&asm, "a mnemonic is lowercase letters, digits and dots, and must not end in the tier suffixes `.g` / `.r`"));
-        }
-        let mut tier_set = [false; 3];
-        for t in tiers.ok_or_else(|| missing("tiers"))? {
-            one_of(&t, &TIERS, "tier")?;
-            let i = TIERS.iter().position(|x| t == x).unwrap_or_default();
-            if tier_set[i] {
-                return Err(syn::Error::new_spanned(&t, "tier listed twice"));
-            }
-            tier_set[i] = true;
-        }
-        if !tier_set.contains(&true) {
-            return Err(syn::Error::new_spanned(attr, "an instruction has at least one tier"));
+        if text.is_empty() || text.chars().any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.')) {
+            return Err(syn::Error::new_spanned(&asm, "a mnemonic is lowercase letters, digits and dots"));
         }
         let fmt_s = fmt.to_string();
         let width = if fmt_s == "U" { 2 } else { 3 };
@@ -121,12 +106,11 @@ impl Spec {
         for a in &args {
             one_of(a, &ARGS, "operand kind")?;
         }
-        Ok(Self { variant: variant.ident.clone(), code, fmt, ext, tiers: tier_set, feedback, safepoint, asm, args, wasm })
+        Ok(Self { variant: variant.ident.clone(), code, fmt, ext, feedback, safepoint, asm, args, wasm })
     }
 
     fn spec(&self) -> TokenStream {
         let Self { fmt, ext, feedback, safepoint, asm, .. } = self;
-        let [generic, guarded, raw] = self.tiers;
         let args = self.args.iter().map(|a| {
             let mut s = a.to_string();
             s[..1].make_ascii_uppercase();
@@ -138,7 +122,6 @@ impl Spec {
             ::j8bytecode::OpSpec::new(
                 ::j8bytecode::Fmt::#fmt,
                 ::j8bytecode::Ext::#ext,
-                ::j8bytecode::Tiers::new(#generic, #guarded, #raw),
                 ::j8bytecode::FeedbackKind::#feedback,
                 #safepoint,
                 #asm,
@@ -228,7 +211,7 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
                 }
             }
 
-            /// Format, extension, tiers, feedback kind, safepoint, mnemonic and operand kinds.
+            /// Format, extension, feedback kind, safepoint, mnemonic and operand kinds.
             pub const fn spec(self) -> ::j8bytecode::OpSpec {
                 match self {
                     #(#spec,)*
@@ -244,7 +227,7 @@ pub fn expand(attr: TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
                 }
             }
 
-            /// The instruction whose mnemonic (without a tier suffix) is `name`.
+            /// The instruction whose mnemonic is `name`.
             pub fn from_mnemonic(name: &str) -> ::core::option::Option<Self> {
                 match name {
                     #(#from_mnemonic,)*

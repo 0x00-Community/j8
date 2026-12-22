@@ -548,7 +548,7 @@ impl<'a, 'm> Body<'a, 'm> {
             }
             Operator::I32Const { value } => {
                 let d = self.dst(h);
-                self.e.define_wide(Op::LoadInt, d, value.cast_unsigned());
+                self.e.define_wide(Op::LoadInt32, d, value.cast_unsigned());
             }
             Operator::I64Const { value } => {
                 let d = self.dst(h);
@@ -556,17 +556,17 @@ impl<'a, 'm> Body<'a, 'm> {
                     self.e.define_wide(Op::LoadInt64, d, v.cast_unsigned());
                 } else {
                     let k = self.e.constant(Constant::Bits(value.cast_unsigned()));
-                    self.e.define_wide(Op::LoadConst, d, k);
+                    self.e.define_wide(Op::LoadBits, d, k);
                 }
             }
             Operator::F32Const { value } => {
                 let d = self.dst(h);
-                self.e.define_wide(Op::LoadInt, d, value.bits());
+                self.e.define_wide(Op::LoadInt32, d, value.bits());
             }
             Operator::F64Const { value } => {
                 let d = self.dst(h);
                 let k = self.e.constant(Constant::Bits(value.bits()));
-                self.e.define_wide(Op::LoadConst, d, k);
+                self.e.define_wide(Op::LoadBits, d, k);
             }
             Operator::V128Const { value } => {
                 let d = self.dst(h);

@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use std::collections::HashMap;
 
-use j8bytecode::{CatchPrediction, Code, Constant, DebugTable, HandlerEntry, Insn, LocalVariable, Op, SourcePosition, Tier};
+use j8bytecode::{CatchPrediction, Code, Constant, DebugTable, HandlerEntry, Insn, LocalVariable, Op, SourcePosition};
 
 /// A register: an offset in the function's window. `r0` is the callee, `r1` the receiver, `r2…` the parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -241,19 +241,19 @@ impl Emitter {
 
     // ---- instructions ----
 
-    /// `R` / `I`: `op d, a, b` in the generic tier.
+    /// `R` / `I`: `op d, a, b`.
     pub fn op(&mut self, op: Op, d: Reg, a: Reg, b: u16) -> u32 {
-        self.push(Insn::dab(op, Tier::Generic, d.0, a.0, b))
+        self.push(Insn::dab(op, d.0, a.0, b))
     }
 
     /// `R` / `I` with raw field values.
     pub fn op3(&mut self, op: Op, d: u16, a: u16, b: u16) -> u32 {
-        self.push(Insn::dab(op, Tier::Generic, d, a, b))
+        self.push(Insn::dab(op, d, a, b))
     }
 
-    /// `U`: `op d, imm32` in the generic tier.
+    /// `U`: `op d, imm32`.
     pub fn wide(&mut self, op: Op, d: Reg, imm: u32) -> u32 {
-        self.push(Insn::wide(op, Tier::Generic, d.0, imm))
+        self.push(Insn::wide(op, d.0, imm))
     }
 
     pub fn mov(&mut self, d: Reg, a: Reg) {
@@ -274,7 +274,7 @@ impl Emitter {
         if w.d() != from.0 || !Self::pure_output(op) {
             return false;
         }
-        self.insns[pc as usize - 1] = Insn::dab(op, w.tier(), to.0, w.a(), w.b());
+        self.insns[pc as usize - 1] = Insn::dab(op, to.0, w.a(), w.b());
         true
     }
 
@@ -359,12 +359,8 @@ impl Emitter {
 
     // ---- branches ----
 
-    /// `B`: `op a, b, label` in the generic tier.
+    /// `B`: `op a, b, label`.
     pub fn branch(&mut self, op: Op, a: u16, b: u16, label: &mut Label) {
-        self.branch_tier(op, Tier::Generic, a, b, label);
-    }
-
-    pub fn branch_tier(&mut self, op: Op, tier: Tier, a: u16, b: u16, label: &mut Label) {
         debug_assert!(label.bound.is_none(), "backward branches go through a LoopHeader");
         if self.dead {
             return;
@@ -372,14 +368,14 @@ impl Emitter {
         if self.long {
             // jcc .+2 ; j .+2 ; jl label
             if op != Op::Jump {
-                self.push(Insn::branch(op, tier, a, b, 2));
-                self.push(Insn::branch(Op::Jump, Tier::Generic, 0, 0, 2));
+                self.push(Insn::branch(op, a, b, 2));
+                self.push(Insn::branch(Op::Jump, 0, 0, 2));
                 self.dead = false;
             }
-            let at = self.push(Insn::wide(Op::JumpLong, Tier::Generic, 0, 0));
+            let at = self.push(Insn::wide(Op::JumpLong, 0, 0));
             label.refs.push(at);
         } else {
-            let at = self.push(Insn::branch(op, tier, a, b, 0));
+            let at = self.push(Insn::branch(op, a, b, 0));
             label.refs.push(at);
         }
         self.unbound += 1;
@@ -407,13 +403,13 @@ impl Emitter {
         let delta = i64::from(target) - i64::from(at);
         let op = w.op().expect("a branch");
         self.insns[at as usize] = if op == Op::JumpLong {
-            Insn::wide(op, w.tier(), w.d(), i32::try_from(delta).unwrap_or(i32::MAX).cast_unsigned())
+            Insn::wide(op, w.d(), i32::try_from(delta).unwrap_or(i32::MAX).cast_unsigned())
         } else {
             let off = i16::try_from(delta).unwrap_or_else(|_| {
                 self.overflow = Some(Overflow::Branches);
                 0
             });
-            Insn::branch(op, w.tier(), w.a(), w.b(), off)
+            Insn::branch(op, w.a(), w.b(), off)
         };
     }
 
@@ -424,22 +420,22 @@ impl Emitter {
     }
 
     /// A backward branch to `header`: `jloop`, or a `B` instruction like `loopinc`.
-    pub fn branch_back(&mut self, op: Op, tier: Tier, a: u16, b: u16, header: LoopHeader) {
+    pub fn branch_back(&mut self, op: Op, a: u16, b: u16, header: LoopHeader) {
         if self.dead {
             return;
         }
         let delta = i64::from(header.0) - i64::from(self.pc());
         match i16::try_from(delta) {
             Ok(off) => {
-                self.push(Insn::branch(op, tier, a, b, off));
+                self.push(Insn::branch(op, a, b, off));
             }
             Err(_) => {
                 // op .+2 ; j .+2 ; jl header
-                self.push(Insn::branch(op, tier, a, b, 2));
-                self.push(Insn::branch(Op::Jump, Tier::Generic, 0, 0, 2));
+                self.push(Insn::branch(op, a, b, 2));
+                self.push(Insn::branch(Op::Jump, 0, 0, 2));
                 self.dead = false;
                 let delta = i64::from(header.0) - i64::from(self.pc());
-                self.push(Insn::wide(Op::JumpLong, Tier::Generic, 0, i32::try_from(delta).unwrap_or(i32::MIN).cast_unsigned()));
+                self.push(Insn::wide(Op::JumpLong, 0, i32::try_from(delta).unwrap_or(i32::MIN).cast_unsigned()));
             }
         }
     }
@@ -532,7 +528,7 @@ mod tests {
         let mut out = Label::default();
         e.branch(Op::JumpIfGeImm, i.0, 10, &mut out);
         e.op(Op::AddImm, i, i, 1);
-        e.branch_back(Op::JumpLoop, Tier::Generic, 0, 0, head);
+        e.branch_back(Op::JumpLoop, 0, 0, head);
         e.bind(&mut out);
         e.op(Op::Return, Reg(0), i, 0);
         let code = e.finish().unwrap();

@@ -1,4 +1,4 @@
-//! Emitting WebAssembly function bodies in the instruction set (Discussion #153): raw-tier instructions over
+//! Emitting WebAssembly function bodies in the instruction set (Discussion #153): instructions over
 //! registers, forward labels, the constant pool and the `try_table` handlers.
 //!
 //! Registers: the parameters from `r0`, then the locals, then the operand stack. A value takes its natural width: a
@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
 
-use j8bytecode::{Code, Constant, Insn, Op, Tier, WasmHandler};
+use j8bytecode::{Code, Constant, Insn, Op, WasmHandler};
 
 use super::WasmError;
 
@@ -56,10 +56,6 @@ impl Emitter {
         self.registers = self.registers.max(r + 1);
     }
 
-    fn tier(op: Op) -> Tier {
-        if op.spec().tiers().has(Tier::Raw) { Tier::Raw } else { Tier::Generic }
-    }
-
     fn push(&mut self, w: Insn) -> u32 {
         let pc = self.pc();
         self.insns.push(w);
@@ -69,12 +65,12 @@ impl Emitter {
 
     /// `R` / `I`: `op d, a, b`.
     pub(super) fn op(&mut self, op: Op, d: u32, a: u32, b: u32) -> u32 {
-        self.push(Insn::dab(op, Self::tier(op), Self::field(d), Self::field(a), Self::field(b)))
+        self.push(Insn::dab(op, Self::field(d), Self::field(a), Self::field(b)))
     }
 
     /// `U`: `op d, imm32`.
     pub(super) fn wide(&mut self, op: Op, d: u32, imm: u32) -> u32 {
-        self.push(Insn::wide(op, Self::tier(op), Self::field(d), imm))
+        self.push(Insn::wide(op, Self::field(d), imm))
     }
 
     /// An instruction that writes only its `d`: `local.set` may retarget it.
@@ -106,9 +102,9 @@ impl Emitter {
     /// Puts back a definition taken out by `take_definition`, writing `d`.
     pub(super) fn redefine(&mut self, w: Insn, d: u32) {
         let w = if w.op().is_some_and(|op| op.spec().fmt() == j8bytecode::Fmt::U) {
-            Insn::wide(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.imm32())
+            Insn::wide(w.op().unwrap_or(Op::Mov), Self::field(d), w.imm32())
         } else {
-            Insn::dab(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.a(), w.b())
+            Insn::dab(w.op().unwrap_or(Op::Mov), Self::field(d), w.a(), w.b())
         };
         self.push(w);
     }
@@ -152,17 +148,16 @@ impl Emitter {
 
     /// `B`: `op a, b, label`, forward.
     pub(super) fn branch(&mut self, op: Op, a: u32, b: u32, label: &mut Label) {
-        let tier = Self::tier(op);
         if self.long {
             // jcc .+2 ; j .+2 ; jl label
             if op != Op::Jump {
-                self.push(Insn::branch(op, tier, Self::field(a), Self::field(b), 2));
-                self.push(Insn::branch(Op::Jump, Tier::Generic, 0, 0, 2));
+                self.push(Insn::branch(op, Self::field(a), Self::field(b), 2));
+                self.push(Insn::branch(Op::Jump, 0, 0, 2));
             }
-            let at = self.push(Insn::wide(Op::JumpLong, Tier::Generic, 0, 0));
+            let at = self.push(Insn::wide(Op::JumpLong, 0, 0));
             label.refs.push(at);
         } else {
-            let at = self.push(Insn::branch(op, tier, Self::field(a), Self::field(b), 0));
+            let at = self.push(Insn::branch(op, Self::field(a), Self::field(b), 0));
             label.refs.push(at);
         }
     }
@@ -184,31 +179,30 @@ impl Emitter {
         let delta = i64::from(target) - i64::from(at);
         let op = w.op().unwrap_or(Op::Jump);
         self.insns[at as usize] = if op == Op::JumpLong {
-            Insn::wide(op, w.tier(), w.d(), i32::try_from(delta).unwrap_or(i32::MAX).cast_unsigned())
+            Insn::wide(op, w.d(), i32::try_from(delta).unwrap_or(i32::MAX).cast_unsigned())
         } else {
             let off = i16::try_from(delta).unwrap_or_else(|_| {
                 self.overflow = true;
                 0
             });
-            Insn::branch(op, w.tier(), w.a(), w.b(), off)
+            Insn::branch(op, w.a(), w.b(), off)
         };
     }
 
     /// `B`: `op a, b` back to the instruction `target`.
     pub(super) fn branch_back(&mut self, op: Op, a: u32, b: u32, target: u32) {
-        let tier = Self::tier(op);
         let delta = i64::from(target) - i64::from(self.pc());
         match i16::try_from(delta) {
             Ok(off) => {
-                self.push(Insn::branch(op, tier, Self::field(a), Self::field(b), off));
+                self.push(Insn::branch(op, Self::field(a), Self::field(b), off));
             }
             Err(_) => {
                 if op != Op::Jump {
-                    self.push(Insn::branch(op, tier, Self::field(a), Self::field(b), 2));
-                    self.push(Insn::branch(Op::Jump, Tier::Generic, 0, 0, 2));
+                    self.push(Insn::branch(op, Self::field(a), Self::field(b), 2));
+                    self.push(Insn::branch(Op::Jump, 0, 0, 2));
                 }
                 let delta = i64::from(target) - i64::from(self.pc());
-                self.push(Insn::wide(Op::JumpLong, Tier::Generic, 0, i32::try_from(delta).unwrap_or(i32::MIN).cast_unsigned()));
+                self.push(Insn::wide(Op::JumpLong, 0, i32::try_from(delta).unwrap_or(i32::MIN).cast_unsigned()));
             }
         }
     }
@@ -216,7 +210,7 @@ impl Emitter {
     /// `jtab 0, a, #k` over `cases` targets, each an instruction index bound later with `bind_case`.
     pub(super) fn jump_table(&mut self, a: u32, cases: usize) -> (u32, u32) {
         let k = self.constant(Constant::JumpTable(alloc::vec![u32::MAX; cases].into_boxed_slice()));
-        let at = self.op(Op::JumpTable, 0, a, k);
+        let at = self.op(Op::JumpTable32, 0, a, k);
         (at, k)
     }
 

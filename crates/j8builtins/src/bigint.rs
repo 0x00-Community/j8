@@ -23,7 +23,7 @@ impl BigInts {
                 return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot convert {} to a BigInt", &**what)));
             }
         };
-        Ok(a.bigint(b))
+        a.try_bigint(b)
     }
 
     fn this<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsBigInt<'scope>, Error> {
@@ -40,7 +40,7 @@ impl BigInts {
             r => a.to_int32(Value::from(r))?,
         };
         let radix = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"))?;
-        Ok(a.string(&b.0.to_str_radix(radix)).into())
+        Ok(a.string(&a.bigint_text(&b.0, radix)?).into())
     }
 
     fn value_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

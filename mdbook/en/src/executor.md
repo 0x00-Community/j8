@@ -29,7 +29,7 @@ executor serves one isolate only; isolates share compiled code through a `CodeCa
 
 ## The interpreter loop
 
-`interp.rs` is one `match` arm per operation, generic tier. `Executor::run` fetches the next 64-bit word of the running
+`interp.rs` is one `match` arm per operation. `Executor::run` fetches the next 64-bit word of the running
 frame and calls `step`, which reads `d`, `a`, `b` relative to the frame's `base`. It leaves the inner loop when the
 frame changes (calls and returns), after a collection (code may have moved), on an exception, or when the execution
 ends. Before running a `TypeHistory` instruction it records the operand types in the instruction's feedback entry.
@@ -104,7 +104,7 @@ let executor = Executor::default().with_cache(Arc::clone(&code));
 |---|---|
 | a call is about to run a frame from its first instruction and the function is hot (`Tier::threshold`) | `Tier::enter` |
 | a `jloop` / `loopinc` back edge has been taken often enough | `Tier::osr` |
-| a WebAssembly function is hot | the `WasmTier` from `Tier::wasm` |
+| a WebAssembly function is hot, until its code is there or never will be | `Tier::wasm` |
 
 `Interpret` means interpret as usual; `Resumed` means machine code ran and the frames were set with `Entry::resume`, so
 the interpreter continues with the top one; `Threw` means the machine code threw. `jit.rs` defines everything a JIT sees:

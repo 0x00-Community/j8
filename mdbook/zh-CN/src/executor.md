@@ -25,7 +25,7 @@
 
 ## 解释循环
 
-`interp.rs` 一个运算一个 `match` 分支，执行 generic 档。`Executor::run` 取当前帧的下一个 64 位字交给 `step`，
+`interp.rs` 一个运算一个 `match` 分支。`Executor::run` 取当前帧的下一个 64 位字交给 `step`，
 `step` 按帧的 `base` 读 `d`、`a`、`b`。帧变化（调用、返回）、发生回收（代码可能被搬动）、异常、执行结束时离开内层
 循环。执行 `TypeHistory` 指令前，先把操作数类型记进这条指令的反馈项。
 
@@ -88,7 +88,7 @@ let executor = Executor::default().with_cache(Arc::clone(&code));
 |---|---|
 | 一次调用即将从第一条指令跑一帧，且函数已热（`Tier::threshold`） | `Tier::enter` |
 | 某个 `jloop` / `loopinc` 回跳次数够多 | `Tier::osr` |
-| 某个 WebAssembly 函数热了 | `Tier::wasm` 给出的 `WasmTier` |
+| 某个 WebAssembly 函数热了，直到有了代码或确定不会有 | `Tier::wasm` |
 
 回答 `Interpret` 就照常解释；`Resumed` 表示机器码跑过了，帧已经按 `Entry::resume` 设好，解释器从栈顶那帧接着跑；
 `Threw` 表示机器码里抛了异常。`jit.rs` 定义了 JIT 能看到的全部东西：函数、它的代码与反馈（`Function`）、

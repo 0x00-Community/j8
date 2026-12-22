@@ -90,6 +90,9 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "bytecount"
@@ -279,6 +282,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fixedbitset"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,18 +295,18 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "functable"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3880b6c71830d7238e74cebd6a228b6290f83d67fb4bdded34ff1b419c77a8e0"
+checksum = "0c904dffad89b1c5e8fc3acdf47b45dc8de5c436f3f9ed1f169586c40a3e4762"
 dependencies = [
  "functable-macros",
 ]
 
 [[package]]
 name = "functable-macros"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e272afb3406bfe19f5a949b0fc7ac7c28781e4201d866d7f4c0585569fd83d20"
+checksum = "48b794111029d5454e2189a00b410a9bb264f847c49a88ae8668f8001cff367c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -819,6 +828,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "j8codegen"
+version = "0.7.0"
+dependencies = [
+ "clear-cache",
+ "j8bytecode",
+ "j8framework",
+ "j8ir",
+ "libc",
+ "mliruno",
+ "moremath",
+ "region",
+]
+
+[[package]]
 name = "j8compiler"
 version = "0.7.0"
 dependencies = [
@@ -871,18 +894,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "j8jit"
+name = "j8graph"
 version = "0.7.0"
 dependencies = [
- "clear-cache",
  "j8bytecode",
  "j8executor",
  "j8framework",
+ "j8ir",
+]
+
+[[package]]
+name = "j8ir"
+version = "0.7.0"
+dependencies = [
+ "j8bytecode",
+ "j8framework",
+]
+
+[[package]]
+name = "j8jit"
+version = "0.7.0"
+dependencies = [
+ "functable",
+ "j8bytecode",
+ "j8codegen",
+ "j8executor",
+ "j8framework",
+ "j8graph",
+ "j8ir",
  "j8lockfree",
- "libc",
- "mliruno",
  "moremath",
- "region",
 ]
 
 [[package]]
@@ -915,6 +956,7 @@ name = "j8platform"
 version = "0.7.0"
 dependencies = [
  "dunce",
+ "functable",
  "j8framework",
  "moremath",
 ]
@@ -1015,10 +1057,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mlircontext"
-version = "0.4.1"
+version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "237dcc8e8d43832471940ecde7c66586ee52d1b46c87a2a2f098a9cf524fe194"
+checksum = "95e3eaabe1568533ffecbd88b9508d51ec9eb4e741cbcf0bc174bf182e406705"
 dependencies = [
+ "fixedbitset",
  "moremath",
  "serde",
  "smallvec",
@@ -1027,10 +1070,11 @@ dependencies = [
 
 [[package]]
 name = "mlirformat"
-version = "0.16.1"
+version = "0.16.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1c5b7b2b336f1fdb36cf93f780a84281a3e284eaff2ab17cbf99bd42f42df7"
+checksum = "a7bdf6656839ffbf22d62711cf20dff54cce54d393dbb2aa111605afd8c122ae"
 dependencies = [
+ "functable",
  "mlircontext",
  "mlirformat-macros",
  "moremath",
@@ -1039,9 +1083,9 @@ dependencies = [
 
 [[package]]
 name = "mlirformat-macros"
-version = "0.16.1"
+version = "0.16.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b4c2891191534f8570c901b9815a4c42b9372c959e693ed0be287a69f8f15c9"
+checksum = "28593f53ac6382945f2f34cf1e3a1c1f982697e33063c44d13948c87cc6a59d5"
 dependencies = [
  "mlircontext",
  "proc-macro2",
@@ -1051,20 +1095,22 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.20.1"
+version = "0.20.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d46e70bb8e01279651aca8a5df2a571fd9aa07818992f4c83968ede5267e96d5"
+checksum = "fcc25141dabef40f900c498db6085548a36ffcc84665fe34ecf711e738302269"
 dependencies = [
  "mlircontext",
  "mlirformat",
  "moremath",
+ "smallvec",
+ "unoalloc",
 ]
 
 [[package]]
 name = "mlirtarget"
-version = "0.4.1"
+version = "0.4.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23c91f45a820790c3d0759ce10813226f111a87489c4da9201864bd6bba4e3cc"
+checksum = "858dfc74327284a0ed483cb59d7f6d73012ed53c87dcea193e046e9e9dd39ff4"
 dependencies = [
  "mlircontext",
  "mlirformat",
@@ -1073,11 +1119,12 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.3.1"
+version = "0.3.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb6c1d7da92611f4a71088bd35801bc357dbce7f650a8d6ff34ebf78ca9aa99d"
+checksum = "6579fbfeb925be1d56a4c52299ec89a0a92d5accc21c96a048b6a92a2c243dc5"
 dependencies = [
  "clap",
+ "functable",
  "mlircontext",
  "mlirformat",
  "mlirpass",
@@ -1087,18 +1134,19 @@ dependencies = [
 
 [[package]]
 name = "moremath"
-version = "0.2.4"
+version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed37cb34d17d460409c667e3efa06fac4989358699c57ae0292897af6d47e6e"
+checksum = "c6f1b27e499028158feb5d07a965c6ba098e8f644bb4a85911889c801a2106f3"
 dependencies = [
+ "functable",
  "moremath-macros",
 ]
 
 [[package]]
 name = "moremath-macros"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e0185fd50e725730729f92433ae4278e9192d09644f81a0f5d5156370603fb0"
+checksum = "7ad3900286b16fe6c80f688d493158a4aa7e57043ba8284f89d9afa7c1af5cc0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1806,6 +1854,20 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unoalloc"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1605b04a5ffdd98ee2f22d7109fa1a4f9894843c15995df7c298a8cac8843fad"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown",
+ "log",
+ "rustc-hash",
+ "smallvec",
+]
 
 [[package]]
 name = "unsafe-libyaml"

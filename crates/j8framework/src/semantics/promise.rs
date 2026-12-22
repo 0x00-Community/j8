@@ -251,6 +251,10 @@ impl<'scope> Scope<'scope, '_> {
                 Some(reaction) => (reaction.0)(self, value, rejected),
                 None => Ok(()),
             },
+            Job::Reaction { reaction: Reaction::Module { module }, value, rejected } => {
+                let mut evaluation = self.module_settled(module, value, rejected)?;
+                self.run_evaluation(&mut evaluation)
+            }
             Job::Reaction { reaction: Reaction::Then { on_fulfilled, on_rejected, capability }, value, rejected } => {
                 let handler = if rejected { on_rejected } else { on_fulfilled };
                 let mut held = capability.map_or([Value::Undefined; 3], |c| [c.promise, c.resolve, c.reject]);
@@ -265,11 +269,8 @@ impl<'scope> Scope<'scope, '_> {
                 self.reacted_in(capability, outcome, safe)
             }
             Job::Import { module, promise } => {
-                let held = self.global(promise.into());
-                let evaluation = self.evaluate_module(module)?;
-                let Some(promise) = self.local(&held).as_object() else { unreachable!("an import promise") };
-                self.import_evaluated(evaluation, module, promise);
-                Ok(())
+                let mut evaluation = self.start_import(module, promise);
+                self.run_evaluation(&mut evaluation)
             }
             Job::Cleanup { registry, held } => {
                 let cleanup = match &registry.borrow().kind {
@@ -317,6 +318,11 @@ impl<'scope> Scope<'scope, '_> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether a microtask or the report of a rejection waits.
+    pub fn has_jobs(&self) -> bool {
+        !self.context.jobs.is_empty() || !self.context.rejections.is_empty()
     }
 
     pub fn next_job(&mut self) -> Option<Job<'scope>> {

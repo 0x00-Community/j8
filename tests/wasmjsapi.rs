@@ -18,6 +18,8 @@ const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmjsapi.pas
 const UPDATE_ENV: &str = "J8_WASMJSAPI_UPDATE";
 const VERBOSE_ENV: &str = "J8_WASMJSAPI_VERBOSE";
 const CASE_ENV: &str = "J8_WASMJSAPI_CASE";
+/// The threshold of the JIT to run on.
+const JIT_ENV: &str = "J8_WASMJSAPI_JIT";
 
 const TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(5);
@@ -174,7 +176,10 @@ impl File {
         };
         let platform = Capture { rel: self.rel.clone(), start: Instant::now(), lines: Mutex::default() };
         let mut isolate = Isolate::new(&platform, CreateParams::default());
-        let executor = Executor::default();
+        let executor = match std::env::var(JIT_ENV).ok().and_then(|n| n.parse::<u32>().ok()) {
+            Some(threshold) => Executor::default().with_tier(j8jit::Jit::from(threshold)),
+            None => Executor::default(),
+        };
         let wasm = WebAssembly::from(Builtins);
         let cx = isolate.create_context(&wasm);
         let r = executor.eval(&mut isolate, &cx, &Source { text: &src, file: &self.rel });

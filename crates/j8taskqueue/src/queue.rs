@@ -65,7 +65,7 @@ impl<'a> Shared<'a> {
         let recursable = task.recursable();
         let mut left = Quota::from(quota);
         let flow = task.exec(&mut Spawn { shared: self, me: &id, recursable }, &mut left);
-        self.spent.fetch_add(quota - left.left(), Ordering::AcqRel);
+        self.spent.fetch_add((quota - left.left()).saturating_add(left.over()), Ordering::AcqRel);
         *execs = execs.wrapping_add(1);
         let again = match (flow, recursable, left.exhausted()) {
             (Flow::Done, ..) => false,

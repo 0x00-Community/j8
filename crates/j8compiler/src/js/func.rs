@@ -1,6 +1,6 @@
 //! Functions: the prologue, the body, returning, and suspending generators and async functions.
 
-use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, Tier, VariableMode, VariableRole};
+use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
 use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction};
 use oxc_span::{GetSpan, Span};
@@ -535,7 +535,7 @@ impl<'a> Compiler<'a, '_> {
             self.suspend_point(output, input);
         }
         self.resume_mode(mode);
-        self.e().branch_back(Op::JumpLoop, Tier::Generic, 0, 0, header);
+        self.e().branch_back(Op::JumpLoop, 0, 0, header);
         self.bind(&mut exit);
         let value = self.temp();
         self.get_named(value, output, "value");

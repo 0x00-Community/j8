@@ -213,6 +213,7 @@ impl Strings {
         let s = Self::this(a, this)?;
         let n = a.to_string(args.at(0))?;
         let from = Self::clamp(a, args.at(1), s.utf16_len(), 0)?;
+        a.work_on(s.len())?;
         Ok(Self::search(a, s, n, from).map_or(Value::Number(-1.0), Self::count))
     }
 
@@ -233,6 +234,7 @@ impl Strings {
         let Some(from) = len.checked_sub(n.utf16_len()).map(|last| start.min(last)) else {
             return Ok(Value::Number(-1.0));
         };
+        a.work_on(s.len())?;
         let found = match (s.units(), n.units()) {
             (Units::Ascii(h), Units::Ascii(n)) => memmem::rfind(&h[..from + n.len()], n),
             (Units::Ascii(_), Units::Wide(_)) => None,
@@ -254,6 +256,7 @@ impl Strings {
         let (s, n) = Self::needle(a, this, args, "includes")?;
         let len = s.utf16_len();
         let from = Self::clamp(a, args.at(1), len, 0)?;
+        a.work_on(s.len())?;
         Ok(Self::search(a, s, n, from).is_some().into())
     }
 

@@ -26,11 +26,15 @@ const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
 /// `J8_TEST262_JIT=n`: run every case through the JIT with threshold `n`.
 const JIT_ENV: &str = "J8_TEST262_JIT";
 
-/// The executor a case runs on: the interpreter, or the JIT when `JIT_ENV` names a threshold.
+/// The executor a case runs on: the interpreter, or the JIT when `JIT_ENV` names a threshold; it compiles in the
+/// background with `bg` before the threshold.
 fn executor<'p>() -> Executor<'p> {
-    match std::env::var(JIT_ENV).ok().and_then(|n| n.parse::<u32>().ok()) {
-        Some(n) => Executor::default().with_tier(j8jit::Jit::from(n)),
-        None => Executor::default(),
+    let set = std::env::var(JIT_ENV).unwrap_or_default();
+    let threshold = set.strip_prefix("bg");
+    match (threshold.unwrap_or(&set).parse::<u32>(), threshold.is_some()) {
+        (Ok(n), false) => Executor::default().with_tier(j8jit::Jit::from(n)),
+        (Ok(n), true) => Executor::default().with_tier(j8jit::Jit::from(n).in_background()),
+        (Err(_), _) => Executor::default(),
     }
 }
 

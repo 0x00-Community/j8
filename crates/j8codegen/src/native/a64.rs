@@ -3,14 +3,13 @@
 //! floats in `s` / `d`; operands come from, and results go back to, the llvm types through
 //! `builtin.unrealized_conversion_cast`, which the pass reconciles.
 
-use mliruno::context::{FloatKind, IntoStatic, OpId, Type, ValueId};
-use mliruno::format::dialects::aarch64::{Clz, FloatReg, Fmax, Fmin, FpSize, Fpr, Frint, Fsqrt, Gpr, Rbit, Round, Ubfm};
+use mliruno::context::{FloatKind, OpId, Type, ValueId};
+use mliruno::format::dialects::aarch64::{FloatReg, Fmax, Fmin, FpSize, Fpr, Frint, Fsqrt, Gpr, Round};
 use mliruno::format::dialects::builtin::UnrealizedConversionCast;
-use mliruno::format::dialects::llvm::{CountLeadingZerosOp, CountTrailingZerosOp, FCeilOp, FFloorOp, FTruncOp, MaximumOp, MinimumOp, RoundEvenOp, SqrtOp};
+use mliruno::format::dialects::llvm::{FCeilOp, FFloorOp, FTruncOp, MaximumOp, MinimumOp, RoundEvenOp, SqrtOp};
 use mliruno::pass::{Rewriter, Rule, RuleTable};
 
 const X: Gpr = Gpr { wide: true, num: None };
-const W: Gpr = Gpr { wide: false, num: None };
 
 /// What register an llvm type lives in.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +61,7 @@ impl<'a> At<'_, '_, 'a> {
     }
 
     fn cast(&mut self, v: ValueId, to: Type<'static>) -> ValueId {
-        self.rw.create_value(&UnrealizedConversionCast { inputs: alloc::vec![v], outputs: alloc::vec![to], ..Default::default() }, self.op)
+        self.rw.create_value(&UnrealizedConversionCast { inputs: alloc::vec![v], outputs: alloc::vec![self.rw.ssa().interners().legacy_ty(&to)], ..Default::default() }, self.op)
     }
 
     fn v<T: mliruno::context::Op<'a>>(&mut self, t: &T) -> ValueId {
@@ -71,47 +70,15 @@ impl<'a> At<'_, '_, 'a> {
 
     /// Replaces the op's one result with `v` and erases it.
     fn done(self, v: ValueId) -> bool {
-        let old = self.rw.ssa().results(self.op)[0];
+        let old = self.rw.ssa().op(self.op).results()[0];
         let v = if self.rw.ssa().value(old).has_uses() {
-            let ty = self.rw.ssa().value(old).ty().clone().into_static();
+            let ty = self.rw.ssa().value(old).ty_id();
             self.rw.create_value(&UnrealizedConversionCast { inputs: alloc::vec![v], outputs: alloc::vec![ty], ..Default::default() }, self.op)
         } else {
             v
         };
         self.rw.replace(self.op, &[v]);
         true
-    }
-}
-
-/// `clz` (`ctz` = `rbit` then `clz`); an `i32` on the `w` form, zero-extended back (the count is small).
-fn count(rw: &mut Rewriter<'_, '_>, op: OpId, x: ValueId, res: &Type<'_>, trailing: bool) -> bool {
-    let Some(c @ (Class::I32 | Class::I64)) = Class::of(res) else { return false };
-    let mut at = At { rw, op };
-    let Some(rn) = at.get(x) else { return false };
-    let rd = if c == Class::I32 { W } else { X };
-    let rn = if trailing { at.v(&Rbit { rn, rd, ..Default::default() }) } else { rn };
-    let n = at.v(&Clz { rn, rd, ..Default::default() });
-    let n = if c == Class::I32 { at.v(&Ubfm { rn: n, rd: X, immr: 0, imms: 31 }) } else { n };
-    at.done(n)
-}
-
-struct Ctlz;
-
-impl<'a> Rule<'a> for Ctlz {
-    type Root = CountLeadingZerosOp;
-
-    fn rewrite(&self, r: &CountLeadingZerosOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        count(rw, op, r.in_, &r.res, false)
-    }
-}
-
-struct Cttz;
-
-impl<'a> Rule<'a> for Cttz {
-    type Root = CountTrailingZerosOp;
-
-    fn rewrite(&self, r: &CountTrailingZerosOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        count(rw, op, r.in_, &r.res, true)
     }
 }
 
@@ -122,8 +89,8 @@ enum Unary {
     Round(Round),
 }
 
-fn unary(rw: &mut Rewriter<'_, '_>, op: OpId, x: ValueId, res: &Type<'_>, k: Unary) -> bool {
-    let Some(Class::F(size)) = Class::of(res) else { return false };
+fn unary(rw: &mut Rewriter<'_, '_>, op: OpId, x: ValueId, k: Unary) -> bool {
+    let Some(Class::F(size)) = Class::of(rw.ssa().value(rw.ssa().op(op).result(0)).ty()) else { return false };
     let mut at = At { rw, op };
     let Some(rn) = at.get(x) else { return false };
     let v = match k {
@@ -139,7 +106,7 @@ impl<'a> Rule<'a> for Sqrt {
     type Root = SqrtOp;
 
     fn rewrite(&self, r: &SqrtOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        unary(rw, op, r.in_, &r.res, Unary::Sqrt)
+        unary(rw, op, r.in_, Unary::Sqrt)
     }
 }
 
@@ -149,7 +116,7 @@ impl<'a> Rule<'a> for Ceil {
     type Root = FCeilOp;
 
     fn rewrite(&self, r: &FCeilOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        unary(rw, op, r.in_, &r.res, Unary::Round(Round::P))
+        unary(rw, op, r.in_, Unary::Round(Round::P))
     }
 }
 
@@ -159,7 +126,7 @@ impl<'a> Rule<'a> for Floor {
     type Root = FFloorOp;
 
     fn rewrite(&self, r: &FFloorOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        unary(rw, op, r.in_, &r.res, Unary::Round(Round::M))
+        unary(rw, op, r.in_, Unary::Round(Round::M))
     }
 }
 
@@ -169,7 +136,7 @@ impl<'a> Rule<'a> for Trunc {
     type Root = FTruncOp;
 
     fn rewrite(&self, r: &FTruncOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        unary(rw, op, r.in_, &r.res, Unary::Round(Round::Z))
+        unary(rw, op, r.in_, Unary::Round(Round::Z))
     }
 }
 
@@ -179,13 +146,13 @@ impl<'a> Rule<'a> for RoundEven {
     type Root = RoundEvenOp;
 
     fn rewrite(&self, r: &RoundEvenOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        unary(rw, op, r.in_, &r.res, Unary::Round(Round::N))
+        unary(rw, op, r.in_, Unary::Round(Round::N))
     }
 }
 
 /// `fmin` / `fmax`: NaN if either is, and -0 below +0, as `llvm.intr.minimum` / `maximum` (and wasm) want.
-fn minmax(rw: &mut Rewriter<'_, '_>, op: OpId, a: ValueId, b: ValueId, res: &Type<'_>, max: bool) -> bool {
-    let Some(Class::F(size)) = Class::of(res) else { return false };
+fn minmax(rw: &mut Rewriter<'_, '_>, op: OpId, a: ValueId, b: ValueId, max: bool) -> bool {
+    let Some(Class::F(size)) = Class::of(rw.ssa().value(rw.ssa().op(op).result(0)).ty()) else { return false };
     let mut at = At { rw, op };
     let (Some(rn), Some(rm)) = (at.get(a), at.get(b)) else { return false };
     let rd = FloatReg { size, num: None };
@@ -199,7 +166,7 @@ impl<'a> Rule<'a> for Minimum {
     type Root = MinimumOp;
 
     fn rewrite(&self, r: &MinimumOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        minmax(rw, op, r.a, r.b, &r.res, false)
+        minmax(rw, op, r.a, r.b, false)
     }
 }
 
@@ -209,10 +176,10 @@ impl<'a> Rule<'a> for Maximum {
     type Root = MaximumOp;
 
     fn rewrite(&self, r: &MaximumOp, op: OpId, rw: &mut Rewriter<'_, 'a>) -> bool {
-        minmax(rw, op, r.a, r.b, &r.res, true)
+        minmax(rw, op, r.a, r.b, true)
     }
 }
 
 pub(super) fn register(t: &mut RuleTable) {
-    t.add(Ctlz).add(Cttz).add(Sqrt).add(Ceil).add(Floor).add(Trunc).add(RoundEven).add(Minimum).add(Maximum);
+    t.add(Sqrt).add(Ceil).add(Floor).add(Trunc).add(RoundEven).add(Minimum).add(Maximum);
 }

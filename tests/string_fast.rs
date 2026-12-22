@@ -17,7 +17,7 @@ impl Tier {
         match self {
             Self::Interpreter => "interpreter",
             Self::Immediate => "threshold 0",
-            Self::Default => "default threshold",
+            Self::Default => "threshold 64",
         }
     }
 }
@@ -31,7 +31,7 @@ struct Case {
 const CASES: &[Case] = &[
     Case {
         what: "in a language without rules of its own every character maps as in none",
-        text: "let bad = 0; for (let c = 0; c < 0x110000; c++) { const s = String.fromCodePoint(c); for (const l of ['de', 'ja']) if (s.toUpperCase() !== s.toLocaleUpperCase(l) || s.toLowerCase() !== s.toLocaleLowerCase(l)) bad++; } bad",
+        text: "let bad = 0; for (let c = 0; c < 0x110000; c += 256) { const s = Array.from({ length: 256 }, (_, i) => String.fromCodePoint(c + i)).join('|'); for (const l of ['de', 'ja']) if (s.toUpperCase() !== s.toLocaleUpperCase(l) || s.toLowerCase() !== s.toLocaleLowerCase(l)) bad++; } bad",
         want: "0",
     },
     Case {

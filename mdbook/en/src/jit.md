@@ -5,7 +5,7 @@ into a **speculative SSA graph** from the inline caches' feedback, optimized, an
 runs directly on the interpreter's frames; when a speculation fails, it **deoptimizes** back to the interpreter.
 
 ```text
-hot function / loop ─ build (bytecode + inline caches ⇒ speculative graph) ─ opt ─ stitch (mliruno stencils) ─▶ machine code, on the interpreter's frame
+hot function / loop ─ build (bytecode + inline caches ⇒ speculative graph) ─ opt ─ lower (llvm.func) ─ mliruno ─▶ machine code, on the interpreter's frame
 a guard fails ─▶ j8_deopt rebuilds the interpreter frames; the hint it leaves shapes the next compilation
 ```
 
@@ -20,7 +20,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 ```
 
 - `dune --jit` and `J8_TEST262_JIT=1` (test262 runs its baseline with the JIT) turn it on;
-- `Jit::from(n)` sets the hotness threshold (default `Jit::THRESHOLD` = 64); 0 compiles every function on its first
+- `Jit::from(n)` sets the hotness threshold (default `Jit::THRESHOLD` = 8000); 0 compiles every function on its first
   call;
 - debugging: `J8_JIT_LOG` (compilations and deopts), `J8_JIT_IR` (prints the graph), `J8_JIT_BIN=<dir>` (writes the
   machine code to files).
@@ -41,7 +41,7 @@ Script and eval top-level code runs once: it isn't compiled on entry, only its h
 
 ## build: bytecode ⇒ speculative graph
 
-`build.rs` is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the IR value it
+`j8graph` is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the IR value it
 holds, speculating on what the inline caches saw.
 
 - **Numbers start as int32**, guarded; a failed guard records a hint, and the next compilation uses doubles there;
@@ -82,21 +82,28 @@ Typical `Op`s:
 
 Every guard carries a `FrameState`: which instruction, and which register contents, the interpreter resumes with.
 
-## opt and stitching
+## opt and lowering
 
-- `opt.rs`: phis that pick one value go away, and so does whatever nothing needs;
-- loop-invariant code motion, path facts across loops, constant modulus as multiplication and so on happen while
-  building and optimizing;
-- `stitch.rs`: **graph ⇒ machine code by stitching stencils**. Every kind of graph instruction has a template: an
-  `llvm.func @…(%ctx, %fp) attributes {stencil}` in the `llvm` dialect whose unknowns are calls to `@hole.k` (a constant),
-  `@slot.k` (a frame slot's offset) and `@jump.k` (a deoptimization exit). Once per process the templates are parsed by
-  [mliruno](https://crates.io/crates/mliruno), go through `builtin.module(llvm.func(canonicalize, cse))` and j8jit's
-  x86-64 (`x86_64.rs`) or AArch64 (`aarch64.rs`) back end, which allocates registers inside each template (`live.rs`) and
-  records where its holes are (`stencil.rs`). Compiling a function then copies one stencil per instruction and patches its
-  holes; `asm.rs` (`asm/x64.rs` or `asm/a64.rs`) emits the glue around them (prologue, epilogue, deoptimization stubs).
-  There is no second code generator: a graph the stencils don't cover stays in the interpreter.
+- `opt.rs`: phis that pick one value go away, so does whatever nothing needs, and checks that don't change in a loop
+  move before it;
+- `j8codegen/src/lower.rs`: **graph ⇒ `llvm.func`**. Every node is an SSA value, a phi an argument of its block; the
+  nodes only JavaScript has (speculation, values, runtime calls) are in `lower/js.rs`;
+- `j8codegen/src/native.rs`: [mliruno](https://crates.io/crates/mliruno) compiles the whole function: canonicalization,
+  common subexpressions, loop hoisting, then instruction selection, register allocation (x86-64 or AArch64) and
+  encoding. A graph it can't compile stays in the interpreter.
 
-Guards jump to cold stubs that store the frame state's values into `Ctx::BUF` and call `j8_deopt`.
+Guards that fail go to an exit block at the end of the function that stores the frame state's values into `Shared::buf`
+and calls `j8_deopt`. No collection runs below machine code, so nothing records which registers hold pointers at a call.
+
+## In the background
+
+`Jit::default()` compiles on other threads (`background.rs`: at most half of the processor's and at most four, from
+`moremath`'s `ThreadMulti`). The script's thread builds the graph, some tens of microseconds, and goes on interpreting; each
+time the function is entered or goes round it asks whether the code is there, and installs it. Each thread has a back end
+of its own and makes it anew after 1000 functions, as mliruno keeps every constant and type it has seen.
+
+`Jit::from(n)` compiles while the script waits, so that what is compiled when does not depend on the machine;
+`Jit::from(n).in_background()` does not.
 
 ## The runtime
 
@@ -112,6 +119,9 @@ Ctx  +0 budget  +8 pending  +16 global  +24 script scope  +32 Object.prototype  
 - `j8_poll`: loops check the budget, termination and interrupt requests; a set request deoptimizes at the check and
   the interpreter handles it, so machine code can be interrupted like the interpreter;
 - `j8_deopt`: the deoptimization entry;
+- `j8_enter`: a frame below the stack floor asks it whether that is too deep. Before the interpreter enters machine code
+  it sets the floor to the maximum, so the outermost function always asks once and its frame is noted: when that one
+  deoptimizes its frames go back to the interpreter, while an inner one's are interpreted inside `j8_deopt`;
 - executable memory comes from `mmap` on Unix and `VirtualAlloc` on Windows.
 
 ## Deopts and learning
@@ -129,7 +139,13 @@ interpreter goes on. The JIT leaves a hint by reason:
 The code that failed is dropped and recompiled with the hints when it is hot again. After 24 deopts of one function,
 the JIT gives up on it, and it is interpreted from then on.
 
-## The MLIR path
+## WebAssembly
 
-`Compiler` (`compile.rs`) is that front end on its own: `Compiler::emit` parses an `llvm`-dialect module with mliruno,
-runs the same pipeline and hands it to a `Backend` (`X86_64Emit` compiles whole functions, not only stencils), without LLVM.
+WebAssembly compiles to the same bytecode and goes through **the same graph builder** (`j8graph`'s `Builder`): blocks,
+loops, merges and back edges are shared, and only the translation of single instructions is separate (JavaScript's in
+`build.rs`, WebAssembly's in `wasm.rs`). Its types are known, so nothing is speculated or deoptimized; the IR carries
+the scalar bytecode instructions as they are (`Op::Scalar`). Memory 0's base and length, and the address and value of
+number globals, are registers the builder adds behind the function's own.
+
+Its graphs go through the same `lower.rs` and mliruno pipeline as JavaScript's. On x86-64 mliruno doesn't select square
+roots, rounding, minimum and maximum yet; functions that use them stay interpreted.

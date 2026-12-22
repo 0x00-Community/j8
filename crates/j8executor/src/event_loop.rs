@@ -17,16 +17,17 @@ use j8lockfree::{AtomicRefCell, Fifo, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
 use j8framework::{
-    AsyncJob, ContextBrand, CreateParams, Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source,
+    AsyncJob, ContextBrand, CreateParams, Error, HeapLimitCallback, HeapRoomCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source,
     TimerRequest, Value, ValueBrand,
 };
 
 use crate::interrupt::Interrupts;
+use crate::meter::{Meter, Metering, Purse, Units};
 use crate::{Executor, Interrupter, Job};
 
-pub const SLICE: usize = 10_000;
+pub const SLICE: usize = 100_000;
 
-pub const CHECK: usize = 1_000;
+pub const CHECK: usize = 10_000;
 
 const PULL_GAP: usize = 2;
 
@@ -98,6 +99,7 @@ pub(crate) struct Bell {
     idle: Fifo<Thread>,
     weight: AtomicUsize,
     spent: AtomicU64,
+    units: Units,
     handle: IsolateHandle,
 }
 
@@ -106,7 +108,16 @@ impl Bell {
         self.doors.get(self.home.load(Ordering::Acquire))
     }
 
-    fn ring(self: &Arc<Self>) {
+    pub(crate) fn units(&self) -> &Units {
+        &self.units
+    }
+
+    /// Whether nothing runs until units are added; a termination runs, to unwind.
+    fn paused(&self) -> bool {
+        self.units.is_paused() && !(self.handle.0.is_terminating() && self.units.go_on())
+    }
+
+    pub(crate) fn ring(self: &Arc<Self>) {
         if !self.scheduled.swap(true, Ordering::AcqRel) {
             let door = self.door();
             door.wakes.push(Arc::clone(self));
@@ -225,9 +236,7 @@ impl<R> Drop for Reply<R> {
 type Answer<'p> = Sender<Result<ScopeGlobal<'p, ValueBrand>, Error>>;
 
 struct Submitted<'p> {
-    text: String,
-    file: String,
-    kind: ScriptKind,
+    start: Start<'p>,
     reply: Answer<'p>,
 }
 
@@ -266,9 +275,10 @@ impl<'p> Js<'p> {
 }
 
 impl<'p> JsState<'p> {
-    fn chain(&mut self, add: impl FnOnce(Task<'p>) -> TaskId<'p>, make: impl FnOnce(Vec<TaskId<'p>>) -> Task<'p>) {
+    /// Has `start` run after all JavaScript that already waits.
+    fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Task<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
         let after = self.last.take().into_iter().collect();
-        self.last = Some(add(make(after)));
+        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, reply, keep_alive })));
     }
 
     fn take_timers(&mut self) {
@@ -304,8 +314,7 @@ impl<'p> JsState<'p> {
         {
             self.due.pop_first();
             if let Some((_, resolve, keep_alive)) = self.armed.remove(&id) {
-                let js = Arc::clone(js);
-                self.chain(&mut add, |after| Box::new(SettleTask { js, after, resolve, reject: None, settle: Some(Box::new(|_| Ok(Value::Bool(true)))), checkpoint: None, keep_alive }));
+                self.chain(js, &mut add, Start::Job(Job::settle(Box::new(|_| Ok(Value::Bool(true))), resolve, None)), None, keep_alive);
             }
         }
     }
@@ -336,26 +345,6 @@ impl<'p> JsState<'p> {
         }
     }
 
-    fn settle(&mut self, resolve: &ScopeGlobal<'p, ValueBrand>, reject: Option<&ScopeGlobal<'p, ValueBrand>>, settle: Settle) -> Result<(), Error> {
-        self.enter(|a| {
-            let (target, value) = match settle(a) {
-                Ok(v) => (resolve, v),
-                Err(Error::Exception) => (reject.ok_or(Error::Exception)?, a.take_exception()),
-                Err(Error::Parked(ticket)) => {
-                    let _ = a.unpark(ticket);
-                    (reject.ok_or(Error::Exception)?, a.take_exception())
-                }
-                Err(e) => {
-                    let message = alloc::string::ToString::to_string(&e);
-                    let _ = a.throw(ErrorKind::Error, &message);
-                    (reject.ok_or(Error::Exception)?, a.take_exception())
-                }
-            };
-            let f = a.local(target);
-            a.call(f, Value::Undefined, &[value]).map(drop)
-        })
-    }
-
     fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
         self.isolate.enter(&self.cx, &self.engine, f)
     }
@@ -368,15 +357,24 @@ fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Task<'p>) -> TaskId<'p
     }
 }
 
-struct ScriptTask<'p> {
-    js: Arc<Js<'p>>,
-    after: Vec<TaskId<'p>>,
-    script: Option<(String, String, ScriptKind)>,
-    job: Option<Job<'p>>,
-    reply: Option<Answer<'p>>,
+/// How a task enters JavaScript.
+enum Start<'p> {
+    Source { text: String, file: String, kind: ScriptKind },
+    Job(Job<'p>),
 }
 
-impl<'p> ITask<'p> for ScriptTask<'p> {
+/// All JavaScript of an event loop runs in one of these, one after the other.
+struct JsTask<'p> {
+    js: Arc<Js<'p>>,
+    after: Vec<TaskId<'p>>,
+    start: Option<Start<'p>>,
+    job: Option<Job<'p>>,
+    reply: Option<Answer<'p>>,
+    /// The loop is not quiet before this task ends.
+    keep_alive: bool,
+}
+
+impl<'p> ITask<'p> for JsTask<'p> {
     fn recursable(&self) -> bool {
         true
     }
@@ -388,11 +386,17 @@ impl<'p> ITask<'p> for ScriptTask<'p> {
     fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, quota: &mut Quota) -> Flow {
         let js = Arc::clone(&self.js);
         let st = unsafe { js.state() };
-        if let Some((text, file, kind)) = self.script.take() {
-            match st.engine.start(&Source { text: &text, file: &file }, kind) {
+        if st.bell.paused() || st.engine.has_to_wait(&st.isolate) {
+            quota.spend(quota.left());
+            return Flow::Yield;
+        }
+        match self.start.take() {
+            Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
                 Err(e) => return self.finish(st, Err(e)),
-            }
+            },
+            Some(Start::Job(job)) => self.job = Some(job),
+            None => {}
         }
         let Some(job) = &mut self.job else { return Flow::Done };
         let r = st.engine.resume(&mut st.isolate, &st.cx, job, quota);
@@ -407,62 +411,17 @@ impl<'p> ITask<'p> for ScriptTask<'p> {
     }
 }
 
-impl<'p> ScriptTask<'p> {
+impl<'p> JsTask<'p> {
     fn finish(&mut self, st: &mut JsState<'p>, done: Result<ScopeGlobal<'p, ValueBrand>, Error>) -> Flow {
-        if let Some(reply) = self.reply.take() {
-            reply.send(done);
+        match (self.reply.take(), done) {
+            (Some(reply), done) => reply.send(done),
+            (None, Err(e)) => st.bell.fault_unless_terminated(e),
+            (None, Ok(_)) => {}
         }
-        st.bell.end();
-        Flow::Done
-    }
-}
-
-struct SettleTask<'p> {
-    js: Arc<Js<'p>>,
-    after: Vec<TaskId<'p>>,
-    resolve: ScopeGlobal<'p, ValueBrand>,
-    reject: Option<ScopeGlobal<'p, ValueBrand>>,
-    settle: Option<Settle>,
-    checkpoint: Option<Job<'p>>,
-    keep_alive: bool,
-}
-
-impl<'p> ITask<'p> for SettleTask<'p> {
-    fn recursable(&self) -> bool {
-        true
-    }
-
-    fn depend(&self) -> &[TaskId<'p>] {
-        &self.after
-    }
-
-    fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, quota: &mut Quota) -> Flow {
-        let st = unsafe { self.js.state() };
-        if let Some(settle) = self.settle.take() {
-            quota.spend(1);
-            match st.settle(&self.resolve, self.reject.as_ref(), settle) {
-                Ok(()) => self.checkpoint = Some(Executor::checkpoint()),
-                Err(e) => st.bell.fault_unless_terminated(e),
-            }
-        }
-        let flow = match &mut self.checkpoint {
-            Some(job) => match st.engine.resume(&mut st.isolate, &st.cx, job, quota) {
-                Ok(None) => Flow::Yield,
-                Ok(Some(_)) => Flow::Done,
-                Err(e) => {
-                    st.bell.fault_unless_terminated(e);
-                    Flow::Done
-                }
-            },
-            None => Flow::Done,
-        };
-        let mut add = add_to(poll);
-        st.adopt(&self.js, |t| drop(add(t)));
-        st.take_woken(&self.js, |t| drop(add(t)));
-        if flow == Flow::Done && self.keep_alive {
+        if self.keep_alive {
             st.bell.end();
         }
-        flow
+        Flow::Done
     }
 }
 
@@ -484,8 +443,7 @@ impl<'p> ITask<'p> for PollTask<'p> {
             && let Some(Pending { resolve, reject, keep_alive, .. }) = st.pending[self.job].take()
         {
             st.holes.push(self.job);
-            let js = Arc::clone(&self.js);
-            st.chain(add_to(poll), |after| Box::new(SettleTask { js, after, resolve, reject: Some(reject), settle: Some(settle), checkpoint: None, keep_alive }));
+            st.chain(&self.js, add_to(poll), Start::Job(Job::settle(settle, resolve, Some(reject))), None, keep_alive);
         }
         Flow::Done
     }
@@ -513,14 +471,26 @@ impl<'p> Lane<'p> {
             idle: Fifo::default(),
             weight: AtomicUsize::new(1),
             spent: AtomicU64::new(0),
+            units: Units::default(),
             handle: isolate.handle(),
         });
+        let paused = Arc::downgrade(&bell);
+        bell.handle.0.on_request(Arc::new(move || {
+            if let Some(bell) = paused.upgrade()
+                && bell.units.is_paused()
+            {
+                bell.ring();
+            }
+        }));
         bell.handle.0.on_exit(Waker::from(Arc::new(ExitWaker(Arc::downgrade(&bell)))));
         let state = JsState { bell: Arc::clone(&bell), isolate, engine, cx, pending: Vec::new(), holes: Vec::new(), last: None, platform, due: BTreeSet::new(), armed: BTreeMap::new() };
         Box::new(Self { tasks: Queue::default(), js: Arc::new(Js { state: UnsafeCell::new(state) }), bell, submitted: Arc::default() })
     }
 
     fn has_work(&self) -> bool {
+        if self.bell.paused() {
+            return false;
+        }
         !self.tasks.is_empty() || !self.submitted.is_empty() || !self.bell.woken.is_empty() || self.next_due().is_some_and(|at| at <= self.now())
     }
 
@@ -529,7 +499,7 @@ impl<'p> Lane<'p> {
     }
 
     fn next_due(&self) -> Option<Duration> {
-        self.state().next_due()
+        if self.bell.paused() { None } else { self.state().next_due() }
     }
 
     fn now(&self) -> Duration {
@@ -539,9 +509,8 @@ impl<'p> Lane<'p> {
     fn take_in(&mut self) {
         let st = unsafe { self.js.state() };
         let tasks = &mut self.tasks;
-        while let Some(Submitted { text, file, kind, reply }) = self.submitted.pop() {
-            let js = Arc::clone(&self.js);
-            st.chain(|t| tasks.add(t), |after| Box::new(ScriptTask { js, after, script: Some((text, file, kind)), job: None, reply: Some(reply) }));
+        while let Some(Submitted { start, reply }) = self.submitted.pop() {
+            st.chain(&self.js, |t| tasks.add(t), start, Some(reply), true);
         }
         st.take_woken(&self.js, |t| drop(tasks.add(t)));
         st.fire_due(&self.js, |t| tasks.add(t));
@@ -552,10 +521,12 @@ impl<'p> Lane<'p> {
             let st = unsafe { self.js.state() };
             let JsState { isolate, engine, cx, .. } = st;
             isolate.enter(cx, engine, |a| engine.serve_interrupts(a));
-            let tasks = &mut self.tasks;
-            st.adopt(&self.js, |t| drop(tasks.add(t)));
+            self.entered();
         }
         unsafe { self.js.state() }.isolate.serve_reclaim();
+        if self.bell.paused() {
+            return 0;
+        }
         self.take_in();
         self.tasks.set_slice(check);
         self.tasks.set_budget(budget);
@@ -568,9 +539,21 @@ impl<'p> Lane<'p> {
     fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
         let st = unsafe { self.js.state() };
         let r = st.enter(f);
+        self.entered();
+        r
+    }
+
+    /// Takes on what code run outside a task left behind: its timers and futures, and its microtasks, which run once the script that is running, if any,
+    /// has ended.
+    fn entered(&mut self) {
+        let st = unsafe { self.js.state() };
+        st.engine.pay_owed();
         let tasks = &mut self.tasks;
         st.adopt(&self.js, |t| drop(tasks.add(t)));
-        r
+        if st.enter(|a| a.has_jobs()) {
+            st.bell.begin();
+            st.chain(&self.js, |t| tasks.add(t), Start::Job(Executor::checkpoint()), None, true);
+        }
     }
 }
 
@@ -938,9 +921,13 @@ pub struct EventLoop<'p> {
 
 impl<'p> EventLoop<'p> {
     pub fn submit(&self, src: &Source<'_>, kind: ScriptKind) -> Ticket<'p> {
+        self.queue(Start::Source { text: src.text.into(), file: src.file.into(), kind })
+    }
+
+    fn queue(&self, start: Start<'p>) -> Ticket<'p> {
         let (reply, rx) = Oneshot::new();
         self.bell.begin();
-        self.submitted.push(Submitted { text: src.text.into(), file: src.file.into(), kind, reply });
+        self.submitted.push(Submitted { start, reply });
         self.bell.ring();
         Ticket(rx)
     }
@@ -952,6 +939,16 @@ impl<'p> EventLoop<'p> {
     pub fn eval(&self, src: &Source<'_>, kind: ScriptKind) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
         let ticket = self.submit(src, kind);
         self.wait(ticket)
+    }
+
+    /// Calls the function `target` gives with the arguments it gives. The call is on a par with [`EventLoop::eval`]: it waits for what runs, runs in
+    /// slices, and returns when its microtasks have run.
+    pub fn call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        let job = self.enter(|a| {
+            let (callee, args) = target(a)?;
+            Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
+        })?;
+        self.wait(self.queue(Start::Job(job)))
     }
 
     pub fn run(&self) -> Result<(), Error> {
@@ -966,6 +963,8 @@ impl<'p> EventLoop<'p> {
         bell.faults.pop().map_or(Ok(()), Err)
     }
 
+    /// Lends the isolate to `f` between two slices of what runs. What `f` calls runs inside it, unsliced, and the microtasks it leaves run next, when
+    /// no script is running: to run JavaScript use [`EventLoop::call`].
     pub fn enter<R: Send>(&self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R + Send) -> R {
         self.set.call(&self.bell, move |l| l.enter(f))
     }
@@ -1007,6 +1006,24 @@ impl<'p> EventLoop<'p> {
             };
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
+    }
+
+    /// Counts what runs from now on in compute units, and has `meter` decide when they run out; without a meter nothing is counted. There are none until
+    /// the [`EventLoop::purse`] is given some, and nothing runs without the meter's word.
+    pub fn set_meter(&self, meter: Option<Box<dyn Meter + Send + 'p>>) {
+        let bell = Arc::clone(&self.bell);
+        self.set.call(&self.bell, move |l| {
+            let st = unsafe { l.js.state() };
+            st.engine.pay_owed();
+            st.engine.set_meter(meter.map(|m| Metering::new(&bell, m)));
+            if bell.units.go_on() {
+                bell.ring();
+            }
+        });
+    }
+
+    pub fn purse(&self) -> Purse {
+        Purse::new(Arc::clone(&self.bell))
     }
 
     /// See [`Isolate::set_heap_room`].

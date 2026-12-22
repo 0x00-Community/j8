@@ -1,6 +1,6 @@
 //! Statements, control flow and the top level of scripts and modules.
 
-use j8bytecode::{CatchPrediction, Constant, Context, ContextVariable, EvalDeclaration, GlobalDeclaration, Op, Runtime, ScopeInfo, ScopeType, Tier, VariableMode, VariableRole};
+use j8bytecode::{CatchPrediction, Constant, Context, ContextVariable, EvalDeclaration, GlobalDeclaration, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
 use oxc_ast::ast::{BindingPattern, BlockStatement, CatchClause, ForStatementInit, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
 use oxc_span::{GetSpan, Span};
@@ -335,7 +335,7 @@ impl<'a> Compiler<'a, '_> {
                 self.bind_continues();
                 let mut exit = Label::default();
                 self.test(&w.test, false, &mut exit)?;
-                self.e().branch_back(Op::JumpLoop, Tier::Generic, 0, 0, header);
+                self.e().branch_back(Op::JumpLoop, 0, 0, header);
                 self.bind(&mut exit);
                 self.pop_jump();
             }
@@ -374,7 +374,7 @@ impl<'a> Compiler<'a, '_> {
                 if let Some(u) = &f.update {
                     self.effect(u)?;
                 }
-                self.e().branch_back(Op::JumpLoop, Tier::Generic, 0, 0, header);
+                self.e().branch_back(Op::JumpLoop, 0, 0, header);
                 self.bind(&mut exit);
                 self.pop_jump();
                 self.leave();
@@ -556,7 +556,7 @@ impl<'a> Compiler<'a, '_> {
         self.statement(&f.body)?;
         self.bind_continues();
         self.at(u.span().start);
-        self.e().branch_back(Op::LoopInc, Tier::Generic, i.0, n.0, header);
+        self.e().branch_back(Op::LoopInc, i.0, n.0, header);
         self.bind(&mut exit);
         if limit.is_none() {
             self.release(n);
@@ -584,7 +584,7 @@ impl<'a> Compiler<'a, '_> {
     /// The `continue` point and the back edge of a loop.
     pub(super) fn loop_back(&mut self, header: LoopHeader) {
         self.bind_continues();
-        self.e().branch_back(Op::JumpLoop, Tier::Generic, 0, 0, header);
+        self.e().branch_back(Op::JumpLoop, 0, 0, header);
     }
 
     /// Closes the iterators of the controls from `from` on, innermost first.
