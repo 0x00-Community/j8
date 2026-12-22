@@ -1280,6 +1280,27 @@ pub struct Object<'scope> {
     flags: u8,
 }
 
+// Everything on the heap leads back to an object, so this is where proving `Send` and `Sync` of any of it ends: left to the compiler, each proof walks
+// the whole graph of types again, which took it minutes. The fields are checked below, as it would.
+unsafe impl Send for Object<'_> {}
+
+unsafe impl Sync for Object<'_> {}
+
+const _: () = {
+    const fn shared<'scope, T: Send + Sync>(_: for<'o> fn(&'o Object<'scope>) -> &'o T) {}
+    shared(|o| &o.proto);
+    shared(|o| &o.call);
+    shared(|o| &o.props);
+    shared(|o| &o.elements);
+    shared(|o| &o.shape_root);
+    shared(|o| &o.data);
+    shared(|o| &o.sparse_length);
+    shared(|o| &o.class);
+    shared(|o| &o.non_extensible);
+    shared(|o| &o.length_readonly);
+    shared(|o| &o.flags);
+};
+
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 impl Object<'_> {
     fn field_edges<T: paragc::Shared>(_: fn(&Self) -> &T, map: &mut paragc::EdgeMap, at: u32, offset: usize) {
