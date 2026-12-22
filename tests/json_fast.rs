@@ -29,8 +29,8 @@ const CASES: &[Case] = &[
         expect: "[0,0,1,-1,9007199254740991,-9007199254740991,9007199254740992,9007199254740992,1e+21,1e-7,0.1,123456789012,null,null,null]",
     },
     Case { script: "JSON.stringify({n:0,z:-0,f:0.1,e:1e21,s:1e-7,b:123456789012})", expect: "{\"n\":0,\"z\":0,\"f\":0.1,\"e\":1e+21,\"s\":1e-7,\"b\":123456789012}" },
-    Case { script: "JSON.stringify({a:1,2:2,b:3,10:4,'01':5,'1':6})", expect: "{\"a\":1,\"2\":2,\"b\":3,\"10\":4,\"01\":5,\"1\":6}" },
-    Case { script: "JSON.stringify({10:1,2:2,a:3})", expect: "{\"10\":1,\"2\":2,\"a\":3}" },
+    Case { script: "JSON.stringify({a:1,2:2,b:3,10:4,'01':5,'1':6})", expect: "{\"1\":6,\"2\":2,\"10\":4,\"a\":1,\"b\":3,\"01\":5}" },
+    Case { script: "JSON.stringify({10:1,2:2,a:3})", expect: "{\"2\":2,\"10\":1,\"a\":3}" },
     Case { script: "JSON.stringify({a:1,[Symbol('s')]:2,b:3})", expect: "{\"a\":1,\"b\":3}" },
     Case { script: "(() => { const o = {a:1}; Object.defineProperty(o, 'b', {value:2, enumerable:false}); o.c = 3; return JSON.stringify(o); })()", expect: "{\"a\":1,\"c\":3}" },
     Case { script: "JSON.stringify(Object.assign(Object.create(null), {a:1, b:2}))", expect: "{\"a\":1,\"b\":2}" },
@@ -106,7 +106,7 @@ const CASES: &[Case] = &[
     },
     Case {
         script: "(() => { const o = JSON.parse('{\"1\":\"a\",\"0\":\"b\",\"2\":\"c\",\"01\":\"d\"}'); return JSON.stringify(o) + '|' + Object.keys(o).join(','); })()",
-        expect: "{\"1\":\"a\",\"0\":\"b\",\"2\":\"c\",\"01\":\"d\"}|0,1,2,01",
+        expect: "{\"0\":\"b\",\"1\":\"a\",\"2\":\"c\",\"01\":\"d\"}|0,1,2,01",
     },
     Case {
         script: "(() => { const a = JSON.parse('-0'); const b = JSON.parse('-0.0'); const c = JSON.parse('0'); return (Object.is(a, -0) && Object.is(b, -0) && Object.is(c, 0) && JSON.stringify(a) === '0') ? 'zeros' : 'bad-zeros'; })()",
@@ -233,6 +233,18 @@ const CASES: &[Case] = &[
         script: "(() => { const xs = ['0.1', '1.25', '-1.25', '0.0', '-0.0', '0e5', '-0e-5', '1e22', '1e23', '-1e-22', '1e-23', '123456789012345.6', '12345678901234.56', '1234567890123456.7', '0.000001', '0.1e1', '1.5e300', '1.7976931348623157e308', '1.8e308', '-1.8e308', '5e-324', '2e-324', '2.2250738585072014e-308', '1e-400', '9007199254740993', '9007199254740993.0', '123456789012345678901234567890', '0.30000000000000004', '428.42857142857144', '-428.42857142857144', '3.141592653589793', '100E-2', '1E+2', '1e0', '1e-0', '999999999999999.9', '99999999999999.99', '4.35', '0.000123456789012345', '1e00000000000000000022', '1.0000000000000000000000001', '00.5'.slice(1)]; for (let i = 0; i < 3000; i++) { xs.push(String(i * 1.25), String(i / 7), String(-i / 9), (i % 997) + '.' + (i * 7919 % 100000) + 'e' + ((i % 61) - 30)); } const bad = xs.filter(s => { const a = JSON.parse(s), b = Number(s); return !(Object.is(a, b)); }); return bad.length ? 'mismatch:' + bad.slice(0, 5).join(',') : 'numbers-agree'; })()",
         expect: "numbers-agree",
     },
+    // Array indices come first, from the lowest, whichever way the object is written
+    Case {
+        script: "(() => { const o = { b: 1, 10: 1, 2: 1, a: 1 }; const all = [JSON.stringify(o), JSON.stringify([o]), JSON.stringify(o, (k, v) => v), JSON.stringify(o, null, ' ').replace(/\\s/g, ''), JSON.stringify(o)]; return new Set(all).size + all[0].replace('[', ''); })()",
+        expect: r#"2{"2":1,"10":1,"b":1,"a":1}"#,
+    },
+    Case {
+        script: "(() => { class A { constructor() { this.y = 1; this[0] = 2; } } const d = { x: 1, y: 1, 5: 1, 3: 1 }; delete d.x; return JSON.stringify(new A()) + JSON.stringify(JSON.parse('{\"b\":1,\"1\":2}')) + JSON.stringify(d); })()",
+        expect: r#"{"0":2,"y":1}{"1":2,"b":1}{"3":1,"5":1,"y":1}"#,
+    },
+    // These look like indices and are none
+    Case { script: "JSON.stringify({ b: 1, '01': 1, '4294967295': 1, '-1': 1, '1.5': 1, 4294967294: 1 })", expect: r#"{"4294967294":1,"b":1,"01":1,"4294967295":1,"-1":1,"1.5":1}"# },
+    Case { script: "JSON.stringify([[], [1, , 2], {}])", expect: "[[],[1,null,2],{}]" },
 ];
 
 #[test]

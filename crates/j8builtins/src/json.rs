@@ -93,7 +93,7 @@ impl<'scope> Writer<'scope> {
         }
         let props = d.props();
         let direct = o.get().is_plain() && !props.is_dict();
-        keys.extend(props.places().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
+        keys.extend(props.listed().into_iter().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
         keys
     }
 
@@ -294,7 +294,7 @@ impl<'scope> Writer<'scope> {
         if let Some(hit) = self.cached_shapes.iter().position(|c| c.ptr == ptr) {
             return self.write_cached(a, o, hit, out, first);
         }
-        if self.cached_shapes.len() >= SHAPES_WRITTEN {
+        if self.cached_shapes.len() >= SHAPES_WRITTEN || o.get().props().may_have_indices() {
             return self.object_keys(a, o, out, first);
         }
         let shape = o.get().props().shape().expect("shape pointer is live");
