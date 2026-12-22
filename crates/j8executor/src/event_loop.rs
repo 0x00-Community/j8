@@ -104,6 +104,12 @@ pub(crate) struct Bell {
 }
 
 impl Bell {
+    /// Counts the steps a task took, for the event loop and the thread it is on.
+    fn took(&self, steps: usize) {
+        self.spent.fetch_add(steps as u64, Ordering::Relaxed);
+        self.doors.get(self.home.load(Ordering::Acquire)).spent.fetch_add(steps as u64, Ordering::Relaxed);
+    }
+
     fn door(&self) -> &Door {
         self.doors.get(self.home.load(Ordering::Acquire))
     }
@@ -408,7 +414,10 @@ impl<'p> ITask<'p> for JsTask<'p> {
             None => {}
         }
         let Some(job) = &mut self.job else { return Flow::Done };
+        let (left, over) = (quota.left(), quota.over());
         let r = st.engine.resume(&mut st.isolate, &st.cx, job, quota);
+        // Before the answer: who has it may ask at once what it took
+        st.bell.took((left - quota.left()).saturating_add(quota.over() - over));
         let mut add = add_to(poll);
         st.adopt(&self.js, |t| drop(add(t)));
         st.take_woken(&self.js, |t| drop(add(t)));
@@ -525,7 +534,7 @@ impl<'p> Lane<'p> {
         st.fire_due(&self.js, |t| tasks.add(t));
     }
 
-    fn turn(&mut self, budget: NonZeroUsize, check: NonZeroUsize) -> u64 {
+    fn turn(&mut self, budget: NonZeroUsize, check: NonZeroUsize) {
         if self.bell.handle.0.has_interrupt() {
             let st = unsafe { self.js.state() };
             let JsState { isolate, engine, cx, .. } = st;
@@ -534,14 +543,13 @@ impl<'p> Lane<'p> {
         }
         unsafe { self.js.state() }.isolate.serve_reclaim();
         if self.bell.stays_paused() {
-            return 0;
+            return;
         }
         self.take_in();
         self.tasks.set_slice(check);
         self.tasks.set_budget(budget);
-        match self.tasks.run() {
-            Ok(ran) => ran.spent as u64,
-            Err(fault) => panic!("an event loop task broke the task queue's contract: {fault:?}"),
+        if let Err(fault) = self.tasks.run() {
+            panic!("an event loop task broke the task queue's contract: {fault:?}");
         }
     }
 
@@ -814,10 +822,8 @@ impl<'p> LoopState<'p> {
         let Some(l) = self.lane(&bell) else { return true };
         l.bell.scheduled.store(false, Ordering::Release);
         let budget = slice.saturating_mul(l.bell.weight.load(Ordering::Relaxed)).max(1);
-        let spent = l.turn(NonZeroUsize::new(budget).unwrap_or(NonZeroUsize::MIN), NonZeroUsize::new(check).unwrap_or(NonZeroUsize::MIN));
-        l.bell.spent.fetch_add(spent, Ordering::Relaxed);
+        l.turn(NonZeroUsize::new(budget).unwrap_or(NonZeroUsize::MIN), NonZeroUsize::new(check).unwrap_or(NonZeroUsize::MIN));
         let work = l.has_work();
-        self.door().spent.fetch_add(spent, Ordering::Relaxed);
         if work {
             self.schedule(&bell);
         }

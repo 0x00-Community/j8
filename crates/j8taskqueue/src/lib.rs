@@ -63,7 +63,7 @@ impl Quota {
     }
 
     /// The steps taken beyond the quota.
-    pub(crate) fn over(&self) -> usize {
+    pub fn over(&self) -> usize {
         self.over
     }
 

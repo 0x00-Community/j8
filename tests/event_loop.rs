@@ -482,3 +482,29 @@ fn an_exit_is_for_good_and_a_termination_can_be_cancelled() {
         }
     });
 }
+
+/// Whoever has the answer of a script reads all that it took, the last slice included. More event loops than processors, so
+/// that a loop's thread is often held up right after it answered.
+#[test]
+fn what_a_script_took_is_known_with_its_answer() {
+    let took = |js: &EventLoop<'_>, text: &str| {
+        let before = js.spent();
+        js.eval(&Source { text, file: "spent.js" }, ScriptKind::Classic).expect("the script runs");
+        js.spent() - before
+    };
+    std::thread::scope(|s| {
+        for _ in 0..3 * std::thread::available_parallelism().map_or(4, NonZeroUsize::get) {
+            s.spawn(|| {
+                let platform = DefaultPlatform::default();
+                EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+                    let js = set.spawn(Executor::default(), &Builtins);
+                    for i in 0..1000 {
+                        let (short, long) = (took(&js, "1"), took(&js, "for (let i = 0; i < 1000; i++);"));
+                        assert!(short > 0 && short < 100 && long > 1000, "round {i}: {short} and {long} steps");
+                    }
+                    assert_eq!(set.spent().iter().sum::<u64>(), js.spent(), "the thread's count has it too");
+                });
+            });
+        }
+    });
+}
