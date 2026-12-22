@@ -2,9 +2,9 @@
 //! for the others, also while it sits idle.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
@@ -153,26 +153,21 @@ fn a_gone_isolate_drops_the_answers() {
 
 #[test]
 fn a_host_wait_in_a_heap_callback_ends_when_the_isolate_is_terminated() {
-    let woken = Arc::new((Mutex::new(()), Condvar::new()));
     let started = Arc::new(AtomicUsize::new(0));
     with_loop(false, |js| {
         let handle = js.handle();
-        let (w, s, h) = (Arc::clone(&woken), Arc::clone(&started), handle.clone());
+        let (s, h) = (Arc::clone(&started), handle.clone());
         js.set_heap_room(Some(Box::new(move |room, want| {
             if want <= room {
                 return want;
             }
             s.fetch_add(1, Ordering::SeqCst);
-            let wake = Arc::clone(&w);
-            let wake: j8framework::Wake = Arc::new(move || {
-                let _held = wake.0.lock();
-                wake.1.notify_all();
-            });
+            let sleeper = std::thread::current();
+            let wake: j8framework::Wake = Arc::new(move || sleeper.unpark());
             h.waiting(wake, || {
                 let deadline = Instant::now() + Duration::from_secs(20);
-                let mut held = w.0.lock().expect("unpoisoned");
                 while !h.is_terminating() && Instant::now() < deadline {
-                    held = w.1.wait_timeout(held, Duration::from_secs(20)).expect("unpoisoned").0;
+                    std::thread::park_timeout(Duration::from_secs(20));
                 }
             });
             room

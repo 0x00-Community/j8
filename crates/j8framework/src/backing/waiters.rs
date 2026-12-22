@@ -266,14 +266,14 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    fn await_entry(mem: &SharedMemory, expected: usize) {
+    fn await_entry(mem: &SharedMemory, at: usize, expected: usize) {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
-            if mem.waiters.get().is_some_and(|queues| queues.waiting(0) == expected) {
+            if mem.waiters.get().is_some_and(|queues| queues.waiting(at) == expected) {
                 return;
             }
             assert!(Instant::now() < until, "waiters did not register");
-            thread::yield_now();
+            thread::sleep(Duration::from_micros(100));
         }
     }
 
@@ -290,7 +290,7 @@ mod tests {
                     let result = memory.wait(0, 4, 0, timeout, &Termination::default());
                     send.send((index, result.unwrap())).unwrap();
                 });
-                await_entry(memory, index + 1);
+                await_entry(memory, 0, index + 1);
             }
 
             assert_eq!(memory.notify(4, usize::MAX), 0);
@@ -338,7 +338,7 @@ mod tests {
         let (send, result) = mpsc::channel();
         let (shared, termination) = (Arc::clone(&memory), Arc::clone(&stop));
         let job = thread::spawn(move || send.send(shared.wait(0, 8, 0, None, &termination)).unwrap());
-        await_entry(&memory, 1);
+        await_entry(&memory, 0, 1);
         stop.request();
         assert!(matches!(result.recv_timeout(Duration::from_secs(1)), Ok(Err(Error::Terminated))));
         job.join().unwrap();
@@ -377,10 +377,8 @@ mod tests {
                     scope.spawn(move || memory.wait(i % 2 * 256, 4, 0, Some(Duration::from_secs(10)), &Termination::default()).unwrap())
                 })
                 .collect();
-            await_entry(&memory, WAITERS);
-            while memory.waiters.get().unwrap().waiting(256) < WAITERS {
-                thread::yield_now();
-            }
+            await_entry(&memory, 0, WAITERS);
+            await_entry(&memory, 256, WAITERS);
             assert_eq!(memory.notify(512, usize::MAX), 0, "nobody waits there");
             let counts: Vec<_> = (0..4).map(|_| scope.spawn(|| memory.notify(0, 3))).collect();
             assert_eq!(counts.into_iter().map(|c| c.join().unwrap()).sum::<usize>(), WAITERS, "each waiter is counted once");

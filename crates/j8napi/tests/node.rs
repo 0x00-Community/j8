@@ -214,8 +214,27 @@ unsafe extern "C" fn abort_bounded(env: *mut Env, info: *mut CallbackInfo) -> Ha
     unsafe { send_bounded(env, info, true) }
 }
 
+const FLOODERS: usize = 8;
+const FLOOD_EACH: usize = 200;
+
+/// Threads that all block on a queue of one, over and over.
+unsafe extern "C" fn flood_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
+    let t = unsafe { bounded(env, first(env, info), FLOODERS) };
+    for _ in 0..FLOODERS {
+        let remote = Remote(t);
+        std::thread::spawn(move || {
+            let remote = remote;
+            for _ in 0..FLOOD_EACH {
+                assert_eq!(unsafe { napi_call_threadsafe_function(remote.0, core::ptr::without_provenance_mut(1), 1) }, Status::Ok);
+            }
+            assert_eq!(unsafe { napi_release_threadsafe_function(remote.0, 0) }, Status::Ok);
+        });
+    }
+    Handle::default()
+}
+
 unsafe extern "C" fn register_bounded(env: *mut Env, exports: Handle) -> Handle {
-    let methods: [(&core::ffi::CStr, Cb); 3] = [(c"race", Some(race_bounded)), (c"drain", Some(drain_bounded)), (c"abort", Some(abort_bounded))];
+    let methods: [(&core::ffi::CStr, Cb); 4] = [(c"flood", Some(flood_bounded)), (c"race", Some(race_bounded)), (c"drain", Some(drain_bounded)), (c"abort", Some(abort_bounded))];
     for (name, callback) in methods {
         let mut f = Handle::default();
         assert_eq!(unsafe { napi_create_function(env, null(), 0, callback, null_mut(), &raw mut f) }, Status::Ok);
@@ -307,6 +326,21 @@ fn bounded_threadsafe_function_rejects_excess_concurrent_calls() {
         let delivered = text(&l, "got.length");
         assert_eq!(excess, "0", "{delivered} callbacks delivered for {CAPACITY_TRIALS} one-slot queues");
         assert_eq!(delivered, CAPACITY_TRIALS.to_string());
+    });
+}
+
+#[test]
+fn every_blocked_call_of_a_threadsafe_function_gets_through() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_bounded).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        text(&l, "globalThis.got = 0; addon.flood(n => { got += n }); 0");
+        l.run().expect("take every call");
+        assert_eq!(text(&l, "got"), (FLOODERS * FLOOD_EACH).to_string());
     });
 }
 

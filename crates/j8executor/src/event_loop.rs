@@ -8,12 +8,12 @@ use core::cell::UnsafeCell;
 use core::future::Future;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::thread::Thread;
 
-use j8lockfree::{AtomicRefCell, Fifo, Oneshot, Receiver, SegVec, Sender};
+use j8lockfree::{Fifo, OnceBox, OnceVec, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
 use j8framework::{
@@ -33,7 +33,8 @@ const PULL_GAP: usize = 2;
 
 struct Door {
     wakes: Fifo<Arc<Bell>>,
-    thread: AtomicRefCell<Thread>,
+    /// The thread that serves; nobody before it has started.
+    thread: OnceBox<Thread>,
     closing: AtomicBool,
     lanes: AtomicUsize,
     queued: AtomicUsize,
@@ -45,7 +46,7 @@ impl Door {
     fn new() -> Self {
         Self {
             wakes: Fifo::default(),
-            thread: AtomicRefCell::new(std::thread::current()),
+            thread: OnceBox::new(),
             closing: AtomicBool::new(false),
             lanes: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
@@ -59,23 +60,20 @@ impl Door {
     }
 
     fn unpark(&self) {
-        if let Some(t) = self.thread.try_borrow() {
+        // Either this sees the thread, or the thread, which looks for work after `watch`, sees what this wakes it for.
+        fence(Ordering::SeqCst);
+        if let Some(t) = self.thread.get() {
             t.unpark();
         }
     }
 
+    /// Called by the one thread that serves, once, before it looks for work.
     fn watch(&self) {
         let me = std::thread::current();
-        if self.thread.try_borrow().is_some_and(|t| t.id() == me.id()) {
-            return;
-        }
-        loop {
-            if let Some(mut t) = self.thread.try_borrow_mut() {
-                *t = me;
-                return;
-            }
-            core::hint::spin_loop();
-        }
+        let id = me.id();
+        let served = self.thread.get_or_init(|| me);
+        assert_eq!(served.id(), id, "one thread serves a door");
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -167,6 +165,7 @@ impl Bell {
     }
 
     fn wake_idle(&self) {
+        fence(Ordering::SeqCst);
         while let Some(t) = self.idle.pop() {
             t.unpark();
         }
@@ -611,8 +610,9 @@ impl<'p> Port<'p> {
 struct Set<'p> {
     platform: &'p dyn Platform,
     doors: Arc<Doors>,
-    ports: SegVec<Arc<Port<'p>>>,
-    growing: AtomicBool,
+    ports: OnceVec<Arc<Port<'p>>>,
+    /// The threads from the first one on that have both a door and a port.
+    ready: AtomicUsize,
     next: AtomicUsize,
     slice: AtomicUsize,
     check: AtomicUsize,
@@ -620,7 +620,7 @@ struct Set<'p> {
 
 impl<'p> Set<'p> {
     fn new(platform: &'p dyn Platform) -> Self {
-        Self { platform, doors: Arc::default(), ports: SegVec::default(), growing: AtomicBool::new(false), next: AtomicUsize::new(0), slice: AtomicUsize::new(SLICE), check: AtomicUsize::new(CHECK) }
+        Self { platform, doors: Arc::default(), ports: OnceVec::default(), ready: AtomicUsize::new(0), next: AtomicUsize::new(0), slice: AtomicUsize::new(SLICE), check: AtomicUsize::new(CHECK) }
     }
 
     fn port(&self, i: usize) -> &Arc<Port<'p>> {
@@ -628,18 +628,22 @@ impl<'p> Set<'p> {
     }
 
     fn threads(&self) -> usize {
-        self.ports.len()
+        self.ready.load(Ordering::Acquire)
     }
 
     fn grow(&self) -> usize {
-        while self.growing.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
         let door = Arc::new(Door::new());
         let i = self.doors.0.push(Arc::clone(&door));
-        let j = self.ports.push(Arc::new(Port { inbox: Fifo::default(), door }));
-        self.growing.store(false, Ordering::Release);
-        debug_assert_eq!(i, j, "doors and ports grow together");
+        self.ports.get_or_init(i, || Arc::new(Port { inbox: Fifo::default(), door }));
+        // Of two that grow at once, the one whose fence comes later sees both ports, and counts the other's too.
+        fence(Ordering::SeqCst);
+        let mut ready = self.ready.load(Ordering::Acquire);
+        while self.ports.get(ready).is_some() {
+            ready = match self.ready.compare_exchange(ready, ready + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => ready + 1,
+                Err(now) => now,
+            };
+        }
         i
     }
 
@@ -750,7 +754,7 @@ impl<'p> LoopState<'p> {
         let port = Arc::clone(self.set.port(to));
         for lane in moving {
             lane.bell.home.store(to, Ordering::Release);
-            lane.bell.scheduled.store(false, Ordering::Release);
+            lane.bell.scheduled.swap(false, Ordering::AcqRel);
             port.send(Msg::Arrive(lane));
         }
         self.door().asked.store(false, Ordering::Release);
@@ -806,7 +810,7 @@ impl<'p> LoopState<'p> {
             if self.lane(&bell).is_some() {
                 self.ready.push_back(bell);
             } else if home == self.me {
-                bell.scheduled.store(false, Ordering::Release);
+                bell.scheduled.swap(false, Ordering::AcqRel);
             } else {
                 let door = self.set.doors.get(home);
                 door.wakes.push(bell);
@@ -820,7 +824,7 @@ impl<'p> LoopState<'p> {
         let Some(bell) = self.ready.pop_front() else { return false };
         let (slice, check) = (self.set.slice.load(Ordering::Relaxed), self.set.check.load(Ordering::Relaxed));
         let Some(l) = self.lane(&bell) else { return true };
-        l.bell.scheduled.store(false, Ordering::Release);
+        l.bell.scheduled.swap(false, Ordering::AcqRel);
         let budget = slice.saturating_mul(l.bell.weight.load(Ordering::Relaxed)).max(1);
         l.turn(NonZeroUsize::new(budget).unwrap_or(NonZeroUsize::MIN), NonZeroUsize::new(check).unwrap_or(NonZeroUsize::MIN));
         let work = l.has_work();
@@ -970,6 +974,7 @@ impl<'p> EventLoop<'p> {
         let bell = &self.bell;
         while !bell.quiet() {
             bell.idle.push(std::thread::current());
+            fence(Ordering::SeqCst);
             if bell.quiet() {
                 break;
             }
@@ -1078,10 +1083,11 @@ impl<'p> EventLoopSet<'_, 'p> {
         let set = Arc::new(Set::new(platform));
         std::thread::scope::<'p, _, _>(|scope| {
             let lp = EventLoopSet { set: Arc::clone(&set), scope };
+            // Before the first thread: should one fail to start, those that did are told to end, and the scope does not wait for them forever.
+            let _close = Close(Arc::clone(&set));
             for _ in 0..threads.get() {
                 lp.launch();
             }
-            let _close = Close(Arc::clone(&set));
             body(&lp)
         })
     }

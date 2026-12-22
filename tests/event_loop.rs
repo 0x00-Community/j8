@@ -508,3 +508,66 @@ fn what_a_script_took_is_known_with_its_answer() {
         }
     });
 }
+
+/// Threads added at once from several places all come up: each has its number, is counted, and serves.
+#[test]
+fn threads_added_at_the_same_time_all_serve() {
+    const ADDERS: usize = 4;
+    const EACH: usize = 4;
+    let platform = DefaultPlatform::default();
+    for _ in 0..20 {
+        EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let mut new: Vec<usize> = std::thread::scope(|s| {
+                let adders: Vec<_> = (0..ADDERS).map(|_| s.spawn(|| (0..EACH).map(|_| set.split(0)).collect::<Vec<_>>())).collect();
+                adders.into_iter().flat_map(|a| a.join().expect("adder")).collect()
+            });
+            new.sort_unstable();
+            assert_eq!(new, (1..=ADDERS * EACH).collect::<Vec<_>>());
+            assert_eq!(set.threads(), ADDERS * EACH + 1);
+            let loops: Vec<_> = (0..set.threads()).map(|_| set.spawn(Executor::default(), &Builtins)).collect();
+            let mut homes: Vec<usize> = loops.iter().map(EventLoop::thread).collect();
+            homes.sort_unstable();
+            homes.dedup();
+            assert!(homes.len() > 1, "more than one of them serves");
+            for l in &loops {
+                l.eval(&Source { text: "1 + 1", file: "one.js" }, ScriptKind::Classic).expect("eval");
+            }
+        });
+    }
+}
+
+/// When a thread of the set cannot be started, `scope` fails; it does not wait forever for the threads that were started before.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_thread_that_cannot_start_does_not_leave_the_scope_waiting() {
+    let me = std::env::current_exe().expect("this test program");
+    // Room for some of the threads, not for all of them.
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 4000000 && exec \"$0\" --exact --ignored more_threads_than_fit"])
+        .arg(me)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sh");
+    let until = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child") {
+            break status;
+        }
+        if Instant::now() > until {
+            child.kill().expect("kill the child");
+            child.wait().expect("the child");
+            panic!("the scope waits for threads nobody told to end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(101), "the child fails, as not all threads fit");
+}
+
+#[test]
+#[ignore = "run by a_thread_that_cannot_start_does_not_leave_the_scope_waiting, with little memory"]
+fn more_threads_than_fit() {
+    // One thread for the platform itself, or its pool would take all the room.
+    let platform = DefaultPlatform::from(NonZeroUsize::MIN);
+    EventLoopSet::scope(&platform, NonZeroUsize::new(4000).expect("not zero"), |_| ());
+}

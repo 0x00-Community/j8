@@ -4,7 +4,7 @@ use std::thread;
 
 use std::sync::Arc;
 
-use j8lockfree::{Chain, Deque, Fifo, Prefix, PushList, Roster, SegVec};
+use j8lockfree::{Chain, Deque, Fifo, OnceVec, Prefix, PushList, Roster, SegVec};
 
 #[cfg(not(miri))]
 const N: usize = 20_000;
@@ -54,6 +54,95 @@ fn fifo_mpmc() {
     });
     exactly_once(&seen);
     assert!(q.is_empty());
+}
+
+/// More takers than there is to take, so that they keep running into pushes under way and skip their slots.
+#[test]
+fn fifo_takers_that_overtake_a_push_lose_nothing() {
+    let q = Fifo::default();
+    let seen = counters(2 * N);
+    let taken = AtomicUsize::new(0);
+    let kept = Arc::new(());
+    thread::scope(|s| {
+        for p in 0..2 {
+            let (q, kept) = (&q, &kept);
+            s.spawn(move || {
+                for i in 0..N {
+                    q.push((tag(p, i), Arc::clone(kept)));
+                    if i % 8 == 0 {
+                        thread::yield_now();
+                    }
+                }
+            });
+        }
+        for _ in 0..THREADS * 2 {
+            s.spawn(|| {
+                let mut last = [None; 2];
+                while taken.load(Ordering::Acquire) < 2 * N {
+                    let Some((v, _kept)) = q.pop() else { continue };
+                    taken.fetch_add(1, Ordering::AcqRel);
+                    seen[v].fetch_add(1, Ordering::Relaxed);
+                    let (p, i) = (v / N, v % N);
+                    assert!(last[p].is_none_or(|l| l < i), "producer {p}'s elements out of order");
+                    last[p] = Some(i);
+                }
+            });
+        }
+    });
+    exactly_once(&seen);
+    assert!(q.is_empty() && q.pop().is_none());
+    assert_eq!(Arc::strong_count(&kept), 1, "every value was dropped, once");
+}
+
+/// A push that has returned is there for the only taker, whatever other pushes are still under way.
+#[test]
+fn fifo_never_hides_a_finished_push() {
+    let q = Fifo::default();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                q.push(usize::MAX);
+                thread::yield_now();
+            }
+        });
+        for i in 0..N {
+            q.push(i);
+            loop {
+                match q.pop() {
+                    Some(usize::MAX) => {}
+                    got => {
+                        assert_eq!(got, Some(i));
+                        break;
+                    }
+                }
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+}
+
+#[test]
+fn oncevec_keeps_the_first_value_of_a_place() {
+    const PLACES: usize = 200;
+    let v = OnceVec::default();
+    let won = AtomicUsize::new(0);
+    assert!(v.get(PLACES).is_none(), "nothing is there before it is put there");
+    thread::scope(|s| {
+        for t in 0..THREADS {
+            let (v, won) = (&v, &won);
+            s.spawn(move || {
+                for i in 0..PLACES {
+                    let i = if t % 2 == 0 { i } else { PLACES - 1 - i };
+                    let there = *v.get_or_init(i, || t);
+                    won.fetch_add(usize::from(there == t), Ordering::Relaxed);
+                    assert_eq!(v.get(i), Some(&there), "it never changes");
+                }
+            });
+        }
+    });
+    assert_eq!(won.load(Ordering::Relaxed), PLACES, "one of them put each value there");
+    assert!(v.get(PLACES).is_none());
 }
 
 #[test]
