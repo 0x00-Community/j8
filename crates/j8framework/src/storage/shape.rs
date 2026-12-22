@@ -7,7 +7,7 @@ use j8lockfree::{AtomicRefCell, OnceBox};
 use crate::Collect;
 use rustc_hash::FxHasher;
 
-use crate::store::Store;
+use crate::Store;
 use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Property, ScopeLocal, Slot, SmallStr, Value, ValueCell};
 
 const LINEAR: usize = 8;
@@ -344,7 +344,7 @@ impl<'scope> Props<'scope> {
         self.store.get().map(|g| unsafe { Store::from_gc(g) })
     }
 
-    pub fn store_path(&self, i: usize) -> Option<crate::store::StorePath> {
+    pub fn store_path(&self, i: usize) -> Option<crate::StorePath> {
         self.store()?.path(i.checked_sub(INLINE)?)
     }
 

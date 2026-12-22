@@ -19,7 +19,7 @@ implements and the structs / enums they share; it depends on no other j8 layer.
 
 ### The GC layer
 
-The heap is paragc, used only through its public API. `gc.rs` adds what a JS engine needs on top:
+The heap is paragc, used only through its public API. `storage/gc.rs` adds what a JS engine needs on top:
 
 - `GcCell`: a lock-free `RefCell` whose data sits in a snapshot behind a paragc `Slot` (young snapshots are changed in
   place, older ones are moved into a fresh snapshot first, so the write barrier sees it)
@@ -27,7 +27,7 @@ The heap is paragc, used only through its public API. `gc.rs` adds what a JS eng
 - `Cow`, `GcQueue`, `Static`, and `#[derive(Collect)]` (from `j8macros`)
 
 Objects keep what hot paths touch outside their cell: prototype, properties (a shape plus a value store in the GC heap,
-see `shape.rs` / `store.rs`), array elements, and the immutable data of functions and regexes. Rules: write a slot only
+see `storage/shape.rs` / `storage/store.rs`), array elements, and the immutable data of functions and regexes. Rules: write a slot only
 once its owner is on the heap; heap types are `Send + Sync`; the heap collects stop-the-world only.
 
 ## Usage

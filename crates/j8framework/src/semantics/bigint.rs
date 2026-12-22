@@ -58,7 +58,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(0);
         }
         let n = self.to_integer_or_infinity(v)?;
-        if !(0.0..=crate::ops::MAX_SAFE_INTEGER).contains(&n) {
+        if !(0.0..=crate::MAX_SAFE_INTEGER).contains(&n) {
             return Err(self.throw(ErrorKind::Range, "Invalid index"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in [0, 2^53 − 1]")]

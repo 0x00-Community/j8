@@ -172,7 +172,7 @@ pub(crate) fn canonical_numeric(key: &str) -> Option<f64> {
     if !(first.is_ascii_digit() || *first == b'-' || key == "Infinity" || key == "NaN") {
         return None;
     }
-    let n = crate::ops::parse_number(key);
+    let n = crate::parse_number(key);
     (ryu_js::Buffer::new().format(n) == key).then_some(n)
 }
 

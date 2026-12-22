@@ -40,7 +40,7 @@ pub trait Platform: Pool {
 }
 ```
 
-(A sketch; the full signatures are in `j8framework/src/platform.rs`.)
+(A sketch; the full signatures are in `j8framework/src/runtime/platform.rs`.)
 
 ## Stacking platforms
 

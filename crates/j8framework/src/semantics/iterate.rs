@@ -1,0 +1,218 @@
+//! Iterators (ECMA-262 7.4) and lists.
+
+use super::errors::ErrorKind;
+use crate::ScopeLocal;
+use crate::ValueKind;
+use crate::{Error, IterKind, IteratorState, JsObject, JsString, Key, ObjectData, ObjectKind, PropertyKey, Scope, Value};
+use alloc::format;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, crate::Collect)]
+#[collect(no_drop)]
+pub struct IterRecord<'scope> {
+    pub iterator: Value<'scope>,
+    pub next: Value<'scope>,
+}
+
+impl<'scope> Scope<'scope, '_> {
+    pub fn list_from_array_like(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        if v.as_object().is_none() {
+            return Err(self.throw(ErrorKind::Type, "CreateListFromArrayLike called on non-object"));
+        }
+        let len = self.length_of_array_like(v)?;
+        let mut out = Vec::new();
+        let mut i = 0.0;
+        while i < len {
+            out.push(self.get_index(v, i)?);
+            i += 1.0;
+        }
+        Ok(out)
+    }
+
+    pub fn get_iterator(&mut self, v: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
+        let iterator = self.iterator_object(v)?;
+        let next = self.get_named(iterator, "next")?;
+        Ok(IterRecord { iterator, next })
+    }
+
+    pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
+        if !self.is_callable(method) {
+            let what = match v.kind() {
+                ValueKind::Symbol(s) => self.symbol_descriptive(s),
+                _ => self.to_string(v)?,
+            };
+            return Err(self.throw(ErrorKind::Type, &format!("{} is not iterable", &**what)));
+        }
+        let iterator = self.call(method, v, &[])?;
+        if iterator.as_object().is_none() {
+            return Err(self.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
+        }
+        Ok(iterator)
+    }
+
+    pub fn array_iter_step(&mut self, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let ObjectKind::Iterator(IteratorState::Array { target, index, kind }) = o.borrow().kind else {
+            return Err(self.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
+        };
+        let Some(target) = target else { return Ok(None) };
+        let len = match target.kind() {
+            ValueKind::Object(t) => (t.is_array() && t.sparse_length() == 0).then(|| t.elements().len()),
+            _ => None,
+        };
+        let len = match len {
+            #[expect(clippy::cast_precision_loss, reason = "the element count is far below 2^53")]
+            Some(n) => n as f64,
+            None => {
+                let l = self.get_named(target, "length")?;
+                self.to_number(l)?
+            }
+        };
+        let i = f64::from(u32::try_from(index).unwrap_or(u32::MAX));
+        let finished = i.partial_cmp(&len) != Some(core::cmp::Ordering::Less);
+        if let ObjectKind::Iterator(IteratorState::Array { target, index, .. }) = &mut o.borrow_mut(self.mc).kind {
+            if finished {
+                *target = None;
+            } else {
+                *index += 1;
+            }
+        }
+        if finished {
+            return Ok(None);
+        }
+        Ok(Some(match kind {
+            IterKind::Keys => i.into(),
+            IterKind::Values => self.get_keyed(target, i.into())?,
+            IterKind::Entries => {
+                let v = self.get_keyed(target, i.into())?;
+                self.array(alloc::vec![i.into(), v]).into()
+            }
+        }))
+    }
+
+    pub fn string_iter_step(&mut self, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let ObjectKind::Iterator(IteratorState::String { s, pos }) = o.borrow().kind else {
+            return Err(self.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
+        };
+        if let Some(w) = s.wide().filter(|_| s.lone_surrogates()) {
+            let Some(&first) = w.get(pos) else { return Ok(None) };
+            let pair = (0xD800..0xDC00).contains(&first) && w.get(pos + 1).is_some_and(|u| (0xDC00..0xE000).contains(u));
+            let n = if pair { 2 } else { 1 };
+            if let ObjectKind::Iterator(IteratorState::String { pos, .. }) = &mut o.borrow_mut(self.mc).kind {
+                *pos += n;
+            }
+            return Ok(Some(self.string_units(&w[pos..pos + n]).into()));
+        }
+        let Some(c) = s[pos..].chars().next() else { return Ok(None) };
+        if let ObjectKind::Iterator(IteratorState::String { pos, .. }) = &mut o.borrow_mut(self.mc).kind {
+            *pos += c.len_utf8();
+        }
+        Ok(Some(if c.is_ascii() { self.unit_string(u16::from(c as u8)) } else { self.string(c.encode_utf8(&mut [0; 4])) }.into()))
+    }
+
+    pub fn iterator_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        if let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) {
+            let [array, string] = *self.context.builtin_nexts.get();
+            let (is_array, is_string) = match &o.borrow().kind {
+                ObjectKind::Iterator(IteratorState::Array { .. }) => (true, false),
+                ObjectKind::Iterator(IteratorState::String { .. }) => (false, true),
+                _ => (false, false),
+            };
+            let builtin = if is_array {
+                array
+            } else if is_string {
+                string
+            } else {
+                None
+            };
+            if builtin.is_some_and(|k| ScopeLocal::ptr_eq(k, n)) {
+                return if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) };
+            }
+        }
+        let r = self.call(it.next, it.iterator, &[])?;
+        if r.as_object().is_none() {
+            let what = self.to_string(r)?;
+            return Err(self.throw(ErrorKind::Type, &format!("Iterator result {} is not an object", &**what)));
+        }
+        let done = self.get_named(r, "done")?;
+        if self.to_boolean(done) { Ok(None) } else { Ok(Some(self.get_named(r, "value")?)) }
+    }
+
+    pub fn iterator_close(&mut self, iterator: Value<'scope>) -> Result<(), Error> {
+        let ret = self.get_named(iterator, "return")?;
+        if ret.is_nullish() {
+            return Ok(());
+        }
+        let r = self.call(ret, iterator, &[])?;
+        if r.as_object().is_none() {
+            return Err(self.throw(ErrorKind::Type, "Iterator result is not an object"));
+        }
+        Ok(())
+    }
+
+    pub fn iterator_close_abrupt(&mut self, iterator: Value<'scope>, e: Error) -> Error {
+        if matches!(e, Error::Terminated) {
+            return e;
+        }
+        let saved = self.mc.take_exception();
+        let _ = self.iterator_close(iterator);
+        self.mc.take_exception();
+        if let Some(v) = saved {
+            self.mc.raise(v);
+        }
+        e
+    }
+
+    pub fn iter_result(&self, value: Value<'scope>, done: bool) -> JsObject<'scope> {
+        let o = self.object();
+        let d = o.borrow_mut(self.mc);
+        o.set(self.mc, "value", value);
+        o.set(self.mc, "done", done.into());
+        drop(d);
+        o
+    }
+
+    pub fn builtin_iterator(&self, state: IteratorState<'scope>) -> JsObject<'scope> {
+        let proto = match state {
+            IteratorState::Array { .. } => self.context.array_iterator_proto,
+            IteratorState::String { .. } => self.context.string_iterator_proto,
+        };
+        ObjectData { kind: ObjectKind::Iterator(state), proto: Some(proto), ..ObjectData::default() }.alloc(self.mc)
+    }
+
+    pub fn array_iterator(&self, target: Value<'scope>, kind: IterKind) -> JsObject<'scope> {
+        self.builtin_iterator(IteratorState::Array { target: Some(target), index: 0, kind })
+    }
+
+    pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        let it = self.get_iterator(v)?;
+        let mut out = Vec::new();
+        while let Some(x) = self.iterator_step(it)? {
+            out.push(x);
+        }
+        Ok(out)
+    }
+
+    pub fn for_in_keys(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        let mut seen: Vec<JsString<'scope>> = Vec::new();
+        let mut out = Vec::new();
+        if v.is_nullish() {
+            return Ok(out);
+        }
+        let mut cur = Some(self.to_object(v)?);
+        while let Some(o) = cur {
+            for k in self.own_property_keys(o)? {
+                let PropertyKey::String(s) = k else { continue };
+                if seen.iter().any(|x| **x == *s) {
+                    continue;
+                }
+                seen.push(s);
+                if self.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable) {
+                    out.push(Value::String(s));
+                }
+            }
+            cur = self.get_prototype_of(o)?;
+        }
+        Ok(out)
+    }
+}

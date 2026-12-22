@@ -18,13 +18,13 @@
 
 ### GC 层
 
-堆是 paragc，只用它的公开接口。`gc.rs` 在上面补 JS 引擎要的东西：
+堆是 paragc，只用它的公开接口。`storage/gc.rs` 在上面补 JS 引擎要的东西：
 
 - `GcCell`：无锁的 `RefCell`，数据放在 paragc `Slot` 指着的快照里（年轻快照原地改，旧的先挪进新快照再改，写屏障因此看得见）
 - `ValueCell`：一个 NaN-boxing 的 `Value`（原子字 + `Slot`）
 - `Cow`、`GcQueue`、`Static`，以及 `#[derive(Collect)]`（在 `j8macros`）
 
-对象把热路径要碰的东西放在 cell 外面：原型、属性（shape 加 GC 堆里的值存储，见 `shape.rs` / `store.rs`）、数组元素、
+对象把热路径要碰的东西放在 cell 外面：原型、属性（shape 加 GC 堆里的值存储，见 `storage/shape.rs` / `storage/store.rs`）、数组元素、
 函数与正则的不可变数据。规矩：值进堆之后才能写它的槽；堆类型都是 `Send + Sync`；堆只做停顿式回收。
 
 ## 用法
