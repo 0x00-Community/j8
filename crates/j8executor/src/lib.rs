@@ -2016,8 +2016,7 @@ impl Executor<'_> {
                 }
                 Ok(Value::Undefined)
             }
-            #[expect(clippy::match_wildcard_for_single_variants, reason = "whatever is not above is not supported")]
-            other => Err(a.throw(ErrorKind::Syntax, &alloc::format!("intrinsic {other:?} is not supported yet"))),
+            other @ Intrinsic::GetImportMetaObject => Err(a.throw(ErrorKind::Syntax, &alloc::format!("intrinsic {other:?} is not supported yet"))),
         }
     }
 
