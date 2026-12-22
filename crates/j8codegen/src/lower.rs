@@ -1,6 +1,7 @@
 //! A graph of machine-level nodes to an `llvm.func`: every node is an SSA value, a phi an argument of its block.
-//!
-//! What speculates (`Check…`, `Deopt`) or works on JavaScript's values is not lowered here yet: `Stitch` does those.
+//! The nodes only JavaScript has are in `js.rs`.
+
+mod js;
 
 use alloc::format;
 use alloc::string::String;
@@ -10,36 +11,74 @@ use core::fmt::Write;
 use j8bytecode::Op as Bc;
 use j8ir::{Access, B, Graph, Op, Rep, V, scalar};
 
+use crate::codegen::Generated;
+
+pub use js::Host;
+
 type Lowering<T> = Result<T, String>;
 
 pub struct Lower<'g> {
     g: &'g Graph,
+    /// What a JavaScript function runs against; WebAssembly's graphs name all they need.
+    host: Option<&'g Host<'g>>,
     out: String,
+    /// The blocks that go after all others.
+    tail: String,
     temps: u32,
+    /// The node being lowered.
+    cur: V,
+    /// The exits and helper calls so far.
+    gen_: Generated,
 }
 
 impl<'g> Lower<'g> {
-    /// The `llvm.func @name` of `g`, which takes `Graph::entry_regs` words and gives one.
-    pub fn function(name: &str, g: &'g Graph) -> Lowering<String> {
-        let mut me = Lower { g, out: String::new(), temps: 0 };
-        let params: Vec<String> = (0..g.entry_regs).map(|i| format!("%a{i}: i64")).collect();
-        let _ = writeln!(me.out, "  llvm.func @{name}({}) -> i64 {{", params.join(", "));
+    /// The argument that is the context.
+    const CONTEXT: &'static str = "%a0";
+
+    fn new(g: &'g Graph, host: Option<&'g Host<'g>>) -> Self {
+        Lower { g, host, out: String::new(), tail: String::new(), temps: 0, cur: 0, gen_: Generated::default() }
+    }
+
+    fn head(&mut self, name: &str, words: usize) {
+        let params: Vec<String> = (0..words).map(|i| format!("%a{i}: i64")).collect();
+        let _ = writeln!(self.out, "  llvm.func @{name}({}) -> i64 {{", params.join(", "));
+    }
+
+    /// The `llvm.func @name` of a WebAssembly function's graph, which takes `Graph::entry_regs` words and gives one.
+    pub fn wasm(name: &str, g: &'g Graph) -> Lowering<String> {
+        let mut me = Lower::new(g, None);
+        me.head(name, g.entry_regs);
         if g.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(g.op(v), Op::File(_))) {
             let words = me.int(Rep::I64, g.file as u64);
             let p = me.temp(&format!("llvm.alloca {words} x i64 : (i64) -> !llvm.ptr"));
             let _ = writeln!(me.out, "    %file = llvm.ptrtoint {p} : !llvm.ptr to i64");
         }
-        // The entry comes first, the blocks that leave last.
+        me.blocks()?;
+        me.out.push_str("  }\n");
+        Ok(me.out)
+    }
+
+    /// The blocks control can reach, in order: the entry first, those that leave last.
+    fn blocks(&mut self) -> Lowering<()> {
+        let g = self.g;
+        let mut reached = alloc::vec![false; g.blocks.len()];
+        let mut work = alloc::vec![0];
+        while let Some(b) = work.pop() {
+            if !core::mem::replace(&mut reached[b as usize], true) {
+                work.extend(g.succs(b));
+            }
+        }
         for cold in [false, true] {
             for (b, block) in g.blocks.iter().enumerate() {
-                let b = u32::try_from(b).map_err(|_| "too many blocks")?;
-                if block.cold == cold && !block.insts.is_empty() && !me.passes(b) {
-                    me.block(b)?;
+                let at = u32::try_from(b).map_err(|_| "too many blocks")?;
+                if reached[b] && block.cold == cold && !self.passes(at) {
+                    self.block(at)?;
                 }
             }
         }
-        me.out.push_str("  }\n");
-        Ok(me.out)
+        let tail = core::mem::take(&mut self.tail);
+        self.out.push_str(&tail);
+        Ok(())
     }
 
     /// Whether block `b` only goes on to another, so that what branches to it can go there.
@@ -74,6 +113,7 @@ impl<'g> Lower<'g> {
             let _ = if args.is_empty() { writeln!(self.out, "  ^b{b}:") } else { writeln!(self.out, "  ^b{b}({}):", args.join(", ")) };
         }
         for &v in insts {
+            self.cur = v;
             self.node(b, v)?;
         }
         Ok(())
@@ -85,7 +125,7 @@ impl<'g> Lower<'g> {
     }
 
     /// The successor `t` of block `from`, with the arguments it takes from there.
-    fn edge(&self, from: B, t: B) -> Lowering<String> {
+    fn edge(&mut self, from: B, t: B) -> Lowering<String> {
         let (from, t) = if self.passes(t) { (t, self.beyond(t)) } else { (from, t) };
         let mut phis = self.phis(t).peekable();
         if phis.peek().is_none() {
@@ -96,7 +136,7 @@ impl<'g> Lower<'g> {
         for phi in phis {
             let Op::Phi(ins) = self.g.op(phi) else { continue };
             let v = *ins.get(at).ok_or_else(|| format!("v{phi} has no value from b{from}"))?;
-            args.push(self.name(v));
+            args.push(self.typed(v, self.g.rep(phi)));
             tys.push(Self::ty(self.g.rep(phi))?);
         }
         Ok(format!("^b{t}({} : {})", args.join(", "), tys.join(", ")))
@@ -105,20 +145,23 @@ impl<'g> Lower<'g> {
     // ---- text ----
 
     fn name(&self, v: V) -> String {
-        match self.g.op(v) {
-            Op::Param(i) => format!("%a{i}"),
-            _ => format!("%v{v}"),
-        }
+        let argument = match (self.g.op(v), self.host) {
+            (op, Some(host)) => host.argument(op),
+            (Op::Param(i), None) => Some(*i as usize),
+            _ => None,
+        };
+        argument.map_or_else(|| format!("%v{v}"), |i| format!("%a{i}"))
     }
 
     fn ty(rep: Rep) -> Lowering<&'static str> {
         Ok(match rep {
             Rep::I32 => "i32",
-            Rep::I64 => "i64",
+            // A JavaScript value, and the address of an object or a context.
+            Rep::I64 | Rep::Word | Rep::Ptr | Rep::Ctx => "i64",
             Rep::F32 => "f32",
             Rep::F64 => "f64",
             Rep::Bool => "i1",
-            _ => return Err(format!("a value of type {rep:?}")),
+            Rep::None => return Err("a node without a value where one is needed".into()),
         })
     }
 
@@ -179,7 +222,8 @@ impl<'g> Lower<'g> {
         let g = self.g;
         let rep = g.rep(v);
         let text = match g.op(v) {
-            Op::Param(_) | Op::Phi(_) => return Ok(()),
+            Op::Phi(_) => return Ok(()),
+            Op::Param(_) if self.host.is_none() => return Ok(()),
             Op::Bits(k) => match rep {
                 Rep::I32 | Rep::I64 => Self::int_text(rep, *k),
                 _ => {
@@ -225,15 +269,13 @@ impl<'g> Lower<'g> {
                 return Ok(());
             }
             Op::Branch(c, x, y) => {
-                let (x, y) = (self.edge(b, *x)?, self.edge(b, *y)?);
-                self.stmt(&format!("llvm.cond_br {}, {x}, {y}", self.name(*c)));
-                return Ok(());
+                return self.branch(b, *c, *x, *y);
             }
             Op::Exit(x) => {
                 self.stmt(&format!("llvm.return {} : i64", self.name(*x)));
                 return Ok(());
             }
-            _ => return Err(format!("v{v} is not machine-level")),
+            _ => return self.js_node(v),
         };
         let _ = writeln!(self.out, "    %v{v} = {text}");
         Ok(())

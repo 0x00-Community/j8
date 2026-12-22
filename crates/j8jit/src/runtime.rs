@@ -8,7 +8,7 @@ use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
 use crate::js::{Deopt, Jit, Src};
 use j8codegen::{RESUMED, Reason, THREW};
-use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Ret, Shared};
+use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Shared};
 use j8ir::{Helper, Rep, Slot, Store};
 
 pub const BUDGET_CHUNK: i64 = 1024;
@@ -32,6 +32,8 @@ pub struct Ctx {
     /// Set when a deopt of the outermost native frame handed its frames back to the interpreter that entered it,
     /// so `run_native` resumes there instead of taking the native code's return value.
     pub resumed: bool,
+    /// The frame of the outermost native function, once it is entered.
+    outermost: u64,
 }
 
 impl Ctx {
@@ -59,6 +61,7 @@ impl Ctx {
             c.scope = agent;
             c.error = None;
             c.resumed = false;
+            c.outermost = 0;
             return c;
         }
         let mut c = Box::new(Ctx {
@@ -90,9 +93,16 @@ impl Ctx {
             jit,
             error: None,
             resumed: false,
+            outermost: 0,
         });
         c.refresh_ptrs(a);
         c
+    }
+
+    /// Has the next native function to be entered noted as the outermost one: no frame is above this floor, so its
+    /// stack check asks `j8_enter`.
+    pub fn expect_outermost(&mut self) {
+        self.stack_floor = u64::MAX;
     }
 
     pub fn refresh_ptrs(&mut self, a: &Scope<'_, '_>) {
@@ -292,7 +302,10 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             *keep = keep_epoch;
             value.bits()
         }
-        Helper::ModF => (f64::from_bits(ops[0]) % f64::from_bits(ops[1])).to_bits(),
+        Helper::ModF => {
+            let (x, y) = (Value::Number(f64::from_bits(ops[0])), Value::Number(f64::from_bits(ops[1])));
+            a.binary(j8framework::BinaryOp::Rem, x, y)?.as_number().unwrap_or(f64::NAN).to_bits()
+        }
         Helper::ToBoolean => u64::from(a.to_boolean(v(0))),
         Helper::StoreCell => {
             let cell = unsafe { &*(ops[0] as usize as *const j8framework::ValueCell<'scope>) };
@@ -365,12 +378,29 @@ fn poll(ctx: *mut Ctx) -> u64 {
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_deopt(ctx: *mut Ctx, id: u64, fp: u64) -> Ret {
-        Ret { value: deopt(ctx, id, fp), int: 0 }
+    pub fn j8_enter(ctx: *mut Ctx, frame: u64) -> u64 {
+        enter(ctx, frame)
     }
 }
 
-fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
+/// A native function whose frame is below the stack's floor: whether it is too deep.
+fn enter(ctx: *mut Ctx, frame: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.stack_floor == u64::MAX {
+        ctx.outermost = frame;
+        ctx.stack_floor = ctx.jit().stack_floor();
+    }
+    u64::from(frame < ctx.stack_floor)
+}
+
+sysv! {
+    #[unsafe(no_mangle)]
+    pub fn j8_deopt(ctx: *mut Ctx, id: u64, frame: u64) -> u64 {
+        deopt(ctx, id, frame)
+    }
+}
+
+fn deopt(ctx: *mut Ctx, id: u64, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     let d = jit.deopt(id);
@@ -379,11 +409,10 @@ fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
     let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };
-    // The frame that deopts is the outermost native one when Rust called it (its return address, kept above its
-    // frame pointer by both backends, is outside the JIT's code) and an interpreter entered it. Its frames then go
+    // When the frame that deopts is the outermost native one, an interpreter entered it. Its frames then go
     // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
     // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
-    if d.native && !ctx.entry.is_null() && fp != 0 && !jit.owns_code(unsafe { *((fp as usize + 8) as *const usize) }) {
+    if d.native && !ctx.entry.is_null() && frame == ctx.outermost {
         let e = unsafe { ctx.entry() };
         e.resume(frames);
         ctx.resumed = true;
@@ -462,8 +491,8 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptF
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> Ret {
-        Ret { value: interp(ctx, callee, this, a0, a1, a2), int: 0 }
+    pub fn j8_interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+        interp(ctx, callee, this, a0, a1, a2)
     }
 }
 

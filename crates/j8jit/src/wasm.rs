@@ -22,7 +22,7 @@ unsafe impl Sync for Shared {}
 
 pub struct WasmJit {
     threshold: u32,
-    backend: OnceBox<Option<Shared>>,
+    backend: OnceBox<Shared>,
     code: AtomicRefCell<Code>,
     log: bool,
 }
@@ -30,12 +30,8 @@ pub struct WasmJit {
 impl WasmJit {
     pub const THRESHOLD: u32 = 16;
 
-    fn backend(&self) -> Option<&Shared> {
-        self.backend.get_or_init(|| NativeBackend::host().map(|b| Shared(AtomicRefCell::new(b)))).as_ref()
-    }
-
-    pub fn ready(&self) -> bool {
-        self.backend().is_some()
+    fn backend(&self) -> &Shared {
+        self.backend.get_or_init(|| Shared(AtomicRefCell::new(NativeBackend::default())))
     }
 }
 
@@ -58,7 +54,7 @@ impl WasmTier for WasmJit {
 
     fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine> {
         let graphs = j8graph::wasm_graphs(f, self.log)?;
-        let compiled = self.backend()?.0.try_borrow_mut()?.compile(&graphs);
+        let compiled = self.backend().0.try_borrow_mut()?.wasm(&graphs);
         let natives = match compiled {
             Ok(n) => n,
             Err(e) => {
@@ -70,13 +66,7 @@ impl WasmTier for WasmJit {
         };
         let mut entries = Vec::new();
         for n in &natives {
-            if !n.symbols.is_empty() {
-                if self.log {
-                    std::eprintln!("j8jit: wasm function refers to symbols {:?}", n.symbols);
-                }
-                return None;
-            }
-            let addr = self.code.try_borrow_mut()?.0.place(&n.bytes, |_, _| {})?;
+            let addr = self.code.try_borrow_mut()?.0.place(n)?;
             entries.push(u64::try_from(addr).ok()?);
         }
         let call = *entries.first()?;

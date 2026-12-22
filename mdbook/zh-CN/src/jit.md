@@ -4,7 +4,7 @@
 SSA 图**，优化后出 x86-64 或 AArch64 机器码，在解释器的帧上直接跑；推测落空就**去优化**回解释器。
 
 ```text
-热函数 / 热循环 ─ build（字节码 + 内联缓存 ⇒ 推测图）─ opt ─ stitch（mliruno 片段）─▶ 机器码，跑在解释器的帧上
+热函数 / 热循环 ─ build（字节码 + 内联缓存 ⇒ 推测图）─ opt ─ lower（llvm.func）─ mliruno ─▶ 机器码，跑在解释器的帧上
 守卫失败 ─▶ j8_deopt 重建解释器帧；留下的提示决定下次怎么编
 ```
 
@@ -74,18 +74,16 @@ FrameState { func, pc, slots…, parent }  守卫处每个解释器寄存器存�
 
 每个守卫带一个 `FrameState`：失败时解释器从哪条指令、以什么寄存器内容继续。
 
-## opt 与拼接
+## opt 与下降
 
-- `opt.rs`：只选一个值的 phi 去掉，没人用的指令去掉；
-- 循环不变量外提（LICM）、跨循环的路径事实、常数取模变乘法等在构建与优化中完成；
-- `j8codegen/src/stitch.rs`：**图 ⇒ 片段拼接出的机器码**。图里每种指令有一个模板：`llvm` 方言的 `llvm.func @…(%ctx, %fp) attributes {stencil}`，
-  不知道的东西写成对 `@hole.k`（常量）、`@slot.k`（帧槽偏移）、`@jump.k`（去优化出口）的调用。每个进程一次：模板由
-  [mliruno](https://crates.io/crates/mliruno) 解析，走 `builtin.module(llvm.func(canonicalize, cse))`，再经 j8jit 的 x86-64
-  （`x86_64.rs`）或 AArch64（`aarch64.rs`）后端：在每个模板里分配寄存器（`live.rs`），记下空位在哪（`stencil.rs`）。之后编一个
-  函数就是按指令拷贝片段、填空位；`asm.rs`（`asm/x64.rs` 或 `asm/a64.rs`）出片段之间的胶水（序言、尾声、去优化桩）。
-  没有第二个代码生成器：片段覆盖不了的图留给解释器。
+- `opt.rs`：只选一个值的 phi 去掉，没人用的指令去掉，不随循环变的检查提到循环前；
+- `j8codegen/src/lower.rs`：**图 ⇒ `llvm.func`**。每个节点是一个 SSA 值，phi 是块参数；JS 独有的节点（推测、值、运行时调用）
+  在 `lower/js.rs`；
+- `j8codegen/src/native.rs`：[mliruno](https://crates.io/crates/mliruno) 编整个函数：规范化、公共子表达式、循环外提，再选指令、分配
+  寄存器（x86-64 或 AArch64）、编码。编不了的图留给解释器。
 
-守卫跳到冷桩：把帧状态里的值存进 `Ctx::BUF`，调 `j8_deopt`。
+守卫失败跳到函数末尾的出口块：把帧状态里的值存进 `Shared::buf`，调 `j8_deopt`。机器码下面不做垃圾回收，所以不需要记录调用处
+哪些寄存器里有指针。
 
 ## 运行时
 
@@ -100,6 +98,8 @@ Ctx  +0 预算  +8 待处理  +16 全局对象  +24 脚本作用域  +32 Object.
 - `j8_helper`：慢路运行时函数（属性访问、分配、各种运算的通用路径）；
 - `j8_poll`：循环里定期检查预算、终止与中断请求；有请求时在检查点去优化、交给解释器处理，和解释器一样能被事件循环打断；
 - `j8_deopt`：去优化入口；
+- `j8_enter`：帧低于栈底线时问它是不是太深。解释器进机器码之前把底线设成最大值，所以最外层函数一定会来问一次，它的帧就此
+  记下：最外层去优化时帧还给解释器，里层的在 `j8_deopt` 里接着解释；
 - 可执行内存在 Unix 上用 `mmap` 分配，在 Windows 上用 `VirtualAlloc`。
 
 ## 去优化与学习
@@ -115,16 +115,11 @@ Ctx  +0 预算  +8 待处理  +16 全局对象  +24 脚本作用域  +32 Object.
 
 失败的那份机器码作废，下次热起来再按提示重编。一个函数去优化 24 次后 JIT 放弃它，以后一直解释。
 
-## MLIR 那条路
-
-`Compiler`（`compile.rs`）就是单独拿出来的这个前端：`Compiler::emit` 用 mliruno 解析 `llvm` 方言的模块，跑同一条管线，
-交给一个 `Backend`（`X86_64Emit` 能编整个函数，不只是片段），不需要 LLVM。
-
 ## WebAssembly
 
 WebAssembly 编成同一套字节码，也走**同一个建图器**（`j8graph` 的 `Builder`）：块、循环、汇合、回边是共用的，只有单条指令
 的翻译各写一份（JS 在 `build.rs`，WebAssembly 在 `wasm.rs`）。它的类型是已知的，所以不推测、不去优化；IR 直接携带标量
 字节码指令（`Op::Scalar`）。内存 0 的基址与长度、数值全局量的地址与值，是建图器在函数寄存器后面加的寄存器。
 
-图由 `j8codegen` 的 `lower.rs` 变成 `llvm.func`（phi 是块参数），再经 mliruno 整函数编译，目前只在 AArch64 上。JS 的图还走
-上面的拼接。
+图和 JS 的走同一个 `lower.rs` 与同一条 mliruno 管线。x86-64 上 mliruno 还选不了开方、取整、最值这几条浮点指令，用到它们的函数
+仍由解释器执行。

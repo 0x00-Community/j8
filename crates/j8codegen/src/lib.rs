@@ -21,22 +21,12 @@ macro_rules! sysv {
     (fn($($p:ty),* $(,)?) -> $ret:ty) => { extern "C" fn($($p),*) -> $ret };
 }
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64;
 mod arena;
-mod asm;
 mod codegen;
-mod compile;
-mod live;
 mod lower;
 mod native;
-mod stencil;
-mod stitch;
-mod x86_64;
 
 pub use arena::{Arena, Trampolines};
 pub use codegen::*;
-pub use compile::Compiler;
-pub use native::{Backend as NativeBackend, Native};
-pub use stitch::{Stitch, Table};
-pub use x86_64::{X86_64Code, X86_64Emit, X86_64Reloc};
+pub use lower::Host;
+pub use native::NativeBackend;

@@ -1,5 +1,5 @@
 //! The optimizing tier for JS functions: graphs built from the instruction set (`build`), simplified (`opt`) and
-//! stitched into machine code (`stitch`); deoptimization hands the frames back to the interpreter (`runtime`).
+//! compiled to machine code (`j8codegen`); deoptimization hands the frames back to the interpreter (`runtime`).
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -13,9 +13,7 @@ use j8framework::{FuncId, ShapeKey, Value};
 
 use crate::WasmJit;
 use crate::runtime::{self, Ctx};
-use j8codegen::Compiler;
-use j8codegen::{self, RETURNED, Reason, THREW};
-use j8codegen::{Arena, Trampolines};
+use j8codegen::{Arena, Host, NativeBackend, RETURNED, Reason, THREW, Trampolines};
 use j8graph::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints};
 use j8ir::Kind;
 use j8ir::{self, FrameState, Helper, Op, Rep, V};
@@ -100,7 +98,7 @@ pub struct Jit {
     epoch: core::cell::Cell<u64>,
     entries: core::cell::Cell<u64>,
     st: RefCell<State>,
-    stencils: core::cell::OnceCell<Option<j8codegen::Table>>,
+    backend: core::cell::OnceCell<NativeBackend>,
     wasm: alloc::sync::Arc<WasmJit>,
 }
 
@@ -121,7 +119,7 @@ impl From<u32> for Jit {
             epoch: core::cell::Cell::new(1),
             entries: core::cell::Cell::new(0),
             st: RefCell::new(State::default()),
-            stencils: core::cell::OnceCell::new(),
+            backend: core::cell::OnceCell::new(),
             wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))),
         }
     }
@@ -201,10 +199,6 @@ impl Jit {
 
     pub(crate) fn shape(&self, k: u32) -> Option<ShapeKey> {
         self.st.borrow().shapes.get(k as usize).copied().flatten()
-    }
-
-    pub(crate) fn owns_code(&self, addr: usize) -> bool {
-        self.st.borrow().code.owns(addr)
     }
 
     pub(crate) fn deopt(&self, id: u64) -> Rc<Deopt> {
@@ -368,7 +362,30 @@ impl Jit {
         let mut all_addrs = alloc::vec![0u64; site_base as usize];
         all_addrs.extend(addrs);
         let mut built = j8graph::Built { graph, ..built };
-        let generated = self.stitched(&built.graph, kind, deopt_base, helper_base, &all_addrs)?;
+        let targets: Vec<u64> = {
+            let mut st = self.st.borrow_mut();
+            built.targets.iter().map(|t| Self::stub(&mut st, *t) as u64).collect()
+        };
+        let host = Host {
+            kind,
+            deopt: runtime::j8_deopt as *const () as usize as u64,
+            poll: runtime::j8_poll as *const () as usize as u64,
+            helper: runtime::j8_helper as *const () as usize as u64,
+            enter: runtime::j8_enter as *const () as usize as u64,
+            globals: &all_addrs,
+            targets: &targets,
+            deopt_base,
+            helper_base,
+        };
+        let generated = match self.backend.get_or_init(NativeBackend::default).js(&built.graph, &host) {
+            Ok(g) => g,
+            Err(e) => {
+                if self.debug.log {
+                    std::eprintln!("j8jit: not compiled, left to the interpreter: {e}");
+                }
+                return None;
+            }
+        };
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} insts, {} bytes, build {t_build:?} total {:?}", built.graph.insts.len(), generated.bytes.len(), t0.elapsed());
         }
@@ -378,23 +395,7 @@ impl Jit {
             let _ = std::fs::write(path, &generated.bytes);
         }
         let mut st = self.st.borrow_mut();
-        let mut targets = Vec::new();
-        for t in &built.targets {
-            targets.push(Self::stub(&mut st, *t));
-        }
-        let sym = |s: j8codegen::Sym| -> usize {
-            match s {
-                j8codegen::Sym::Deopt => runtime::j8_deopt as *const () as usize,
-                j8codegen::Sym::Poll => runtime::j8_poll as *const () as usize,
-                j8codegen::Sym::Helper => runtime::j8_helper as *const () as usize,
-                j8codegen::Sym::Target(k) => targets[k as usize],
-            }
-        };
-        let addr = st.code.place(&generated.bytes, |buf, _| {
-            for (off, s) in &generated.relocs {
-                buf[*off..*off + 8].copy_from_slice(&(sym(*s) as u64).to_le_bytes());
-            }
-        })?;
+        let addr = st.code.place(&generated.bytes)?;
         let lowered = generated;
         let shape_base = u32::try_from(st.shapes.len()).ok()?;
         st.shapes.extend(built.shapes.iter().copied());
@@ -441,25 +442,6 @@ impl Jit {
         Some(addr)
     }
 
-    fn stitched(&self, g: &j8ir::Graph, kind: Kind, deopt_base: u32, helper_base: u32, globals: &[u64]) -> Option<j8codegen::Generated> {
-        let table = self.stencils.get_or_init(|| match j8codegen::Table::compile(&Compiler::default()) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                std::eprintln!("j8jit: the stencils did not compile: {e:?}");
-                None
-            }
-        });
-        match j8codegen::Stitch::stitch(g, kind, deopt_base, helper_base, globals, table.as_ref()?) {
-            Ok(g) => Some(g),
-            Err(e) => {
-                if self.debug.log {
-                    std::eprintln!("j8jit: stitching failed, left to the interpreter: {}", e.0);
-                }
-                None
-            }
-        }
-    }
-
     /// The first `return` instruction of `f`: where the interpreter takes over the result native code returned.
     fn return_pc(f: j8executor::JitFunction<'_>) -> Option<usize> {
         (0..f.len()).find(|&i| f.insn(i).op() == Some(j8bytecode::Op::Return))
@@ -474,6 +456,7 @@ impl Jit {
         let callee = word(0);
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
+        ctx.expect_outermost();
         type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
         let r = unsafe {
             let f: NativeFn = core::mem::transmute::<usize, NativeFn>(addr);

@@ -3,8 +3,7 @@
 Machine code for [j8](https://github.com/0x00-Community/j8) (x86-64, AArch64), through [mliruno](https://crates.io/crates/mliruno), and the
 executable memory it lies in. No other crate of j8 knows registers, instructions or mliruno.
 
-- `Stitch`: a graph of `j8ir` by copying stencils that mliruno compiled once.
-- `NativeBackend`: a module of `llvm.func`s, a whole function at a time.
+`NativeBackend` compiles the graphs of `j8ir`, JavaScript's and WebAssembly's, a whole function at a time.
 
 ## License
 

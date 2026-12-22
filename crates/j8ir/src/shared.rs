@@ -16,16 +16,6 @@ pub enum Kind {
     Native(usize),
 }
 
-#[repr(C)]
-pub struct Ret {
-    pub value: u64,
-    pub int: u64,
-}
-
-impl Ret {
-    pub const INT: u64 = 1 << 32;
-}
-
 /// The start of the context machine code runs in.
 #[repr(C)]
 pub struct Shared {
