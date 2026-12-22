@@ -234,8 +234,8 @@ pub(super) fn set_from_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'sc
 
 fn written<'scope>(a: &Scope<'scope, '_>, read: usize, written: usize) -> Value<'scope> {
     let result = a.object_with(2);
-    result.borrow_mut(a.mc).define("read", Property::data(Typed::usize_value(read)));
-    result.borrow_mut(a.mc).define("written", Property::data(Typed::usize_value(written)));
+    result.define(a.mc, "read", Property::data(Typed::usize_value(read)));
+    result.define(a.mc, "written", Property::data(Typed::usize_value(written)));
     result.into()
 }
 

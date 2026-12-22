@@ -25,13 +25,13 @@ pub type ScopeGlobal<'i, B> = paragc::ScopeGlobal<'i, 'i, B>;
 
 pub type Weak<'i, B> = paragc::Weak<'i, B>;
 
-pub unsafe fn rebrand<From, To>(v: From) -> To {
+pub(crate) unsafe fn rebrand<From, To>(v: From) -> To {
     const { assert!(size_of::<From>() == size_of::<To>()) };
     let v = ManuallyDrop::new(v);
     unsafe { core::ptr::read(core::ptr::from_ref::<From>(&v).cast::<To>()) }
 }
 
-pub unsafe fn rebrand_ref<From, To>(v: &From) -> &To {
+pub(crate) unsafe fn rebrand_ref<From, To>(v: &From) -> &To {
     unsafe { &*core::ptr::from_ref(v).cast::<To>() }
 }
 
@@ -72,10 +72,6 @@ impl<'scope> Mutation<'scope> {
         self.pending.take()
     }
 
-    pub fn has_exception(&self) -> bool {
-        self.pending.get().is_some()
-    }
-
     #[inline]
     pub fn gc_scope(&self) -> &'scope GcScope<'scope> {
         unsafe { self.m.as_ref() }
@@ -88,13 +84,13 @@ impl<'scope> Mutation<'scope> {
 
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     #[inline]
-    pub fn alloc_shareable<T: Trace + paragc::Shared + 'scope>(&self, v: T) -> ScopeLocal<'scope, T> {
+    pub(crate) fn alloc_shareable<T: Trace + paragc::Shared + 'scope>(&self, v: T) -> ScopeLocal<'scope, T> {
         self.gc_scope().alloc_shared(v)
     }
 
     #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
     #[inline]
-    pub fn alloc_shareable<T: Trace + 'scope>(&self, v: T) -> ScopeLocal<'scope, T> {
+    pub(crate) fn alloc_shareable<T: Trace + 'scope>(&self, v: T) -> ScopeLocal<'scope, T> {
         self.gc_scope().alloc(v)
     }
 
@@ -146,7 +142,7 @@ unsafe impl Trace for Erased {
 }
 
 #[inline]
-pub fn erase<T>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
+pub(crate) fn erase<T>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
     unsafe { gc_from_raw(g.as_ptr().cast()) }
 }
 
@@ -254,7 +250,7 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     }
 
     #[inline]
-    pub fn has_value(&self) -> bool {
+    pub(crate) fn has_value(&self) -> bool {
         self.snap.get().is_some()
     }
 
@@ -279,7 +275,7 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         self.try_borrow_mut_or(mc, || unreachable!("borrowed an empty GcCell mutably without an initial value"))
     }
 
-    pub fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
+    pub(crate) fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
         if self.state.get() != 0 {
             return None;
         }

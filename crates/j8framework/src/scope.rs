@@ -303,7 +303,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok((promise, timers.arm(self.platform.now().saturating_add(delay), keep_alive, self.global(resolve.into()))))
     }
 
-    pub fn cancel_after(&self, id: u64) {
+    pub(crate) fn cancel_after(&self, id: u64) {
         if let Some(timers) = self.timers {
             timers.cancel(id);
         }
@@ -399,7 +399,7 @@ impl<'scope> Scope<'scope, '_> {
         (r, self.mc.generation() != before)
     }
 
-    pub fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    pub(crate) fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         self.gc_safe.set(true);
         let invoke = self.invoke;
         invoke.call(self, callee, this, args)

@@ -471,7 +471,7 @@ impl Regexps {
             o.fill(a.mc, p.last_index, core::iter::once(Slot::Data(v)));
             return;
         }
-        o.borrow_mut(a.mc).define("lastIndex", Property { slot: Slot::Data(v), enumerable: false, writable: true, configurable: false });
+        o.define(a.mc, "lastIndex", Property { slot: Slot::Data(v), enumerable: false, writable: true, configurable: false });
     }
 
     fn literal_bucket(ptr: usize, len: usize, flags: u16) -> usize {
@@ -556,7 +556,7 @@ impl Regexps {
         if ScopeLocal::ptr_eq(proto, a.context.regexp_proto) {
             Self::stamp(a, o, Value::Undefined);
         } else {
-            o.borrow_mut(a.mc).define("lastIndex", Property { slot: Slot::Data(Value::Undefined), enumerable: false, writable: true, configurable: false });
+            o.define(a.mc, "lastIndex", Property { slot: Slot::Data(Value::Undefined), enumerable: false, writable: true, configurable: false });
         }
         Ok(o)
     }
@@ -1576,7 +1576,7 @@ impl Regexps {
     fn match_all_symbol<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let r = Self::this_object(a, this)?;
         let s = a.to_string(args.at(0))?;
-        let default = a.context.global.borrow().own(a.mc, "RegExp").unwrap_or_default();
+        let default = a.context.global.own(a.mc, "RegExp").unwrap_or_default();
         let ctor = Buffers::species_constructor(a, r, default)?;
         let flags = Self::get_flags(a, r)?;
         let f = a.string(&flags);
@@ -1820,7 +1820,7 @@ impl Regexps {
             }
         }
         let s = a.to_string(raw)?;
-        let default = a.context.global.borrow().own(a.mc, "RegExp").unwrap_or_default();
+        let default = a.context.global.own(a.mc, "RegExp").unwrap_or_default();
         let ctor = Buffers::species_constructor(a, r, default)?;
         let (unicode, new_flags) = if let Some(bits) = Self::builtin_bits(a, r) {
             let flags = Compiled::text(bits);
@@ -2195,7 +2195,7 @@ impl<'scope> Installer<'_, 'scope> {
         let methods = symbols.map(|(sym, f, n)| r.symbol_method(self.mc, proto, sym, f, n));
         let last_index = {
             let sample = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(self.mc);
-            sample.borrow_mut(self.mc).define("lastIndex", Property { slot: Slot::Data(0.0.into()), enumerable: false, writable: true, configurable: false });
+            sample.define(self.mc, "lastIndex", Property { slot: Slot::Data(0.0.into()), enumerable: false, writable: true, configurable: false });
             sample.props().shape().expect("a lastIndex shape")
         };
         let pristine = {
@@ -2204,7 +2204,7 @@ impl<'scope> Installer<'_, 'scope> {
             let mut words = [(0u16, Value::Undefined); 10];
             let mut complete = true;
             for (slot, name) in words.iter_mut().zip(names) {
-                let Some(i) = d.props().position(name) else {
+                let Some(i) = d.object().props().position(name) else {
                     complete = false;
                     break;
                 };
@@ -2212,17 +2212,17 @@ impl<'scope> Installer<'_, 'scope> {
                     complete = false;
                     break;
                 };
-                let Some(v) = d.props().word(i) else {
+                let Some(v) = d.object().props().word(i) else {
                     complete = false;
                     break;
                 };
                 *slot = (index, v);
             }
-            let constructor = d.props().position("constructor").and_then(|i| {
+            let constructor = d.object().props().position("constructor").and_then(|i| {
                 let index = u16::try_from(i).ok()?;
-                Some((index, d.props().word(i)?))
+                Some((index, d.object().props().word(i)?))
             });
-            match (complete, constructor, d.props().shape()) {
+            match (complete, constructor, d.object().props().shape()) {
                 (true, Some(constructor), Some(shape)) => Some(j8framework::RegExpPristine { shape, last_index, words, constructor, methods, species }),
                 _ => None,
             }

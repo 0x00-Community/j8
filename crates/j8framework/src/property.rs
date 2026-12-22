@@ -54,15 +54,15 @@ pub struct Descriptor<'scope> {
 }
 
 impl<'scope> Descriptor<'scope> {
-    pub fn is_accessor(&self) -> bool {
+    pub(crate) fn is_accessor(&self) -> bool {
         self.get.is_some() || self.set.is_some()
     }
 
-    pub fn is_data(&self) -> bool {
+    pub(crate) fn is_data(&self) -> bool {
         self.value.is_some() || self.writable.is_some()
     }
 
-    pub fn is_generic(&self) -> bool {
+    pub(crate) fn is_generic(&self) -> bool {
         !self.is_accessor() && !self.is_data()
     }
 
@@ -194,8 +194,8 @@ impl<'scope> Scope<'scope, '_> {
         let d = o.borrow();
         Ok(match (&d.kind, key) {
             (ObjectKind::Array, Key::Str("length")) => {
-                let len = f64::from(d.array_length().unwrap_or(0));
-                Some(Property { slot: Slot::Data(len.into()), enumerable: false, writable: !d.length_readonly(), configurable: false })
+                let len = f64::from(d.object().array_length().unwrap_or(0));
+                Some(Property { slot: Slot::Data(len.into()), enumerable: false, writable: !d.object().length_readonly(), configurable: false })
             }
             (ObjectKind::Primitive(v), Key::Str(k)) if let ValueKind::String(s) = v.kind() => self.string_own(s, k).or_else(|| d.own_slot(self.mc, key)),
             (ObjectKind::Arguments(Some(map)), Key::Str(k)) => {
@@ -248,7 +248,7 @@ impl<'scope> Scope<'scope, '_> {
             (Key::Str(k), true, _) if index_of_str(k).is_some() => {
                 let d = o.borrow();
                 let i = index_of_str(k).unwrap_or(0);
-                if d.length_readonly() && i >= d.array_length().unwrap_or(0) {
+                if d.object().length_readonly() && i >= d.object().array_length().unwrap_or(0) {
                     return Ok(false);
                 }
             }
@@ -309,7 +309,7 @@ impl<'scope> Scope<'scope, '_> {
     fn ordinary_define(&self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: &Descriptor<'scope>) -> bool {
         let (current, extensible) = {
             let d = o.borrow();
-            (d.own_slot(self.mc, key), !d.non_extensible())
+            (d.own_slot(self.mc, key), !d.object().non_extensible())
         };
         match validate(extensible, desc, current) {
             Some(p) => {
@@ -326,7 +326,7 @@ impl<'scope> Scope<'scope, '_> {
             let cur = length_prop(self)?;
             return Ok(match validate(true, &desc, Some(cur)) {
                 Some(p) => {
-                    o.borrow_mut(self.mc).set_length_readonly(!p.writable);
+                    o.set_length_readonly(self.mc, !p.writable);
                     true
                 }
                 None => false,
@@ -337,7 +337,7 @@ impl<'scope> Scope<'scope, '_> {
             return Err(self.throw(ErrorKind::Range, "Invalid array length"));
         }
         let cur = length_prop(self)?;
-        let old_len = o.borrow().array_length().unwrap_or(0);
+        let old_len = o.array_length().unwrap_or(0);
         let new_writable = desc.writable != Some(false);
         let mut nd = Descriptor { value: Some(f64::from(new_len).into()), ..desc };
         if new_len < old_len {
@@ -349,14 +349,14 @@ impl<'scope> Scope<'scope, '_> {
         let Some(p) = validate(true, &nd, Some(cur)) else { return Ok(false) };
         let d = o.borrow_mut(self.mc);
         if new_len >= old_len {
-            d.set_array_length(new_len);
-            d.set_length_readonly(!p.writable);
+            o.set_array_length(self.mc, new_len);
+            o.set_length_readonly(self.mc, !p.writable);
             return Ok(true);
         }
-        let blocker = d.props().entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| index_of_str(&k)).filter(|&i| i >= new_len).max();
+        let blocker = d.object().props().entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| index_of_str(&k)).filter(|&i| i >= new_len).max();
         let ok = blocker.is_none();
-        d.set_array_length(blocker.map_or(new_len, |i| i + 1));
-        d.set_length_readonly(!new_writable);
+        o.set_array_length(self.mc, blocker.map_or(new_len, |i| i + 1));
+        o.set_length_readonly(self.mc, !new_writable);
         Ok(ok)
     }
 
@@ -424,7 +424,7 @@ impl<'scope> Scope<'scope, '_> {
         let mut strings = Vec::new();
         match &d.kind {
             ObjectKind::Array => {
-                indices.extend((0..u32::try_from(d.elements().len()).unwrap_or(u32::MAX)).map(|i| (i, None)));
+                indices.extend((0..u32::try_from(d.object().elements().len()).unwrap_or(u32::MAX)).map(|i| (i, None)));
                 strings.push(PropertyKey::String(self.string("length")));
             }
             ObjectKind::Primitive(v) if let ValueKind::String(s) = v.kind() => {
@@ -437,7 +437,7 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => {}
         }
-        for (k, _) in d.props().entries() {
+        for (k, _) in d.object().props().entries() {
             match index_of_str(&k) {
                 Some(i) => indices.push((i, None)),
                 None => strings.push(PropertyKey::String(self.string(&k))),
@@ -455,7 +455,7 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_is_extensible(t, h);
         }
-        Ok(!o.borrow().non_extensible())
+        Ok(!o.non_extensible())
     }
 
     pub fn prevent_extensions(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {
@@ -463,7 +463,7 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_prevent_extensions(t, h);
         }
-        o.borrow_mut(self.mc).set_non_extensible(true);
+        o.set_non_extensible(self.mc, true);
         Ok(true)
     }
 
@@ -472,7 +472,7 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_get_prototype_of(t, h);
         }
-        Ok(o.borrow().proto())
+        Ok(o.proto())
     }
 
     pub fn set_prototype_of(&mut self, o: JsObject<'scope>, proto: Option<JsObject<'scope>>) -> Result<bool, Error> {
@@ -485,7 +485,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         let (current, extensible) = {
             let d = o.borrow();
-            (d.proto(), !d.non_extensible())
+            (d.object().proto(), !d.object().non_extensible())
         };
         if same_object(current, proto) {
             return Ok(true);
@@ -501,9 +501,9 @@ impl<'scope> Scope<'scope, '_> {
             if matches!(x.borrow().kind, ObjectKind::Proxy(_)) {
                 break;
             }
-            p = x.borrow().proto();
+            p = x.proto();
         }
-        o.borrow_mut(self.mc).set_proto(proto);
+        o.set_proto(self.mc, proto);
         Ok(true)
     }
 
@@ -582,16 +582,16 @@ impl<'scope> Scope<'scope, '_> {
         let d = o.borrow_mut(self.mc);
         match p.slot {
             Slot::Data(v) => {
-                d.set("value", v);
-                d.set("writable", p.writable.into());
+                o.set(self.mc, "value", v);
+                o.set(self.mc, "writable", p.writable.into());
             }
             Slot::Accessor { get, set } => {
-                d.set("get", get.map_or(Value::Undefined, Value::Object));
-                d.set("set", set.map_or(Value::Undefined, Value::Object));
+                o.set(self.mc, "get", get.map_or(Value::Undefined, Value::Object));
+                o.set(self.mc, "set", set.map_or(Value::Undefined, Value::Object));
             }
         }
-        d.set("enumerable", p.enumerable.into());
-        d.set("configurable", p.configurable.into());
+        o.set(self.mc, "enumerable", p.enumerable.into());
+        o.set(self.mc, "configurable", p.configurable.into());
         drop(d);
         o.into()
     }

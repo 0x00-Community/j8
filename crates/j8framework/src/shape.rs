@@ -188,7 +188,7 @@ impl<'scope> Shape<'scope> {
         self.this.get()
     }
 
-    pub fn digit_keys(&self) -> bool {
+    pub(crate) fn digit_keys(&self) -> bool {
         self.digit_keys != 0
     }
 
@@ -325,10 +325,10 @@ unsafe impl crate::Trace for Props<'_> {
 }
 
 impl<'scope> Props<'scope> {
-    pub const SHAPE_OFFSET: usize = core::mem::offset_of!(Props<'static>, shape);
-    pub const STORE_OFFSET: usize = core::mem::offset_of!(Props<'static>, store);
-    pub const DICT_OFFSET: usize = core::mem::offset_of!(Props<'static>, dict);
-    pub const INLINE_OFFSET: usize = core::mem::offset_of!(Props<'static>, inline);
+    pub(crate) const SHAPE_OFFSET: usize = core::mem::offset_of!(Props<'static>, shape);
+    pub(crate) const STORE_OFFSET: usize = core::mem::offset_of!(Props<'static>, store);
+    pub(crate) const DICT_OFFSET: usize = core::mem::offset_of!(Props<'static>, dict);
+    pub(crate) const INLINE_OFFSET: usize = core::mem::offset_of!(Props<'static>, inline);
     pub const INLINE: usize = INLINE;
 
     pub fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
@@ -357,7 +357,7 @@ impl<'scope> Props<'scope> {
     }
 
     #[inline]
-    pub fn shape_ref(&self) -> Option<&'scope Shape<'scope>> {
+    pub(crate) fn shape_ref(&self) -> Option<&'scope Shape<'scope>> {
         self.shape.get().map(|h| h.get().get())
     }
 
@@ -472,21 +472,6 @@ impl<'scope> Props<'scope> {
             return Property::from((d.slots[i], d.keys[i].1));
         }
         Property::from((self.slot(i), self.attrs(i)))
-    }
-
-    #[inline]
-    pub fn get_if(&self, i: usize, key: &str) -> Option<Property<'scope>> {
-        match self.dict_cell() {
-            Some(d) => {
-                let d = d.borrow();
-                let (k, a) = d.keys.get(i)?;
-                (**k == *key).then(|| Property::from((d.slots[i], *a)))
-            }
-            None => {
-                let shape = self.shape_ref()?;
-                (i < shape.len() && shape.key(i) == key).then(|| Property::from((self.slot(i), shape.attrs(i))))
-            }
-        }
     }
 
     pub fn lookup(&self, key: &str) -> Option<(usize, Property<'scope>)> {

@@ -36,8 +36,8 @@ pub unsafe trait Class<'scope>: Trace + Send + Sync + Sized + 'scope {
             *n = Native::constructor(f);
         }
         let proto = a.object();
-        ctor.borrow_mut(a.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
-        proto.borrow_mut(a.mc).define("constructor", Property::hidden(ctor.into()));
+        ctor.define(a.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        proto.define(a.mc, "constructor", Property::hidden(ctor.into()));
         for m in Self::MEMBERS {
             Glue::member(a, ctor, proto, m);
         }
@@ -47,7 +47,7 @@ pub unsafe trait Class<'scope>: Trace + Send + Sync + Sized + 'scope {
         }
         let tag = a.string(Self::NAME);
         proto.borrow_mut(a.mc).define_symbol(a.context.symbols.to_string_tag, Property { slot: Slot::Data(tag.into()), enumerable: false, writable: false, configurable: true });
-        target.borrow_mut(a.mc).define(Self::NAME, Property::hidden(ctor.into()));
+        target.define(a.mc, Self::NAME, Property::hidden(ctor.into()));
         ClassHandle { ctor, proto }
     }
 }
@@ -68,12 +68,12 @@ pub trait Object {
                 Member::Method { name, .. } | Member::Static { name, .. } | Member::Accessor { name, .. } => name,
             };
             if Self::ENUMERABLE.contains(&name)
-                && let Some(p) = o.borrow().get_own(a.mc, name)
+                && let Some(p) = o.get_own(a.mc, name)
             {
-                o.borrow_mut(a.mc).define(name, Property { enumerable: true, ..p });
+                o.define(a.mc, name, Property { enumerable: true, ..p });
             }
         }
-        target.borrow_mut(a.mc).define(Self::NAME, Property::hidden(o.into()));
+        target.define(a.mc, Self::NAME, Property::hidden(o.into()));
         o
     }
 }
@@ -120,7 +120,7 @@ impl Glue {
             Member::Accessor { name, get, set } => {
                 let get = get.map(|f| a.context.named_native(a.mc, f, &alloc::format!("get {name}"), 0));
                 let set = set.map(|f| a.context.named_native(a.mc, f, &alloc::format!("set {name}"), 1));
-                proto.borrow_mut(a.mc).define(name, Property { slot: Slot::Accessor { get, set }, enumerable: false, writable: false, configurable: true });
+                proto.define(a.mc, name, Property { slot: Slot::Accessor { get, set }, enumerable: false, writable: false, configurable: true });
             }
         }
     }
@@ -128,7 +128,7 @@ impl Glue {
     #[doc(hidden)]
     pub fn function<'scope>(a: &Scope<'scope, '_>, target: JsObject<'scope>, name: &str, f: NativeFn, length: u32) -> JsObject<'scope> {
         let func = a.context.named_native(a.mc, f, name, length);
-        target.borrow_mut(a.mc).define(name, Property::hidden(func.into()));
+        target.define(a.mc, name, Property::hidden(func.into()));
         func
     }
 
@@ -201,8 +201,8 @@ impl Glue {
 
     #[doc(hidden)]
     pub fn parent<'scope, P: Class<'scope>>(a: &mut Scope<'scope, '_>, target: JsObject<'scope>) -> ClassHandle<'scope> {
-        let ctor = target.borrow().own(a.mc, P::NAME).and_then(Value::as_object);
-        let proto = ctor.and_then(|c| c.borrow().own(a.mc, "prototype")).and_then(Value::as_object);
+        let ctor = target.own(a.mc, P::NAME).and_then(Value::as_object);
+        let proto = ctor.and_then(|c| c.own(a.mc, "prototype")).and_then(Value::as_object);
         match (ctor, proto) {
             (Some(ctor), Some(proto)) => ClassHandle { ctor, proto },
             _ => P::install(a, target),

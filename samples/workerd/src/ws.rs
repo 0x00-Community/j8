@@ -186,7 +186,7 @@ impl Incoming {
 fn record<'gc>(a: &mut Scope<'gc, '_>, fields: Vec<(&str, Value<'gc>)>) -> JsObject<'gc> {
     let o = a.object();
     for (k, v) in fields {
-        o.borrow_mut(a.mc).define(k, Property::data(v));
+        o.define(a.mc, k, Property::data(v));
     }
     o
 }
@@ -741,7 +741,7 @@ impl Net {
     pub fn attach(a: &mut Scope<'_, '_>, reactor: Arc<Reactor>) {
         let natives = Glue::natives(a);
         let net = <Self as Class>::install(a, natives).instance(a, Self { reactor });
-        natives.borrow_mut(a.mc).define("net", Property::hidden(net.into()));
+        natives.define(a.mc, "net", Property::hidden(net.into()));
     }
 
     fn frame(&self, id: u32, frame: &Frame) {

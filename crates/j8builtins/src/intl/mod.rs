@@ -65,7 +65,7 @@ impl<'scope> Installer<'_, 'scope> {
         let closure = NativeClosure { f: construct, slots: alloc::vec![proto.into()], constructor: true };
         let ctor = ObjectData { kind: ObjectKind::NativeClosure(closure), proto: Some(a.function_proto), ..ObjectData::default() }.alloc(self.mc);
         a.name_function(self.mc, ctor, name, Some(length));
-        ctor.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());
         self.set(intl, name, ctor.into());
         if let Some(supported) = supported {

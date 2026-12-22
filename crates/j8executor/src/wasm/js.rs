@@ -359,21 +359,21 @@ impl<'scope> Api<'_, 'scope> {
 
     fn method(&self, target: JsObject<'scope>, realm: Value<'scope>, name: &str, f: j8framework::ClosureFn, length: u32) {
         let m = self.closure(f, realm, name, length, false);
-        target.borrow_mut(self.mc).define(name, Property::data(m.into()));
+        target.define(self.mc, name, Property::data(m.into()));
     }
 
     fn getter(&self, target: JsObject<'scope>, realm: Value<'scope>, name: &str, get: j8framework::ClosureFn, set: Option<j8framework::ClosureFn>) {
         let g = self.closure(get, realm, &format!("get {name}"), 0, false);
         let s = set.map(|f| self.closure(f, realm, &format!("set {name}"), 1, false));
-        target.borrow_mut(self.mc).define(name, Property { slot: Slot::Accessor { get: Some(g), set: s }, enumerable: true, writable: false, configurable: true });
+        target.define(self.mc, name, Property { slot: Slot::Accessor { get: Some(g), set: s }, enumerable: true, writable: false, configurable: true });
     }
 
     fn interface(&self, ns: JsObject<'scope>, realm: Value<'scope>, kind: Kind, f: j8framework::ClosureFn, length: u32) -> (JsObject<'scope>, JsObject<'scope>) {
         let proto = self.plain();
         let ctor = self.closure(f, realm, kind.name(), length, true);
-        ctor.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
-        proto.borrow_mut(self.mc).define("constructor", Property::hidden(ctor.into()));
-        ns.borrow_mut(self.mc).define(kind.name(), Property::hidden(ctor.into()));
+        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        proto.define(self.mc, "constructor", Property::hidden(ctor.into()));
+        ns.define(self.mc, kind.name(), Property::hidden(ctor.into()));
         self.tag(proto, &format!("WebAssembly.{}", kind.name()));
         (ctor, proto)
     }
@@ -391,7 +391,7 @@ impl<'scope> Api<'_, 'scope> {
         let realm: Value<'scope> = realm_obj.into();
         let ns = self.plain();
         self.tag(ns, "WebAssembly");
-        self.cx.global.borrow_mut(mc).define("WebAssembly", Property::hidden(ns.into()));
+        self.cx.global.define(mc, "WebAssembly", Property::hidden(ns.into()));
         self.method(ns, realm, "validate", Natives::validate, 1);
         self.method(ns, realm, "compile", Natives::compile, 1);
         self.method(ns, realm, "instantiate", Natives::instantiate, 1);
@@ -420,18 +420,18 @@ impl<'scope> Api<'_, 'scope> {
         for (i, p) in [mp, ip, memp, tp, gp, tagp, ep].into_iter().enumerate() {
             values[REALM_PROTOS + i] = p.into();
         }
-        let error_ctor = self.cx.global.borrow().own(mc, "Error").and_then(Value::as_object);
+        let error_ctor = self.cx.global.own(mc, "Error").and_then(Value::as_object);
         for (i, (name, f)) in ERRORS.into_iter().zip([Natives::compile_error as j8framework::ClosureFn, Natives::link_error, Natives::runtime_error]).enumerate() {
             let proto = ObjectData { proto: Some(self.cx.error_proto(ErrorKind::Error)), ..ObjectData::default() }.alloc(mc);
             let ctor = self.closure(f, realm, name, 1, true);
             if let Some(e) = error_ctor {
                 ctor.set_proto(mc, Some(e));
             }
-            ctor.borrow_mut(mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
-            proto.borrow_mut(mc).define("constructor", Property::hidden(ctor.into()));
-            proto.borrow_mut(mc).define("name", Property::hidden(self.text(name)));
-            proto.borrow_mut(mc).define("message", Property::hidden(self.text("")));
-            ns.borrow_mut(mc).define(name, Property::hidden(ctor.into()));
+            ctor.define(mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+            proto.define(mc, "constructor", Property::hidden(ctor.into()));
+            proto.define(mc, "name", Property::hidden(self.text(name)));
+            proto.define(mc, "message", Property::hidden(self.text("")));
+            ns.define(mc, name, Property::hidden(ctor.into()));
             values[REALM_ERRORS + i] = proto.into();
         }
         let ext = WasmValType::Ref(WasmRefType { nullable: true, heap: WasmHeapType::Extern });
@@ -440,7 +440,7 @@ impl<'scope> Api<'_, 'scope> {
         let jstag_obj = Js::wrap(mc, Kind::Tag, Ptr::of(jstag), None, &[], Some(tagp));
         jstag.get().js.set(mc.gc_scope(), Value::from(jstag_obj).bits());
         values[REALM_JSTAG] = jstag_obj.into();
-        ns.borrow_mut(mc).define("JSTag", Property { slot: Slot::Data(jstag_obj.into()), enumerable: true, writable: false, configurable: true });
+        ns.define(mc, "JSTag", Property { slot: Slot::Data(jstag_obj.into()), enumerable: true, writable: false, configurable: true });
         if let ObjectKind::Host(h) = realm_obj.borrow().kind
             && let Some(cell) = h.get().try_borrow()
             && let Some(p) = cell.find(TypeId::of::<Marker>())
@@ -552,25 +552,25 @@ impl Js {
 
     fn error<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, which: usize, message: &str) -> Error {
         let e = a.error(ErrorKind::Error, message);
-        e.borrow_mut(a.mc).set_proto(Some(realm.error_proto(which)));
+        e.set_proto(a.mc, Some(realm.error_proto(which)));
         a.throw_value(e.into())
     }
 
     fn construct_error<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, which: usize, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let proto = a.proto_from_ctor(a.new_target, realm.error_proto(which))?;
         let e = a.error(ErrorKind::Error, "");
-        e.borrow_mut(a.mc).set_proto(Some(proto));
-        e.borrow_mut(a.mc).remove("message");
+        e.set_proto(a.mc, Some(proto));
+        e.remove(a.mc, "message");
         if Self::arg(args, 0) != Value::Undefined {
             let m = a.to_string(Self::arg(args, 0))?;
-            e.borrow_mut(a.mc).define("message", Property::hidden(m.into()));
+            e.define(a.mc, "message", Property::hidden(m.into()));
         }
         let options = Self::arg(args, 1);
         if let Some(opts) = options.as_object()
             && a.has_key(opts, j8framework::Key::Str("cause"))?
         {
             let cause = a.get_named(options, "cause")?;
-            e.borrow_mut(a.mc).define("cause", Property::hidden(cause));
+            e.define(a.mc, "cause", Property::hidden(cause));
         }
         Ok(e.into())
     }
@@ -726,8 +726,8 @@ impl Js {
         let m = Self::module_arg(a, module)?;
         let instance = Self::instance_object(a, realm, &m, imports, None)?;
         let o = ObjectData { proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
-        o.borrow_mut(a.mc).define("module", Property::data(module));
-        o.borrow_mut(a.mc).define("instance", Property::data(instance.into()));
+        o.define(a.mc, "module", Property::data(module));
+        o.define(a.mc, "instance", Property::data(instance.into()));
         Ok(o.into())
     }
 
@@ -759,10 +759,10 @@ impl Js {
             .map(|&(module, name, kind)| {
                 let o = ObjectData { proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
                 if let Some(m) = module {
-                    o.borrow_mut(a.mc).define("module", Property::data(a.string(m).into()));
+                    o.define(a.mc, "module", Property::data(a.string(m).into()));
                 }
-                o.borrow_mut(a.mc).define("name", Property::data(a.string(name).into()));
-                o.borrow_mut(a.mc).define("kind", Property::data(a.string(Self::kind_name(kind)).into()));
+                o.define(a.mc, "name", Property::data(a.string(name).into()));
+                o.define(a.mc, "kind", Property::data(a.string(Self::kind_name(kind)).into()));
                 o.into()
             })
             .collect();
@@ -905,9 +905,9 @@ impl Js {
         for e in &inst.module.module.exports {
             let Some(ext) = WasmStore::export(inst, &e.name) else { continue };
             let v = Self::extern_value(a, realm, ext);
-            o.borrow_mut(a.mc).define(&e.name, Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
+            o.define(a.mc, &e.name, Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
-        o.borrow_mut(a.mc).set_non_extensible(true);
+        o.set_non_extensible(a.mc, true);
         o
     }
 
@@ -1185,7 +1185,7 @@ impl Js {
                     let mc = a.mc;
                     Self::cached(a, o.js(), || {
                         let x = Self::wrap(mc, Kind::Object, w, None, &[], None);
-                        x.borrow_mut(mc).set_non_extensible(true);
+                        x.set_non_extensible(mc, true);
                         x
                     })
                 }
@@ -1591,7 +1591,7 @@ impl Js {
             let trace = a.get_named(options, "traceStack")?;
             if a.to_boolean(trace) {
                 let s = a.string("");
-                o.borrow_mut(a.mc).define("stack", Property::hidden(s.into()));
+                o.define(a.mc, "stack", Property::hidden(s.into()));
             }
         }
         Ok(o.into())

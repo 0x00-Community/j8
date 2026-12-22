@@ -53,7 +53,7 @@ impl Glue {
             }
             seen.push(o);
             if !Self::is_function(o) {
-                o.borrow_mut(a.mc).set_proto(None);
+                o.set_proto(a.mc, None);
             }
             for key in a.own_property_keys(o)? {
                 if let Some(Property { slot: j8framework::Slot::Data(v), .. }) = a.get_own_property(o, key.key())?
@@ -83,7 +83,7 @@ impl Glue {
         let frozen = a.set_integrity_level(m, j8framework::Integrity::Frozen);
         debug_assert!(matches!(frozen, Ok(true)), "a module object just made can be frozen");
         for spec in M::SPECIFIERS {
-            registry.borrow_mut(a.mc).define(spec, Property::hidden(m.into()));
+            registry.define(a.mc, spec, Property::hidden(m.into()));
         }
     }
 

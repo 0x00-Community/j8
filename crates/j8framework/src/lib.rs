@@ -41,8 +41,9 @@ pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub use gc::{
     Brand, CellExt, CellMut, CellRef, Collect, Cow, Erased, GcCell, GcQueue, GcScope, Handle, HandleSlot, Heap, IsoCell, Mutable, Mutation, ScopeGlobal, ScopeLocal, Slot as GcSlot, Static, Tlab,
-    Trace, Tracer, ValueCell, Weak, WordSlot, erase, gc_from_raw, rebrand, rebrand_ref,
+    Trace, Tracer, ValueCell, Weak, WordSlot, gc_from_raw,
 };
+pub(crate) use gc::{erase, rebrand, rebrand_ref};
 pub use handle::{ContextBrand, ValueBrand};
 pub(crate) use isolate::HeapLimit;
 pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Parked};
@@ -70,8 +71,8 @@ pub use property::{Descriptor, Integrity, Key, PropertyKey};
 pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Visiting};
 pub use shape::{Attrs, Dict, Props, Shape, ShapeBrand, ShapeKey, ShapeRef};
 pub use stack::{CallSite, Captured};
-pub use store::{ElementRun, Store, StorePath, ValueArray, indexed_stamp_addr};
+pub use store::{ElementRun, Store, StorePath, ValueArray};
 pub use terminate::{Answer, IsolateHandle, Termination, Wake};
-pub use typed::{Element, canonical_numeric, f16_to_f64, f64_to_f16};
+pub use typed::{Element, f16_to_f64, f64_to_f16};
 pub use value::{Value, ValueBits, ValueKind, ValueTag};
 pub use weak::{ObjectBrand, RegistryCell, SymbolBrand, WeakState, WeakTable, WeakTarget};

@@ -262,7 +262,7 @@ impl<'scope> Value<'scope> {
     }
 
     #[inline]
-    pub fn is_plain_slot(self) -> bool {
+    pub(crate) fn is_plain_slot(self) -> bool {
         self.as_accessor().is_none() && self.as_lazy().is_none()
     }
 
@@ -272,7 +272,7 @@ impl<'scope> Value<'scope> {
     }
 
     #[inline]
-    pub fn as_accessor(self) -> Option<ScopeLocal<'scope, crate::Accessor<'scope>>> {
+    pub(crate) fn as_accessor(self) -> Option<ScopeLocal<'scope, crate::Accessor<'scope>>> {
         (self.bits >> ValueBits::TAG_SHIFT == ValueBits::boxed(ValueTag::ACCESSOR, 0) >> ValueBits::TAG_SHIFT).then(|| unsafe { gc_from_raw(Self::address(self.bits & ValueBits::PAYLOAD)) })
     }
 
@@ -303,7 +303,7 @@ impl ValueTag {
     pub const OBJECT: u8 = 10;
     pub const ACCESSOR: u8 = 11;
     pub const CONTEXT: u8 = 12;
-    pub const SIZE: usize = 8;
+    pub(crate) const SIZE: usize = 8;
 }
 
 const _: () = assert!(core::mem::size_of::<Value<'static>>() == ValueTag::SIZE);

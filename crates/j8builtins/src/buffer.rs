@@ -238,7 +238,7 @@ impl Buffers {
     }
 
     fn global_ctor<'scope>(a: &Scope<'scope, '_>, name: &str) -> Value<'scope> {
-        a.context.global.borrow().own(a.mc, name).unwrap_or_default()
+        a.context.global.own(a.mc, name).unwrap_or_default()
     }
 
     fn slice_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], shared: bool) -> Result<Value<'scope>, Error> {

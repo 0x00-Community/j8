@@ -16,10 +16,6 @@ pub(crate) fn indexed_stamp() -> u64 {
     INDEXED_STAMP.load(Ordering::Relaxed)
 }
 
-pub fn indexed_stamp_addr() -> u64 {
-    u64::try_from(core::ptr::from_ref(&INDEXED_STAMP).addr()).expect("the stamp counter's address fits in a machine word")
-}
-
 const FAN: usize = 128;
 
 const FAN_BITS: u32 = FAN.trailing_zeros();
@@ -148,9 +144,9 @@ impl<'scope> Store<'scope> {
         self.tail_slot().set(mc.gc_scope(), Some(leaf.0));
     }
 
-    pub const NODE_MARK: usize = NODE;
-    pub const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
-    pub const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
+    pub(crate) const NODE_MARK: usize = NODE;
+    pub(crate) const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
+    pub(crate) const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
 
     pub fn path(self, i: usize) -> Option<StorePath> {
         let head = self.head();
@@ -241,7 +237,7 @@ impl<'scope> Store<'scope> {
         Self::node(mc, level + 1, Some(self)).grown(mc, need, len)
     }
 
-    pub fn from_values(mc: &Mutation<'scope>, values: &[Value<'scope>]) -> Option<Self> {
+    pub(crate) fn from_values(mc: &Mutation<'scope>, values: &[Value<'scope>]) -> Option<Self> {
         if values.is_empty() {
             return None;
         }
@@ -278,7 +274,7 @@ impl<'scope> Store<'scope> {
         self.0
     }
 
-    pub unsafe fn from_gc(g: ScopeLocal<'scope, Erased>) -> Self {
+    pub(crate) unsafe fn from_gc(g: ScopeLocal<'scope, Erased>) -> Self {
         Self(g)
     }
 }
@@ -325,8 +321,8 @@ impl<'scope> ElementRun<'scope> {
 }
 
 impl<'scope> ValueArray<'scope> {
-    pub const LEN_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, len);
-    pub const ROOT_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, root);
+    pub(crate) const LEN_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, len);
+    pub(crate) const ROOT_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, root);
 
     #[inline]
     pub fn len(&self) -> usize {

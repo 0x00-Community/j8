@@ -73,7 +73,7 @@ pub struct CreateParams {
 }
 
 impl CreateParams {
-    pub const DEFAULT_STACK_SIZE: usize = 984 << 10;
+    pub(crate) const DEFAULT_STACK_SIZE: usize = 984 << 10;
 }
 
 const COLLECT_FRACTION: usize = 2;

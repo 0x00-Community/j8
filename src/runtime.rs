@@ -174,7 +174,7 @@ impl<'p> Runtime<'p> {
             }
             let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, &format!("{holder} is not an object"))) };
             let v = value.into_js(a)?;
-            o.borrow_mut(a.mc).define(key, j8framework::Property::data(v));
+            o.define(a.mc, key, j8framework::Property::data(v));
             Ok(())
         })
     }

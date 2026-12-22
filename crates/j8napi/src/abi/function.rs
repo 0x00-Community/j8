@@ -35,7 +35,7 @@ napi! {
         let name = Env::label(utf8name, length)?;
         let ctor = env.function(a, &name, cb, data, true);
         let proto = a.object();
-        proto.borrow_mut(a.mc).define("constructor", Property::hidden(ctor.into()));
+        proto.define(a.mc, "constructor", Property::hidden(ctor.into()));
         let fixed = Descriptor { value: Some(proto.into()), writable: Some(false), enumerable: Some(false), configurable: Some(false), ..Descriptor::default() };
         env.js(a.define_property_or_throw(ctor, Key::Str("prototype"), fixed))?;
         for p in Ffi::slice(properties, property_count)? {

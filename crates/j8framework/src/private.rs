@@ -6,7 +6,7 @@ use crate::ScopeLocal;
 use crate::{Error, ErrorKind, JsObject, JsSymbol, Property, Scope, Slot, SymbolData, Value};
 
 impl<'scope> Scope<'scope, '_> {
-    pub fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
+    pub(crate) fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
         match key.kind() {
             ValueKind::Symbol(s) if s.private => Some(s),
             _ => None,
@@ -59,10 +59,10 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn private_define(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>, prop: Property<'scope>) -> Result<(), Error> {
+    pub(crate) fn private_define(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>, prop: Property<'scope>) -> Result<(), Error> {
         let o = self.private_holder(obj, key, "define")?;
         let existing = Self::private_lookup(o, key);
-        if existing.is_none() && o.borrow().non_extensible() {
+        if existing.is_none() && o.non_extensible() {
             return Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot define private field {} on a non-extensible object", Self::private_label(key))));
         }
         let merged = match (existing, prop.slot) {
@@ -80,7 +80,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok(())
     }
 
-    pub fn private_has(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<bool, Error> {
+    pub(crate) fn private_has(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<bool, Error> {
         match obj.kind() {
             ValueKind::Object(o) => Ok(Self::private_lookup(o, key).is_some()),
             _ => {

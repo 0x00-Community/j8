@@ -276,7 +276,7 @@ impl Executor<'_> {
         }
         let meta = ObjectData::default().alloc(a.mc);
         let url = a.modules()[m as usize].path;
-        meta.borrow_mut(a.mc).set("url", url.into());
+        meta.set(a.mc, "url", url.into());
         a.update_module(m, |r| r.meta = Some(meta));
         Ok(meta.into())
     }

@@ -811,7 +811,7 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(proto, name, f, n);
         }
-        let utc = proto.borrow().own(self.mc, "toUTCString").unwrap_or_default();
+        let utc = proto.own(self.mc, "toUTCString").unwrap_or_default();
         self.set(proto, "toGMTString", utc);
         let tp = r.named_native(self.mc, Dates::to_primitive, "[Symbol.toPrimitive]", 1);
         proto.borrow_mut(self.mc).define_symbol(r.symbols.to_primitive, Property { slot: Slot::Data(tp.into()), enumerable: false, writable: false, configurable: true });

@@ -18,7 +18,7 @@ pub struct Profiler {
 }
 
 impl Profiler {
-    pub fn enable(&mut self, on: bool) {
+    pub(crate) fn enable(&mut self, on: bool) {
         self.enabled = on;
     }
 

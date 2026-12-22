@@ -236,7 +236,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn run_job(&mut self, job: Job<'scope>) -> Result<(), Error> {
+    pub(crate) fn run_job(&mut self, job: Job<'scope>) -> Result<(), Error> {
         self.run_job_in(job, false)
     }
 

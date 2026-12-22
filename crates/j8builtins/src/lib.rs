@@ -92,7 +92,7 @@ struct Installer<'r, 'scope> {
 
 impl<'scope> Installer<'_, 'scope> {
     fn set(&self, target: JsObject<'scope>, name: &str, v: Value<'scope>) {
-        target.borrow_mut(self.mc).define(name, j8framework::Property::hidden(v));
+        target.define(self.mc, name, j8framework::Property::hidden(v));
     }
 
     fn method(&self, target: JsObject<'scope>, name: &str, f: j8framework::NativeFn, n: u32) {
@@ -122,7 +122,7 @@ impl<'scope> Installer<'_, 'scope> {
     }
 
     fn install_constructor(&self, ctor: JsObject<'scope>, name: &str, proto: JsObject<'scope>) -> JsObject<'scope> {
-        ctor.borrow_mut(self.mc).define("prototype", j8framework::Property { slot: j8framework::Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", j8framework::Property { slot: j8framework::Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());
         self.set(self.context.global, name, ctor.into());
         ctor
@@ -130,7 +130,7 @@ impl<'scope> Installer<'_, 'scope> {
 
     fn tags(&self) {
         let r = self.context;
-        let global = |name: &str| r.global.borrow().own(self.mc, name).and_then(j8framework::Value::as_object);
+        let global = |name: &str| r.global.own(self.mc, name).and_then(j8framework::Value::as_object);
         let mut tagged = alloc::vec![
             (r.symbol_proto, "Symbol"),
             (r.bigint_proto, "BigInt"),
@@ -170,7 +170,7 @@ impl<'scope> Installer<'_, 'scope> {
 
     fn getter(&self, target: JsObject<'scope>, name: &str, f: j8framework::NativeFn) {
         let g = self.context.named_native(self.mc, f, &alloc::format!("get {name}"), 0);
-        target.borrow_mut(self.mc).define(name, j8framework::Property { slot: j8framework::Slot::Accessor { get: Some(g), set: None }, enumerable: false, writable: false, configurable: true });
+        target.define(self.mc, name, j8framework::Property { slot: j8framework::Slot::Accessor { get: Some(g), set: None }, enumerable: false, writable: false, configurable: true });
     }
 
     fn text(&self, s: &str) -> Value<'scope> {

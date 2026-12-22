@@ -222,7 +222,7 @@ impl Loaded {
     }
 
     fn note_instance(&self, o: JsObject<'_>) {
-        self.instance_size.set(u8::try_from(o.borrow().props().len()).unwrap_or(u8::MAX));
+        self.instance_size.set(u8::try_from(o.props().len()).unwrap_or(u8::MAX));
     }
 
     fn code(&self) -> Code {
@@ -1093,7 +1093,7 @@ impl Executor<'_> {
             let p = a.object();
             match loaded.prototype_shape.get() {
                 Some(shape) => p.fill(a.mc, unsafe { shape.handle() }, [Slot::Data(fo.into())]),
-                None => p.borrow_mut(a.mc).define("constructor", Property::hidden(fo.into())),
+                None => p.define(a.mc, "constructor", Property::hidden(fo.into())),
             }
             Self::remember_shape(&loaded.prototype_shape, p, 1);
             Some((p, !loaded.class_constructor))
@@ -1104,11 +1104,10 @@ impl Executor<'_> {
             Some(shape) => fo.fill(a.mc, unsafe { shape.handle() }, [Slot::Data(length), Slot::Data(name)].into_iter().chain(prototype.map(|(p, _)| Slot::Data(p.into())))),
             None => {
                 let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
-                let d = fo.borrow_mut(a.mc);
-                d.define("length", prop(length));
-                d.define("name", prop(name));
+                fo.define(a.mc, "length", prop(length));
+                fo.define(a.mc, "name", prop(name));
                 if let Some((p, writable)) = prototype {
-                    d.define("prototype", Property { slot: Slot::Data(p.into()), enumerable: false, writable, configurable: false });
+                    fo.define(a.mc, "prototype", Property { slot: Slot::Data(p.into()), enumerable: false, writable, configurable: false });
                 }
             }
         }
@@ -1128,7 +1127,7 @@ impl Executor<'_> {
             }
             None => {
                 for (key, v) in &b.properties {
-                    ob.borrow_mut(a.mc).define(key, Property::data(value(v)));
+                    ob.define(a.mc, key, Property::data(value(v)));
                 }
             }
         }
@@ -1244,7 +1243,7 @@ impl Executor<'_> {
         while let Some(c) = e {
             if let Some(ext) = c.extension {
                 let with = c.shape.is_some_and(|s| self.context_shape(s).kind == ContextKind::With);
-                let has = if with { a.has_property(Value::Object(ext), name)? } else { ext.borrow().get_own(a.mc, name).is_some() };
+                let has = if with { a.has_property(Value::Object(ext), name)? } else { ext.get_own(a.mc, name).is_some() };
                 if has && !(with && Self::unscopable(a, ext, name)?) {
                     return Ok(if with { Found::With(ext) } else { Found::Object(ext) });
                 }
@@ -1385,7 +1384,7 @@ impl Executor<'_> {
         }
         let (existing, extensible) = {
             let g = target.borrow();
-            (g.get_own(a.mc, name), !g.non_extensible())
+            (g.object().get_own(a.mc, name), !g.object().non_extensible())
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
@@ -1422,11 +1421,11 @@ impl Executor<'_> {
         if ScopeLocal::ptr_eq(target, a.context.global) && self.script_slot(a, name).is_some() {
             return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
         }
-        let existing = target.borrow().get_own(a.mc, name);
+        let existing = target.get_own(a.mc, name);
         match (existing, value) {
             (Some(_), None) => {}
             (Some(p), Some(v)) if !p.configurable => a.put_named(Value::Object(target), name, v, false)?,
-            (_, v) => target.borrow_mut(a.mc).define(name, Property { slot: Slot::Data(v.unwrap_or_default()), enumerable: true, writable: true, configurable: true }),
+            (_, v) => target.define(a.mc, name, Property { slot: Slot::Data(v.unwrap_or_default()), enumerable: true, writable: true, configurable: true }),
         }
         Ok(())
     }
@@ -1439,7 +1438,7 @@ impl Executor<'_> {
             }
             let (existing, extensible) = {
                 let g = a.context.global.borrow();
-                (g.get_own(a.mc, name), !g.non_extensible())
+                (g.object().get_own(a.mc, name), !g.object().non_extensible())
             };
             match existing {
                 Some(p) if d.function.is_some() && !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
@@ -1452,7 +1451,7 @@ impl Executor<'_> {
         for d in decls {
             let name = &*d.name;
             let global = a.context.global;
-            let existing = global.borrow().get_own(a.mc, name);
+            let existing = global.get_own(a.mc, name);
             let value = d.function.map(|n| {
                 let closure = Closure::new(FuncId(base + n), env);
                 Value::Object(self.function_object(a, closure))
@@ -1464,7 +1463,7 @@ impl Executor<'_> {
                 (Some(p), Some(_)) if p.configurable => fresh,
                 (Some(p), Some(v)) => Property { slot: Slot::Data(v), ..p },
             };
-            global.borrow_mut(a.mc).define(name, prop);
+            global.define(a.mc, name, prop);
         }
         Ok(())
     }
@@ -1477,7 +1476,7 @@ impl Executor<'_> {
         }
         for n in &shape.names {
             let name = &*n.name;
-            let restricted = a.context.global.borrow().get_own(a.mc, name).is_some_and(|p| !p.configurable);
+            let restricted = a.context.global.get_own(a.mc, name).is_some_and(|p| !p.configurable);
             if self.script_slot(a, name).is_some() || restricted {
                 return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
             }
@@ -1489,7 +1488,7 @@ impl Executor<'_> {
             v
         });
         for n in &shape.names {
-            a.context.script_scope.borrow_mut(a.mc).define(&n.name, Property::data(Value::Undefined));
+            a.context.script_scope.define(a.mc, &n.name, Property::data(Value::Undefined));
         }
         Ok(Some(env))
     }
@@ -1838,17 +1837,17 @@ impl Executor<'_> {
         let hidden = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: true, configurable: true };
         for (i, &v) in args.iter().enumerate() {
             let k = alloc::string::String::from(ryu_js::Buffer::new().format(f64::from(u32::try_from(i).unwrap_or(u32::MAX))));
-            o.borrow_mut(a.mc).define(&k, Property::data(v));
+            o.define(a.mc, &k, Property::data(v));
         }
         let len = f64::from(u32::try_from(args.len()).unwrap_or(u32::MAX));
         let values = a.get_symbol(Value::Object(a.context.array_proto), a.context.symbols.iterator, Value::Undefined)?;
         let mut dd = o.borrow_mut(a.mc);
-        dd.define("length", hidden(len.into()));
+        o.define(a.mc, "length", hidden(len.into()));
         if strict {
             let thrower = a.context.named_native(a.mc, Self::throw_type_error, "", 0);
-            dd.define("callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
+            o.define(a.mc, "callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
         } else {
-            dd.define("callee", hidden(callee));
+            o.define(a.mc, "callee", hidden(callee));
         }
         dd.define_symbol(a.context.symbols.iterator, hidden(values));
         drop(dd);
@@ -1881,10 +1880,10 @@ impl Executor<'_> {
         let arg = |n: usize| args.get(n).copied().unwrap_or_default();
         let Some(ctor) = arg(1).as_object() else { unreachable!("a class constructor") };
         let (proto_parent, ctor_parent) = a.class_heritage(arg(2))?;
-        ctor.borrow_mut(a.mc).set_proto(Some(ctor_parent));
+        ctor.set_proto(a.mc, Some(ctor_parent));
         let proto = ObjectData { proto: proto_parent, ..ObjectData::default() }.alloc(a.mc);
-        ctor.borrow_mut(a.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
-        proto.borrow_mut(a.mc).define("constructor", Property::hidden(ctor.into()));
+        ctor.define(a.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        proto.define(a.mc, "constructor", Property::hidden(ctor.into()));
         let mut next = 3;
         for m in &b.members {
             let key = match &m.name {

@@ -42,7 +42,7 @@ impl Trap {
 }
 
 impl<'scope> Scope<'scope, '_> {
-    pub fn proxy_parts(&self, o: JsObject<'scope>) -> Option<Result<(JsObject<'scope>, JsObject<'scope>), Error>> {
+    pub(crate) fn proxy_parts(&self, o: JsObject<'scope>) -> Option<Result<(JsObject<'scope>, JsObject<'scope>), Error>> {
         if o.is_plain() {
             return None;
         }
@@ -64,7 +64,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn key_value(&self, key: Key<'_, 'scope>) -> Value<'scope> {
+    pub(crate) fn key_value(&self, key: Key<'_, 'scope>) -> Value<'scope> {
         match key {
             Key::Str(s) => self.string(s).into(),
             Key::Sym(s) => s.into(),
@@ -164,26 +164,26 @@ impl<'scope> Scope<'scope, '_> {
         Ok(Some(full))
     }
 
-    pub fn from_partial_descriptor(&mut self, d: &Descriptor<'scope>) -> Value<'scope> {
+    pub(crate) fn partial_descriptor_object(&mut self, d: &Descriptor<'scope>) -> Value<'scope> {
         let o = self.object();
         let data = o.borrow_mut(self.mc);
         if let Some(v) = d.value {
-            data.set("value", v);
+            o.set(self.mc, "value", v);
         }
         if let Some(w) = d.writable {
-            data.set("writable", w.into());
+            o.set(self.mc, "writable", w.into());
         }
         if let Some(g) = d.get {
-            data.set("get", g.map_or(Value::Undefined, Value::Object));
+            o.set(self.mc, "get", g.map_or(Value::Undefined, Value::Object));
         }
         if let Some(s) = d.set {
-            data.set("set", s.map_or(Value::Undefined, Value::Object));
+            o.set(self.mc, "set", s.map_or(Value::Undefined, Value::Object));
         }
         if let Some(e) = d.enumerable {
-            data.set("enumerable", e.into());
+            o.set(self.mc, "enumerable", e.into());
         }
         if let Some(c) = d.configurable {
-            data.set("configurable", c.into());
+            o.set(self.mc, "configurable", c.into());
         }
         drop(data);
         o.into()
@@ -192,7 +192,7 @@ impl<'scope> Scope<'scope, '_> {
     pub(crate) fn proxy_define_own_property(&mut self, target: JsObject<'scope>, handler: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>) -> Result<bool, Error> {
         let Some(trap) = self.trap(handler, Trap::DefineProperty)? else { return self.define_own_property(target, key, desc) };
         let k = self.key_value(key);
-        let d = self.from_partial_descriptor(&desc);
+        let d = self.partial_descriptor_object(&desc);
         let r = self.call(trap, handler.into(), &[target.into(), k, d])?;
         if !self.to_boolean(r) {
             return Ok(false);

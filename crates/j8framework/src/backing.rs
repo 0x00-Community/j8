@@ -76,13 +76,6 @@ impl Backing {
         Some(Self::Owned(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()))
     }
 
-    pub fn into_vec(self) -> Vec<u8> {
-        match self {
-            Self::Owned(v) => v,
-            other => other.to_vec(),
-        }
-    }
-
     pub fn shared(&self) -> Option<&Arc<SharedMemory>> {
         match self {
             Self::Shared(s) => Some(s),
