@@ -1438,9 +1438,9 @@ dependencies = [
 
 [[package]]
 name = "paragc"
-version = "0.8.3"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fc8add8b8e6e29e7fa23374eac8a97135a1e5bebf087b601fa946db3994f12b"
+checksum = "4d8f3788b2515172558da76df8698bee01b34892afd0bd92f95b3c7b62fe4386"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
@@ -1451,9 +1451,9 @@ dependencies = [
 
 [[package]]
 name = "paragc-macros"
-version = "0.8.3"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7008b00da8a0792865ada57ba98e618de18268694985c2453a5923e83ed470c7"
+checksum = "8b69444f003b173e61072b6f6d5a24da3e89ccd94a4800423521de68b1cc080b"
 dependencies = [
  "proc-macro2",
  "quote",
