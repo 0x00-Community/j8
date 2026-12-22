@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, ObjectData, Property, Scope, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsString, Key, ObjectData, Property, PropertyKey, Scope, ShapeRef, Slot, SmallStr, Value};
 
 use crate::{Args, Installer};
 
@@ -465,16 +465,22 @@ impl<'scope> Writer<'scope> {
         quote_from(out, s, i);
     }
 
-    fn keys(o: JsObject<'scope>) -> Vec<(SmallStr, Option<usize>)> {
-        let d = o.borrow();
-        let mut keys = Vec::new();
-        if o.is_array() {
-            keys.extend((0..o.elements().len()).map(|i| (j8framework::number_text(f64::from(u32::try_from(i).unwrap_or(u32::MAX))), None)));
+    /// The enumerable own properties of what is written as an object, with where each is when it can be read from there.
+    fn keys(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<Vec<(SmallStr, Option<usize>)>, Error> {
+        if !o.get().has_ordinary_properties() {
+            let mut keys = Vec::new();
+            for k in a.own_property_keys(o)? {
+                if let PropertyKey::String(s) = k
+                    && a.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable)
+                {
+                    keys.push((SmallStr::from(&**s), None));
+                }
+            }
+            return Ok(keys);
         }
-        let props = d.object().props();
-        let direct = o.get().is_plain() && !props.is_dict();
-        keys.extend(props.listed().into_iter().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
-        keys
+        let props = o.get().props();
+        let direct = !props.is_dict();
+        Ok(props.listed().into_iter().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))).collect())
     }
 
     #[cold]
@@ -587,7 +593,7 @@ impl<'scope> Writer<'scope> {
 
     fn write_value(&mut self, a: &mut Scope<'scope, '_>, v: Value<'scope>, out: &mut String) -> Result<bool, Error> {
         a.check_stop()?;
-        match v.kind() {
+        match Self::unwrapped(a, v)?.kind() {
             ValueKind::Null => out.push_str("null"),
             ValueKind::Number(x) if !x.is_finite() => out.push_str("null"),
             ValueKind::Bool(true) => out.push_str("true"),
@@ -610,6 +616,33 @@ impl<'scope> Writer<'scope> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// What an object made of a primitive stands for; anything else itself.
+    #[inline]
+    fn unwrapped(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        if v.as_object().is_none() {
+            return Ok(v);
+        }
+        let inner = v.unwrapped();
+        if inner.as_object().is_some() { Ok(v) } else { Self::unwrap(a, v, inner) }
+    }
+
+    #[inline(never)]
+    fn unwrap(a: &mut Scope<'scope, '_>, v: Value<'scope>, inner: Value<'scope>) -> Result<Value<'scope>, Error> {
+        Ok(match inner.kind() {
+            ValueKind::String(_) => a.to_string(v)?.into(),
+            ValueKind::Number(_) => a.to_number(v)?.into(),
+            ValueKind::Bool(_) | ValueKind::BigInt(_) => inner,
+            _ => v,
+        })
+    }
+
+    /// The length of what is written as an array.
+    fn array_len(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<u32, Error> {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a length is an integer from 0")]
+        let n = a.length_of_array_like(o.into())? as u64;
+        u32::try_from(n).map_err(|_| a.string_too_long())
     }
 
     /// Quote a string value, refusing it before writing when it would take the output past [`OUT_MAX`]. Strings are what makes the output long fast (an
@@ -671,7 +704,7 @@ impl<'scope> Writer<'scope> {
     }
 
     fn object_keys(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
-        let keys = Self::keys(o);
+        let keys = Self::keys(a, o)?;
         let shape = o.get().props().shape_id();
         for (k, at) in keys {
             let read = at.filter(|_| shape.is_some() && o.get().props().shape_id() == shape).and_then(|i| o.get().props().read_data(i));
@@ -759,7 +792,7 @@ impl<'scope> Writer<'scope> {
         let mut first = true;
         if self.allow.is_some() {
             self.object_allow(a, o, out, &mut first)?;
-        } else if self.replacer.is_none() && !o.is_array() && o.get().is_plain() && !o.get().props().is_dict() && o.get().props().shape_id().is_some() {
+        } else if self.replacer.is_none() && o.get().has_ordinary_properties() && !o.get().props().is_dict() && o.get().props().shape_id().is_some() {
             self.object_cached(a, o, out, &mut first)?;
         } else {
             self.object_keys(a, o, out, &mut first)?;
@@ -910,12 +943,7 @@ impl<'scope> Writer<'scope> {
             self.indent.push_str(&self.gap);
         }
         let dense = Self::dense_len(o);
-        let len = if let Some(n) = dense {
-            n
-        } else {
-            let n = a.get_named(o.into(), "length")?;
-            a.to_uint32(n)?
-        };
+        let len = if let Some(n) = dense { n } else { Self::array_len(a, o)? };
         out.push('[');
         for i in 0..len {
             let before = out.len();
@@ -972,9 +1000,17 @@ impl Json {
         a.check_stack()?;
         let v = a.get_named(holder, &key)?;
         if let Some(o) = v.as_object() {
-            let keys = Writer::keys(o);
-            for (k, _) in keys {
-                let k = a.string(&k);
+            let keys = if a.is_array(v)? { None } else { Some(Writer::keys(a, o)?) };
+            let n = match &keys {
+                Some(keys) => u32::try_from(keys.len()).map_err(|_| a.string_too_long())?,
+                None => Writer::array_len(a, o)?,
+            };
+            for i in 0..n {
+                a.check_stop()?;
+                let k = match &keys {
+                    Some(keys) => a.string(&keys[i as usize].0),
+                    None => a.string(fmt_index(i, &mut [0; 10])),
+                };
                 let nv = Self::revive(a, v, k, reviver)?;
                 if nv == Value::Undefined {
                     a.delete(v, &k)?;
@@ -990,12 +1026,12 @@ impl Json {
         let (replacer, allow) = match args.at(1).kind() {
             f if a.is_callable(Value::from(f)) => (Some(Value::from(f)), None),
             ValueKind::Object(o) if a.is_array(o.into())? => {
-                let items = a.to_list(Value::Object(o))?;
                 let mut keys: Vec<JsString<'scope>> = Vec::new();
-                for item in items {
-                    let k = match item.kind() {
-                        ValueKind::String(s) => Some(s),
-                        ValueKind::Number(_) => Some(a.to_string(item)?),
+                for i in 0..Writer::array_len(a, o)? {
+                    a.check_stop()?;
+                    let item = a.get_named(o.into(), fmt_index(i, &mut [0; 10]))?;
+                    let k = match item.unwrapped().kind() {
+                        ValueKind::String(_) | ValueKind::Number(_) => Some(a.to_string(item)?),
                         _ => None,
                     };
                     if let Some(k) = k
@@ -1008,7 +1044,7 @@ impl Json {
             }
             _ => (None, None),
         };
-        let gap = match args.at(2).kind() {
+        let gap = match Writer::unwrapped(a, args.at(2))?.kind() {
             ValueKind::Number(n) => {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, MAX_GAP]")]
                 let n = libm::trunc(n.clamp(0.0, 10.0)) as usize;

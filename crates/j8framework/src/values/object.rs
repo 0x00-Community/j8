@@ -684,8 +684,9 @@ impl<'scope> Object<'scope> {
         self.class() & Class::ARRAY != 0
     }
 
+    /// Whether its properties are those it was given, and in `props`: no elements, no characters, no traps.
     #[inline]
-    pub(crate) fn has_ordinary_properties(&self) -> bool {
+    pub fn has_ordinary_properties(&self) -> bool {
         self.class() & Class::ORDINARY != 0
     }
 
@@ -697,6 +698,12 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn is_callable(&self) -> bool {
         self.class() & Class::CALLABLE != 0
+    }
+
+    /// Whether it is of a kind that has data of its own, as one made of a primitive is.
+    #[inline]
+    pub(crate) fn has_data(&self) -> bool {
+        self.data.has_value()
     }
 
     fn raise_sparse_length(&self, n: u32) {
