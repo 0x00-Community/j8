@@ -438,3 +438,7 @@ path = "tests/poly_cache.rs"
 [[test]]
 name = "named_length"
 path = "tests/named_length.rs"
+
+[[test]]
+name = "direct_calls"
+path = "tests/direct_calls.rs"

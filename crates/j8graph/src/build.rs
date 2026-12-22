@@ -2050,7 +2050,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.codes.push(t);
             if tf.plain()
                 && !tf.class_constructor()
-                && let Some(this) = self.receiver(st, tf, this)
+                && let Some(this) = self.receiver(act, st, tf, this, pc)
             {
                 let p = self.checked_callee(act, st, callee, t, pc);
                 if self.inlinable(act, tf, pc) {
@@ -2152,7 +2152,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn receiver(&mut self, st: &St, tf: Function<'_>, this: V) -> Option<V> {
+    /// What `tf` finds as its receiver. A sloppy function gets the global object for an undefined one, and an object as it is;
+    /// for a primitive, which each call wraps, the code is left, and compiled again with the general call.
+    fn receiver(&mut self, act: &Act<'e>, st: &mut St, tf: Function<'_>, this: V, pc: usize) -> Option<V> {
         if !tf.wraps_this() || matches!(self.g.rep(this), Rep::Ptr) || Self::is_virtual(st, this) {
             return Some(this);
         }
@@ -2161,6 +2163,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let g = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
                 Some(g)
             }
+            None if self.g.rep(this) == Rep::Word => Some(self.object(act, st, this, pc)),
             _ => None,
         }
     }
