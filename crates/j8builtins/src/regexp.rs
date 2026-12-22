@@ -423,8 +423,11 @@ impl Regexps {
                 continue;
             }
             out.extend_from_slice(&points[copied..at]);
-            let all: String = sharing().map(|(i, _)| alloc::format!("\\{i}")).collect();
-            out.extend(alloc::format!("(?:{all})").chars().map(u32::from));
+            out.extend("(?:".chars().map(u32::from));
+            for (i, _) in sharing() {
+                out.extend(alloc::format!("\\{i}").chars().map(u32::from));
+            }
+            out.push(u32::from(')'));
             copied = at + 4 + n.len();
         }
         if copied == 0 {
