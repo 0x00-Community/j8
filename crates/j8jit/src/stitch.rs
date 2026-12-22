@@ -48,6 +48,7 @@ enum St {
     StoreCellAddr,
     ContextCell,
     Poll,
+    GlobalStored,
     Global,
     Enter,
     Helper(u8, bool, bool),
@@ -96,7 +97,7 @@ impl St {
         for c in CONDS {
             out.extend([St::CmpInt(c), St::CmpWord(c), St::CmpFloat(c)]);
         }
-        out.extend([St::LoadWord(false), St::LoadWord(true), St::Load32, St::StoreCell, St::StoreCellAddr, St::ContextCell, St::Poll, St::Global, St::Enter]);
+        out.extend([St::LoadWord(false), St::LoadWord(true), St::Load32, St::StoreCell, St::StoreCellAddr, St::ContextCell, St::Poll, St::GlobalStored, St::Global, St::Enter]);
         for throws in [false, true] {
             for result in [false, true] {
                 out.extend((0..=HELPER_REGS).map(|n| St::Helper(n, throws, result)));
@@ -510,6 +511,13 @@ impl Tpl {
                 self.exit_if(&stop, 0);
                 self.stmt(&format!("llvm.br {done}"));
                 let _ = writeln!(self.out, "  {done}:");
+            }
+            St::GlobalStored => {
+                let epoch = self.load("%ctx", Self::field(Ctx::EPOCH), "i64");
+                let one = self.c64(1);
+                let next = self.bin("add", &epoch, &one, "i64");
+                let p = self.at("%ctx", Self::field(Ctx::EPOCH));
+                self.stmt(&format!("llvm.store {next}, {p} : i64, !llvm.ptr"));
             }
             St::Global => {
                 let cache = self.hole(0);
@@ -1145,6 +1153,7 @@ impl<'g, 't> Stitch<'g, 't> {
                 let jumps = vec![self.exit(fs, Reason::Poll)];
                 self.emit(St::Poll, &[], None, Vec::new(), jumps)?;
             }
+            Op::GlobalStored => self.emit(St::GlobalStored, &[], None, Vec::new(), Vec::new())?,
             Op::Global(k, _, fs) => {
                 let id = self.helper_id(Helper::GlobalProbe(k), 1);
                 let jumps = vec![self.exit(fs, Reason::Func), self.exit(fs, Reason::Throw)];

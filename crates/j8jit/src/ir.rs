@@ -82,6 +82,8 @@ pub enum Helper {
     StoreCell,
     /// Global load by the instruction at a pc of a function, inside `typeof` or not.
     LoadGlobal(FuncId, u32, bool),
+    /// Global store by the instruction at a pc of a function.
+    StoreGlobal(FuncId, u32),
     GlobalProbe(u32),
     Binary(j8framework::BinaryOp),
     Concat,
@@ -117,6 +119,7 @@ impl Helper {
                 | Helper::LooseEquals
                 | Helper::InstanceOf
                 | Helper::LoadGlobal(..)
+                | Helper::StoreGlobal(..)
                 | Helper::GlobalProbe(_)
                 | Helper::Binary(_)
                 | Helper::Concat
@@ -132,7 +135,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }
@@ -181,6 +184,8 @@ pub enum Op {
     Enter(Fs),
     Global(u32, Option<FuncId>, Fs),
     Poll(Fs),
+    /// A global was stored in place: what is cached of globals (`Shared::epoch`) no longer holds.
+    GlobalStored,
     Jump(B),
     Branch(V, B, B),
     Return(V, u32),
@@ -195,7 +200,7 @@ impl Op {
     pub fn inputs(&self, out: &mut Vec<V>) {
         out.clear();
         match self {
-            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
             Op::Phi(v) => out.extend_from_slice(v),
             Op::Int(_, a, b, _) | Op::Float(_, a, b) | Op::CmpInt(_, a, b) | Op::CmpFloat(_, a, b) | Op::CmpWord(_, a, b) | Op::StoreCell(a, _, b) => out.extend([*a, *b]),
             Op::IntToFloat(a)
@@ -233,7 +238,7 @@ impl Op {
 
     pub fn map_inputs(&mut self, mut f: impl FnMut(V) -> V) {
         match self {
-            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
             Op::Phi(v) => v.iter_mut().for_each(|x| *x = f(*x)),
             Op::Int(_, a, b, _) | Op::Float(_, a, b) | Op::CmpInt(_, a, b) | Op::CmpFloat(_, a, b) | Op::CmpWord(_, a, b) | Op::StoreCell(a, _, b) => {
                 *a = f(*a);
@@ -301,7 +306,7 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) => true,
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::GlobalStored | Op::Enter(_) | Op::Global(..) => true,
             Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
@@ -492,6 +497,7 @@ impl Graph {
                     Op::StoreCellAddr(..) => "StoreCellAddr",
                     Op::Untag(_) => "Untag",
                     Op::Poll(_) => "Poll",
+                    Op::GlobalStored => "GlobalStored",
                     Op::Enter(_) => "Enter",
                     Op::Return(..) => "Return",
                     Op::Deopt(_) => "Deopt",

@@ -455,6 +455,14 @@ impl Executor<'_> {
         let name = Self::name_at(l, k);
         self.global_load(a, l.prepared().global_ic(pc), name, inside_typeof)
     }
+
+    /// Stores `v` in the global that the store at `pc` of `f` names.
+    pub fn jit_global_store<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, v: Value<'scope>) -> Result<(), Error> {
+        let l = self.function(f);
+        let w = l.func.code.insns[pc];
+        let name = Self::name_at(l, w.imm32() as usize);
+        self.global_store(a, l.prepared().global_ic(pc), name, v, w.op() == Some(Op::StoreGlobal))
+    }
 }
 
 impl Executor<'_> {

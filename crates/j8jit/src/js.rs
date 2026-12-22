@@ -11,7 +11,7 @@ use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
 use crate::arena::{Arena, Trampolines};
-use crate::build::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Kind};
+use crate::build::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Kind, Realm};
 use crate::codegen::{self, RETURNED, Reason, THREW};
 use crate::ir::{self, FrameState, Helper, Op, Rep, V};
 use crate::runtime::{self, Ctx};
@@ -187,6 +187,12 @@ impl Jit {
         at > self.stack_floor() + runtime::NATIVE_STACK / 4
     }
 
+    /// Machine code moved its epoch on to `e` (`Op::GlobalStored`): those given out later are past it, so that no two
+    /// states of the globals share one.
+    pub(crate) fn reach(&self, e: u64) {
+        self.epoch.set(self.epoch.get().max(e));
+    }
+
     pub(crate) fn bump(&self) -> u64 {
         let e = self.epoch.get() + 1;
         self.epoch.set(e);
@@ -340,7 +346,8 @@ impl Jit {
         let (global, scope) = (a.context.global, a.context.script_scope);
         let paths = move |g: bool, i: usize| if g { global.get().props().store_path(i) } else { scope.get().props().store_path(i) };
         let directs = build::directs_from(a);
-        let built = Builder::build(exe, hints, f, kind, &paths, &directs, self.debug.log).ok();
+        let realm = Realm { paths: &paths, directs: &directs, global: global.get().props().shape().map(ShapeKey::from) };
+        let built = Builder::build(exe, hints, f, kind, realm, self.debug.log).ok();
         drop(st);
         let built = built?;
         let (deopt_base, helper_base) = {
@@ -485,6 +492,7 @@ impl Jit {
             f(&raw mut *ctx, callee, words[0], words[1], words[2], words[3])
         };
         drop(depth);
+        self.reach(ctx.epoch);
         if core::mem::take(&mut ctx.resumed) {
             let threw = ctx.error.take();
             self.recycle(ctx);
@@ -509,6 +517,7 @@ impl Jit {
             f(&raw mut *ctx, window, header)
         };
         drop(depth);
+        self.reach(ctx.epoch);
         let r = match status {
             RETURNED => {
                 let v = unsafe { Value::from_bits(ctx.ret) };
