@@ -1684,6 +1684,12 @@ impl<'scope> Object<'scope> {
         self.class() & Class::ORDINARY != 0
     }
 
+    /// Whether it is of a kind that has data of its own, as one made of a primitive is.
+    #[inline]
+    pub(crate) fn has_data(&self) -> bool {
+        self.data.has_value()
+    }
+
     #[inline]
     pub fn is_plain(&self) -> bool {
         self.class() & Class::PLAIN != 0
