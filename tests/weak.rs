@@ -147,24 +147,38 @@ fn a_dead_token_does_not_keep_its_cell_and_a_dead_registry_does_not_run() {
     });
 }
 
-const KEYS: &str = "globalThis.keys = []; globalThis.wm = new WeakMap(); globalThis.ws = new WeakSet(); globalThis.values = []; \
-    for (let i = 0; i < 2000; i++) { const k = i % 2 ? {} : Symbol(); keys.push(k); wm.set(k, i); ws.add(k); } \
-    (function () { for (let i = 0; i < 2000; i++) { const v = {}; values.push(new WeakRef(v)); wm.set({}, v); ws.add({}); } })();";
+/// How much a script does. With a threshold below what a collection takes itself, nearly every call of a native collects: a
+/// tenth is still ten thousand collections, and all of it takes minutes in a debug build.
+fn rounds(threshold: Option<usize>, n: usize) -> usize {
+    if threshold.is_some() { n / 10 } else { n }
+}
+
+fn keys(threshold: Option<usize>) -> String {
+    let n = rounds(threshold, 2000);
+    format!(
+        "globalThis.keys = []; globalThis.wm = new WeakMap(); globalThis.ws = new WeakSet(); globalThis.values = []; \
+         for (let i = 0; i < {n}; i++) {{ const k = i % 2 ? {{}} : Symbol(); keys.push(k); wm.set(k, i); ws.add(k); }} \
+         (function () {{ for (let i = 0; i < {n}; i++) {{ const v = {{}}; values.push(new WeakRef(v)); wm.set({{}}, v); ws.add({{}}); }} }})();"
+    )
+}
 
 const FOUND: &str = "keys.every((k, i) => wm.get(k) === i && wm.has(k) && ws.has(k))";
 
-const GARBAGE: &str = "(function () { let n = 0; for (let i = 0; i < 20000; i++) n += new Array(16).fill(i).length; gc(); for (let i = 0; i < 10000; i++) n++; return n; })()";
+fn garbage(threshold: Option<usize>) -> String {
+    let n = rounds(threshold, 20000);
+    format!("(function () {{ let n = 0; for (let i = 0; i < {n}; i++) n += new Array(16).fill(i).length; gc(); for (let i = 0; i < 10000; i++) n++; return n; }})()")
+}
 
 #[test]
 fn weak_collections_find_their_keys_after_collections_move_them() {
     for (jit, threshold) in MODES {
         with_js(jit, threshold, |js| {
             let before = js.number("generation()");
-            js.run(KEYS);
-            js.run(GARBAGE);
+            js.run(&keys(threshold));
+            js.run(&garbage(threshold));
             assert!(js.number("generation()") > before, "collections ran inside the scripts: jit {jit} threshold {threshold:?}");
             assert!(js.truth(FOUND), "jit {jit} threshold {threshold:?}");
-            assert!(js.truth(&format!("const g = generation(); {GARBAGE}; generation() > g && {FOUND}")), "a collection in the same script: jit {jit} threshold {threshold:?}");
+            assert!(js.truth(&format!("const g = generation(); {}; generation() > g && {FOUND}", garbage(threshold))), "a collection in the same script: jit {jit} threshold {threshold:?}");
             js.collect();
             assert!(js.truth(FOUND), "after a full collection: jit {jit} threshold {threshold:?}");
             assert!(js.truth("keys.every(k => wm.delete(k) && !wm.has(k) && ws.delete(k) && !ws.has(k))"), "jit {jit} threshold {threshold:?}");
@@ -176,7 +190,7 @@ fn weak_collections_find_their_keys_after_collections_move_them() {
 fn a_weak_map_lets_go_of_the_value_of_a_dead_key() {
     for (jit, threshold) in MODES {
         with_js(jit, threshold, |js| {
-            js.run(KEYS);
+            js.run(&keys(threshold));
             js.collect();
             assert!(js.truth(FOUND), "the live keys stay: jit {jit} threshold {threshold:?}");
             js.collect();
