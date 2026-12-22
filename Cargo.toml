@@ -390,6 +390,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Most of the time a script with many live objects takes in a debug build is the collector's: tests/extreme.rs has three million. Its assertions stay
+[profile.dev.package.paragc]
+opt-level = 2
+debug = false
+debug-assertions = true
+overflow-checks = true
+
 # Matching in a debug build takes minutes on the texts of tests/big_objects.rs
 [profile.dev.package.regex-automata]
 opt-level = 2
