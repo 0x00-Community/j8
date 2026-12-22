@@ -1419,7 +1419,7 @@ mod atomics_wait {
                     }
                     assert_eq!(count, "0");
                     assert!(Instant::now() < deadline, "the other isolate never joined the waiter list");
-                    thread::yield_now();
+                    thread::sleep(Duration::from_millis(1));
                 }
                 assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0");
             });

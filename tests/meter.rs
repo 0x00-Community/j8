@@ -1,7 +1,7 @@
 //! Compute units: the host is asked when they run low and when they run out, and decides what becomes of the code.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use j8::{EventLoop, EventLoopSet, Meter, Usage, Verdict};
@@ -46,6 +46,9 @@ impl Way {
         }
     }
 }
+
+/// How long a test waits for what is to come at once.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn with_loop<R>(way: Way, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
@@ -127,25 +130,33 @@ fn whatever_runs_on_is_terminated_when_the_host_says_so() {
 
 #[test]
 fn code_waits_for_units_and_goes_on_where_it_was() {
+    let (pause, pauses) = mpsc::channel();
+    let end = pause.clone();
     metered(
         1,
-        |_| Verdict::Pause,
+        move |_| {
+            pause.send(true).expect("the test listens");
+            Verdict::Pause
+        },
         |rt, asked| {
             let purse = rt.purse();
             std::thread::scope(|s| {
-                let done = s.spawn(|| eval(rt, LONG));
-                let mut waits = 0;
-                while !done.is_finished() {
-                    if purse.is_paused() {
-                        let used = purse.left();
-                        std::thread::sleep(Duration::from_millis(5));
-                        assert_eq!(purse.left(), used, "nothing runs while it waits");
-                        waits += 1;
-                        assert!(waits < 1000);
-                        purse.add(1);
-                    }
-                    std::thread::yield_now();
+                let done = s.spawn(move || {
+                    let r = eval(rt, LONG);
+                    end.send(false).expect("the test listens");
+                    r
+                });
+                let (mut waits, mut asleep) = (0, 0);
+                while pauses.recv_timeout(PATIENCE).expect("it pauses or ends") {
+                    let left = purse.left();
+                    std::thread::sleep(Duration::from_millis(5));
+                    assert_eq!(purse.left(), left, "nothing runs while it waits");
+                    asleep += usize::from(purse.is_paused());
+                    waits += 1;
+                    assert!(waits < 1000);
+                    purse.add(1);
                 }
+                assert!(asleep > 0, "the purse tells that code waits");
                 assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
                 assert!(waits >= 3, "waited {waits} times");
             });
@@ -158,16 +169,17 @@ fn code_waits_for_units_and_goes_on_where_it_was() {
 fn waiting_code_can_be_terminated() {
     // The loop goes to sleep while the termination is asked for: each round meets it at another point
     for _ in 0..50 {
+        let (pause, pauses) = mpsc::channel();
         metered(
             1,
-            |_| Verdict::Pause,
+            move |_| {
+                pause.send(()).expect("the test listens");
+                Verdict::Pause
+            },
             |rt, _| {
-                let purse = rt.purse();
                 std::thread::scope(|s| {
                     let done = s.spawn(|| eval(rt, "for (;;);"));
-                    while !purse.is_paused() {
-                        std::thread::yield_now();
-                    }
+                    pauses.recv_timeout(PATIENCE).expect("it pauses");
                     assert!(!done.is_finished());
                     rt.handle().terminate();
                     assert!(matches!(done.join().unwrap(), Err(Error::Terminated)));
@@ -193,7 +205,8 @@ fn a_call_from_native_code_cannot_pause_and_says_so() {
 
 #[test]
 fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
-    let (give, given) = std::sync::mpsc::channel::<j8::Purse>();
+    let (give, given) = mpsc::channel::<j8::Purse>();
+    let (pause, pauses) = mpsc::channel();
     let mut purse = None;
     metered(
         6,
@@ -201,6 +214,7 @@ fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
             if u.cu <= 0 {
                 purse.get_or_insert_with(|| given.try_recv().expect("the purse was handed over")).add(50);
             }
+            pause.send(()).expect("the test listens");
             Verdict::Pause
         },
         |rt, asked| {
@@ -208,9 +222,7 @@ fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
             give.send(rt.purse()).expect("the host is there");
             std::thread::scope(|s| {
                 let done = s.spawn(|| eval(rt, LONG));
-                while !rt.purse().is_paused() {
-                    std::thread::yield_now();
-                }
+                pauses.recv_timeout(PATIENCE).expect("it pauses");
                 assert_eq!(asked.iter().map(|u| u.cu).collect::<Vec<_>>(), [2], "low, not out");
                 rt.purse().add(0);
                 assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
