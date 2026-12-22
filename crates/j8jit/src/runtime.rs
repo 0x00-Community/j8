@@ -156,6 +156,7 @@ unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
         Rep::Ctx if bits & ValueBits::PAYLOAD == 0 => Value::Undefined,
         Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
         Rep::Word | Rep::None => unsafe { val(bits) },
+        Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
     }
 }
 

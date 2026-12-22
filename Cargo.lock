@@ -832,6 +832,7 @@ name = "j8codegen"
 version = "0.7.0"
 dependencies = [
  "clear-cache",
+ "j8bytecode",
  "j8framework",
  "j8ir",
  "libc",
@@ -906,6 +907,7 @@ dependencies = [
 name = "j8ir"
 version = "0.7.0"
 dependencies = [
+ "j8bytecode",
  "j8framework",
 ]
 

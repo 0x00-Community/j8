@@ -1189,6 +1189,9 @@ impl<'g, 't> Stitch<'g, 't> {
                 let l = self.exit(fs, Reason::Always);
                 self.a.jmp(l);
             }
+            Op::Bits(_) | Op::Cast(_) | Op::Scalar(..) | Op::Select(..) | Op::Load(..) | Op::Store(..) | Op::File(_) | Op::CallAddress(..) | Op::Exit(_) => {
+                return Err(Unsupported("a machine-level node".into()));
+            }
         }
         Ok(())
     }

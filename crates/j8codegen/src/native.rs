@@ -1,4 +1,4 @@
-//! Whole functions to machine code through mliruno: an `llvm.func` module is optimized (mem2reg, canonicalize, CSE,
+//! Whole graphs to machine code through mliruno: their `llvm.func`s (`lower.rs`) are optimized (mem2reg, canonicalize, CSE,
 //! LICM), its instructions are selected and its registers allocated for the host (`convert-llvm-to-aarch64`,
 //! `aarch64-regalloc`) and each function is encoded on its own (`print_mc`).
 
@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 #[cfg(target_arch = "aarch64")]
 mod a64;
 
+use crate::lower::Lower;
+use j8ir::Graph;
 use mliruno::context::Context;
 use mliruno::format::dialects::func::FuncOp;
 use mliruno::format::{Dialects, SsaCfg};
@@ -71,8 +73,18 @@ impl Backend {
         None
     }
 
+    /// The machine code of each graph.
+    pub fn compile(&self, graphs: &[Graph]) -> Result<Vec<Native>, String> {
+        let mut module = String::from("module {\n");
+        for (i, g) in graphs.iter().enumerate() {
+            module.push_str(&Lower::function(&format!("f{i}"), g)?);
+        }
+        module.push_str("}\n");
+        self.assemble(&module).map_err(|e| format!("{e}\n{module}"))
+    }
+
     /// Compiles the `llvm.func`s of `module` (one `builtin.module`).
-    pub fn compile(&self, module: &str) -> Result<Vec<Native>, String> {
+    fn assemble(&self, module: &str) -> Result<Vec<Native>, String> {
         let exec = moremath::ThreadSingle;
         let mut ssa = self.dialects.parse(&self.ctx, module, &exec).map_err(|e| format!("parse: {e}"))?;
         self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}"))?;
@@ -141,7 +153,7 @@ mod tests {
   }
 }
 "#;
-        let fs = b.compile(m).unwrap_or_else(|e| panic!("{e}"));
+        let fs = b.assemble(m).unwrap_or_else(|e| panic!("{e}"));
         let f = &fs[0];
         assert_eq!(f.symbols.len(), 0);
         let mut arena = crate::arena::Arena::default();

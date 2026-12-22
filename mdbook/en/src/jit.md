@@ -133,3 +133,14 @@ the JIT gives up on it, and it is interpreted from then on.
 
 `Compiler` (`compile.rs`) is that front end on its own: `Compiler::emit` parses an `llvm`-dialect module with mliruno,
 runs the same pipeline and hands it to a `Backend` (`X86_64Emit` compiles whole functions, not only stencils), without LLVM.
+
+## WebAssembly
+
+WebAssembly compiles to the same bytecode and goes through **the same graph builder** (`j8graph`'s `Builder`): blocks,
+loops, merges and back edges are shared, and only the translation of single instructions is separate (JavaScript's in
+`build.rs`, WebAssembly's in `wasm.rs`). Its types are known, so nothing is speculated or deoptimized; the IR carries
+the scalar bytecode instructions as they are (`Op::Scalar`). Memory 0's base and length, and the address and value of
+number globals, are registers the builder adds behind the function's own.
+
+`lower.rs` in `j8codegen` turns the graph into an `llvm.func` (a phi is a block argument), which mliruno compiles as a
+whole, on AArch64 only for now. JavaScript's graphs still go through the stitching above.

@@ -2,6 +2,8 @@ use alloc::vec::Vec;
 
 use j8framework::{FuncId, ShapeKey};
 
+use crate::Access;
+
 pub type V = u32;
 
 pub type B = u32;
@@ -12,6 +14,8 @@ pub type Fs = u32;
 pub enum Rep {
     None,
     I32,
+    I64,
+    F32,
     F64,
     Ctx,
     Word,
@@ -185,17 +189,46 @@ pub enum Op {
     Branch(V, B, B),
     Return(V, u32),
     Deopt(Fs),
+    /// These bits, as a value of the instruction's type.
+    Bits(u64),
+    /// The same bits as the instruction's type: the low ones when it is narrower, zero-extended when it is wider.
+    Cast(V),
+    /// A scalar instruction (`scalar`) that does not trap on these operands; a comparison gives a `Bool`.
+    Scalar(j8bytecode::Op, V, Option<V>),
+    /// The second when the `Bool` is set, else the third.
+    Select(V, V, V),
+    /// The value at an address and an offset.
+    Load(Access, V, i32),
+    Store(Access, V, i32, V),
+    /// The address of a word of the frame's register file.
+    File(u32),
+    /// Calls the machine code at an address with words, for a word.
+    CallAddress(V, Vec<V>),
+    /// Leaves machine code with this word.
+    Exit(V),
 }
 
 impl Op {
     pub fn is_terminator(&self) -> bool {
-        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_))
+        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_) | Op::Exit(_))
     }
 
     pub fn inputs(&self, out: &mut Vec<V>) {
         out.clear();
         match self {
-            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::I32(_)
+            | Op::F64(_)
+            | Op::Word(_)
+            | Op::Param(_)
+            | Op::Callee
+            | Op::CtxField(_)
+            | Op::Poll(_)
+            | Op::Enter(_)
+            | Op::Global(..)
+            | Op::Jump(_)
+            | Op::Deopt(_)
+            | Op::Bits(_)
+            | Op::File(_) => {}
             Op::Phi(v) => out.extend_from_slice(v),
             Op::Int(_, a, b, _) | Op::Float(_, a, b) | Op::CmpInt(_, a, b) | Op::CmpFloat(_, a, b) | Op::CmpWord(_, a, b) | Op::StoreCell(a, _, b) => out.extend([*a, *b]),
             Op::IntToFloat(a)
@@ -222,7 +255,20 @@ impl Op {
             | Op::ContextCell(a, _)
             | Op::Untag(a)
             | Op::Branch(a, _, _)
-            | Op::Return(a, _) => out.push(*a),
+            | Op::Return(a, _)
+            | Op::Cast(a)
+            | Op::Load(_, a, _)
+            | Op::Exit(a) => out.push(*a),
+            Op::Store(_, a, _, b) => out.extend([*a, *b]),
+            Op::Scalar(_, a, b) => {
+                out.push(*a);
+                out.extend(*b);
+            }
+            Op::Select(c, a, b) => out.extend([*c, *a, *b]),
+            Op::CallAddress(f, args) => {
+                out.push(*f);
+                out.extend_from_slice(args);
+            }
             Op::Call(_, args, _) => out.extend_from_slice(args),
             Op::CallJit(_, c, t, args, _) => {
                 out.extend([*c, *t]);
@@ -233,7 +279,19 @@ impl Op {
 
     pub fn map_inputs(&mut self, mut f: impl FnMut(V) -> V) {
         match self {
-            Op::I32(_) | Op::F64(_) | Op::Word(_) | Op::Param(_) | Op::Callee | Op::CtxField(_) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::I32(_)
+            | Op::F64(_)
+            | Op::Word(_)
+            | Op::Param(_)
+            | Op::Callee
+            | Op::CtxField(_)
+            | Op::Poll(_)
+            | Op::Enter(_)
+            | Op::Global(..)
+            | Op::Jump(_)
+            | Op::Deopt(_)
+            | Op::Bits(_)
+            | Op::File(_) => {}
             Op::Phi(v) => v.iter_mut().for_each(|x| *x = f(*x)),
             Op::Int(_, a, b, _) | Op::Float(_, a, b) | Op::CmpInt(_, a, b) | Op::CmpFloat(_, a, b) | Op::CmpWord(_, a, b) | Op::StoreCell(a, _, b) => {
                 *a = f(*a);
@@ -263,7 +321,31 @@ impl Op {
             | Op::ContextCell(a, _)
             | Op::Untag(a)
             | Op::Branch(a, _, _)
-            | Op::Return(a, _) => *a = f(*a),
+            | Op::Return(a, _)
+            | Op::Cast(a)
+            | Op::Load(_, a, _)
+            | Op::Exit(a) => *a = f(*a),
+            Op::Store(_, a, _, b) => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Op::Scalar(_, a, b) => {
+                *a = f(*a);
+                if let Some(b) = b {
+                    *b = f(*b);
+                }
+            }
+            Op::Select(c, a, b) => {
+                *c = f(*c);
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Op::CallAddress(g, args) => {
+                *g = f(*g);
+                for x in args.iter_mut() {
+                    *x = f(*x);
+                }
+            }
             Op::Call(_, args, _) => args.iter_mut().for_each(|x| *x = f(*x)),
             Op::CallJit(_, c, t, args, _) => {
                 *c = f(*c);
@@ -301,7 +383,7 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) => true,
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
             Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
@@ -372,6 +454,8 @@ pub struct Graph {
     /// The registers of the frame compiled code is entered with: `Param(i)` for `i` below it is `ri`, the next two
     /// are new.target and the constructed `this`.
     pub entry_regs: usize,
+    /// The words of the register file in the frame (`Op::File`).
+    pub file: usize,
     pub insts: Vec<Inst>,
     pub blocks: Vec<Block>,
     pub states: Vec<FrameState>,
@@ -455,6 +539,11 @@ impl Graph {
             Op::F64(x) => alloc::format!("F64({x})"),
             Op::Word(x) => alloc::format!("Word({x:#x})"),
             Op::Param(i) => alloc::format!("Param({i})"),
+            Op::Bits(x) => alloc::format!("Bits({x:#x})"),
+            Op::Scalar(op, ..) => alloc::format!("{op:?}"),
+            Op::Load(a, _, o) => alloc::format!("Load({a:?} +{o})"),
+            Op::Store(a, _, o, _) => alloc::format!("Store({a:?} +{o})"),
+            Op::File(i) => alloc::format!("File({i})"),
             Op::Int(op, ..) => alloc::format!("Int({op:?})"),
             Op::Float(op, ..) => alloc::format!("Float({op:?})"),
             Op::LoadWord(_, o) => alloc::format!("LoadWord(+{o})"),
@@ -496,6 +585,10 @@ impl Graph {
                     Op::Return(..) => "Return",
                     Op::Deopt(_) => "Deopt",
                     Op::Callee => "Callee",
+                    Op::Cast(_) => "Cast",
+                    Op::Select(..) => "Select",
+                    Op::CallAddress(..) => "CallAddress",
+                    Op::Exit(_) => "Exit",
                     _ => "?",
                 };
                 full.into()

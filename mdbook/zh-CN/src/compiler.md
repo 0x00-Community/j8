@@ -16,7 +16,7 @@
 | `js/stmt.rs`、`expr.rs`、`call.rs`、`class.rs`、`func.rs`、`iter.rs`、`pattern.rs`、`names.rs` | 语句、表达式、调用、类、函数体与生成器、迭代、解构、名字解析 |
 | `emit.rs` | 编码一个函数：寄存器、标签、常量池、处理表、位置 |
 | `completion.rs`、`layout.rs`、`flavor.rs`、`eval.rs` | 完成值、模块变量布局、函数种类、直接 eval 调用点 |
-| `wasm.rs`、`wasm/` | WebAssembly ⇒ 同一套指令，raw 档 |
+| `wasm.rs`、`wasm/` | WebAssembly ⇒ 同一套指令 |
 
 代码生成是**目标驱动**的：`expr(e, dst)` 把 `e` 的值留在 `dst`，`value(e)` 留在它自己选的寄存器，`effect(e)`
 不留值。

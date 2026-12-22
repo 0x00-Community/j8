@@ -1,5 +1,5 @@
-//! Machine code: from the graph of `j8ir`, or from an `llvm.func` module, through mliruno; and the memory it lies in. No other crate of j8 knows
-//! registers, instructions or mliruno.
+//! Machine code: from the graph of `j8ir` through mliruno; and the memory it lies in. No other crate of j8 knows registers,
+//! instructions or mliruno.
 
 extern crate alloc;
 
@@ -28,6 +28,7 @@ mod asm;
 mod codegen;
 mod compile;
 mod live;
+mod lower;
 mod native;
 mod stencil;
 mod stitch;

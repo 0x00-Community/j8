@@ -4,10 +4,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc};
-use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory};
+use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
+use crate::unit::Unit;
+use crate::wasm::Wasm;
 use j8ir::{ARGS_WORDS, CONTEXT_TAG, Kind, OBJECT_TAG, STRING_TAG, Shared as Ctx};
 use j8ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
 
@@ -30,6 +32,9 @@ const LOAD_RAW: u8 = 2;
 const RECURSIVE_INLINE: usize = 2;
 
 const RESTARTS: usize = 12;
+
+/// The round after which a loop's register that needs another type becomes a word at once.
+const SETTLE: usize = 8;
 
 pub struct Built {
     pub graph: Graph,
@@ -73,17 +78,17 @@ struct Mem {
 }
 
 #[derive(Clone, Default)]
-struct Heap {
+pub(super) struct Heap {
     objs: Vec<(V, VObj)>,
     mem: Vec<Mem>,
-    known: Vec<Fact>,
+    pub(super) known: Vec<Fact>,
     /// Virtual objects already materialized on this path, and what they became: a value read before its
     /// materialization still finds the real object.
     done: Vec<(V, V)>,
 }
 
 #[derive(Clone, PartialEq)]
-enum Fact {
+pub(super) enum Fact {
     Shape(V, usize),
     Load(u8, V, i32, V),
     Object(V, V),
@@ -92,6 +97,8 @@ enum Fact {
     Distinct(V, V),
     Env(V, V),
     Global(u32, u32, V),
+    /// Memory 0 is known to reach this many bytes past the value.
+    Within(V, u64),
 }
 
 impl Fact {
@@ -105,6 +112,7 @@ impl Fact {
             Fact::Distinct(a, b) => Fact::Distinct(f(*a), f(*b)),
             Fact::Env(w, c) => Fact::Env(f(*w), f(*c)),
             Fact::Global(func, k, v) => Fact::Global(*func, *k, f(*v)),
+            Fact::Within(v, reach) => Fact::Within(f(*v), *reach),
         }
     }
 }
@@ -116,14 +124,14 @@ type Regs = Vec<V>;
 /// The registers of the whole inlined call chain, as the interpreter's value stack would hold them: each caller's
 /// window, then (for an inlined construct) its `[new.target, this]`, then the running function's window from `base`.
 /// A caller's values live here rather than in a snapshot, so materializing a virtual object updates them too.
-struct St {
-    r: Regs,
-    base: usize,
-    heap: Heap,
+pub(super) struct St {
+    pub(super) r: Regs,
+    pub(super) base: usize,
+    pub(super) heap: Heap,
 }
 
 /// The frame of a call the builder inlined: its state at the call, continuing after it.
-struct Caller {
+pub(super) struct Caller {
     func: FuncId,
     pc: u32,
     argc: u32,
@@ -136,10 +144,10 @@ struct Caller {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Region {
-    start: usize,
-    end: usize,
-    peel: Option<usize>,
+pub(super) struct Region {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) peel: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -166,8 +174,8 @@ struct Header {
     st: St,
 }
 
-struct Act<'e> {
-    f: Function<'e>,
+pub(super) struct Act<'e> {
+    f: Unit<'e>,
     id: FuncId,
     cfg: Rc<Cfg>,
     argc: u32,
@@ -177,17 +185,43 @@ struct Act<'e> {
     depth: usize,
     inst: u32,
     regions: Vec<Region>,
-    edges: BTreeMap<(usize, u32), Vec<(B, St)>>,
+    pub(super) edges: BTreeMap<(usize, u32), Vec<(B, St)>>,
     headers: BTreeMap<(usize, u32), Header>,
     rets: Vec<(B, V, St)>,
 }
 
-struct Restart;
+impl<'e> Act<'e> {
+    /// The JavaScript function: only its instructions ask.
+    fn js(&self) -> Function<'e> {
+        match self.f {
+            Unit::Js(f) => f,
+            Unit::Wasm(_) => unreachable!("an instruction of JavaScript in a WebAssembly function"),
+        }
+    }
+}
 
-pub struct Builder<'e, 'p> {
+pub(super) struct Restart;
+
+/// What a graph is built from.
+#[derive(Clone, Copy)]
+enum Source<'e, 'p> {
+    Js(Js<'e, 'p>),
+    Wasm(&'e Wasm<'e>),
+}
+
+/// A JavaScript function and what is known of its realm.
+#[derive(Clone, Copy)]
+struct Js<'e, 'p> {
     exe: &'e Executor<'p>,
     hints: &'e Hints,
-    g: Graph,
+    root: FuncId,
+    paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>,
+    directs: &'e [Direct],
+}
+
+pub struct Builder<'e, 'p> {
+    source: Source<'e, 'p>,
+    pub(super) g: Graph,
     targets: Vec<FuncId>,
     shapes: Vec<Option<ShapeKey>>,
     keep: Vec<ShapeKey>,
@@ -195,52 +229,74 @@ pub struct Builder<'e, 'p> {
     cfgs: BTreeMap<u32, Rc<Cfg>>,
     widen: Widen,
     instances: u32,
-    cur: Option<B>,
-    undef: V,
+    pub(super) cur: Option<B>,
+    pub(super) undef: V,
     restart: bool,
-    kind: Kind,
-    root: FuncId,
-    paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>,
-    directs: &'e [Direct],
+    pub(super) kind: Kind,
     log: bool,
+    /// The function cannot be compiled.
+    pub(super) refused: bool,
+    /// A loop's register needs another type: the walk goes on, to find the others, and the graph is built again.
+    again: bool,
+    /// Loop registers that need another type become words.
+    pub(super) settling: bool,
+    /// WebAssembly's context and argument words.
+    pub(super) ctx: V,
+    pub(super) io: V,
+    /// Its values of no type of their own.
+    pub(super) soft: BTreeSet<V>,
+    /// Its trap blocks, by trap code.
+    pub(super) traps: BTreeMap<u64, B>,
 }
 
-type R<T> = Result<T, Reject>;
+pub(super) type R<T> = Result<T, Reject>;
 
 impl<'e, 'p> Builder<'e, 'p> {
+    /// The graph of a JavaScript function.
     pub fn build(exe: &'e Executor<'p>, hints: &'e Hints, root: FuncId, kind: Kind, paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>, directs: &'e [Direct], log: bool) -> R<Built> {
+        Self::rounds(Source::Js(Js { exe, hints, root, paths, directs }), kind, log)
+    }
+
+    fn rounds(source: Source<'e, 'p>, kind: Kind, log: bool) -> R<Built> {
         let mut widen = Widen::default();
         for round in 0..RESTARTS {
             if log && round > 0 {
                 std::eprintln!("j8jit: restart {round}");
             }
             let mut b = Builder {
-                exe,
-                hints,
+                source,
                 g: Graph::default(),
                 targets: Vec::new(),
                 shapes: Vec::new(),
                 keep: Vec::new(),
                 codes: Vec::new(),
                 cfgs: BTreeMap::new(),
-                widen: widen.clone(),
+                widen,
                 instances: 0,
                 cur: None,
                 undef: 0,
                 restart: false,
                 kind,
-                root,
-                paths,
-                directs,
                 log,
+                refused: false,
+                again: false,
+                settling: round >= SETTLE,
+                ctx: 0,
+                io: 0,
+                soft: BTreeSet::new(),
+                traps: BTreeMap::new(),
             };
-            if let Err(e) = b.run() {
+            let run = match source {
+                Source::Js(js) => b.run(js),
+                Source::Wasm(f) => b.run_wasm(f),
+            };
+            if let Err(e) = run {
                 if log {
                     std::eprintln!("j8jit: rejected {e:?}");
                 }
                 return Err(e);
             }
-            if !b.restart {
+            if !b.restart && !b.again {
                 j8ir::simplify(&mut b.g);
                 return Ok(Built { graph: b.g, targets: b.targets, shapes: b.shapes, keep: b.keep, codes: b.codes });
             }
@@ -249,7 +305,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         Err(Reject::Unsupported)
     }
 
-    fn cfg(&mut self, f: Function<'_>) -> Rc<Cfg> {
+    fn js(&self) -> Js<'e, 'p> {
+        match self.source {
+            Source::Js(js) => js,
+            Source::Wasm(_) => unreachable!("an instruction of JavaScript in a WebAssembly function"),
+        }
+    }
+
+    fn is_wasm(&self) -> bool {
+        matches!(self.source, Source::Wasm(_))
+    }
+
+    pub(super) fn cfg(&mut self, f: Unit<'_>) -> Rc<Cfg> {
         self.cfgs.entry(f.id().0).or_insert_with(|| Rc::new(Cfg::new(f))).clone()
     }
 
@@ -257,14 +324,14 @@ impl<'e, 'p> Builder<'e, 'p> {
     /// #153, 6a) says: strings, BigInts and other values make it generic, non-int32 numbers and overflows make it
     /// float.
     fn hint(&self, f: FuncId, pc: usize) -> u8 {
-        let learned = self.hints.get(&(f.0, u32::try_from(pc).unwrap_or(u32::MAX))).copied().unwrap_or(0);
-        let seen = self.exe.jit_function(f).types(pc);
+        let learned = self.js().hints.get(&(f.0, u32::try_from(pc).unwrap_or(u32::MAX))).copied().unwrap_or(0);
+        let seen = self.js().exe.jit_function(f).types(pc);
         let generic = if seen & (TypeHistory::STRING | TypeHistory::BIGINT | TypeHistory::OTHER) != 0 { HINT_GENERIC } else { 0 };
         let float = if seen & (TypeHistory::F64 | TypeHistory::OVERFLOW) != 0 { HINT_FLOAT } else { 0 };
         learned | generic | float
     }
 
-    fn emit(&mut self, op: Op, rep: Rep) -> V {
+    pub(super) fn emit(&mut self, op: Op, rep: Rep) -> V {
         let b = self.cur.expect("emitting into a live block");
         self.g.push(b, op, rep)
     }
@@ -291,7 +358,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn emit_before_end(&mut self, b: B, op: Op, rep: Rep) -> V {
+    pub(super) fn emit_before_end(&mut self, b: B, op: Op, rep: Rep) -> V {
         let v = u32::try_from(self.g.insts.len()).unwrap_or(u32::MAX);
         self.g.insts.push(j8ir::Inst { op, rep, block: b });
         let blk = &mut self.g.blocks[b as usize];
@@ -300,12 +367,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         v
     }
 
-    fn run(&mut self) -> R<()> {
+    fn run(&mut self, js: Js<'e, 'p>) -> R<()> {
         let entry = self.g.add_block();
         self.cur = Some(entry);
         self.undef = self.word(ValueBits::UNDEFINED);
-        let f = self.exe.jit_function(self.root);
-        let cfg = self.cfg(f);
+        let f = js.exe.jit_function(js.root);
+        let cfg = self.cfg(Unit::Js(f));
         if !cfg.ok {
             return Err(Reject::Unsupported);
         }
@@ -356,7 +423,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             None => (regs, 0),
         };
         let st = St { r, base, heap: Heap::default() };
-        let mut act = self.activation(f, argc, construct.is_some(), None, 0, regions);
+        let mut act = self.activation(Unit::Js(f), argc, construct.is_some(), None, 0, regions);
         if let Kind::Native(_) = self.kind {
             let fs = self.state(&act, &st, 0);
             self.emit(Op::Enter(fs), Rep::None);
@@ -368,7 +435,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         Ok(())
     }
 
-    fn jump(&mut self, b: B) -> B {
+    pub(super) fn jump(&mut self, b: B) -> B {
         let from = self.cur.expect("a live block");
         self.g.push(from, Op::Jump(b), Rep::None);
         self.cur = None;
@@ -395,13 +462,13 @@ impl<'e, 'p> Builder<'e, 'p> {
         out
     }
 
-    fn activation(&mut self, f: Function<'e>, argc: u32, construct: bool, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
+    pub(super) fn activation(&mut self, f: Unit<'e>, argc: u32, construct: bool, caller: Option<Rc<Caller>>, depth: usize, regions: Vec<Region>) -> Act<'e> {
         let cfg = self.cfg(f);
         self.instances += 1;
         Act { f, id: f.id(), cfg, argc, construct, caller, depth, inst: self.instances, regions, edges: BTreeMap::new(), headers: BTreeMap::new(), rets: Vec::new() }
     }
 
-    fn walk(&mut self, act: &mut Act<'e>) -> Result<(), Restart> {
+    pub(super) fn walk(&mut self, act: &mut Act<'e>) -> Result<(), Restart> {
         for ri in 0..act.regions.len() {
             let reg = act.regions[ri];
             let first = act.cfg.block_of[reg.start];
@@ -454,6 +521,9 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn convert_at(&mut self, p: B, v: V, rep: Rep) -> V {
+        if self.is_wasm() {
+            return self.wasm_convert(p, v, rep);
+        }
         let have = self.g.rep(v);
         if have == rep {
             return v;
@@ -573,15 +643,20 @@ impl<'e, 'p> Builder<'e, 'p> {
             let merged = if (!header && vals.iter().all(|v| *v == vals[0])) || (header && Self::is_virtual(&edges[0].1, vals[0]) && edges.len() == 1) {
                 vals[0]
             } else {
-                let mut rep = vals.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
-                if header && let Some(w) = self.widen.word.get(&hkey(k)) {
-                    rep = Self::join(rep, *w);
-                }
-                if rep == Rep::Bool {
-                    rep = Rep::Word;
-                }
+                let widened = if header { self.widen.word.get(&hkey(k)).copied() } else { None };
+                let rep = if self.is_wasm() {
+                    self.wasm_rep(&vals, widened)
+                } else {
+                    match vals.iter().map(|v| self.g.rep(*v)).chain(widened).reduce(Self::join) {
+                        None | Some(Rep::Bool) => Rep::Word,
+                        Some(rep) => rep,
+                    }
+                };
                 let inputs: Vec<V> = edges.iter().zip(&vals).map(|((p, _), v)| self.convert_at(*p, *v, rep)).collect();
                 let phi = self.g.push_phi(b, inputs, rep);
+                if self.is_wasm() && !header {
+                    self.wasm_phi(phi, &vals);
+                }
                 phis.push((k, phi));
                 phi
             };
@@ -676,7 +751,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         out.heap.mem = mem;
         let mut known: Vec<Fact> = edges[0].1.heap.known.clone();
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
-        if header && self.widen.unknown.contains(&(act.inst, ri, bb as usize)) {
+        if header && (self.is_wasm() || self.widen.unknown.contains(&(act.inst, ri, bb as usize))) {
             known.clear();
         }
         if header {
@@ -709,7 +784,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         // Values read before a join are not used after it.
         out.heap.done.clear();
         if header {
-            if edges.len() == 1 {
+            if edges.len() == 1 && !self.is_wasm() {
                 let pc = act.cfg.starts[bb as usize];
                 let fs = self.state(act, &edges[0].1, pc);
                 self.g.preheaders.push((b, edges[0].0, fs));
@@ -797,6 +872,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             Rep::Ptr => self.emit(Op::BoxPtr(v, OBJECT_TAG), Rep::Word),
             Rep::Ctx => self.emit(Op::BoxPtr(v, CONTEXT_TAG), Rep::Word),
             Rep::None => self.undef,
+            Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
         }
     }
 
@@ -863,10 +939,21 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return Ok(());
             }
             let w = act.f.insn(pc);
-            match self.insn(act, &mut st, pc, w) {
+            let flow = match act.f {
+                Unit::Js(_) => self.insn(act, &mut st, pc, w),
+                Unit::Wasm(f) => self.wasm_insn(f, &mut st, pc, w),
+            };
+            match flow {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Jump(t)) => {
-                    self.edge(act, ri, &reg, pc, t, st, false);
+                    self.edge(act, ri, &reg, pc, t, st, self.is_wasm() && t <= pc);
+                    return Ok(());
+                }
+                Ok(Flow::Switch(x, runs)) => {
+                    if self.wasm_switch(act, ri, &reg, pc, x, &runs, &st).is_err() {
+                        self.refused = true;
+                        return Err(Restart);
+                    }
                     return Ok(());
                 }
                 Ok(Flow::Branch(cond, t, on_true)) => {
@@ -879,7 +966,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                         self.g.push(side, Op::Jump(u32::MAX), Rep::None);
                     }
                     self.cur = None;
-                    self.edge_from(act, ri, &reg, bt, t, st.clone(), false);
+                    self.edge_from(act, ri, &reg, bt, t, st.clone(), self.is_wasm() && t <= pc);
                     self.edge_from(act, ri, &reg, bf, pc + 1, st, false);
                     return Ok(());
                 }
@@ -904,7 +991,8 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
                 Ok(Flow::End) => return Ok(()),
                 Err(Reject::Unsupported) => {
-                    if self.restart {
+                    self.refused |= self.is_wasm();
+                    if self.restart || self.refused {
                         return Err(Restart);
                     }
                     let fs = self.state(act, &st, pc);
@@ -924,7 +1012,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "an edge's parts")]
-    fn edge(&mut self, act: &mut Act<'e>, ri: usize, reg: &Region, _pc: usize, t: usize, st: St, back: bool) {
+    pub(super) fn edge(&mut self, act: &mut Act<'e>, ri: usize, reg: &Region, _pc: usize, t: usize, st: St, back: bool) {
         let b = self.cur.expect("a live block");
         self.g.push(b, Op::Jump(u32::MAX), Rep::None);
         self.cur = None;
@@ -944,6 +1032,11 @@ impl<'e, 'p> Builder<'e, 'p> {
                 None => {
                     self.cur = Some(b);
                     self.undo_jump(b);
+                    if self.is_wasm() {
+                        // Only falling off the end leaves the function.
+                        self.wasm_trap(0);
+                        return;
+                    }
                     let fs = self.state(act, &st, t);
                     self.emit_exit(b, fs);
                     return;
@@ -1095,6 +1188,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                             Fact::Distinct(a, b) => alloc::format!("Distinct(v{a}, v{b})"),
                             Fact::Env(w, c) => alloc::format!("Env(v{w} = v{c})"),
                             Fact::Global(_, k, v) => alloc::format!("Global({k} = v{v})"),
+                            Fact::Within(v, reach) => alloc::format!("Within(v{v}, {reach})"),
                         };
                         std::eprintln!("j8jit: restart: fact {} (back {})", d(f), d(&f.map(back)));
                     }
@@ -1171,6 +1265,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             let want = self.g.rep(*phi);
             let have = self.g.rep(*v);
             if Self::is_virtual(&st, *v) {
+                continue;
+            }
+            if self.is_wasm() {
+                let Some(at) = slots.iter().find(|(_, p)| p == phi).map(|(k, _)| key(*k)) else { continue };
+                if let Some(rep) = self.wasm_widen(*phi, *v, self.widen.word.get(&at).copied()) {
+                    self.widen.word.insert(at, rep);
+                    self.again = true;
+                }
                 continue;
             }
             if Self::join(want, have) != want {
@@ -1601,11 +1703,11 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn get_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, pc: usize) -> R<V> {
-        let fb = act.f.property(pc);
-        let key = act.f.name(name);
+        let fb = act.js().property(pc);
+        let key = act.js().name(name);
         if Self::vobj(st, obj).is_none()
             && self.hint(act.id, pc) & HINT_GENERIC == 0
-            && let Some(kind) = act.f.string_property(pc)
+            && let Some(kind) = act.js().string_property(pc)
         {
             match kind {
                 j8executor::StringFeedback::Length => return Ok(self.string_length(act, st, obj, pc)),
@@ -1708,7 +1810,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn generic_get(&mut self, act: &Act<'e>, st: &mut St, w: V, name: usize, pc: usize) -> R<V> {
         if self.log {
-            std::eprintln!("j8jit: generic get {} at {:?}@{pc}", act.f.name(name), act.id);
+            std::eprintln!("j8jit: generic get {} at {:?}@{pc}", act.js().name(name), act.id);
         }
         self.flush(st);
         let fs = self.state(act, st, pc);
@@ -1720,7 +1822,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     #[expect(clippy::too_many_arguments, reason = "a store's parts")]
     fn set_named(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, v: V, store: Store, pc: usize) -> R<()> {
         let assign = store != Store::Define;
-        let fb = act.f.property(pc);
+        let fb = act.js().property(pc);
         if let Some(o) = Self::vobj(st, obj).cloned()
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
@@ -1781,8 +1883,8 @@ impl<'e, 'p> Builder<'e, 'p> {
     #[expect(clippy::too_many_arguments, reason = "a store's parts")]
     fn generic_set(&mut self, act: &Act<'e>, st: &mut St, obj: V, name: usize, v: V, store: Store, pc: usize) -> R<()> {
         if self.log {
-            std::eprintln!("j8jit: generic set {} at {:?}@{pc} (virtual {})", act.f.name(name), act.id, Self::is_virtual(st, obj));
-            if let Some(fb) = act.f.property(pc) {
+            std::eprintln!("j8jit: generic set {} at {:?}@{pc} (virtual {})", act.js().name(name), act.id, Self::is_virtual(st, obj));
+            if let Some(fb) = act.js().property(pc) {
                 let vo = Self::vobj(st, obj);
                 std::eprintln!(
                     "   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}",
@@ -1816,7 +1918,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(t) = target
             && self.hint(act.id, pc) & HINT_GENERIC == 0
         {
-            let tf = self.exe.jit_function(t);
+            let tf = self.js().exe.jit_function(t);
             self.codes.push(t);
             if tf.plain()
                 && !tf.class_constructor()
@@ -1862,10 +1964,10 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn known_direct(&self, act: &Act<'e>, pc: usize, arity: usize) -> Option<Direct> {
-        let CallSeen::Native(native) = act.f.call(pc) else { return None };
+        let CallSeen::Native(native) = act.js().call(pc) else { return None };
         let native = u64::try_from(native).ok()?;
         let arity = u8::try_from(arity).ok()?;
-        self.directs.iter().copied().find(|d| d.native == native && d.arity == arity)
+        self.js().directs.iter().copied().find(|d| d.native == native && d.arity == arity)
     }
 
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
@@ -1936,8 +2038,8 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn known_target(&self, act: &Act<'e>, pc: usize) -> Option<FuncId> {
-        let CallSeen::Function(t) = act.f.call(pc) else { return None };
-        self.exe.jit_live_function(t).is_some().then_some(t)
+        let CallSeen::Function(t) = act.js().call(pc) else { return None };
+        self.js().exe.jit_live_function(t).is_some().then_some(t)
     }
 
     fn inlinable(&self, act: &Act<'e>, tf: Function<'_>, pc: usize) -> bool {
@@ -1953,14 +2055,14 @@ impl<'e, 'p> Builder<'e, 'p> {
         if seen > RECURSIVE_INLINE {
             return false;
         }
-        self.cfgs.get(&tf.id().0).map_or_else(|| Cfg::new(tf).ok, |c| c.ok)
+        self.cfgs.get(&tf.id().0).map_or_else(|| Cfg::new(Unit::Js(tf)).ok, |c| c.ok)
     }
 
     /// Inlines a call of `tf` (Discussion #153, 5a): the callee's window is a fresh set of registers, `r0` the
     /// closure, `r1` the receiver, then the arguments; its result goes to the caller's `dest`.
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
     fn inline(&mut self, act: &mut Act<'e>, st: &mut St, fp: V, tf: Function<'e>, this: V, args: Vec<V>, construct: Option<(V, V)>, pc: usize, dest: u16) -> R<V> {
-        let cfg = self.cfg(tf);
+        let cfg = self.cfg(Unit::Js(tf));
         let dest = st.base + usize::from(dest);
         if dest >= st.r.len() {
             return Err(Reject::Unsupported);
@@ -1981,7 +2083,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         let inner = St { r: regs, base, heap: core::mem::take(&mut st.heap) };
         let regions = vec![Region { start: 0, end: tf.len().saturating_sub(1), peel: None }];
-        let mut a = self.activation(tf, u32::try_from(args.len()).unwrap_or(0), construct.is_some(), Some(caller), act.depth + 1, regions);
+        let mut a = self.activation(Unit::Js(tf), u32::try_from(args.len()).unwrap_or(0), construct.is_some(), Some(caller), act.depth + 1, regions);
         let start = self.jump(u32::MAX);
         a.edges.entry((0, 0)).or_default().push((start, inner));
         if self.walk(&mut a).is_err() {
@@ -2096,7 +2198,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             && self.hint(act.id, pc) & (HINT_GENERIC | HINT_NO_INLINE) == 0
             && callee == nt
         {
-            let tf = self.exe.jit_function(t);
+            let tf = self.js().exe.jit_function(t);
             self.codes.push(t);
             if (tf.constructs() || tf.class_constructor())
                 && !tf.derived()
@@ -2137,7 +2239,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     /// The constant `k` as a value: numbers unboxed, short strings from the context's tables.
     fn pool(&mut self, act: &Act<'e>, k: usize) -> R<V> {
-        Ok(match act.f.constant(k) {
+        Ok(match act.js().constant(k) {
             Some(Constant::Number(x)) => self.number(*x),
             Some(Constant::String(s)) if s.is_empty() => self.string_empty(),
             Some(Constant::String(s)) if s.len() == 1 && s.as_bytes()[0] < 128 => self.string_byte(s.as_bytes()[0]),
@@ -2464,13 +2566,13 @@ impl<'e, 'p> Builder<'e, 'p> {
                 Self::set_reg(st, d, c)?;
             }
             Bc::NewFunctionContext | Bc::NewBlockContext => {
-                if op == Bc::NewFunctionContext && act.f.extension() {
+                if op == Bc::NewFunctionContext && act.js().extension() {
                     return Err(Reject::Unsupported);
                 }
                 let k = usize::from(b);
-                let (shape, n) = match act.f.scope(k) {
+                let (shape, n) = match act.js().scope(k) {
                     Some(s) => (s.shape, u32::try_from(s.slots).unwrap_or(0)),
-                    None if op == Bc::NewFunctionContext => (act.f.function_scope().ok_or(Reject::Unsupported)?, 0),
+                    None if op == Bc::NewFunctionContext => (act.js().function_scope().ok_or(Reject::Unsupported)?, 0),
                     None => return Err(Reject::Unsupported),
                 };
                 let parent = Self::reg(st, a)?;
@@ -2584,14 +2686,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return Ok(v);
             }
         }
-        let fb = act.f.global(pc);
+        let fb = act.js().global(pc);
         if !typeof_
             && let Some(fb) = fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
         {
-            let path = if fb.slot < Layout::INLINE_PROPS { None } else { (self.paths)(fb.global.is_some(), fb.slot) };
+            let path = if fb.slot < Layout::INLINE_PROPS { None } else { (self.js().paths)(fb.global.is_some(), fb.slot) };
             if self.log {
-                std::eprintln!("global {} slot {} in global {} path {:?}", act.f.name(name), fb.slot, fb.global.is_some(), path);
+                std::eprintln!("global {} slot {} in global {} path {:?}", act.js().name(name), fb.slot, fb.global.is_some(), path);
             }
             if fb.slot < Layout::INLINE_PROPS || path.is_some() {
                 let scope = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
@@ -2610,7 +2712,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     }
                     None => scope,
                 };
-                let key = act.f.name(name);
+                let key = act.js().name(name);
                 let Some(path) = path else {
                     let v = self.emit(Op::LoadWord(holder, Self::prop_off(fb.slot)), Rep::Word);
                     return Ok(self.guard_lazy(act, st, v, key, pc));
@@ -2629,7 +2731,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
         }
         if self.log {
-            std::eprintln!("global {} slow (feedback {})", act.f.name(name), act.f.global(pc).is_some());
+            std::eprintln!("global {} slow (feedback {})", act.js().name(name), act.js().global(pc).is_some());
         }
         self.flush(st);
         let fs = self.state(act, st, pc);
@@ -2639,8 +2741,8 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn object_literal(&mut self, act: &Act<'e>, st: &mut St, k: usize) -> R<V> {
-        let Some(Constant::Object(b)) = act.f.constant(k) else { return Err(Reject::Unsupported) };
-        let shape = act.f.literal_shape(k);
+        let Some(Constant::Object(b)) = act.js().constant(k) else { return Err(Reject::Unsupported) };
+        let shape = act.js().literal_shape(k);
         let consts: Option<Vec<u64>> = b
             .properties
             .iter()
@@ -2667,12 +2769,25 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 }
 
-enum Flow {
+pub(super) enum Flow {
     Next,
     Jump(usize),
     Branch(V, usize, bool),
     Loop(usize),
     /// A loop's back edge taken when the flag is set (`LoopInc`).
     LoopIf(V, usize),
+    /// A jump table on an `i32`: where each run of values, from its first on (unsigned), goes.
+    Switch(V, Vec<(u32, usize)>),
     End,
+}
+
+/// The graphs of a WebAssembly function: entered by a call and, when it has loops, at the loop header `WasmCtx::osr`
+/// names. `None` when it has an instruction machine code cannot run.
+pub fn wasm_graphs(f: &WasmJitFunction<'_>, log: bool) -> Option<Vec<Graph>> {
+    let f = Wasm::new(f);
+    if f.len() == 0 {
+        return None;
+    }
+    let kinds: &[Kind] = if f.has_loops() { &[Kind::Enter, Kind::Osr(0)] } else { &[Kind::Enter] };
+    kinds.iter().map(|&kind| Builder::rounds(Source::Wasm(&f), kind, log).ok().map(|b| b.graph)).collect()
 }

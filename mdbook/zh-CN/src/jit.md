@@ -119,3 +119,12 @@ Ctx  +0 预算  +8 待处理  +16 全局对象  +24 脚本作用域  +32 Object.
 
 `Compiler`（`compile.rs`）就是单独拿出来的这个前端：`Compiler::emit` 用 mliruno 解析 `llvm` 方言的模块，跑同一条管线，
 交给一个 `Backend`（`X86_64Emit` 能编整个函数，不只是片段），不需要 LLVM。
+
+## WebAssembly
+
+WebAssembly 编成同一套字节码，也走**同一个建图器**（`j8graph` 的 `Builder`）：块、循环、汇合、回边是共用的，只有单条指令
+的翻译各写一份（JS 在 `build.rs`，WebAssembly 在 `wasm.rs`）。它的类型是已知的，所以不推测、不去优化；IR 直接携带标量
+字节码指令（`Op::Scalar`）。内存 0 的基址与长度、数值全局量的地址与值，是建图器在函数寄存器后面加的寄存器。
+
+图由 `j8codegen` 的 `lower.rs` 变成 `llvm.func`（phi 是块参数），再经 mliruno 整函数编译，目前只在 AArch64 上。JS 的图还走
+上面的拼接。

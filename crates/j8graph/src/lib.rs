@@ -4,5 +4,7 @@ extern crate alloc;
 
 mod build;
 mod cfg;
+mod unit;
+mod wasm;
 
-pub use build::{Builder, Built, Direct, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, directs_from};
+pub use build::{Builder, Built, Direct, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, directs_from, wasm_graphs};
