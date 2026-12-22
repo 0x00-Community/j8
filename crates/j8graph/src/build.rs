@@ -491,7 +491,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let start = act.cfg.starts[bb as usize];
                 let header = act.cfg.loops.iter().any(|&(h, j)| h == start && reg.start <= j && j <= reg.end && reg.peel != Some(h));
                 let st = self.enter_block(act, ri, bb, edges, header);
-                let Some(st) = st else { continue };
+                let Some(mut st) = st else { continue };
+                if header && let Unit::Wasm(f) = act.f {
+                    let live = act.cfg.live[start].clone();
+                    if self.wasm_poll(f, &mut st, &live).is_err() {
+                        self.refused = true;
+                        return Err(Restart);
+                    }
+                }
                 self.block(act, ri, bb, st)?;
                 if self.restart {
                     return Err(Restart);

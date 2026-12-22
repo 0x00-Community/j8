@@ -754,12 +754,15 @@ impl Executor<'_> {
         self
     }
 
-    /// The tier of the executor that runs a native.
-    pub(crate) fn tier_of<'x>(running: &'x dyn Invoke<'_>) -> Option<&'x dyn Tier> {
-        let tier = running.find(TypeId::of::<TierBrand>())?;
-        // SAFETY: only `Executor::find` knows the brand, and what it gives lives as long as the executor.
-        let tier: &'x Option<Box<dyn Tier + Send>> = unsafe { tier.cast().as_ref() };
-        tier.as_deref().map(|t| t as &dyn Tier)
+    /// The executor that runs a native.
+    pub(crate) fn running<'x>(invoke: &'x dyn Invoke<'_>) -> Option<&'x Executor<'x>> {
+        let e = invoke.find(TypeId::of::<ExecutorBrand>())?;
+        // SAFETY: only `Executor::find` knows the brand and gives the executor, borrowed for `'x`; what it holds outlives that.
+        Some(unsafe { e.cast().as_ref() })
+    }
+
+    pub(crate) fn tier(&self) -> Option<&dyn Tier> {
+        self.tier.as_deref().map(|t| t as &dyn Tier)
     }
 
     #[must_use]
@@ -2359,12 +2362,12 @@ enum Found<'scope> {
     Nothing,
 }
 
-/// Names `Executor::tier` to `Invoke::find`.
-struct TierBrand;
+/// Names an executor to `Invoke::find`.
+struct ExecutorBrand;
 
 impl<'scope> Invoke<'scope> for Executor<'_> {
     fn find(&self, brand: TypeId) -> Option<NonNull<()>> {
-        (brand == TypeId::of::<TierBrand>()).then(|| NonNull::from(&self.tier).cast())
+        (brand == TypeId::of::<ExecutorBrand>()).then(|| NonNull::from(self).cast())
     }
 
     fn call(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

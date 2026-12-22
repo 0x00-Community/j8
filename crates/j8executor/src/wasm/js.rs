@@ -472,6 +472,14 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         r.map_err(|e| Js::catch(a, realm, &e))
     }
 
+    fn halted(&mut self) -> Result<(), WasmThrow> {
+        let a = &mut *self.a;
+        if let Some(e) = Executor::running(a.invoke) {
+            e.serve_interrupts(a);
+        }
+        if a.stop.observe() { Err(WasmThrow::Trap(WasmTrap::Terminated)) } else { Ok(()) }
+    }
+
     fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
         self.a.try_charge_external(bytes)
     }
@@ -779,9 +787,9 @@ impl Js {
 
     fn store<'a, 'scope, 'x>(a: &'a mut Scope<'scope, 'x>, realm: Realm<'scope>, host: &'a mut Option<JsHost<'a, 'scope, 'x>>) -> WasmStore<'a, 'scope> {
         let mc: &'x Mutation<'scope> = a.mc;
-        let tier = Executor::tier_of(a.invoke);
+        let (tier, stop) = (Executor::running(a.invoke).and_then(Executor::tier), a.stop);
         let h = host.insert(JsHost { a, realm });
-        let store = WasmStore::new(mc, realm.types, h);
+        let store = WasmStore::new(mc, realm.types, h).with_stop(stop);
         match tier {
             Some(t) => store.with_tier(t),
             None => store,
@@ -1082,6 +1090,7 @@ impl Js {
 
     fn raise<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, t: WasmThrow) -> Error {
         match t {
+            WasmThrow::Trap(WasmTrap::Terminated) => Error::Terminated,
             WasmThrow::Trap(WasmTrap::CallStackExhausted) => a.throw(ErrorKind::Range, "Maximum call stack size exceeded"),
             WasmThrow::Trap(t) => Self::error(a, realm, ERROR_RUNTIME, t.message()),
             WasmThrow::Exception(w) => {
@@ -1118,6 +1127,7 @@ impl Js {
                 let store = Self::store(a, realm, &mut host);
                 WasmThrow::Exception(store.exception(realm.jstag(), &[(payload, 0)]))
             }
+            Error::Terminated => WasmThrow::Trap(WasmTrap::Terminated),
             _ => WasmThrow::Trap(WasmTrap::Unsupported),
         }
     }

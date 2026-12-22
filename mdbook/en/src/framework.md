@@ -119,6 +119,9 @@ assumed. An idle event loop runs them at the start of its next turn, so a closur
 long-running native builtin (a big `sort`, regular expression backtracking, a big `JSON.parse`) has no checkpoints: an
 interrupt waits until it returns.
 
+WebAssembly looks at the byte at every call and every back edge, interpreted or compiled, and stops for both. No
+`catch_all` catches a termination. A collection waits until the outermost WebAssembly call has returned.
+
 The termination byte has two uses: its low bits hold the termination state (requested, unwinding) and one more bit is
 the pending interrupt. Termination only reads and changes its own bits, so it works as before alongside an interrupt.
 With nothing pending the checkpoints read the byte once, as before; both requests are handled behind the branch that a

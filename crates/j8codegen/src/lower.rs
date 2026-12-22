@@ -244,6 +244,11 @@ impl<'g> Lower<'g> {
                     format!("llvm.{} {x} : {memory} to {ty}", if access.signed { "sext" } else { "zext" })
                 }
             }
+            Op::Watch(p) => {
+                let p = self.pointer(&self.name(*p), 0);
+                let x = self.temp(&format!("llvm.load volatile {p} : !llvm.ptr -> i8"));
+                format!("llvm.zext {x} : i8 to {}", Self::ty(rep)?)
+            }
             Op::Store(access, p, off, x) => {
                 let (memory, ty) = (Self::memory(*access)?, Self::ty(access.rep)?);
                 let mut x = self.name(*x);

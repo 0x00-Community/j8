@@ -166,6 +166,11 @@ path = "tests/globals.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "wasm_stop"
+path = "tests/wasm_stop.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_background"
 path = "tests/jit_background.rs"
 required-features = ["jit"]

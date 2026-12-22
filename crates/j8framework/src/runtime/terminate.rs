@@ -130,6 +130,15 @@ impl Termination {
         self.state.load(Ordering::Relaxed) & TERMINATE != 0
     }
 
+    /// The bits of the byte at `as_ptr` that running code is to stop for: a termination or an interrupt.
+    pub const HALTS: u8 = TERMINATE | INTERRUPT;
+
+    /// Whether code that cannot collect has to stop (`HALTS`).
+    #[inline]
+    pub fn halts(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & Self::HALTS != 0
+    }
+
     /// A collection or a termination is waiting: what a native call may have made due. An interrupt is not: it is
     /// served at the next back edge or call, as it would be without the native call.
     pub fn is_urgent(&self) -> bool {

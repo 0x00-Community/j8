@@ -18,7 +18,7 @@ use j8executor::{WasmCtx, WasmJitFunction};
 use j8ir::{Access, B, Kind, Op, Rep, V, scalar};
 
 use crate::build::{Act, Builder, Fact, Flow, Heap, R, Region, Reject, St};
-use crate::cfg::{Cfg, UseDef};
+use crate::cfg::{Bits, Cfg, UseDef};
 use crate::unit::Unit;
 
 const DIVIDE_BY_ZERO: u64 = 1;
@@ -494,6 +494,7 @@ impl<'e> Builder<'e, '_> {
                         self.incoming(&mut st, r)?;
                     }
                 }
+                self.wasm_poll(f, &mut st, &cfg.live[0])?;
                 let from = self.jump(u32::MAX);
                 act.edges.entry((0, 0)).or_default().push((from, st));
             }
@@ -528,6 +529,39 @@ impl<'e> Builder<'e, '_> {
             self.put(st, address, p)?;
             let v = self.load_at(Access::whole(rep), p, 0);
             self.put(st, value, v)?;
+        }
+        Ok(())
+    }
+
+    /// Stops when another thread asks: at every loop header and on entry. What answers may do anything, so the builder's
+    /// registers are defined again on that way.
+    pub(super) fn wasm_poll(&mut self, f: &Wasm<'_>, st: &mut St, live: &Bits) -> R<()> {
+        let flag = self.context(WasmCtx::STOP);
+        let flags = self.emit(Op::Watch(flag), Rep::I32);
+        let mask = self.bits(Rep::I32, u64::from(WasmCtx::HALTS));
+        let asked = self.scalar(Bc::And32, flags, Some(mask))?;
+        let zero = self.bits(Rep::I32, 0);
+        let halt = self.scalar(Bc::Sne32, asked, Some(zero))?;
+        let from = self.cur.ok_or(Reject::Unsupported)?;
+        let slow = self.g.add_block();
+        self.g.blocks[slow as usize].cold = true;
+        let go = self.leave_if(halt, slow)?;
+        self.cur = Some(slow);
+        let s = self.callback(f.f.poll, alloc::vec![self.ctx]);
+        self.check(s)?;
+        let mut after = st.clone();
+        self.reload(f, &mut after)?;
+        let back = self.jump(go);
+        self.g.blocks[go as usize].preds.push(back);
+        debug_assert_eq!(self.g.blocks[go as usize].preds, [from, back]);
+        self.cur = Some(go);
+        for r in (f.n..f.registers()).filter(|&r| live.get(r)) {
+            let (old, new) = (Self::at(st, r)?, Self::at(&after, r)?);
+            let rep = self.g.rep(new);
+            if self.g.rep(old) != rep {
+                return Err(Reject::Unsupported);
+            }
+            st.r[r] = self.g.push_phi(go, alloc::vec![old, new], rep);
         }
         Ok(())
     }

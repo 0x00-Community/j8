@@ -10,6 +10,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use j8framework::Termination;
+
 use crate::{Compiled, Tier};
 
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
@@ -29,7 +31,7 @@ macro_rules! native {
 
 native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u64; }
 
-/// The state machine code reads and writes through its first argument. The fields up to `globals` are at the
+/// The state machine code reads and writes through its first argument. The fields up to `stop` are at the
 /// offsets the `WasmCtx::…` constants give.
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
@@ -41,6 +43,8 @@ pub struct WasmCtx<'a, 'scope> {
     limit: u64,
     osr: u64,
     globals: u64,
+    /// The address of the byte whose `WasmCtx::HALTS` bits ask running code to stop.
+    stop: u64,
     store: *mut WasmStore<'a, 'scope>,
     instance: *const WasmInstance<'scope>,
     /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
@@ -57,6 +61,8 @@ impl WasmCtx<'_, '_> {
     pub const LIMIT: i32 = 32;
     pub const OSR: i32 = 40;
     pub const GLOBALS: i32 = 48;
+    pub const STOP: i32 = 56;
+    pub const HALTS: u8 = Termination::HALTS;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
@@ -72,7 +78,7 @@ impl WasmCtx<'_, '_> {
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new() }
+        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, stop: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new() }
     }
 
     /// The store running the machine code.
@@ -181,6 +187,7 @@ pub struct WasmJitFunction<'a> {
     pub global: u64,
     pub indirect: u64,
     pub call_ref: u64,
+    pub poll: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -191,7 +198,7 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-const TRAPS: [WasmTrap; 18] = [
+const TRAPS: [WasmTrap; 19] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
@@ -210,6 +217,7 @@ const TRAPS: [WasmTrap; 18] = [
     WasmTrap::OutOfBoundsArray,
     WasmTrap::Exception,
     WasmTrap::Unsupported,
+    WasmTrap::Terminated,
 ];
 
 impl From<u64> for WasmTrap {
@@ -222,6 +230,16 @@ impl From<u64> for WasmTrap {
 pub struct WasmJit;
 
 impl WasmJit {
+    native! {
+        /// Stops for what `WasmCtx::STOP` asks.
+        fn poll<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            let r = unsafe { ctx.store() }.poll();
+            ctx.refresh();
+            ctx.status(r)
+        }
+    }
+
     native! {
         /// Runs instruction `pc` of `code` over the registers at `regs`.
         fn step<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
@@ -373,6 +391,7 @@ impl WasmJit {
             global: Self::global as *const () as usize as u64,
             indirect: Self::indirect as *const () as usize as u64,
             call_ref: Self::call_ref as *const () as usize as u64,
+            poll: Self::poll as *const () as usize as u64,
         };
         let m = match tier.wasm(&f) {
             Compiled::Ready(m) => m,
@@ -421,6 +440,8 @@ impl WasmJit {
         let this = core::ptr::from_mut(store);
         store.ctx.store = this;
         store.ctx.status = WasmCtx::RETURNED;
+        // Without a flag, a byte with no bit set.
+        store.ctx.stop = store.stop.map_or(core::ptr::from_ref(&0u8), Termination::as_ptr) as usize as u64;
         store.ctx.enter(instance);
         let outer = store.ctx.limit == 0;
         if outer {

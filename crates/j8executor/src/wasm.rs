@@ -19,7 +19,7 @@ use j8bytecode::{
     Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
-use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
@@ -46,6 +46,8 @@ pub enum WasmTrap {
     OutOfBoundsArray,
     Exception,
     Unsupported,
+    /// The agent is being terminated: no handler catches it.
+    Terminated,
 }
 
 impl WasmTrap {
@@ -69,6 +71,7 @@ impl WasmTrap {
             Self::OutOfBoundsArray => "out of bounds array access",
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
+            Self::Terminated => "terminated",
         }
     }
 }
@@ -204,6 +207,11 @@ impl From<WasmTrap> for WasmInstantiateError {
 pub trait WasmHost<'scope> {
     fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow>;
 
+    /// `WasmStore::with_stop`'s flag asks running code to stop: serve what waits; an error ends the code.
+    fn halted(&mut self) -> Result<(), WasmThrow> {
+        Ok(())
+    }
+
     /// Count `bytes` a linear memory is about to take in the heap's use, or refuse them (None) when the host's heap limit has no room for them.
     fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
         Some(mc.gc_scope().charge_external(bytes))
@@ -236,12 +244,43 @@ pub struct WasmStore<'a, 'scope> {
     thrown: u64,
     /// The JIT hot functions go to, if any.
     tier: Option<&'a dyn crate::Tier>,
+    /// What other threads stop running code by.
+    stop: Option<&'a Termination>,
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, ctx: Self::new_ctx() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx() }
+    }
+
+    /// Has code look at `stop` at every call and back edge (see `WasmHost::halted`).
+    #[must_use]
+    pub fn with_stop(mut self, stop: &'a Termination) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// Stops for a termination or an interrupt when one waits.
+    #[inline]
+    fn poll(&mut self) -> Result<(), WasmTrap> {
+        if self.stop.is_some_and(Termination::halts) { self.halted() } else { Ok(()) }
+    }
+
+    #[cold]
+    fn halted(&mut self) -> Result<(), WasmTrap> {
+        self.host.halted().map_err(|t| self.fault(t))
+    }
+
+    /// The trap that unwinds for what a host threw.
+    fn fault(&mut self, t: WasmThrow) -> WasmTrap {
+        match t {
+            WasmThrow::Trap(t) => t,
+            WasmThrow::Exception(w) => {
+                self.thrown = w;
+                WasmTrap::Exception
+            }
+        }
     }
 
     fn registry(&self) -> j8lockfree::AtomicRef<'_, Types> {
@@ -552,6 +591,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn enter(&mut self, func: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
+        self.poll()?;
         match func.instance.get() {
             Some(inst) => {
                 let instance = inst.get();
@@ -578,14 +618,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 v
             })
             .collect();
-        let results = match self.host.call(self.mc, func, &ty, &args) {
-            Ok(r) => r,
-            Err(WasmThrow::Trap(t)) => return Err(t),
-            Err(WasmThrow::Exception(w)) => {
-                self.thrown = w;
-                return Err(WasmTrap::Exception);
-            }
-        };
+        let results = self.host.call(self.mc, func, &ty, &args).map_err(|t| self.fault(t))?;
         let mut at = fp;
         for (&t, v) in ty.results.iter().zip(results) {
             at += self.put(at, t, v);
@@ -974,6 +1007,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     frames.pop();
                 }
                 Op::CallFunction | Op::ReturnCall | Op::CallIndirect | Op::ReturnCallIndirect | Op::CallRef | Op::ReturnCallRef => {
+                    self.poll()?;
                     let inst = f.instance;
                     let argc = usize::from(w.a());
                     let base = b;
@@ -1211,9 +1245,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     None => return Err(WasmTrap::Unsupported),
                 },
             }
-            // A back edge: continue a hot loop in machine code.
-            if matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero) && single.is_none() && self.tier.is_some() && frames.last().is_some_and(|f| f.pc <= at) {
-                WasmJit::osr(self, frames)?;
+            // A back edge.
+            let jumps = matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero);
+            let jumps_too = || matches!(op, Op::JumpTable32 | Op::BrOnNull | Op::BrOnNonNull | Op::BrOnCast | Op::BrOnCastFail);
+            if (jumps || jumps_too()) && single.is_none() && frames.last().is_some_and(|f| f.pc <= at) {
+                self.poll()?;
+                // Machine code is entered at the loops of these.
+                if self.tier.is_some() && jumps {
+                    WasmJit::osr(self, frames)?;
+                }
             }
         }
         Ok(())

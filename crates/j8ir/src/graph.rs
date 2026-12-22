@@ -205,6 +205,8 @@ pub enum Op {
     /// The value at an address and an offset.
     Load(Access, V, i32),
     Store(Access, V, i32, V),
+    /// The byte at an address, which other threads write: read anew each time.
+    Watch(V),
     /// The address of a word of the frame's register file.
     File(u32),
     /// Calls the machine code at an address with words, for a word.
@@ -264,6 +266,7 @@ impl Op {
             | Op::Return(a, _)
             | Op::Cast(a)
             | Op::Load(_, a, _)
+            | Op::Watch(a)
             | Op::Exit(a) => out.push(*a),
             Op::Store(_, a, _, b) => out.extend([*a, *b]),
             Op::Scalar(_, a, b) => {
@@ -331,6 +334,7 @@ impl Op {
             | Op::Return(a, _)
             | Op::Cast(a)
             | Op::Load(_, a, _)
+            | Op::Watch(a)
             | Op::Exit(a) => *a = f(*a),
             Op::Store(_, a, _, b) => {
                 *a = f(*a);
@@ -595,6 +599,7 @@ impl Graph {
                     Op::Callee => "Callee",
                     Op::Cast(_) => "Cast",
                     Op::Select(..) => "Select",
+                    Op::Watch(_) => "Watch",
                     Op::CallAddress(..) => "CallAddress",
                     Op::Exit(_) => "Exit",
                     _ => "?",
