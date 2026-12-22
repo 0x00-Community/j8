@@ -15,4 +15,4 @@ JSON 格式与全部绑定属性见 [USAGE.md](USAGE.md)。
 
 ## 许可
 
-MIT，随 [j8](https://github.com/0x00-Community/j8) 一起。
+BSD-3-Clause，随 [j8](https://github.com/0x00-Community/j8) 一起。

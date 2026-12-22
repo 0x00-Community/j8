@@ -39,4 +39,4 @@ function and returns its exports.
 
 ## License
 
-MIT, with [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, with [j8](https://github.com/0x00-Community/j8).

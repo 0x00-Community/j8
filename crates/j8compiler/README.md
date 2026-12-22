@@ -35,4 +35,4 @@ these itself; embedders normally don't.
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).

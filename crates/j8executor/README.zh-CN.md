@@ -37,4 +37,4 @@ let result = executor.eval(&mut isolate, &cx, &j8framework::Source { text: "1 + 
 
 ## 许可
 
-MIT，随 [j8](https://github.com/0x00-Community/j8) 一起。
+BSD-3-Clause，随 [j8](https://github.com/0x00-Community/j8) 一起。

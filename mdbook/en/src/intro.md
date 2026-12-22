@@ -45,4 +45,4 @@ Every commit must keep it with zero regressions, and the same baseline runs with
 
 Every crate is on crates.io: the facade `j8` picks components by feature, and the sub-crates (`j8bytecode`,
 `j8compiler`, `j8executor` …) are published on their own too. dune is published as `j8dune` (the name `dune` is taken).
-MIT licensed.
+Licensed under BSD-3-Clause.

@@ -3,7 +3,7 @@ name = "benchjsc"
 description = "Timing comparison of the same JS benchmarks on j8 and JavaScriptCore (WebKitGTK, with JIT / useJIT=false)"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "BSD-3-Clause"
 publish = false
 readme = "README.md"
 

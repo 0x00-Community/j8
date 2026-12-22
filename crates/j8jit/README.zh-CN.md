@@ -44,4 +44,4 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 
 ## 许可
 
-MIT，随 [j8](https://github.com/0x00-Community/j8) 一起。
+BSD-3-Clause，随 [j8](https://github.com/0x00-Community/j8) 一起。

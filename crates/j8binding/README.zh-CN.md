@@ -32,4 +32,4 @@ let handle = Counter::install(&mut scope, global);   // 全局 `Counter`
 
 ## 许可
 
-MIT，随 [j8](https://github.com/0x00-Community/j8) 一起。
+BSD-3-Clause，随 [j8](https://github.com/0x00-Community/j8) 一起。

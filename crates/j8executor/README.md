@@ -42,4 +42,4 @@ let result = executor.eval(&mut isolate, &cx, &j8framework::Source { text: "1 + 
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).

@@ -42,4 +42,4 @@ j8 的主线是 [test262](https://github.com/tc39/test262) 通过率。基线 `t
 ## 发布
 
 全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8compiler`、`j8executor` ……）
-也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 MIT。
+也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 BSD-3-Clause。

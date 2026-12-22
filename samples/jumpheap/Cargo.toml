@@ -4,7 +4,7 @@ description = "jumpheap: j8 workers in separate processes whose isolate heaps ho
 readme = "README.md"
 version = "0.3.0"
 edition = "2024"
-license = "MIT"
+license = "BSD-3-Clause"
 repository = "https://github.com/0x00-Community/j8"
 publish = false
 

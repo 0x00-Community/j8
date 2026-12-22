@@ -20,4 +20,4 @@ drop), so there are no hazard pointers, no epochs and no ABA.
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).

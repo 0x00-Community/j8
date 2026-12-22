@@ -18,4 +18,4 @@ j8: it depends on no other j8 crate (only the `j8macros` procedural macros).
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).

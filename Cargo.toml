@@ -244,7 +244,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.6.3"
 edition = "2024"
-license = "MIT"
+license = "BSD-3-Clause"
 repository = "https://github.com/0x00-Community/j8"
 
 [workspace.dependencies]

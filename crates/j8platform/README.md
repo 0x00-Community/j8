@@ -23,4 +23,4 @@ Embedders with their own event loop, clock or module loader implement `Platform`
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).

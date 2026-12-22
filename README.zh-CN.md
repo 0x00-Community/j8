@@ -8,7 +8,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![test262](https://img.shields.io/badge/test262-43%2C983%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#-test262)
-[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-许可证)
+[![License](https://img.shields.io/badge/License-BSD--3--Clause-brightgreen?style=for-the-badge)](#-许可证)
 
 [🇺🇸 English](README.md) · **🇨🇳 简体中文**
 
@@ -135,7 +135,7 @@ J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
 
 ## 📄 许可证
 
-MIT.
+BSD-3-Clause.
 
 <div align="center">
 

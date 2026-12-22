@@ -19,4 +19,4 @@ again; tasks borrow for `'a` instead of being `'static`.
 
 ## License
 
-MIT, as part of [j8](https://github.com/0x00-Community/j8).
+BSD-3-Clause, as part of [j8](https://github.com/0x00-Community/j8).
