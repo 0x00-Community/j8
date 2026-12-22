@@ -234,24 +234,24 @@ const CASES: &[Case] = &[
     },
     // Whatever is no plain object or array; what is expected is what V8 writes
     Case {
-        script: r#"JSON.stringify([Object(1), Object('ab'), Object(true), Object(false), new Number(1.5), new String('x'), new Boolean(false), new Number(NaN), Object(Symbol())])"#,
+        script: r"JSON.stringify([Object(1), Object('ab'), Object(true), Object(false), new Number(1.5), new String('x'), new Boolean(false), new Number(NaN), Object(Symbol())])",
         expect: r#"[1,"ab",true,false,1.5,"x",false,null,{}]"#,
     },
     Case {
-        script: r#"(() => { const r = []; for (const v of [Object(1n), [Object(1n)], { a: Object(1n) }]) try { r.push(JSON.stringify(v)); } catch (e) { r.push(e.name); } return r.join(); })()"#,
-        expect: r#"TypeError,TypeError,TypeError"#,
+        script: r"(() => { const r = []; for (const v of [Object(1n), [Object(1n)], { a: Object(1n) }]) try { r.push(JSON.stringify(v)); } catch (e) { r.push(e.name); } return r.join(); })()",
+        expect: r"TypeError,TypeError,TypeError",
     },
     Case {
-        script: r#"(() => { const n = new Number(1), s = new String('a'), b = new Boolean(true); n.valueOf = () => 7; s.toString = () => 'changed'; b.valueOf = () => false; return JSON.stringify({ n, s, b, root: [n, s, b] }); })()"#,
+        script: r"(() => { const n = new Number(1), s = new String('a'), b = new Boolean(true); n.valueOf = () => 7; s.toString = () => 'changed'; b.valueOf = () => false; return JSON.stringify({ n, s, b, root: [n, s, b] }); })()",
         expect: r#"{"n":7,"s":"changed","b":true,"root":[7,"changed",true]}"#,
     },
     Case { script: r#"JSON.stringify(new String('q"')) + JSON.stringify(new Number(-0)) + JSON.stringify(new Boolean(true))"#, expect: r#""q\""0true"# },
     Case {
-        script: r#"JSON.stringify([new Uint8Array([1, 2]), new Float64Array([0.5, NaN]), new BigInt64Array(0), new DataView(new ArrayBuffer(2)), new ArrayBuffer(2)])"#,
+        script: r"JSON.stringify([new Uint8Array([1, 2]), new Float64Array([0.5, NaN]), new BigInt64Array(0), new DataView(new ArrayBuffer(2)), new ArrayBuffer(2)])",
         expect: r#"[{"0":1,"1":2},{"0":0.5,"1":null},{},{},{}]"#,
     },
     Case {
-        script: r#"JSON.stringify(Object.assign(new Uint8Array([1, 2]), { x: 3 }), null, 1)"#,
+        script: r"JSON.stringify(Object.assign(new Uint8Array([1, 2]), { x: 3 }), null, 1)",
         expect: r#"{
  "0": 1,
  "1": 2,
@@ -259,28 +259,28 @@ const CASES: &[Case] = &[
 }"#,
     },
     Case {
-        script: r#"JSON.stringify([new Map([[1, 2]]), new Set([1]), new WeakMap(), /x/g, Object.assign(new Map(), { x: 1, 0: 2 }), new Error('m'), Promise.resolve(1)])"#,
+        script: r"JSON.stringify([new Map([[1, 2]]), new Set([1]), new WeakMap(), /x/g, Object.assign(new Map(), { x: 1, 0: 2 }), new Error('m'), Promise.resolve(1)])",
         expect: r#"[{},{},{},{},{"0":2,"x":1},{},{}]"#,
     },
-    Case { script: r#"(() => { const f = function () { return JSON.stringify(arguments); }; return f(1, 'a') + f(); })()"#, expect: r#"{"0":1,"1":"a"}{}"# },
+    Case { script: r"(() => { const f = function () { return JSON.stringify(arguments); }; return f(1, 'a') + f(); })()", expect: r#"{"0":1,"1":"a"}{}"# },
     Case {
-        script: r#"(() => { const calls = []; const p = new Proxy({ b: 1, 2: 2, h: 3 }, { get(t, k) { calls.push('get ' + String(k)); return t[k]; }, ownKeys(t) { calls.push('keys'); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { calls.push('own ' + String(k)); const d = Reflect.getOwnPropertyDescriptor(t, k); if (k === 'h') return undefined; return d; } }); try { return JSON.stringify(p) + calls.join(); } catch (e) { return e.name; } })()"#,
+        script: r"(() => { const calls = []; const p = new Proxy({ b: 1, 2: 2, h: 3 }, { get(t, k) { calls.push('get ' + String(k)); return t[k]; }, ownKeys(t) { calls.push('keys'); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { calls.push('own ' + String(k)); const d = Reflect.getOwnPropertyDescriptor(t, k); if (k === 'h') return undefined; return d; } }); try { return JSON.stringify(p) + calls.join(); } catch (e) { return e.name; } })()",
         expect: r#"{"2":2,"b":1}get toJSON,keys,own 2,own b,own h,get 2,get b"#,
     },
-    Case { script: r#"JSON.stringify([new Proxy([1, [2], {}], {}), new Proxy({ a: 1 }, {}), new Proxy(function () {}, {})])"#, expect: r#"[[1,[2],{}],{"a":1},null]"# },
-    Case { script: r#"(() => { const { proxy, revoke } = Proxy.revocable([], {}); revoke(); try { return JSON.stringify(proxy); } catch (e) { return e.name; } })()"#, expect: r#"TypeError"# },
+    Case { script: r"JSON.stringify([new Proxy([1, [2], {}], {}), new Proxy({ a: 1 }, {}), new Proxy(function () {}, {})])", expect: r#"[[1,[2],{}],{"a":1},null]"# },
+    Case { script: r"(() => { const { proxy, revoke } = Proxy.revocable([], {}); revoke(); try { return JSON.stringify(proxy); } catch (e) { return e.name; } })()", expect: r"TypeError" },
     Case {
-        script: r#"JSON.stringify({ toJSON(k) { return [k, typeof this.toJSON]; } }) + JSON.stringify({ a: { toJSON: k => k + '!' }, b: { toJSON: 1 }, c: [{ toJSON: k => k }] })"#,
+        script: r"JSON.stringify({ toJSON(k) { return [k, typeof this.toJSON]; } }) + JSON.stringify({ a: { toJSON: k => k + '!' }, b: { toJSON: 1 }, c: [{ toJSON: k => k }] })",
         expect: r#"["","function"]{"a":"a!","b":{"toJSON":1},"c":["0"]}"#,
     },
     Case {
-        script: r#"(() => { const save = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON'); BigInt.prototype.toJSON = function () { return this.toString() + typeof this; }; try { return JSON.stringify([1n, { a: 2n }, Object(3n)]); } finally { delete BigInt.prototype.toJSON; } })()"#,
+        script: r"(() => { const save = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON'); BigInt.prototype.toJSON = function () { return this.toString() + typeof this; }; try { return JSON.stringify([1n, { a: 2n }, Object(3n)]); } finally { delete BigInt.prototype.toJSON; } })()",
         expect: r#"["1object",{"a":"2object"},"3object"]"#,
     },
-    Case { script: r#"(() => { Number.prototype.toJSON = () => 'no'; try { return JSON.stringify([1, new Number(1)]); } finally { delete Number.prototype.toJSON; } })()"#, expect: r#"[1,"no"]"# },
-    Case { script: r#"JSON.stringify({ [Symbol('s')]: 1, b: 1, 1: 1, [Symbol.iterator]: 1, 0: [] })"#, expect: r#"{"0":[],"1":1,"b":1}"# },
+    Case { script: r"(() => { Number.prototype.toJSON = () => 'no'; try { return JSON.stringify([1, new Number(1)]); } finally { delete Number.prototype.toJSON; } })()", expect: r#"[1,"no"]"# },
+    Case { script: r"JSON.stringify({ [Symbol('s')]: 1, b: 1, 1: 1, [Symbol.iterator]: 1, 0: [] })", expect: r#"{"0":[],"1":1,"b":1}"# },
     Case {
-        script: r#"JSON.stringify([[], [[]], [[1, [2, [3]]], { a: [{ b: [] }] }], [,], [undefined, () => 1]], null, 2)"#,
+        script: r"JSON.stringify([[], [[]], [[1, [2, [3]]], { a: [{ b: [] }] }], [,], [undefined, () => 1]], null, 2)",
         expect: r#"[
   [],
   [
@@ -314,7 +314,7 @@ const CASES: &[Case] = &[
 ]"#,
     },
     Case {
-        script: r#"JSON.stringify({ a: {}, b: [], c: [{}], 1: { x: [1, 2] } }, null, '--')"#,
+        script: r"JSON.stringify({ a: {}, b: [], c: [{}], 1: { x: [1, 2] } }, null, '--')",
         expect: r#"{
 --"1": {
 ----"x": [
@@ -330,8 +330,8 @@ const CASES: &[Case] = &[
 }"#,
     },
     Case {
-        script: r#"['12345678901', new String('ab'), new Number(2.9), 11, -1, NaN, true, {}].map(g => JSON.stringify([1], null, g)).join('|')"#,
-        expect: r#"[
+        script: r"['12345678901', new String('ab'), new Number(2.9), 11, -1, NaN, true, {}].map(g => JSON.stringify([1], null, g)).join('|')",
+        expect: r"[
 12345678901
 ]|[
 ab1
@@ -339,38 +339,38 @@ ab1
   1
 ]|[
           1
-]|[1]|[1]|[1]|[1]"#,
+]|[1]|[1]|[1]|[1]",
     },
-    Case { script: r#"JSON.stringify({ 1: 1, a: 2, 1.5: 3, b: 4, x: 5 }, [1, 'a', new Number(1.5), new String('b'), 'a', {}, null, true])"#, expect: r#"{"1":1,"a":2,"1.5":3,"b":4}"# },
-    Case { script: r#"JSON.stringify({ a: 1, b: [{ a: 2, c: 3 }] }, new Proxy(['b', 'a'], {}))"#, expect: r#"{"b":[{"a":2}],"a":1}"# },
+    Case { script: r"JSON.stringify({ 1: 1, a: 2, 1.5: 3, b: 4, x: 5 }, [1, 'a', new Number(1.5), new String('b'), 'a', {}, null, true])", expect: r#"{"1":1,"a":2,"1.5":3,"b":4}"# },
+    Case { script: r"JSON.stringify({ a: 1, b: [{ a: 2, c: 3 }] }, new Proxy(['b', 'a'], {}))", expect: r#"{"b":[{"a":2}],"a":1}"# },
     Case {
-        script: r#"JSON.stringify({ b: 1, 1: 2, n: new Number(3), t: new Uint8Array(1) }, function (k, v) { return k === '' ? v : typeof v === 'number' ? v + 1 : v; })"#,
+        script: r"JSON.stringify({ b: 1, 1: 2, n: new Number(3), t: new Uint8Array(1) }, function (k, v) { return k === '' ? v : typeof v === 'number' ? v + 1 : v; })",
         expect: r#"{"1":3,"b":2,"n":3,"t":{"0":1}}"#,
     },
-    Case { script: r#"JSON.stringify({ a: 1 }, (k, v) => k === 'a' ? new String('s') : v)"#, expect: r#"{"a":"s"}"# },
+    Case { script: r"JSON.stringify({ a: 1 }, (k, v) => k === 'a' ? new String('s') : v)", expect: r#"{"a":"s"}"# },
     Case {
-        script: r#"JSON.stringify(Object.create({ inherited: 1 }, { own: { value: 1, enumerable: true }, hidden: { value: 2 }, get: { get() { return 'g'; }, enumerable: true }, 7: { value: 7, enumerable: true } }))"#,
+        script: r"JSON.stringify(Object.create({ inherited: 1 }, { own: { value: 1, enumerable: true }, hidden: { value: 2 }, get: { get() { return 'g'; }, enumerable: true }, 7: { value: 7, enumerable: true } }))",
         expect: r#"{"7":7,"own":1,"get":"g"}"#,
     },
-    Case { script: r#"(() => { const o = { get a() { delete this.b; this.c = 3; return 1; }, b: 2, d: 4 }; return JSON.stringify(o); })()"#, expect: r#"{"a":1,"d":4}"# },
-    Case { script: r#"(() => { const a = [1, 2, 3]; Object.defineProperty(a, 0, { get() { a.length = 1; return 'g'; } }); return JSON.stringify(a); })()"#, expect: r#"["g",null,null]"# },
-    Case { script: r#"(() => { const a = []; a[5] = 1; a.x = 2; return JSON.stringify(a); })()"#, expect: r#"[null,null,null,null,null,1]"# },
+    Case { script: r"(() => { const o = { get a() { delete this.b; this.c = 3; return 1; }, b: 2, d: 4 }; return JSON.stringify(o); })()", expect: r#"{"a":1,"d":4}"# },
+    Case { script: r"(() => { const a = [1, 2, 3]; Object.defineProperty(a, 0, { get() { a.length = 1; return 'g'; } }); return JSON.stringify(a); })()", expect: r#"["g",null,null]"# },
+    Case { script: r"(() => { const a = []; a[5] = 1; a.x = 2; return JSON.stringify(a); })()", expect: r"[null,null,null,null,null,1]" },
     Case {
         script: r#"(() => { const seen = []; JSON.parse('{"b":1,"2":[3,{}],"1":4}', function (k, v) { seen.push(k + (Array.isArray(this) ? 'a' : 'o')); return v; }); return seen.join(); })()"#,
-        expect: r#"1o,0a,1a,2o,bo,o"#,
+        expect: r"1o,0a,1a,2o,bo,o",
     },
     Case { script: r#"JSON.stringify(JSON.parse('[1,2,3,{"a":1,"b":2}]', (k, v) => k === '1' || k === 'a' ? undefined : v))"#, expect: r#"[1,null,3,{"b":2}]"# },
     Case {
-        script: r#"JSON.stringify(JSON.parse('[0,1]', function (k, v) { if (k === '0') this[1] = new Proxy({ a: 1, 0: 2 }, {}); return typeof v === 'number' ? v + 1 : v; }))"#,
+        script: r"JSON.stringify(JSON.parse('[0,1]', function (k, v) { if (k === '0') this[1] = new Proxy({ a: 1, 0: 2 }, {}); return typeof v === 'number' ? v + 1 : v; }))",
         expect: r#"[1,{"0":3,"1":{"0":2,"a":1},"a":2}]"#,
     },
     Case {
-        script: r#"(() => { try { JSON.parse('[0,0]', function (k, v) { if (k === '0') this[1] = new Proxy([1], { defineProperty() { throw 'trapped'; } }); return v; }); return 'no'; } catch (e) { return e; } })()"#,
-        expect: r#"trapped"#,
+        script: r"(() => { try { JSON.parse('[0,0]', function (k, v) { if (k === '0') this[1] = new Proxy([1], { defineProperty() { throw 'trapped'; } }); return v; }); return 'no'; } catch (e) { return e; } })()",
+        expect: r"trapped",
     },
     // The quick ways of writing against those that ask for everything
     Case {
-        script: r#"(() => { class P { constructor(i) { this.a = i; this.b = [i, 'x']; if (i % 3 === 0) this[i] = i; if (i % 5 === 0) delete this.a; } } const parts = [1, 'a', null, true, undefined, -0, NaN, () => 1, Symbol(), [], {}, [1, 2], ['a', {}], new P(1), new P(3), new P(5), new P(15), new Number(2), new String('s'), new Boolean(true), new Uint8Array(2), new Map(), new Date(0), new Proxy({ z: 1, 1: 1 }, {}), new Proxy([1], {}), { toJSON() { return [this.k]; }, k: 4 }, { [Symbol()]: 1, 2: 1, k: undefined, 1: [undefined] }]; let n = 0; const bad = []; for (const x of parts) for (const y of parts) for (const v of [[x, y], { x, y }, { 5: x, y, 1: [y] }]) { n++; const fast = JSON.stringify(v); for (const other of [JSON.stringify(v, (k, w) => w), JSON.stringify(v, null, '\t').replace(/\n\t*|(?<=:) /g, ''), JSON.stringify(new Proxy(v, {}))]) if (other !== fast) bad.push(fast + ' ' + other); } return n + ' ' + bad.slice(0, 3).join(' | '); })()"#,
+        script: r"(() => { class P { constructor(i) { this.a = i; this.b = [i, 'x']; if (i % 3 === 0) this[i] = i; if (i % 5 === 0) delete this.a; } } const parts = [1, 'a', null, true, undefined, -0, NaN, () => 1, Symbol(), [], {}, [1, 2], ['a', {}], new P(1), new P(3), new P(5), new P(15), new Number(2), new String('s'), new Boolean(true), new Uint8Array(2), new Map(), new Date(0), new Proxy({ z: 1, 1: 1 }, {}), new Proxy([1], {}), { toJSON() { return [this.k]; }, k: 4 }, { [Symbol()]: 1, 2: 1, k: undefined, 1: [undefined] }]; let n = 0; const bad = []; for (const x of parts) for (const y of parts) for (const v of [[x, y], { x, y }, { 5: x, y, 1: [y] }]) { n++; const fast = JSON.stringify(v); for (const other of [JSON.stringify(v, (k, w) => w), JSON.stringify(v, null, '\t').replace(/\n\t*|(?<=:) /g, ''), JSON.stringify(new Proxy(v, {}))]) if (other !== fast) bad.push(fast + ' ' + other); } return n + ' ' + bad.slice(0, 3).join(' | '); })()",
         expect: "2187 ",
     },
     // A length is no reason to list as many indices
