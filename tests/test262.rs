@@ -488,7 +488,7 @@ impl Suite {
     }
 
     fn run(&self) -> Vec<Ran> {
-        let jobs = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let next = AtomicUsize::new(0);
         let done = Mutex::new(Vec::with_capacity(self.cases.len()));
         std::thread::scope(|s| {
