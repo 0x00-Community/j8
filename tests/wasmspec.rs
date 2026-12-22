@@ -24,7 +24,7 @@ const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmspec.pass
 const UPDATE_ENV: &str = "J8_WASMSPEC_UPDATE";
 const VERBOSE_ENV: &str = "J8_WASMSPEC_VERBOSE";
 const COLLECT_ENV: &str = "J8_WASMSPEC_COLLECT";
-/// Set to run every function in machine code from its first call (`j8jit::WasmJit` with threshold 0).
+/// Set to run every function in machine code from its first call (`j8jit::Jit` with threshold 0).
 const JIT_ENV: &str = "J8_WASM_JIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,7 +114,7 @@ impl<'s> WasmHost<'s> for SpecHost {
 struct Spec<'p> {
     isolate: Isolate<'p>,
     st: State<'p>,
-    jit: Option<j8jit::WasmJit>,
+    jit: Option<j8jit::Jit>,
 }
 
 struct State<'p> {
@@ -158,7 +158,7 @@ impl<'p> Spec<'p> {
                 current: None,
                 collect: std::env::var_os(COLLECT_ENV).is_some(),
             },
-            jit: std::env::var_os(JIT_ENV).map(|_| j8jit::WasmJit::from(0)),
+            jit: std::env::var_os(JIT_ENV).map(|_| j8jit::Jit::from(0)),
         };
         s.reset();
         s

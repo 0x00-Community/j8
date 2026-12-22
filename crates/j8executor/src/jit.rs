@@ -1,10 +1,9 @@
-//! The interface of an optimizing tier for JS functions: when the interpreter enters it, the view of a function and
-//! its feedback it compiles from, and the frames it hands back when it deoptimizes.
+//! The interface of an optimizing tier: when the interpreters of JavaScript and WebAssembly ask it, the view of a
+//! JavaScript function and its feedback it compiles from, and the frames it hands back when it deoptimizes.
 //!
 //! Registers are the frame's window (Discussion #153, 5a): compiled code reads `r0…` from it when it is entered and,
 //! when it deoptimizes, writes every register of every frame it had inlined back into windows of the value stack.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -12,9 +11,12 @@ use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmTier};
+use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
 
-/// An optimizing tier.
+/// An optimizing tier, for JavaScript and WebAssembly.
+///
+/// A JavaScript function's machine code runs on the interpreter's frame and may give it back at any instruction, so the
+/// tier runs it itself; a WebAssembly function's is a plain function, which the executor calls.
 pub trait Tier {
     /// The number of calls or loop back-edges after which a function is compiled.
     fn threshold(&self) -> u32;
@@ -26,10 +28,20 @@ pub trait Tier {
     /// compiled code from the loop's header, or decline.
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered;
 
-    /// The tier for WebAssembly functions.
-    fn wasm(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
-        None
+    /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
+    /// be.
+    fn wasm(&self, _f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        Compiled::Never
     }
+}
+
+/// What there is of a piece of machine code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compiled<T> {
+    Ready(T),
+    /// It is being compiled.
+    Later,
+    Never,
 }
 
 /// What the tier did with a frame.

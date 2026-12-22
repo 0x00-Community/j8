@@ -5,6 +5,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::TypeId;
+
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
@@ -32,10 +34,10 @@ pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -752,8 +754,12 @@ impl Executor<'_> {
         self
     }
 
-    pub fn wasm_tier(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
-        self.tier.as_ref().and_then(|t| t.wasm())
+    /// The tier of the executor that runs a native.
+    pub(crate) fn tier_of<'x>(running: &'x dyn Invoke<'_>) -> Option<&'x dyn Tier> {
+        let tier = running.find(TypeId::of::<TierBrand>())?;
+        // SAFETY: only `Executor::find` knows the brand, and what it gives lives as long as the executor.
+        let tier: &'x Option<Box<dyn Tier + Send>> = unsafe { tier.cast().as_ref() };
+        tier.as_deref().map(|t| t as &dyn Tier)
     }
 
     #[must_use]
@@ -2353,7 +2359,14 @@ enum Found<'scope> {
     Nothing,
 }
 
+/// Names `Executor::tier` to `Invoke::find`.
+struct TierBrand;
+
 impl<'scope> Invoke<'scope> for Executor<'_> {
+    fn find(&self, brand: TypeId) -> Option<NonNull<()>> {
+        (brand == TypeId::of::<TierBrand>()).then(|| NonNull::from(&self.tier).cast())
+    }
+
     fn call(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;

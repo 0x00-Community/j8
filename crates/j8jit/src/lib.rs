@@ -11,4 +11,3 @@ mod runtime;
 mod wasm;
 
 pub use js::Jit;
-pub use wasm::WasmJit;

@@ -8,13 +8,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use j8codegen::sysv;
 
-use j8executor::{Entry, Tier, Tiered};
+use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
 use j8framework::{FuncId, ShapeKey, Value};
 
-use crate::WasmJit;
-use crate::background::{Answer, Background, Job, Made, Worker};
+use crate::background::{Answer, Background, Worker};
 use crate::runtime::{self, Ctx};
-use j8codegen::{Arena, RETURNED, Reason, THREW, Trampolines};
+use crate::wasm;
+use j8codegen::{Arena, Generated, Host, NativeBackend, RETURNED, Reason, THREW, Trampolines};
 use j8graph::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Realm};
 use j8ir::Kind;
 use j8ir::{self, FrameState, Helper, Op, Rep, V};
@@ -99,15 +99,47 @@ struct Draft {
 
 struct Pending {
     draft: Draft,
-    answer: Answer,
+    answer: Answer<Made>,
 }
 
-/// What there is of a piece of machine code.
-enum Compiled {
-    At(usize),
-    /// It is being compiled.
-    Later,
-    Never,
+/// A graph to compile and what its code is compiled against.
+struct Job {
+    graph: j8ir::Graph,
+    kind: Kind,
+    /// The number of the code: its exits and helper calls are numbered in it.
+    code: u32,
+    globals: Vec<u64>,
+    targets: Vec<u64>,
+}
+
+/// A compiled graph.
+struct Made {
+    graph: j8ir::Graph,
+    code: Result<Generated, alloc::string::String>,
+}
+
+impl Job {
+    fn compile(self, backend: &NativeBackend) -> Made {
+        let host = Host {
+            kind: self.kind,
+            deopt: runtime::j8_deopt as *const () as usize as u64,
+            poll: runtime::j8_poll as *const () as usize as u64,
+            helper: runtime::j8_helper as *const () as usize as u64,
+            enter: runtime::j8_enter as *const () as usize as u64,
+            globals: &self.globals,
+            targets: &self.targets,
+            first: u64::from(self.code) << u32::BITS,
+        };
+        let code = backend.js(&self.graph, &host);
+        Made { graph: self.graph, code }
+    }
+}
+
+/// Something given to the compiler.
+pub enum Work<T> {
+    /// `None` when it cannot be done.
+    Done(Option<T>),
+    Later(Answer<T>),
 }
 
 #[derive(Default)]
@@ -117,6 +149,8 @@ struct State {
     codes: Vec<Code>,
     /// The code that is being compiled in the background.
     pending: BTreeMap<(u32, Kind), Pending>,
+    /// The WebAssembly functions that are, by address.
+    pending_wasm: BTreeMap<u64, wasm::Pending>,
     shapes: Vec<Option<ShapeKey>>,
     code: Arena,
     tramps: Vec<Trampolines>,
@@ -136,7 +170,6 @@ pub struct Jit {
     here: RefCell<Worker>,
     /// Compiles on others, unless the script is to wait; `None` when they don't start.
     background: Option<core::cell::OnceCell<Option<Background>>>,
-    wasm: alloc::sync::Arc<WasmJit>,
 }
 
 impl Default for Jit {
@@ -161,7 +194,6 @@ impl From<u32> for Jit {
             st: RefCell::new(State::default()),
             here: RefCell::default(),
             background: None,
-            wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))),
         }
     }
 }
@@ -381,11 +413,11 @@ impl Jit {
     }
 
     /// The native code of `f`, compiling it when there is none.
-    fn native(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, formals: usize) -> Compiled {
+    fn native(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, formals: usize) -> Compiled<usize> {
         let r = self.obtain(exe, a, f, Kind::Native(formals));
         let mut st = self.st.borrow_mut();
         match r {
-            Compiled::At(addr) => {
+            Compiled::Ready(addr) => {
                 Self::func(&mut st, f).native = Some(addr);
                 let stub = Self::stub(&mut st, f);
                 Self::point(&st, stub, addr);
@@ -397,7 +429,7 @@ impl Jit {
     }
 
     /// The machine code of `f` entered at `kind`: compiled now, or in the background and then ready some later time.
-    fn obtain(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Compiled {
+    fn obtain(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Compiled<usize> {
         let key = (f.0, kind);
         let pending = self.st.borrow_mut().pending.remove(&key);
         if let Some(mut p) = pending {
@@ -405,21 +437,41 @@ impl Jit {
                 self.st.borrow_mut().pending.insert(key, p);
                 return Compiled::Later;
             };
-            return self.install(f, kind, &p.draft, made).map_or(Compiled::Never, Compiled::At);
+            return made.and_then(|m| self.install(f, kind, &p.draft, m)).map_or(Compiled::Never, Compiled::Ready);
         }
         let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
-        let job = match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
-            Some(b) => {
-                if let Some(answer) = b.submit(job) {
-                    self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
-                    return Compiled::Later;
-                }
-                return Compiled::Never;
+        match self.work(move |backend| job.compile(backend)) {
+            Work::Done(made) => made.and_then(|m| self.install(f, kind, &draft, m)).map_or(Compiled::Never, Compiled::Ready),
+            Work::Later(answer) => {
+                self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
+                Compiled::Later
             }
-            None => job,
-        };
-        let made = self.here.borrow_mut().compile(job);
-        self.install(f, kind, &draft, made).map_or(Compiled::Never, Compiled::At)
+        }
+    }
+
+    /// Has the compiler do `job`: now, or in the background.
+    pub(crate) fn work<T: Send + 'static>(&self, job: impl FnOnce(&NativeBackend) -> T + Send + 'static) -> Work<T> {
+        match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
+            Some(b) => b.submit(job).map_or(Work::Done(None), Work::Later),
+            None => Work::Done(Some(self.here.borrow_mut().run(job))),
+        }
+    }
+
+    pub(crate) fn logs(&self) -> bool {
+        self.debug.log
+    }
+
+    /// Puts machine code where it can run.
+    pub(crate) fn place(&self, code: &[u8]) -> Option<u64> {
+        self.st.borrow_mut().code.place(code).and_then(|at| u64::try_from(at).ok())
+    }
+
+    pub(crate) fn take_wasm(&self, function: u64) -> Option<wasm::Pending> {
+        self.st.borrow_mut().pending_wasm.remove(&function)
+    }
+
+    pub(crate) fn keep_wasm(&self, function: u64, pending: wasm::Pending) {
+        self.st.borrow_mut().pending_wasm.insert(function, pending);
     }
 
     /// Builds the graph of `f`, with all that compiling and installing it needs of the realm.
@@ -604,8 +656,8 @@ impl Tier for Jit {
         self.threshold
     }
 
-    fn wasm(&self) -> Option<alloc::sync::Arc<dyn j8executor::WasmTier + Send + Sync>> {
-        Some(self.wasm.clone())
+    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        self.wasm_code(f)
     }
 
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
@@ -627,7 +679,7 @@ impl Tier for Jit {
                 let addr = match native {
                     Some(a) => Some(a),
                     None => match self.native(e.executor(), e.scope(), id, formals) {
-                        Compiled::At(a) => Some(a),
+                        Compiled::Ready(a) => Some(a),
                         Compiled::Later => return Tiered::Interpret,
                         Compiled::Never => None,
                     },
@@ -651,7 +703,7 @@ impl Tier for Jit {
             Some(a) => a,
             None => match self.obtain(e.executor(), e.scope(), id, Kind::Enter) {
                 Compiled::Later => return Tiered::Interpret,
-                Compiled::At(a) => {
+                Compiled::Ready(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).enter = Some(a);
                     a
                 }
@@ -683,7 +735,7 @@ impl Tier for Jit {
             Some(a) => a,
             None => match self.obtain(e.executor(), e.scope(), id, Kind::Osr(at)) {
                 Compiled::Later => return Tiered::Interpret,
-                Compiled::At(a) => {
+                Compiled::Ready(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).osr.insert(at, a);
                     a
                 }

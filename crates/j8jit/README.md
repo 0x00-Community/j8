@@ -33,9 +33,9 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 
 ## WebAssembly
 
-`WasmJit` is the tier for WebAssembly (`WasmStore::with_tier`, or `WebAssembly::from(builtins).with_tier(Arc::new(WasmJit::default()))`
-for the JS API; `Jit` hands one out through `Tier::wasm`, so `j8::Runtime` with the JS JIT on runs wasm through it too).
-It uses the same graph builder and back end as JavaScript. A function compiles after `WasmJit::THRESHOLD` = 16 calls or 16
+The same `Jit` compiles WebAssembly: an executor with it runs hot wasm functions in machine code, with nothing more to
+set up (`Tier::wasm`; without an executor, `WasmStore::with_tier`).
+It uses the same graph builder, back end, threads and threshold as JavaScript. A function compiles after that many calls or
 taken loop back edges; a hot loop enters the machine code at its header with the interpreter's registers (on-stack
 replacement). Scalar arithmetic, constants, branches, `br_table`, `select`, number globals and linear-memory loads and
 stores are machine code. A call to a function of the same module goes straight to its machine code while the native stack

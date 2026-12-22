@@ -1,74 +1,61 @@
-//! The WebAssembly tier: a hot function's graphs (`j8graph`) compiled as a whole through mliruno and installed.
+//! WebAssembly functions: a hot one's graphs (`j8graph`) are compiled and placed like a JavaScript function's, and the
+//! executor calls the code.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 
-use j8codegen::{Arena, NativeBackend};
-use j8executor::{WasmJitFunction, WasmMachine, WasmTier};
-use j8lockfree::{AtomicRefCell, OnceBox};
+use j8executor::{Compiled, WasmJitFunction, WasmMachine};
 
-struct Code(Arena);
+use crate::background::Answer;
+use crate::js::{Jit, Work};
 
-unsafe impl Send for Code {}
-
-unsafe impl Sync for Code {}
-
-/// mliruno's backend, used by one compilation at a time.
-struct Shared(AtomicRefCell<NativeBackend>);
-
-// SAFETY: the backend is only reached through the `AtomicRefCell`, so by one thread at a time.
-unsafe impl Send for Shared {}
-
-unsafe impl Sync for Shared {}
-
-pub struct WasmJit {
-    threshold: u32,
-    backend: OnceBox<Shared>,
-    code: AtomicRefCell<Code>,
-    log: bool,
+/// A function that is being compiled in the background.
+pub struct Pending {
+    /// Keeps the address that names it its own (`WasmJitFunction::owner`).
+    #[expect(dead_code, reason = "held, not read")]
+    owner: Arc<dyn Any + Send + Sync>,
+    answer: Answer<Machine>,
 }
 
-impl WasmJit {
-    pub const THRESHOLD: u32 = 16;
+/// The machine code of a function's graphs.
+type Machine = Result<Vec<Vec<u8>>, alloc::string::String>;
 
-    fn backend(&self) -> &Shared {
-        self.backend.get_or_init(|| Shared(AtomicRefCell::new(NativeBackend::default())))
+impl Jit {
+    pub(crate) fn wasm_code(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        let made = match self.take_wasm(f.this) {
+            Some(mut p) => match p.answer.try_take() {
+                Some(made) => made,
+                None => {
+                    self.keep_wasm(f.this, p);
+                    return Compiled::Later;
+                }
+            },
+            None => {
+                let Some(graphs) = j8graph::wasm_graphs(f, self.logs()) else { return Compiled::Never };
+                match self.work(move |backend| backend.wasm(&graphs)) {
+                    Work::Done(made) => made,
+                    Work::Later(answer) => {
+                        self.keep_wasm(f.this, Pending { owner: Arc::clone(&f.owner), answer });
+                        return Compiled::Later;
+                    }
+                }
+            }
+        };
+        self.place_wasm(made).map_or(Compiled::Never, Compiled::Ready)
     }
-}
 
-impl Default for WasmJit {
-    fn default() -> Self {
-        Self::from(Self::THRESHOLD)
-    }
-}
-
-impl From<u32> for WasmJit {
-    fn from(threshold: u32) -> Self {
-        Self { threshold, backend: OnceBox::default(), code: AtomicRefCell::new(Code(Arena::default())), log: std::env::var_os("J8_WASM_JIT_LOG").is_some() }
-    }
-}
-
-impl WasmTier for WasmJit {
-    fn threshold(&self) -> u32 {
-        self.threshold
-    }
-
-    fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine> {
-        let graphs = j8graph::wasm_graphs(f, self.log)?;
-        let compiled = self.backend().0.try_borrow_mut()?.wasm(&graphs);
-        let natives = match compiled {
-            Ok(n) => n,
+    fn place_wasm(&self, made: Option<Machine>) -> Option<WasmMachine> {
+        let codes = match made? {
+            Ok(codes) => codes,
             Err(e) => {
-                if self.log {
+                if self.logs() {
                     std::eprintln!("j8jit: wasm function did not compile: {e}");
                 }
                 return None;
             }
         };
-        let mut entries = Vec::new();
-        for n in &natives {
-            let addr = self.code.try_borrow_mut()?.0.place(n)?;
-            entries.push(u64::try_from(addr).ok()?);
-        }
+        let entries: Vec<u64> = codes.iter().map(|code| self.place(code)).collect::<Option<_>>()?;
         let call = *entries.first()?;
         Some(WasmMachine { call, osr: entries.get(1).copied().unwrap_or(call) })
     }

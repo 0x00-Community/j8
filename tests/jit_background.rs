@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
-use j8executor::{Entry, Executor, Tier, Tiered};
+use j8executor::{Compiled, Entry, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
 use j8framework::{CreateParams, Isolate, Source};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
@@ -18,12 +18,9 @@ struct Counting {
 }
 
 impl Counting {
-    fn count(&self, r: Tiered) -> Tiered {
+    fn count(&self, ran: bool) {
         self.asked.fetch_add(1, Ordering::Relaxed);
-        if matches!(r, Tiered::Resumed) {
-            self.ran.fetch_add(1, Ordering::Relaxed);
-        }
-        r
+        self.ran.fetch_add(usize::from(ran), Ordering::Relaxed);
     }
 }
 
@@ -33,11 +30,21 @@ impl Tier for Counting {
     }
 
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
-        self.count(self.jit.enter(e))
+        let r = self.jit.enter(e);
+        self.count(matches!(r, Tiered::Resumed));
+        r
     }
 
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {
-        self.count(self.jit.osr(e, at))
+        let r = self.jit.osr(e, at);
+        self.count(matches!(r, Tiered::Resumed));
+        r
+    }
+
+    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        let r = self.jit.wasm(f);
+        self.count(matches!(r, Compiled::Ready(_)));
+        r
     }
 }
 
@@ -47,7 +54,7 @@ fn run(jit: Jit, text: &str) -> (String, usize, usize) {
     let (asked, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let executor = Executor::default().with_tier(Counting { jit, asked: Arc::clone(&asked), ran: Arc::clone(&ran) });
     let mut isolate = Isolate::new(&platform, CreateParams::default());
-    let context = isolate.create_context(&Builtins);
+    let context = isolate.create_context(&WebAssembly::from(Builtins));
     let r = executor.eval(&mut isolate, &context, &Source { text, file: "background.js" }).expect("the script runs");
     let got = isolate.enter(&context, &executor, |a| {
         let v = a.local(&r);
@@ -102,4 +109,36 @@ fn leaving_does_not_wait_for_the_compiler() {
     let (got, ..) = run(Jit::from(4).in_background(), &text);
     assert_eq!(got, "20001");
     assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+}
+
+/// `f(n)` adds up `i & 7` for `i` from `n` down to 1.
+const SUM: &str = "const { f } = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127, 3,2,1,0, \
+    7,5,1,1,102,0,0, 10,30,1,28,1,1,127, 3,64, 32,1,32,0,65,7,113,106,33,1, 32,0,65,1,107,34,0,13,0, 11,32,1,11]))).exports;";
+
+/// The script does no more than call: whatever the tier compiled is WebAssembly's.
+fn calls(n: usize) -> String {
+    format!("{SUM} let s = 0; {} s", "s += f(800);".repeat(n))
+}
+
+#[test]
+fn webassembly_is_compiled_by_the_executors_tier() {
+    let (got, asked, ran) = run(Jit::from(64), &calls(4));
+    assert_eq!(got, "11200");
+    assert_eq!((asked, ran), (1, 1), "asked once, and the code stays");
+}
+
+#[test]
+fn webassembly_below_the_threshold_is_not_compiled() {
+    let (got, asked, _) = run(Jit::from(8000), &calls(4));
+    assert_eq!((got.as_str(), asked), ("11200", 0));
+}
+
+#[test]
+fn webassembly_goes_on_interpreted_until_its_code_is_ready() {
+    let text = format!(
+        "{SUM} const end = Date.now() + 1000; let wrong = 0; (function go(n) {{ for (const _ of [1, 2, 3]) if (f(800) !== 2800) wrong++; if (n && Date.now() < end) go(n - 1); }})(100); while (Date.now() < end) if (f(800) !== 2800) wrong++; wrong"
+    );
+    let (got, asked, ran) = run(Jit::from(64).in_background(), &text);
+    assert_eq!(got, "0");
+    assert!(ran > 0 && asked > ran, "asked {asked} times, ran {ran}");
 }

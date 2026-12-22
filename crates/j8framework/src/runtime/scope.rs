@@ -80,6 +80,11 @@ pub trait Invoke<'scope> {
     fn collect(&self, _agent: &mut Scope<'scope, '_>, _held: &mut [Value<'scope>]) -> bool {
         false
     }
+
+    /// What the implementation keeps under `brand`, for the natives that come with it: as `HostObject::find`.
+    fn find(&self, _brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>> {
+        None
+    }
 }
 
 pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callback<'scope>, &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>>;

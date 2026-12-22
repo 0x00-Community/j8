@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
-use j8executor::{Entry, Executor, Tier as ExecutorTier, Tiered, WasmTier};
+use j8executor::{Entry, Executor, Tier as ExecutorTier, Tiered};
 use j8framework::{CreateParams, FuncId, Isolate, Source};
 use j8platform::DefaultPlatform;
 
@@ -134,10 +134,6 @@ impl ExecutorTier for SpyTier {
 
     fn threshold(&self) -> u32 {
         self.inner.threshold()
-    }
-
-    fn wasm(&self) -> Option<Arc<dyn WasmTier + Send + Sync>> {
-        self.inner.wasm()
     }
 }
 

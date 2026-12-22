@@ -22,7 +22,7 @@ use j8bytecode::{
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
-pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
+pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
 pub use js::WebAssembly;
 use types::{Hierarchy, Layout, Types};
 
@@ -235,7 +235,7 @@ pub struct WasmStore<'a, 'scope> {
     stack: Vec<u64>,
     thrown: u64,
     /// The JIT hot functions go to, if any.
-    tier: Option<&'a dyn WasmTier>,
+    tier: Option<&'a dyn crate::Tier>,
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
 }
 

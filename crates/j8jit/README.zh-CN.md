@@ -31,9 +31,8 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 
 ## WebAssembly
 
-`WasmJit` 是 WebAssembly 的层（`WasmStore::with_tier`；JS API 用 `WebAssembly::from(builtins).with_tier(Arc::new(WasmJit::default()))`；
-`Jit` 经 `Tier::wasm` 带出一份，所以开了 JS JIT 的 `j8::Runtime` 跑 wasm 也走它）。和 JS 用同一个建图器与后端。函数被调 16 次或循环
-回跳 16 次（`WasmJit::THRESHOLD`）后编译；热循环带着解释器的寄存器从循环头切进机器码（OSR）。标量运算、常量、分支、`br_table`、
+同一个 `Jit` 也编 WebAssembly：执行器挂上它，热的 wasm 函数就跑机器码，不用另外接线（`Tier::wasm`；不经执行器时用
+`WasmStore::with_tier`）。和 JS 用同一个建图器、后端、编译线程与阈值，函数被调或循环回跳满阈值后编译；热循环带着解释器的寄存器从循环头切进机器码（OSR）。标量运算、常量、分支、`br_table`、
 `select`、数值全局量、线性内存读写都是机器码。调用本模块的函数时，原生栈够就直接进它的机器码，否则经解释器；`call_indirect`、
 `call_ref` 和引用全局量各有回调。其余（表、GC、SIMD、抛异常）在同一组寄存器上让解释器单步执行一条。带异常处理或用
 `br_on_cast` 的函数仍由解释器执行。

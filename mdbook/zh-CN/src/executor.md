@@ -88,7 +88,7 @@ let executor = Executor::default().with_cache(Arc::clone(&code));
 |---|---|
 | 一次调用即将从第一条指令跑一帧，且函数已热（`Tier::threshold`） | `Tier::enter` |
 | 某个 `jloop` / `loopinc` 回跳次数够多 | `Tier::osr` |
-| 某个 WebAssembly 函数热了 | `Tier::wasm` 给出的 `WasmTier` |
+| 某个 WebAssembly 函数热了，直到有了代码或确定不会有 | `Tier::wasm` |
 
 回答 `Interpret` 就照常解释；`Resumed` 表示机器码跑过了，帧已经按 `Entry::resume` 设好，解释器从栈顶那帧接着跑；
 `Threw` 表示机器码里抛了异常。`jit.rs` 定义了 JIT 能看到的全部东西：函数、它的代码与反馈（`Function`）、

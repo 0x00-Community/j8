@@ -1,4 +1,4 @@
-//! The machine-code tier of WebAssembly: what the executor gives a JIT (`WasmTier`) and how it runs what comes back.
+//! The machine-code tier of WebAssembly: what the executor gives a JIT (`Tier::wasm`) and how it runs what comes back.
 //!
 //! Machine code keeps a function's registers in its own native frame. It takes its inputs from an `io` buffer (the
 //! parameter words on a call, every register on OSR), the first `WasmCtx::PARAMS` parameter words also in
@@ -9,6 +9,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::{Compiled, Tier};
 
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
 use super::{Activation, WasmStore, WasmTrap};
@@ -157,6 +159,9 @@ unsafe fn enter(entry: u64, ctx: *mut WasmCtx<'_, '_>, io: *mut u64, inputs: usi
 /// A function as a JIT sees it, with the addresses of the callbacks its machine code may call.
 pub struct WasmJitFunction<'a> {
     pub code: &'a j8bytecode::Code,
+    /// Keeps the function, whose address is `this`, and all this refers to: held while it is compiled elsewhere, so that no other
+    /// function takes the address.
+    pub owner: Arc<dyn core::any::Any + Send + Sync>,
     /// Parameter words.
     pub params: u32,
     /// Result words.
@@ -184,14 +189,6 @@ pub struct WasmJitFunction<'a> {
 pub struct WasmMachine {
     pub call: u64,
     pub osr: u64,
-}
-
-/// A JIT for WebAssembly.
-pub trait WasmTier {
-    /// How many calls or loop iterations make a function hot.
-    fn threshold(&self) -> u32;
-
-    fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine>;
 }
 
 const TRAPS: [WasmTrap; 18] = [
@@ -362,6 +359,7 @@ impl WasmJit {
         }
         let f = WasmJitFunction {
             code: &code.code,
+            owner: Arc::clone(code) as Arc<dyn core::any::Any + Send + Sync>,
             params: u32::from(code.code.params),
             results: code.outputs,
             registers: code.registers,
@@ -376,13 +374,16 @@ impl WasmJit {
             indirect: Self::indirect as *const () as usize as u64,
             call_ref: Self::call_ref as *const () as usize as u64,
         };
-        let m = *code.machine.get_or_init(|| {
-            let m = tier.compile(&f).unwrap_or_default();
-            if let Some(cell) = code.entry() {
-                cell.store(m.call, Ordering::Release);
-            }
-            m
-        });
+        let m = match tier.wasm(&f) {
+            Compiled::Ready(m) => m,
+            Compiled::Later => return None,
+            Compiled::Never => WasmMachine::default(),
+        };
+        // Another isolate may have been first: the module is shared.
+        let m = *code.machine.get_or_init(|| m);
+        if let Some(cell) = code.entry() {
+            cell.store(m.call, Ordering::Release);
+        }
         (m.call != 0).then_some(m)
     }
 
@@ -445,7 +446,7 @@ impl WasmJit {
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Runs hot functions through `tier`'s machine code.
     #[must_use]
-    pub fn with_tier(mut self, tier: &'a dyn WasmTier) -> Self {
+    pub fn with_tier(mut self, tier: &'a dyn Tier) -> Self {
         self.tier = Some(tier);
         self
     }
