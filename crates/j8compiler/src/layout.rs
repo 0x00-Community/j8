@@ -3,6 +3,7 @@
 use j8framework::{ImportEntry, ImportName, ModuleInfo};
 use oxc_ast::ast::{Program, Statement, VariableDeclaration, VariableDeclarationKind};
 
+use crate::names::Names;
 use crate::scope::{DeclKind, Decls, THIS};
 
 pub(crate) const DEFAULT_BINDING: &str = "*default*";
@@ -14,11 +15,11 @@ pub(crate) enum ModuleName {
 }
 
 pub(crate) struct Layout<'a> {
-    names: Vec<(&'a str, ModuleName)>,
+    names: Names<'a, (&'a str, ModuleName)>,
     info: ModuleInfo,
     slots: u16,
     local_exports: Vec<(&'a str, &'a str)>,
-    imports: Vec<(&'a str, usize)>,
+    imports: Names<'a, (&'a str, usize)>,
 }
 
 impl<'a> Layout<'a> {
@@ -42,7 +43,7 @@ impl<'a> Layout<'a> {
     }
 
     fn declare(&mut self, name: &'a str, lexical: bool, constant: bool) {
-        if self.names.iter().any(|(n, _)| *n == name) {
+        if self.names.get(name).is_some() {
             return;
         }
         self.names.push((name, ModuleName::Slot { slot: self.slots, lexical, constant }));
@@ -87,12 +88,12 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn finish(mut self) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
+    fn finish(mut self) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
         for (exported, local) in core::mem::take(&mut self.local_exports) {
-            if let Some(&(_, idx)) = self.imports.iter().find(|(n, _)| *n == local) {
+            if let Some(&(_, idx)) = self.imports.get(local) {
                 let e = self.info.imports[idx].clone();
                 self.info.indirect_exports.push((exported.into(), e.request, e.name));
-            } else if let Some(&(_, ModuleName::Slot { slot, .. })) = self.names.iter().find(|(n, _)| *n == local) {
+            } else if let Some(&(_, ModuleName::Slot { slot, .. })) = self.names.get(local) {
                 self.info.local_exports.push((exported.into(), slot));
             }
         }
@@ -100,10 +101,15 @@ impl<'a> Layout<'a> {
         (self.names, self.info)
     }
 
-    pub(crate) fn of(program: &'a Program<'a>) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
+    pub(crate) fn of(program: &'a Program<'a>) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
         use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
-        let mut l =
-            Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
+        let mut l = Layout {
+            names: Names::from([(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })]),
+            info: ModuleInfo::default(),
+            slots: 1,
+            local_exports: Vec::new(),
+            imports: Names::default(),
+        };
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {

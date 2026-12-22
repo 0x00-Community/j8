@@ -11,6 +11,7 @@ use crate::emit::{Label, LoopHeader, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::Flavor;
 use crate::layout::DEFAULT_BINDING;
+use crate::names::Names;
 use crate::scope::{Decl, DeclKind, Decls, Hidden, THIS};
 
 impl<'a> Compiler<'a, '_> {
@@ -40,7 +41,7 @@ impl<'a> Compiler<'a, '_> {
             if !eval {
                 self.captured.remove(&Decls::this_key(program.span));
             }
-            self.enter(&Decls(vec![Decl { name: THIS, key: Decls::this_key(program.span), kind: DeclKind::This, ready: None }]), ScopeType::ScriptScope)?;
+            self.enter(&Decls(Names::from([Decl { name: THIS, key: Decls::this_key(program.span), kind: DeclKind::This, ready: None }])), ScopeType::ScriptScope)?;
         }
         let mut globals = Decls::default();
         if !(eval && strict) {
@@ -107,7 +108,7 @@ impl<'a> Compiler<'a, '_> {
         } else {
             let mut declarations = Vec::new();
             let mut variables = Vec::new();
-            let mut lexical = Vec::new();
+            let mut lexical = Names::default();
             for d in &globals.0 {
                 match d.kind {
                     DeclKind::Var => declarations.push(GlobalDeclaration { name: d.name.into(), function: None }),
@@ -390,7 +391,7 @@ impl<'a> Compiler<'a, '_> {
                 self.mov(ctx, parent);
                 self.op_n(Op::NewWithContext, ctx, object, k);
                 let func = self.frames.len() - 1;
-                self.levels.push(Level { func, names: Vec::new(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX });
+                self.levels.push(Level { func, names: Names::default(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX });
                 self.statement(&w.body)?;
                 self.leave();
                 self.release(object);
@@ -772,7 +773,7 @@ impl<'a> Compiler<'a, '_> {
         self.mov(ctx, parent);
         self.op_n(Op::NewCatchContext, ctx, ex, k);
         self.clear_pending_message();
-        let names = vec![Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }];
+        let names = Names::from([Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }]);
         self.levels.push(Level { func, names, context: Some(ctx), scope: Some(k), dynamic: false, mark, switch: false, locals: usize::MAX });
         if matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
             self.block(&c.body)?;

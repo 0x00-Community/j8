@@ -5,6 +5,7 @@ use j8framework::Error;
 
 use super::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved};
 use crate::emit::Reg;
+use crate::names::Names;
 use crate::scope::{Decl, DeclKind, Decls, THIS};
 
 impl<'a> Compiler<'a, '_> {
@@ -13,7 +14,7 @@ impl<'a> Compiler<'a, '_> {
         let func = self.frames.len() - 1;
         let mark = self.mark();
         let mut slots = 0u32;
-        let mut names = Vec::with_capacity(decls.0.len());
+        let mut names = Names::default();
         let mut variables = Vec::new();
         let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.used.contains(&d.key)).collect();
         for &d in &decls {
@@ -160,7 +161,7 @@ impl<'a> Compiler<'a, '_> {
         let cur = self.frames.len() - 1;
         let mut depth = 0;
         for l in self.levels.iter().rev() {
-            if let Some(n) = l.names.iter().find(|n| n.name == name) {
+            if let Some(n) = l.names.get(name) {
                 let (place, in_context) = match n.binding {
                     Binding::Reg(_) if l.func != cur && name == THIS && l.func == 0 && self.frames.first().is_some_and(|f| !f.eval) => (Place::Global(THIS), false),
                     Binding::Reg(r) => {
@@ -296,7 +297,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn is_self_name(&self, name: &str) -> bool {
-        self.levels.iter().rev().find_map(|l| l.names.iter().find(|n| n.name == name)).is_some_and(|n| n.self_name)
+        self.levels.iter().rev().find_map(|l| l.names.get(name)).is_some_and(|n| n.self_name)
     }
 
     /// `store_at` for a `v` that is dead afterwards: a variable in a register is written by the instruction that
@@ -367,7 +368,7 @@ impl<'a> Compiler<'a, '_> {
                 let mut found = None;
                 for (i, l) in self.levels.iter().enumerate().rev() {
                     if i <= level
-                        && let Some(n) = l.names.iter().find(|n| n.name == name)
+                        && let Some(n) = l.names.get(name)
                     {
                         found = Some(n.binding);
                         break;
