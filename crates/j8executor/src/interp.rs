@@ -341,15 +341,7 @@ impl Executor<'_> {
             Op::GetKeyed => st.regs[d] = a.get_keyed(st.regs[x], st.regs[y])?,
             Op::SetKeyed | Op::SetKeyedSloppy => a.put_keyed(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?,
             Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral | Op::DefineInLiteralNamed | Op::DefineKeyedNamed => {
-                let (v, key) = (st.regs[d], st.regs[y]);
-                if matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed)
-                    && let Some(fo) = v.as_object()
-                {
-                    a.set_function_name(fo, key, None)?;
-                }
-                if let Some(ob) = st.regs[x].as_object() {
-                    a.define_keyed(ob, key, Property::data(v))?;
-                }
+                Self::define_literal(a, st.regs[x], st.regs[y], st.regs[d], matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed))?;
             }
             Op::DeleteStrict | Op::DeleteSloppy => {
                 let ok = a.delete_keyed(st.regs[x], st.regs[y])?;
@@ -805,7 +797,18 @@ impl Executor<'_> {
         })
     }
 
-    fn array_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Result<Value<'scope>, Error> {
+    /// Defines `v` under `key` in what a literal or a class makes; `named`: `v`, a function, takes its name from it.
+    pub(crate) fn define_literal<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
+        if named && let Some(f) = v.as_object() {
+            a.set_function_name(f, key, None)?;
+        }
+        if let Some(o) = target.as_object() {
+            a.define_keyed(o, key, Property::data(v))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn array_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Result<Value<'scope>, Error> {
         let Some(Constant::Array(b)) = loaded.func.code.constants.get(k) else { unreachable!("an array boilerplate") };
         if !b.elements.iter().any(|e| matches!(e, Some(LiteralValue::Hole))) {
             let items = b.elements.iter().map(|e| e.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v))).collect();

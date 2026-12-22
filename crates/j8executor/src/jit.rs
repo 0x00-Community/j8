@@ -483,6 +483,14 @@ impl Executor<'_> {
         Self::regexp_literal(a, self.function(f), k, bits)
     }
 
+    pub fn jit_array_literal<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, k: usize) -> Result<Value<'scope>, Error> {
+        Self::array_literal(a, self.function(f), k)
+    }
+
+    pub fn jit_define_keyed<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
+        Self::define_literal(a, target, key, v, named)
+    }
+
     pub fn jit_constant<'scope>(&self, a: &Scope<'scope, '_>, f: FuncId, k: usize) -> Value<'scope> {
         Self::pool_value(a, self.function(f), k)
     }

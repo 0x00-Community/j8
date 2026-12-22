@@ -56,7 +56,7 @@ const CASES: &[Case] = &[
     },
     Case {
         what: "a callback that recurses through the native until the stack ends",
-        text: "let depth = 0; const f = (x) => { depth++; return [x].map(f); }; let r = ''; for (let i = 0; i < 3; i++) { depth = 0; try { f(1); } catch (e) { r += e.name + (depth > 100) + ' '; } } r",
+        text: "let depth = 0; const f = (x) => { depth++; return [x].map(f); }; let r = ''; for (let i = 0; i < 3; i++) { depth = 0; try { f(1); } catch (e) { r += e.name + (depth > ENOUGH) + ' '; } } r",
         want: "RangeErrortrue RangeErrortrue RangeErrortrue ",
     },
     Case {
@@ -266,9 +266,12 @@ fn completion(text: &str, tier: Tier) -> String {
 }
 
 fn run_cases() {
+    // The recursion gets 88 deep in debug, whose frames are large, and 450 in release
+    let enough = if cfg!(debug_assertions) { "50" } else { "100" };
     for case in CASES {
+        let text = case.text.replace("ENOUGH", enough);
         for tier in [Tier::Interpreter, Tier::Immediate, Tier::Default] {
-            assert_eq!(completion(case.text, tier), case.want, "{} ({}): {}", case.what, tier.label(), case.text);
+            assert_eq!(completion(&text, tier), case.want, "{} ({}): {text}", case.what, tier.label());
         }
     }
 }

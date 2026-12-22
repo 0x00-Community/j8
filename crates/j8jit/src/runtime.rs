@@ -319,6 +319,12 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::CreateContext(shape, n) => Value::context(j8framework::Env::context(n as usize, Value::Undefined, v(0).as_context(), Some(shape), None).alloc(a.mc)).bits(),
         Helper::ObjectLiteral(f, k) => Value::Object(exe.jit_object_literal(a, f, k as usize)).bits(),
         Helper::RegExpLiteral(f, pat, bits) => exe.jit_regexp_literal(a, f, pat as usize, u16::try_from(bits).unwrap_or(0))?.bits(),
+        Helper::ArrayLiteral(f, k) => exe.jit_array_literal(a, f, k as usize)?.bits(),
+        Helper::EmptyArray => Value::Object(a.array(Vec::new())).bits(),
+        Helper::DefineKeyed(named) => {
+            Executor::jit_define_keyed(a, v(0), v(1), v(2), named)?;
+            0
+        }
         Helper::Constant(f, k) => match exe.jit_function(f).constant(k as usize) {
             Some(j8bytecode::Constant::String(s)) => Value::String(a.constant_string(f.0, k, s)).bits(),
             Some(j8bytecode::Constant::Utf16(u)) => Value::String(a.constant_units(f.0, k, u)).bits(),

@@ -441,3 +441,8 @@ path = "tests/named_length.rs"
 [[test]]
 name = "direct_calls"
 path = "tests/direct_calls.rs"
+
+[[test]]
+name = "jit_literals"
+path = "tests/jit_literals.rs"
+required-features = ["jit"]

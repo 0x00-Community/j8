@@ -81,6 +81,10 @@ pub enum Helper {
     CreateContext(j8framework::ShapeId, u32),
     ObjectLiteral(FuncId, u32),
     RegExpLiteral(FuncId, u32, u32),
+    ArrayLiteral(FuncId, u32),
+    EmptyArray,
+    /// Defines what a literal or a class has under a key worked out; whether a function takes its name from it.
+    DefineKeyed(bool),
     Constant(FuncId, u32),
     ModF,
     ToBoolean,
@@ -132,6 +136,8 @@ impl Helper {
                 | Helper::Direct(..)
                 | Helper::InlinePush(_)
                 | Helper::RegExpLiteral(..)
+                | Helper::ArrayLiteral(..)
+                | Helper::DefineKeyed(_)
         )
     }
 
@@ -140,7 +146,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::DefineKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }

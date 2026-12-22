@@ -2742,6 +2742,19 @@ impl<'e, 'p> Builder<'e, 'p> {
                 st.heap.objs.push((id, VObj { proto, shape: None, fields: Vec::new() }));
                 Self::set_reg(st, d, id)?;
             }
+            Bc::NewArray => {
+                let fs = self.state(act, st, pc);
+                let v = self.emit(Op::Call(Helper::ArrayLiteral(act.id, w.imm32()), vec![], Some(fs)), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::NewArrayEmpty => {
+                let v = self.emit(Op::Call(Helper::EmptyArray, vec![], None), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::DefineKeyed | Bc::DefineInLiteral | Bc::SetInArrayLiteral | Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed => {
+                let (o, k, v) = (Self::reg(st, a)?, Self::reg(st, b)?, Self::reg(st, d)?);
+                self.helper_call(act, st, Helper::DefineKeyed(matches!(op, Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed)), &[o, k, v], pc);
+            }
             Bc::NewRegExp => {
                 let fs = self.state(act, st, pc);
                 let v = self.emit(Op::Call(Helper::RegExpLiteral(act.id, u32::from(b), u32::from(a)), vec![], Some(fs)), Rep::Word);

@@ -88,10 +88,11 @@ fn running_code_collects_at_its_next_safe_point_when_asked() {
         let pool = Arc::new(AtomicUsize::new(GIB));
         with_loop(jit, |js| {
             js.set_heap_room(Some(from_pool(&pool)));
-            let ticket = js.submit(
-                &Source { text: "(function () { const held = []; for (let i = 0; i < 6; i++) held.push(new ArrayBuffer(100 * 2 ** 20)) })(); const end = Date.now() + 3000; let n = 0; while (Date.now() < end) n++", file: "main.js" },
-                ScriptKind::Classic,
-            );
+            // Machine code has held them, and must not any more once the running script drops them. It drops them, not the function: what that holds is
+            // no garbage before it returns, and compiling it may take as long as the wait below
+            assert!(run(js, "(function () { const held = []; for (let i = 0; i < 6; i++) held.push(new ArrayBuffer(100 * 2 ** 20)); globalThis.keep = held })()").is_ok());
+            assert!(pool.load(Ordering::SeqCst) <= GIB - 600 * MIB, "jit {jit}: the buffers hold their room");
+            let ticket = js.submit(&Source { text: "keep.length = 0; const end = Date.now() + 3000; let n = 0; while (Date.now() < end) n++", file: "main.js" }, ScriptKind::Classic);
             std::thread::sleep(Duration::from_millis(500));
             let asked = Instant::now();
             let answered = ask(js).recv_timeout(Duration::from_secs(10)).expect("the running isolate answered");
