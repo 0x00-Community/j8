@@ -7,11 +7,12 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::OnceLock;
 
 pub(crate) mod wait_async;
 pub(crate) mod waiters;
 pub use waiters::WaitResult;
+
+use j8lockfree::OnceBox;
 
 use crate::{Error, Termination};
 
@@ -36,15 +37,43 @@ impl Backing {
         self.len() == 0
     }
 
+    /// Resize to `len` bytes, the new ones zero. False, and nothing changed, when it cannot: external bytes have a fixed length, a shared memory grows only
+    /// up to its maximum, and owned bytes need memory for the new length.
     pub fn resize(&mut self, len: usize) -> bool {
         match self {
             Self::Owned(v) => {
+                if len > v.len() && v.try_reserve_exact(len - v.len()).is_err() {
+                    return false;
+                }
                 v.resize(len, 0);
                 true
             }
             Self::External(e) => e.len == len,
             Self::Shared(s) => s.grow(len),
         }
+    }
+
+    /// Make room to resize to `len` bytes without failing: true when [`Backing::resize`] to `len` will succeed.
+    pub fn reserve(&mut self, len: usize) -> bool {
+        match self {
+            Self::Owned(v) => len <= v.len() || v.try_reserve_exact(len - v.len()).is_ok(),
+            Self::External(e) => e.len == len,
+            Self::Shared(s) => len >= s.len() && len <= s.cap,
+        }
+    }
+
+    /// `len` zero bytes, or None when there is no memory for them. Like `vec![0; len]` the memory comes zeroed from the allocator, so pages are taken only
+    /// when written.
+    pub fn zeroed(len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::Owned(Vec::new()));
+        }
+        let layout = Layout::array::<u8>(len).ok()?;
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self::Owned(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()))
     }
 
     pub fn into_vec(self) -> Vec<u8> {
@@ -170,7 +199,7 @@ pub struct SharedMemory {
     len: AtomicUsize,
     cap: usize,
     max: Option<usize>,
-    waiters: OnceLock<Arc<waiters::WaitQueues>>,
+    waiters: OnceBox<Arc<waiters::WaitQueues>>,
 }
 
 unsafe impl Send for SharedMemory {}
@@ -186,7 +215,7 @@ impl SharedMemory {
             let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
             NonNull::new(unsafe { alloc_zeroed(layout) })?
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceLock::new() }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceBox::new() }))
     }
 
     pub fn len(&self) -> usize {
@@ -206,16 +235,22 @@ impl SharedMemory {
     }
 
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
-        self.waiters.get_or_init(Arc::default).wait(at, || self.update(at, size, |_| None) == expected, timeout, stop)
+        self.waiters.get_or_init(Arc::default).wait(waiters::Place { at, size, expected }, |size| self.read(at, size), timeout, stop)
     }
 
     pub fn notify(&self, at: usize, limit: usize) -> usize {
-        self.waiters.get().map_or(0, |queues| {
-            let notice = queues.notify(at, limit, None);
-            let count = notice.count;
-            notice.wake();
-            count
-        })
+        let notice = self.notify_from(at, limit, None);
+        let count = notice.count;
+        notice.wake();
+        count
+    }
+
+    fn notify_from(&self, at: usize, limit: usize, local: Option<&Arc<wait_async::Inbox>>) -> wait_async::Notification {
+        self.waiters.get().map_or_default(|queues| queues.notify(at, limit, local, |size| self.read(at, size)))
+    }
+
+    fn read(&self, at: usize, size: usize) -> u64 {
+        self.update(at, size, |_| None)
     }
 
     fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {

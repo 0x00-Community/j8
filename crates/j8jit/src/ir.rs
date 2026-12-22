@@ -57,12 +57,21 @@ pub enum FloatOp {
     Div,
 }
 
+/// What a named store does: `DefineNamed`, or an assignment in strict or sloppy code (the instruction decides, not the
+/// function: a class body inside sloppy code is strict).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Store {
+    Define,
+    Strict,
+    Sloppy,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Helper {
     Call,
     Construct,
     GetNamed(FuncId, u32),
-    SetNamed(FuncId, u32, bool),
+    SetNamed(FuncId, u32, Store),
     CreateClosure(FuncId, u32),
     CreateContext(j8framework::ShapeId, u32),
     ObjectLiteral(FuncId, u32),
@@ -71,7 +80,8 @@ pub enum Helper {
     ModF,
     ToBoolean,
     StoreCell,
-    LoadGlobal(FuncId, u32, u32, bool),
+    /// Global load by the instruction at a pc of a function, inside `typeof` or not.
+    LoadGlobal(FuncId, u32, bool),
     GlobalProbe(u32),
     Binary(j8framework::BinaryOp),
     Concat,
@@ -83,6 +93,10 @@ pub enum Helper {
     GetKeyed,
     SetKeyed(bool),
     Unary(j8framework::UnaryOp),
+    /// `ToNumeric(a) + n` in `a`'s numeric type (`++` / `--`, also on BigInt).
+    Increment(i8),
+    /// `ToNumeric(a)`: a Number, or a BigInt as it is.
+    ToNumeric,
     LooseEquals,
     InstanceOf,
 }
@@ -98,6 +112,8 @@ impl Helper {
                 | Helper::GetKeyed
                 | Helper::SetKeyed(_)
                 | Helper::Unary(_)
+                | Helper::Increment(_)
+                | Helper::ToNumeric
                 | Helper::LooseEquals
                 | Helper::InstanceOf
                 | Helper::LoadGlobal(..)
@@ -248,11 +264,7 @@ impl Op {
             | Op::Untag(a)
             | Op::Branch(a, _, _)
             | Op::Return(a, _) => *a = f(*a),
-            Op::Call(_, args, _) => {
-                for x in args.iter_mut() {
-                    *x = f(*x);
-                }
-            }
+            Op::Call(_, args, _) => args.iter_mut().for_each(|x| *x = f(*x)),
             Op::CallJit(_, c, t, args, _) => {
                 *c = f(*c);
                 *t = f(*t);
@@ -289,13 +301,8 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..)
-            | Op::CallJit(..)
-            | Op::StoreCell(..)
-            | Op::Poll(_)
-            | Op::Enter(_)
-            | Op::Global(..)
-            | Op::UnboxInt(..)
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) => true,
+            Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
             | Op::CheckObject(..)
@@ -330,7 +337,6 @@ pub struct Block {
 pub enum Slot {
     Value(V),
     Virtual(u32),
-    Closure,
 }
 
 #[derive(Clone)]
@@ -340,16 +346,14 @@ pub struct VirtualObject {
     pub fields: Vec<Slot>,
 }
 
+/// A frame to rebuild when compiled code deoptimizes: its registers `r0…` (Discussion #153, 5a), the instruction to
+/// continue at and, when it constructs, new.target and the constructed `this`.
 #[derive(Clone)]
 pub struct Frame {
     pub func: FuncId,
     pub pc: u32,
-    pub callee: Slot,
-    pub params: Vec<Slot>,
-    pub argc: u32,
     pub regs: Vec<Slot>,
-    pub context: Slot,
-    pub acc: Slot,
+    pub argc: u32,
     pub construct: Option<(Slot, Slot)>,
 }
 
@@ -365,7 +369,8 @@ pub struct Graph {
     pub hoisted: Vec<(V, Fs)>,
     pub preheaders: Vec<(B, B, Fs)>,
     pub globals: Vec<(FuncId, u32, u32)>,
-    pub entry_params: usize,
+    /// The registers of the frame compiled code is entered with: `Param(i)` for `i` below it is `ri`, the next two
+    /// are new.target and the constructed `this`.
     pub entry_regs: usize,
     pub insts: Vec<Inst>,
     pub blocks: Vec<Block>,

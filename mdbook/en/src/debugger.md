@@ -55,7 +55,7 @@ isolate.enter(&cx, &executor, |scope| {
   with one load as before, so code without breakpoints runs exactly as it did; nothing is checked per instruction.
 - **Debug information is compiled only for a debugger.** An executor with a debugger compiles with `DebugInfo::Record`:
   the compiler keeps the statement positions (the places a breakpoint or a step can stop) and which register holds which
-  variable over which bytecode range, in `BytecodeArray::debug`. Without a debugger it compiles with `DebugInfo::Omit`
+  variable over which bytecode range, in `Code::debug`. Without a debugger it compiles with `DebugInfo::Omit`
   and the table is `None`, one word per function; the expression positions that stack traces read are the same either
   way, and the code cache keeps the two apart. On a 9 MB script (TypeScript's `typescript.js`, 21,693 functions)
   recording takes about 1% more compile time and about 4 MB: 98,597 statement positions, 49,174 locals with 0.45 MB of

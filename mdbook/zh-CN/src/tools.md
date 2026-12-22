@@ -1,14 +1,12 @@
 # 调试与基准工具
 
-## j8bcdbg：看字节码
+## 看字节码
 
-`samples/j8bcdbg`：编译 JS、按函数列出字节码，格式照 V8 的 `--print-bytecode`（例子见[字节码](bytecode.md#看一眼真实的字节码)）。
+j8compiler 的 `list` 测试按函数打印一段脚本的代码，格式是[字节码](bytecode.md#文本形式)一章的文本形式：
 
 ```sh
-cd samples/j8bcdbg
-cargo run -- compile a.js                 # `-` 读标准输入
-cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
-cargo run -- compile a.js -o a.txt        # 写到文件
+J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 ```
 
 ## JIT 的调试开关

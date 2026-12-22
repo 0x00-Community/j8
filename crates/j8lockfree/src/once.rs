@@ -11,11 +11,16 @@ unsafe impl<T: Send> Send for OnceBox<T> {}
 
 impl<T> Default for OnceBox<T> {
     fn default() -> Self {
-        Self(AtomicPtr::new(null_mut()))
+        Self::new()
     }
 }
 
 impl<T> OnceBox<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(AtomicPtr::new(null_mut()))
+    }
+
     pub fn get(&self) -> Option<&T> {
         unsafe { self.0.load(Ordering::Acquire).as_ref() }
     }

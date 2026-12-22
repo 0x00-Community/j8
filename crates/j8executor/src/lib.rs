@@ -8,13 +8,11 @@ use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{
-    Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, OperandValue, Operands, Register, Runtime, ScopeInfo, ScopeType, SharedFunction,
-};
+use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{
-    BinaryOp, Closure, Code, Collect, CompareOp, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, Numbers, ObjectData, ObjectKind,
-    Property, Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property, Resume, Scope,
+    ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
 };
 use j8lockfree::SegVec;
 
@@ -22,23 +20,22 @@ mod cache;
 mod debug;
 mod event_loop;
 mod ic;
+mod interp;
 mod interrupt;
 mod jit;
 mod module;
 mod source;
-mod threaded;
 mod wasm;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
-pub use event_loop::{CHECK, EventLoop, EventLoopSet, SLICE, Ticket};
+pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
+pub use jit::{CallSeen, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmScalar, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue,
-    WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -58,8 +55,6 @@ const REGEXP_FLAGS: [(u8, u16); 8] = [(b'd', 1 << 7), (b'g', 1), (b'i', 1 << 1),
 
 const SCRIPT_THIS: &str = "this";
 
-const SET_FUNCTION_NAME: OperandValue = 1;
-
 const RESUME_RETHROW: f64 = 3.0;
 
 const FRAMES_RESERVED: usize = 16;
@@ -68,92 +63,123 @@ const SPARE_FRAMES: usize = 8;
 
 const CHECK_STEPS: usize = 1024;
 
-const TIER_CALLS: u32 = 64;
+/// No inline cache: the instruction has no property or global feedback.
+const NO_IC: u32 = u32::MAX;
 
-struct Insn {
-    handler: Cell<threaded::Handler>,
-    op: Cell<threaded::Op>,
-    bytecode: Bytecode,
-    operands: [OperandValue; Operands::MAX],
-    start: u32,
-    target: u32,
-    property_cache: u32,
-}
+/// A frame whose result nobody reads: the bottom frame of an execution.
+const NO_RESULT: usize = usize::MAX;
 
-enum FeedbackSlot {
-    Property(u32),
-    Global(u32),
-    Call(u32),
-    Unused,
-}
-
-#[derive(Default)]
-struct CallIc {
-    function: Cell<u32>,
-    native: Cell<u64>,
-}
-
-/// Interpreter instructions and feedback are needed only once a function runs or is inspected.
+/// Interpreter data and feedback, built the first time a function runs or is inspected.
 struct ExecutionData {
-    insns: Box<[Insn]>,
-    feedback_slots: Box<[FeedbackSlot]>,
-    calls: Box<[CallIc]>,
+    /// The feedback of each instruction, by instruction index: an index into `ics` for property feedback, into
+    /// `globals` for global feedback, into `types` for a type history, into `loops` for a back-edge counter, `NO_IC`
+    /// for none.
+    feedback: Box<[u32]>,
     ics: Box<[ic::Ic]>,
     globals: Box<[ic::GlobalIc]>,
+    types: Box<[ic::TypeHistory]>,
+    loops: Box<[Cell<u32>]>,
+    /// Call feedback, sorted by instruction index (Discussion #153, 6b).
+    calls: Box<[(u32, ic::CallIc)]>,
+    /// The shape an object literal built from each constant had, by constant index.
     literals: Box<[Cell<Option<ShapeKey>>]>,
+    /// The function reads its arguments after the prologue: `arguments`, a rest parameter or `new.fwd`.
     keeps_args: bool,
+    /// The register a generator or async function keeps its generator object in.
+    generator: Option<u16>,
+    /// Instructions a debugger breaks at.
+    armed: Box<[Cell<bool>]>,
+    /// Each instruction's handler (direct threading), rewritten in place: see `record_types`.
+    handlers: Box<[Cell<interp::Handler>]>,
+    /// The handlers record type histories. Only a tier reads them, so the handlers start without and an executor with
+    /// a tier rewrites them before it interprets the code ([`ExecutionData::record_types`]).
+    records: Cell<bool>,
 }
 
 impl ExecutionData {
     #[cold]
-    fn new(bc: &j8bytecode::BytecodeArray) -> Self {
-        use j8bytecode::FeedbackSlotKind as Kind;
-        let (mut properties, mut globals, mut calls) = (0, 0, 0);
-        let index = |count: &mut u32| {
+    fn new(code: &j8bytecode::Code) -> Self {
+        let (mut properties, mut globals, mut types, mut loops) = (0u32, 0u32, 0u32, 0u32);
+        let next = |count: &mut u32| {
             let i = *count;
             *count += 1;
             i
         };
-        let feedback_slots: Box<[FeedbackSlot]> = bc
-            .feedback
+        let feedback = code
+            .insns
             .iter()
-            .map(|kind| match kind {
-                Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => FeedbackSlot::Property(index(&mut properties)),
-                Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => FeedbackSlot::Global(index(&mut globals)),
-                Kind::Call => FeedbackSlot::Call(index(&mut calls)),
-                _ => FeedbackSlot::Unused,
+            .map(|w| match w.op() {
+                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
+                Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
+                Some(op) => match op.spec().feedback() {
+                    FeedbackKind::TypeHistory => next(&mut types),
+                    FeedbackKind::LoopCounter => next(&mut loops),
+                    _ => NO_IC,
+                },
+                None => NO_IC,
             })
             .collect();
-        let insns = Loaded::decode(bc, &feedback_slots);
-        let keeps_args =
-            insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
+        let calls = code
+            .insns
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)))
+            .map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default()))
+            .collect();
+        let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));
+        let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
-            insns,
-            feedback_slots,
-            calls: (0..calls).map(|_| CallIc::default()).collect(),
+            feedback,
             ics: (0..properties).map(|_| ic::Ic::default()).collect(),
             globals: (0..globals).map(|_| ic::GlobalIc::default()).collect(),
-            literals: bc.constants.iter().map(|_| Cell::new(None)).collect(),
+            types: (0..types).map(|_| ic::TypeHistory::default()).collect(),
+            loops: (0..loops).map(|_| Cell::new(0)).collect(),
+            calls,
+            literals: code.constants.iter().map(|_| Cell::new(None)).collect(),
             keeps_args,
+            generator,
+            armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
+            handlers: code.insns.iter().map(|&w| Cell::new(interp::handler_of(w, false))).collect(),
+            records: Cell::new(false),
+        }
+    }
+
+    /// From now on the instructions record their type histories, for a tier.
+    #[inline]
+    fn record_types(&self, code: &j8bytecode::Code) {
+        if !self.records.replace(true) {
+            for (h, &w) in self.handlers.iter().zip(&code.insns) {
+                h.set(interp::handler_of(w, true));
+            }
         }
     }
 
     #[inline]
-    fn property_ic(&self, slot: usize) -> Option<&ic::Ic> {
-        let FeedbackSlot::Property(i) = *self.feedback_slots.get(slot)? else { return None };
-        self.ics.get(i as usize)
+    fn property_ic(&self, pc: usize) -> &ic::Ic {
+        &self.ics[self.feedback[pc] as usize]
     }
 
     #[inline]
-    fn global_ic(&self, slot: usize) -> Option<&ic::GlobalIc> {
-        let FeedbackSlot::Global(i) = *self.feedback_slots.get(slot)? else { return None };
-        self.globals.get(i as usize)
+    fn global_ic(&self, pc: usize) -> &ic::GlobalIc {
+        &self.globals[self.feedback[pc] as usize]
     }
 
+    /// The type history of the arithmetic or compare instruction `pc`.
     #[inline]
-    fn call_ic(&self, slot: usize) -> Option<&CallIc> {
-        let FeedbackSlot::Call(i) = *self.feedback_slots.get(slot)? else { return None };
-        self.calls.get(i as usize)
+    fn type_history(&self, pc: usize) -> &ic::TypeHistory {
+        &self.types[self.feedback[pc] as usize]
+    }
+
+    /// The back-edge counter of the loop instruction `pc`.
+    #[inline]
+    fn loop_counter(&self, pc: usize) -> &Cell<u32> {
+        &self.loops[self.feedback[pc] as usize]
+    }
+
+    /// The call feedback of the call instruction `pc`.
+    fn call_ic(&self, pc: usize) -> Option<&ic::CallIc> {
+        let pc = u32::try_from(pc).ok()?;
+        self.calls.binary_search_by_key(&pc, |(at, _)| *at).ok().map(|i| &self.calls[i].1)
     }
 }
 
@@ -162,16 +188,12 @@ struct Loaded {
     info: FunctionInfo,
     base: u32,
     id: FuncId,
-    calls: Cell<u32>,
-    tier: Cell<usize>,
-    func: SharedFunction,
+    func: j8bytecode::Function,
     prepared: OnceCell<ExecutionData>,
     function_shape: Cell<Option<ShapeKey>>,
     prototype_shape: Cell<Option<ShapeKey>>,
     this: Cell<usize>,
     unit: Cell<Option<Code>>,
-    jit_shapes: RefCell<Vec<ShapeKey>>,
-    jit_codes: RefCell<Vec<Code>>,
     shapes: Box<[(usize, ShapeId, u32)]>,
     scope: Option<ShapeId>,
     extension: bool,
@@ -183,7 +205,15 @@ struct Loaded {
     no_prototype: bool,
     wraps_this: bool,
     instance_size: Cell<u8>,
-    prototype: ic::Ic,
+    /// The `prototype` load of `new`, made on the first construction: most functions are never constructed.
+    prototype: OnceCell<Box<ic::Ic>>,
+    /// Calls since the tier last looked at the function.
+    calls: Cell<u32>,
+    /// The tier's word (see `JitFunction::tier_word`).
+    tier: Cell<u32>,
+    /// Shapes and code the tier's code for the function relies on.
+    jit_shapes: RefCell<Vec<ShapeKey>>,
+    jit_codes: RefCell<Vec<Code>>,
 }
 
 impl Loaded {
@@ -199,10 +229,9 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, func: SharedFunction, table: &SegVec<ContextShape>) -> Self {
-        use FunctionKind as F;
-        let bc = &func.bytecode;
-        let shapes = bc
+    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>) -> Self {
+        let shapes = func
+            .code
             .constants
             .iter()
             .enumerate()
@@ -217,6 +246,7 @@ impl Loaded {
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
+        use FunctionKind as F;
         let generator = matches!(
             k,
             F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod
@@ -237,16 +267,12 @@ impl Loaded {
         Self {
             base,
             id,
-            calls: Cell::new(0),
-            tier: Cell::new(0),
             prepared: OnceCell::new(),
             info: FunctionInfo { name: SmallStr::from(&*func.name), length: func.length },
             function_shape: Cell::new(None),
             prototype_shape: Cell::new(None),
             this: Cell::new(0),
             unit: Cell::new(None),
-            jit_shapes: RefCell::new(Vec::new()),
-            jit_codes: RefCell::new(Vec::new()),
             shapes,
             scope,
             extension,
@@ -258,100 +284,29 @@ impl Loaded {
             no_prototype: !normal && !generator,
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
-            prototype: ic::Ic::default(),
+            prototype: OnceCell::new(),
+            calls: Cell::new(0),
+            tier: Cell::new(0),
+            jit_shapes: RefCell::new(Vec::new()),
+            jit_codes: RefCell::new(Vec::new()),
             func,
         }
     }
 
     #[inline]
     fn prepared(&self) -> &ExecutionData {
-        self.prepared.get_or_init(|| ExecutionData::new(&self.func.bytecode))
-    }
-
-    fn decode(bc: &j8bytecode::BytecodeArray, feedback_slots: &[FeedbackSlot]) -> Box<[Insn]> {
-        let decoded: Vec<Decoded> = j8bytecode::Decoder::from(&bc.code[..]).map(|d| d.expect("compiled bytecode decodes")).collect();
-        let index = |byte: usize| u32::try_from(decoded.partition_point(|d| d.offset < byte)).unwrap_or(u32::MAX);
-        decoded
-            .iter()
-            .map(|d| {
-                let target = match d.bytecode {
-                    Bytecode::JumpLoop => index(d.start() - usize::try_from(d.operands[0]).unwrap_or(0)),
-                    b if b.is_jump_constant() => match bc.constants.get(usize::try_from(d.operands[0]).unwrap_or(usize::MAX)) {
-                        Some(Constant::Offset(o)) => index(d.start() + *o as usize),
-                        _ => 0,
-                    },
-                    b if b.is_jump() => index(d.start() + usize::try_from(d.operands[0]).unwrap_or(0)),
-                    _ => 0,
-                };
-                let mut operands = *d.operands.all();
-                for (v, t) in operands.iter_mut().zip(d.bytecode.operand_types()) {
-                    if t.is_register() {
-                        *v = Self::register(*v, bc.parameter_count);
-                    }
-                }
-                let bytecode = if d.bytecode.is_short_star() {
-                    operands[0] = OperandValue::from(d.bytecode.short_star_register().0);
-                    Bytecode::Star
-                } else {
-                    d.bytecode
-                };
-                let property_cache = if matches!(bytecode, Bytecode::GetNamedProperty | Bytecode::SetNamedProperty | Bytecode::DefineNamedOwnProperty) {
-                    let slot = usize::try_from(operands[2]).expect("a property feedback slot");
-                    let FeedbackSlot::Property(i) = feedback_slots[slot] else { unreachable!("a property feedback slot") };
-                    i
-                } else {
-                    u32::MAX
-                };
-                Insn { handler: Cell::new(Insn::handler(bytecode)), op: Cell::new(Insn::op(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
-            })
-            .chain(core::iter::once(Insn {
-                handler: Cell::new(Insn::handler(Bytecode::Illegal)),
-                op: Cell::new(threaded::Op::Indirect),
-                bytecode: Bytecode::Illegal,
-                operands: [0; Operands::MAX],
-                start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX),
-                target: 0,
-                property_cache: u32::MAX,
-            }))
-            .collect()
-    }
-
-    const SPECIAL: OperandValue = OperandValue::MIN / 2;
-    const SPECIAL_LIMIT: OperandValue = Self::SPECIAL / 2;
-
-    fn register(operand: OperandValue, parameter_count: u16) -> OperandValue {
-        let o = i32::try_from(operand).unwrap_or(0);
-        if o <= Register::REGISTER_FILE_FROM_FP {
-            OperandValue::from(Register::from(o).0)
-        } else if o >= Register::FIRST_PARAM_FROM_FP {
-            OperandValue::from(o - Register::FIRST_PARAM_FROM_FP) - OperandValue::from(parameter_count) - Self::below(Frame::HEADER)
-        } else if o == Register::CONTEXT_FROM_FP {
-            -Self::below(Frame::CONTEXT)
-        } else if o == Register::FUNCTION_FROM_FP {
-            -Self::below(Frame::CLOSURE)
-        } else {
-            Self::SPECIAL + operand
-        }
-    }
-
-    fn below(slot: usize) -> OperandValue {
-        OperandValue::try_from(slot).unwrap_or(0)
-    }
-
-    fn index_of(&self, byte: usize) -> usize {
-        self.prepared().insns.partition_point(|d| (d.start as usize) < byte)
+        self.prepared.get_or_init(|| ExecutionData::new(&self.func.code))
     }
 
     #[inline]
-    fn scope_shape(&self, k: OperandValue) -> Option<(ShapeId, u32)> {
-        let index = usize::try_from(k).ok()?;
-        let found = self.shapes.binary_search_by_key(&index, |&(key, _, _)| key).ok()?;
+    fn scope_shape(&self, k: usize) -> Option<(ShapeId, u32)> {
+        let found = self.shapes.binary_search_by_key(&k, |&(key, _, _)| key).ok()?;
         let (_, shape, slots) = self.shapes[found];
         Some((shape, slots))
     }
 
     #[inline]
-    fn block_context<'scope>(&self, a: &Scope<'scope, '_>, k: OperandValue, parent: Option<JsEnv<'scope>>) -> Value<'scope> {
+    fn block_context<'scope>(&self, a: &Scope<'scope, '_>, k: usize, parent: Option<JsEnv<'scope>>) -> Value<'scope> {
         let (shape, n) = self.scope_shape(k).map_or((None, 0), |(s, n)| (Some(s), n as usize));
         Value::context(Env::context(n, Value::Undefined, parent, shape, None).alloc(a.mc))
     }
@@ -388,15 +343,26 @@ impl Loaded {
     }
 }
 
+/// A running function. Its registers are `regs[base..top]`: `r0` the callee, `r1` the receiver, then the parameters,
+/// locals and temporaries. A call's window is the caller's topmost live registers, so the callee's `base` is the
+/// window's first register (Discussion #153, 5b).
 #[derive(Clone, Copy, Collect)]
 struct Frame {
     func: FuncId,
     loaded: LoadedRef,
+    /// The next instruction.
     pc: usize,
+    /// The instruction running.
     insn: usize,
-    params: usize,
     base: usize,
+    top: usize,
+    /// The caller's register the result goes to, `NO_RESULT` for the bottom frame.
+    ret: usize,
+    /// The frame's header in `State::side`: new.target (the generator object when resumed), the constructed `this`
+    /// (the hole when not constructing), then the arguments when the function keeps them.
+    side: usize,
     argc: usize,
+    construct: bool,
 }
 
 #[derive(Clone, Copy, Collect)]
@@ -429,7 +395,9 @@ unsafe impl j8framework::Trace for Loaded {
             prepared.globals.iter().for_each(|ic| ic.trace_keys(t));
             prepared.literals.iter().filter_map(Cell::get).for_each(|k| k.trace(t));
         }
-        self.prototype.trace_keys(t);
+        if let Some(prototype) = self.prototype.get() {
+            prototype.trace_keys(t);
+        }
         let cells = [&self.function_shape, &self.prototype_shape].into_iter();
         cells.filter_map(Cell::get).for_each(|k| k.trace(t));
         if let Some(u) = self.unit.get() {
@@ -460,43 +428,25 @@ unsafe impl j8framework::Trace for Unit {
 }
 
 impl Frame {
-    const CONTEXT: usize = 1;
-    const CLOSURE: usize = 2;
-    const NEW_TARGET: usize = 3;
-    const NEW_THIS: usize = 4;
-    const ARGS: usize = 5;
-    const HEADER: usize = 5;
+    const NEW_TARGET: usize = 0;
+    const THIS: usize = 1;
+    const ARGS: usize = 2;
 
-    #[inline]
-    fn slot<'scope>(&self, regs: &[Value<'scope>], k: usize) -> Value<'scope> {
-        regs[self.base - k]
+    fn new_target<'scope>(&self, side: &[Value<'scope>]) -> Value<'scope> {
+        side[self.side + Self::NEW_TARGET]
     }
 
-    #[inline]
-    fn set_slot<'scope>(&self, regs: &mut [Value<'scope>], k: usize, v: Value<'scope>) {
-        regs[self.base - k] = v;
+    fn constructed<'scope>(&self, side: &[Value<'scope>]) -> Value<'scope> {
+        side[self.side + Self::THIS]
     }
 
-    #[inline]
-    fn env<'scope>(&self, regs: &[Value<'scope>]) -> Option<JsEnv<'scope>> {
-        self.slot(regs, Self::CONTEXT).as_context()
+    fn args<'scope>(&self, side: &[Value<'scope>]) -> Vec<Value<'scope>> {
+        side.get(self.side + Self::ARGS..).unwrap_or(&[]).to_vec()
     }
 
-    #[inline]
-    fn set_env<'scope>(&self, regs: &mut [Value<'scope>], e: Option<JsEnv<'scope>>) {
-        self.set_slot(regs, Self::CONTEXT, e.map_or(Value::Undefined, Value::context));
-    }
-
-    fn new_this<'scope>(&self, regs: &[Value<'scope>]) -> Option<Value<'scope>> {
-        Some(self.slot(regs, Self::NEW_THIS)).filter(|v| !matches!(v.kind(), ValueKind::Uninit))
-    }
-
-    fn constructing(&self, regs: &[Value<'_>]) -> bool {
-        self.slot(regs, Self::NEW_TARGET).bits() != j8framework::ValueBits::UNDEFINED
-    }
-
-    fn args<'scope>(&self, regs: &[Value<'scope>]) -> Vec<Value<'scope>> {
-        self.slot(regs, Self::ARGS).as_object().map_or_else(Vec::new, |o| o.elements().to_vec())
+    /// The closure running: `r0` until the function overwrites it, so read it before.
+    fn closure<'scope>(&self, regs: &[Value<'scope>]) -> Value<'scope> {
+        regs[self.base]
     }
 }
 
@@ -504,32 +454,17 @@ impl Frame {
 #[collect(no_drop)]
 struct State<'scope> {
     regs: Vec<Value<'scope>>,
+    /// The frames' headers: see `Frame::side`.
+    side: Vec<Value<'scope>>,
     frames: Vec<Frame>,
-    acc: Value<'scope>,
     message: Value<'scope>,
     outer: usize,
 }
 
 impl<'scope> State<'scope> {
-    fn new(regs: Vec<Value<'scope>>, mut frames: Vec<Frame>, f: Frame) -> Self {
-        frames.push(f);
-        Self { regs, frames, ..Self::default() }
-    }
-
     #[inline]
     fn level(&self) -> usize {
         self.outer + self.frames.len()
-    }
-
-    #[inline]
-    fn push(&mut self, f: Frame) -> usize {
-        self.frames.push(f);
-        f.base
-    }
-
-    #[inline]
-    fn room(&self) -> bool {
-        self.level() + 1 < STACK_LIMIT
     }
 
     #[inline]
@@ -542,22 +477,25 @@ impl<'scope> State<'scope> {
         self.frames.last_mut().expect("a running frame")
     }
 
+    /// Pops the running frame; false when it was the bottom one.
     #[inline]
-    fn pop_frame(&mut self) -> bool {
-        let Some(done) = self.frames.pop() else { return false };
-        if self.frames.is_empty() {
-            return false;
-        }
-        self.regs.truncate(done.params);
-        true
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let done = self.frames.pop()?;
+        self.side.truncate(done.side);
+        let caller = self.frames.last()?;
+        self.regs.truncate(done.base);
+        self.regs.resize(caller.top, Value::Undefined);
+        Some(done)
     }
 
     fn returned(&mut self, v: Value<'scope>) -> Flow<'scope> {
-        if !self.pop_frame() {
-            return Flow::Done(Outcome::Return(v));
+        match self.pop_frame() {
+            Some(done) => {
+                self.regs[done.ret] = v;
+                Flow::Frame
+            }
+            None => Flow::Done(Outcome::Return(v)),
         }
-        self.acc = v;
-        Flow::Frame
     }
 }
 
@@ -603,13 +541,6 @@ impl<'scope> Args<'_, 'scope> {
             Args::Regs { .. } => Value::Undefined,
         }
     }
-
-    fn to_vec(self, regs: &[Value<'scope>]) -> Vec<Value<'scope>> {
-        match self {
-            Args::Values(v) => v.to_vec(),
-            Args::Regs { first, count } => regs[first..first + count].to_vec(),
-        }
-    }
 }
 
 enum CallStep<'scope> {
@@ -651,7 +582,7 @@ enum Callee<'a, 'scope> {
 
 enum Resumed<'scope> {
     Step(Step<'scope>),
-    Frame(Vec<Value<'scope>>, Frame, usize),
+    Frame(State<'scope>, usize),
 }
 
 enum Prepared<'scope> {
@@ -682,6 +613,11 @@ impl<'s> Budget<'s> {
             self.interrupted = !self.terminated;
             return true;
         }
+        self.grant()
+    }
+
+    /// Take the next steps from the budget whatever the stop flags say; true when none are left.
+    fn grant(&mut self) -> bool {
         let take = match &mut self.left {
             Some(0) => return true,
             Some(l) => {
@@ -693,6 +629,21 @@ impl<'s> Budget<'s> {
         };
         self.tick = take - 1;
         false
+    }
+
+    /// Check the stop flags at the next poll instead of after the steps left in this slice, when a collection or a
+    /// termination waits (`is_urgent`): a native call that made a big buffer may have made a collection due, and the
+    /// next allocation may need it. The steps left go back to the budget.
+    #[inline]
+    fn poll_soon(&mut self) -> bool {
+        if !self.stop.is_urgent() {
+            return false;
+        }
+        if let Some(l) = &mut self.left {
+            *l += self.tick;
+        }
+        self.tick = 0;
+        true
     }
 
     #[inline]
@@ -723,7 +674,6 @@ impl Executor<'_> {
 
 #[derive(Default)]
 pub struct Executor<'p> {
-    tier: Option<Box<dyn Tier + Send>>,
     code: SegVec<(j8framework::Weak<'p, LoadedBrand>, Code)>,
     depth: Cell<usize>,
     module_of: RefCell<alloc::collections::BTreeMap<u32, u32>>,
@@ -738,8 +688,10 @@ pub struct Executor<'p> {
     raw: Cell<usize>,
     deferred: Cell<bool>,
     safe_next: Cell<bool>,
+    collectible: Cell<bool>,
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
+    tier: Option<Box<dyn Tier + Send>>,
 }
 
 #[derive(Collect)]
@@ -784,8 +736,12 @@ const _: () = {
 };
 
 enum Flow<'scope> {
+    /// The next instruction of the same frame.
     Next,
+    /// Another frame runs, or the code may have moved: reload it.
     Frame,
+    /// The budget ran out: pause the execution.
+    Pause,
     Done(Outcome<'scope>),
 }
 
@@ -804,12 +760,6 @@ impl Executor<'_> {
     pub fn with_cache(mut self, cache: Arc<CodeCache>) -> Self {
         self.cache = Some(cache);
         self
-    }
-
-    fn note_user(&self) {
-        if let Some(t) = &self.tier {
-            t.entered();
-        }
     }
 
     fn within(a: &Scope<'_, '_>, level: usize) -> Result<usize, Error> {
@@ -833,19 +783,27 @@ impl Executor<'_> {
     }
 
     fn native_at<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
+        self.native_in(a, level, new_target, false, f)
+    }
+
+    /// Run a native; `collectible` when it is called straight from the interpreter's dispatch, which keeps nothing in Rust past the call, so that the
+    /// native may collect from inside (see [`Invoke::collect`]).
+    fn native_in<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, collectible: bool, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
         let _depth = self.at_depth(level);
         let outer = core::mem::replace(&mut a.new_target, new_target);
         a.handles.push(outer);
+        let was = self.collectible.replace(collectible);
         let r = f(a);
+        self.collectible.set(was);
         a.new_target = a.handles.pop().unwrap_or_default();
         r
     }
 
-    pub fn load(&self, mc: &j8framework::Mutation<'_>, module: Module, text: Arc<str>) -> FuncId {
+    pub fn load(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, text: Arc<str>) -> FuncId {
         let m = mc.gc_scope();
         let base = u32::try_from(self.code.len()).expect("fewer than 2^32 functions");
-        let mut codes = Vec::with_capacity(module.functions.len());
-        for func in module.functions {
+        let mut codes = Vec::with_capacity(unit.functions.len());
+        for func in unit.functions {
             let id = FuncId(u32::try_from(self.code.len()).expect("fewer than 2^32 functions"));
             let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes));
             h.this.set(h.id());
@@ -856,7 +814,7 @@ impl Executor<'_> {
         for c in &codes {
             unsafe { c.get::<Loaded>() }.unit.set(Some(unit));
         }
-        FuncId(base + Module::MAIN)
+        FuncId(base + CodeUnit::MAIN)
     }
 
     fn context_shape(&self, id: ShapeId) -> &ContextShape {
@@ -884,96 +842,64 @@ impl Executor<'_> {
         (!weak.is_cleared()).then(|| unsafe { code.get() })
     }
 
+    /// Opens a frame for `closure` at `base`: `r0` the callee, `r1` the receiver, the parameters from `r2`. The
+    /// arguments may already be in place (`Args::Regs` from `base + 2`); otherwise they are copied there.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     #[inline]
     fn open<'scope>(
         a: &mut Scope<'scope, '_>,
-        regs: &mut Vec<Value<'scope>>,
+        st: &mut State<'scope>,
         loaded: &Loaded,
         closure: Closure<'scope>,
         callee: Value<'scope>,
         this: Value<'scope>,
         args: Args<'_, 'scope>,
         how: Opening<'scope>,
+        base: usize,
+        ret: usize,
     ) -> Frame {
-        let f = &loaded.func;
         a.profiler.enter(closure.func);
+        let code = &loaded.func.code;
         let receiver = match this.kind() {
             _ if !loaded.wraps_this => this,
             ValueKind::Undefined | ValueKind::Null => Value::Object(a.context.global),
             ValueKind::Object(_) | ValueKind::Uninit => this,
             prim => a.to_object(Value::from(prim)).map_or(Value::from(prim), Value::Object),
         };
-        let kept = if loaded.prepared().keeps_args { Value::Object(a.array(args.to_vec(regs))) } else { Value::Undefined };
-        let params = regs.len();
-        let formals = usize::from(f.bytecode.parameter_count).saturating_sub(1);
-        regs.push(receiver);
-        for i in 0..formals {
-            let v = args.get(regs, i);
-            regs.push(v);
-        }
-        let (new_this, new_target, register) = match how {
-            Opening::Call => (Value::Uninit, Value::Undefined, Value::Undefined),
-            Opening::Construct(nt) => (this, nt, nt),
-            Opening::Resume(co) => (Value::Uninit, Value::Undefined, co.into()),
+        let argc = args.len();
+        let side = st.side.len();
+        let (new_target, constructed) = match how {
+            Opening::Call => (Value::Undefined, Value::Uninit),
+            Opening::Construct(nt) => (nt, this),
+            Opening::Resume(co) => (co.into(), Value::Uninit),
         };
-        regs.extend_from_slice(&[kept, new_this, new_target, callee, closure.env.map_or(Value::Undefined, Value::context)]);
-        let base = regs.len();
-        regs.resize(base + f.bytecode.register_count as usize, Value::Undefined);
-        if let Some(r) = f.bytecode.new_target_or_generator {
-            regs[base + usize::try_from(r).unwrap_or(0)] = register;
+        st.side.extend_from_slice(&[new_target, constructed]);
+        if loaded.prepared().keeps_args {
+            for i in 0..argc {
+                let v = args.get(&st.regs, i);
+                st.side.push(v);
+            }
         }
-        Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, params, base, argc: args.len() }
-    }
-
-    #[inline]
-    fn index(key: Value<'_>) -> Option<usize> {
-        let x = key.as_number()?;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked by converting back")]
-        let i = x as u32;
-        (f64::from(i) == x && i != u32::MAX).then_some(i as usize)
-    }
-
-    #[inline]
-    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
-    fn slot_of(f: &Frame, k: OperandValue) -> Option<usize> {
-        (k > Loaded::SPECIAL_LIMIT).then(|| f.base.wrapping_add_signed(k as isize))
-    }
-
-    #[inline]
-    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
-    fn reg<'scope>(regs: &[Value<'scope>], f: &Frame, k: OperandValue) -> Value<'scope> {
-        if k > Loaded::SPECIAL_LIMIT {
-            return regs[f.base.wrapping_add_signed(k as isize)];
+        let params = usize::from(code.params);
+        let top = base + usize::from(code.registers).max(2 + params);
+        let in_place = matches!(args, Args::Regs { first, .. } if first == base + 2);
+        let passed = argc.min(params);
+        let copied: Vec<Value<'scope>> = if in_place { Vec::new() } else { (0..passed).map(|i| args.get(&st.regs, i)).collect() };
+        if st.regs.len() < top {
+            st.regs.resize(top, Value::Undefined);
         }
-        match i32::try_from(k - Loaded::SPECIAL).unwrap_or(0) {
-            Register::ARGC_FROM_FP => Value::Number(f64::from(u32::try_from(f.argc).unwrap_or(u32::MAX))),
-            _ => Value::Undefined,
+        st.regs.truncate(top);
+        st.regs[base] = callee;
+        st.regs[base + 1] = receiver;
+        for (r, v) in st.regs[base + 2..].iter_mut().zip(copied) {
+            *r = v;
         }
+        st.regs[base + 2 + passed..top].fill(Value::Undefined);
+        Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) }
     }
 
-    #[inline]
-    #[expect(clippy::cast_possible_truncation, reason = "operands are 32-bit register offsets")]
-    fn set_reg<'scope>(regs: &mut [Value<'scope>], f: &mut Frame, k: OperandValue, v: Value<'scope>) {
-        if k > Loaded::SPECIAL_LIMIT {
-            regs[f.base.wrapping_add_signed(k as isize)] = v;
-        }
-    }
-
-    fn reg_list<'scope>(regs: &[Value<'scope>], f: &Frame, first: OperandValue, count: OperandValue) -> Vec<Value<'scope>> {
-        (0..count).map(|i| Self::reg(regs, f, first + i)).collect()
-    }
-
-    fn context_at<'scope>(a: &Scope<'scope, '_>, context: Value<'scope>, depth: OperandValue) -> Result<JsEnv<'scope>, Error> {
-        let mut e = context.as_context().ok_or_else(|| a.throw(ErrorKind::Reference, "no context"))?;
-        for _ in 0..depth {
-            e = e.parent.ok_or_else(|| a.throw(ErrorKind::Reference, "no outer context"))?;
-        }
-        Ok(e)
-    }
-
-    fn env_index(slot: OperandValue) -> usize {
-        usize::try_from(slot).unwrap_or(0).saturating_sub(Context::MIN_SLOTS as usize)
+    fn env_index(slot: u16) -> usize {
+        usize::from(slot).saturating_sub(Context::MIN_SLOTS as usize)
     }
 
     fn resolve<'a, 'scope>(
@@ -1053,14 +979,18 @@ impl Executor<'_> {
         Ok(if v.as_object().is_some() { v } else { this })
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the parts of a construction, and whether it comes straight from the interpreter")]
     fn prepare<'scope>(
         &self,
         a: &mut Scope<'scope, '_>,
-        regs: &mut Vec<Value<'scope>>,
+        st: &mut State<'scope>,
         mut callee: Value<'scope>,
         mut args: Vec<Value<'scope>>,
         mut new_target: Value<'scope>,
         level: usize,
+        base: usize,
+        ret: usize,
+        dispatched: bool,
     ) -> Result<Prepared<'scope>, Error> {
         while let ValueKind::Object(o) = callee.kind() {
             let step = match &o.borrow().kind {
@@ -1078,10 +1008,10 @@ impl Executor<'_> {
                         break;
                     }
                     let this = if loaded.derived { Value::Uninit } else { Value::Object(Self::create_this(a, loaded, new_target)?) };
-                    Ok(Prepared::Frame(Self::open(a, regs, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target))))
+                    Ok(Prepared::Frame(Self::open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
                 CallStep::Native(n) => {
-                    let r = self.native_at(a, level, new_target, |a| (n.f)(a, Value::Undefined, &args));
+                    let r = self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
@@ -1104,40 +1034,42 @@ impl Executor<'_> {
 
     fn create_this<'scope>(a: &mut Scope<'scope, '_>, ctor: &Loaded, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let proto = match new_target.kind() {
-            ValueKind::Object(o) => match ctor.prototype.get(o) {
-                Some(v) => v,
-                None => {
-                    let v = a.get_named(new_target, "prototype")?;
-                    ctor.prototype.fill_get(a.mc, o, "prototype");
-                    v
+            ValueKind::Object(o) => {
+                let prototype = ctor.prototype.get_or_init(Box::default);
+                match prototype.get(o) {
+                    Some(v) => v,
+                    None => {
+                        let v = a.get_named(new_target, "prototype")?;
+                        prototype.fill_get(a.mc, o, "prototype");
+                        v
+                    }
                 }
-            },
+            }
             _ => a.get_named(new_target, "prototype")?,
         };
         let proto = proto.as_object().unwrap_or(a.context.object_proto);
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
-    fn return_value<'scope>(&self, a: &Scope<'scope, '_>, regs: &[Value<'scope>], f: &Frame, v: Value<'scope>) -> Result<Value<'scope>, Error> {
-        if f.slot(regs, Frame::NEW_TARGET) == Value::Undefined || v.as_object().is_some() {
+    /// What a constructing frame returns for `v`: an object, or the constructed `this`.
+    fn constructed<'scope>(a: &Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let f = st.f();
+        if !f.construct || v.as_object().is_some() {
             return Ok(v);
         }
-        let loaded = self.function(f.func);
-        let r = match (loaded.derived, f.new_this(regs)) {
-            (true, _) if v != Value::Undefined => Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined")),
-            (true, None) => Err(a.throw(ErrorKind::Reference, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")),
-            (_, Some(t)) => Ok(t),
-            (_, None) => Ok(v),
-        };
-        if let Ok(ValueKind::Object(o)) = r.as_ref().map(|v| v.kind()) {
+        if loaded.derived {
+            return Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"));
+        }
+        let this = f.constructed(&st.side);
+        if let Some(o) = this.as_object() {
             loaded.note_instance(o);
         }
-        r
+        Ok(this)
     }
 
     #[inline]
-    fn create_closure<'scope>(&self, a: &Scope<'scope, '_>, loaded: &Loaded, k: OperandValue, env: Option<JsEnv<'scope>>) -> JsObject<'scope> {
-        let Some(Constant::Function(n)) = loaded.func.bytecode.constants.get(usize::try_from(k).unwrap_or(0)) else { unreachable!("a function constant") };
+    fn create_closure<'scope>(&self, a: &Scope<'scope, '_>, loaded: &Loaded, k: usize, env: Option<JsEnv<'scope>>) -> JsObject<'scope> {
+        let Some(Constant::Function(n)) = loaded.func.code.constants.get(k) else { unreachable!("a function constant") };
         self.function_object(a, Closure::new(FuncId(loaded.base + n), env))
     }
 
@@ -1184,9 +1116,8 @@ impl Executor<'_> {
         fo
     }
 
-    fn object_literal<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: OperandValue) -> JsObject<'scope> {
-        let k = usize::try_from(k).unwrap_or(0);
-        let Some(Constant::Object(b)) = loaded.func.bytecode.constants.get(k) else { unreachable!("an object boilerplate") };
+    fn object_literal<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> JsObject<'scope> {
+        let Some(Constant::Object(b)) = loaded.func.code.constants.get(k) else { unreachable!("an object boilerplate") };
         let ob = a.object_with(b.properties.len());
         let cache = &loaded.prepared().literals[k];
         let value = |v: &Option<LiteralValue>| v.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v));
@@ -1205,15 +1136,14 @@ impl Executor<'_> {
         ob
     }
 
-    pub(crate) fn regexp_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, pattern: OperandValue, bits: OperandValue) -> Result<(Value<'scope>, bool), Error> {
-        let bits = u16::try_from(bits).unwrap_or(0);
-        let k = usize::try_from(pattern).unwrap_or(usize::MAX);
-        let lone = match loaded.func.bytecode.constants.get(k) {
+    fn regexp_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, pattern: usize, bits: u16) -> Result<Value<'scope>, Error> {
+        let k = pattern;
+        let lone = match loaded.func.code.constants.get(k) {
             Some(Constant::Utf16(u)) => Some(u.as_ref()),
             _ => None,
         };
         match (a.context.regexp_literal.get().0, lone) {
-            (Some(literal), None) => Ok((literal(a, Self::name_at(loaded, pattern), bits)?, true)),
+            (Some(literal), None) => literal(a, Self::name_at(loaded, pattern), bits),
             (_, lone) => {
                 let mut flags = [0u8; REGEXP_FLAGS.len()];
                 let mut n = 0;
@@ -1231,7 +1161,7 @@ impl Executor<'_> {
                     None => a.string(Self::name_at(loaded, pattern)),
                 };
                 let fl = a.string(flags);
-                Ok((a.call(a.context.regexp_ctor.into(), Value::Undefined, &[p.into(), fl.into()])?, false))
+                a.call(a.context.regexp_ctor.into(), Value::Undefined, &[p.into(), fl.into()])
             }
         }
     }
@@ -1366,7 +1296,6 @@ impl Executor<'_> {
         Self::load_found(a, found, name, inside_typeof)
     }
 
-    #[expect(clippy::needless_pass_by_value, reason = "a lookup result, consumed by the match")]
     fn load_found<'scope>(a: &mut Scope<'scope, '_>, found: Found<'scope>, name: &str, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         match found {
             Found::Slot(c, i, _) => {
@@ -1502,7 +1431,7 @@ impl Executor<'_> {
         Ok(())
     }
 
-    fn declare_globals<'scope>(&self, a: &mut Scope<'scope, '_>, f: &Frame, env: Option<JsEnv<'scope>>, decls: &[j8bytecode::GlobalDeclaration]) -> Result<(), Error> {
+    fn declare_globals<'scope>(&self, a: &mut Scope<'scope, '_>, base: u32, env: Option<JsEnv<'scope>>, decls: &[j8bytecode::GlobalDeclaration]) -> Result<(), Error> {
         for d in decls {
             let name = &*d.name;
             if self.script_slot(a, name).is_some() {
@@ -1520,7 +1449,6 @@ impl Executor<'_> {
                 _ => {}
             }
         }
-        let base = self.function(f.func).base;
         for d in decls {
             let name = &*d.name;
             let global = a.context.global;
@@ -1569,9 +1497,9 @@ impl Executor<'_> {
     fn script_state<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId) -> Result<State<'scope>, Error> {
         let env = self.script_context(a, main)?;
         let this = Value::Object(a.context.global);
-        let mut regs = Vec::new();
-        let f = Self::open(a, &mut regs, self.function(main), Closure::new(main, env), Value::Undefined, this, Args::Values(&[]), Opening::Call);
-        Ok(self.state(regs, f))
+        let closure = Closure::new(main, env);
+        let callee = Value::Object(self.function_object(a, closure));
+        Ok(self.state_for(a, self.function(main), closure, callee, this, Args::Values(&[]), Opening::Call))
     }
 
     pub fn run_script<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId) -> Result<Value<'scope>, Error> {
@@ -1584,23 +1512,19 @@ impl Executor<'_> {
         self.execute(a, st, &mut None).map(Outcome::returned)
     }
 
+    /// Finds the handler of an exception thrown by the running instruction: the exception goes into the handler's
+    /// register. False when no frame of this execution catches it.
     fn unwind<'scope>(st: &mut State<'scope>, v: Value<'scope>) -> bool {
         loop {
-            if st.frames.is_empty() {
-                return false;
-            }
-            let loaded = unsafe { st.f().loaded.get() };
-            let at = loaded.prepared().insns.get(st.f().insn).map_or(u32::MAX, |d| d.start);
-            let h = loaded.func.bytecode.handlers.iter().filter(|h| h.start <= at && at < h.end).min_by_key(|h| h.end - h.start).copied();
-            if let Some(h) = h {
-                let ctx = Self::reg(&st.regs, st.f(), OperandValue::from(h.context));
-                let f = *st.f();
-                f.set_env(&mut st.regs, ctx.as_context());
-                st.f_mut().pc = loaded.index_of(h.handler as usize);
-                st.acc = v;
+            let Some(f) = st.frames.last_mut() else { return false };
+            let loaded = unsafe { f.loaded.get() };
+            if let Some(h) = loaded.func.code.handler_at(u32::try_from(f.insn).unwrap_or(u32::MAX)) {
+                f.pc = h.handler as usize;
+                let r = f.base + usize::try_from(h.context).unwrap_or(0);
+                st.regs[r] = v;
                 return true;
             }
-            if !st.pop_frame() {
+            if st.pop_frame().is_none() {
                 return false;
             }
         }
@@ -1651,30 +1575,51 @@ impl Executor<'_> {
             if self.halts(a, budget) == Halt::Pause {
                 return Ok(None);
             }
-            let loaded: &Loaded = unsafe { st.f().loaded.get() };
+            // A collection may move the code: everything below is reloaded after one.
+            if self.tier.is_some() && st.f().pc == 0 && self.tier_enter(a, st, budget)? {
+                continue;
+            }
             let generation = a.mc.generation();
-            let mut cx = threaded::Cx { exe: self, a, st, loaded, prepared: loaded.prepared(), budget, generation };
-            match Self::threaded(&mut cx) {
-                threaded::Exit::Frame => {}
-                threaded::Exit::Done(o) => return Ok(Some(o)),
-                threaded::Exit::Throw(e) => return Err(e),
-                #[cfg(not(tail_calls))]
-                threaded::Exit::Next(..) => unreachable!("the loop in `threaded` takes these"),
+            let loaded: &Loaded = unsafe { st.f().loaded.get() };
+            let prepared = loaded.prepared();
+            if self.tier.is_some() {
+                prepared.record_types(&loaded.func.code);
+            }
+            let insns = &loaded.func.code.insns;
+            loop {
+                let f = st.f_mut();
+                let at = f.pc;
+                f.insn = at;
+                f.pc = at + 1;
+                let Some(&w) = insns.get(at) else { return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
+                if self.debug.is_some() && prepared.armed[at].get() {
+                    self.debug_break(a, st, st.level(), false);
+                }
+                let Some(h) = prepared.handlers.get(at).map(Cell::get) else { unreachable!("one handler per instruction") };
+                match h(self, a, st, loaded, prepared, w, budget, generation)? {
+                    Flow::Next if a.mc.generation() == generation => {}
+                    Flow::Next | Flow::Frame => break,
+                    Flow::Pause => return Ok(None),
+                    Flow::Done(o) => return Ok(Some(o)),
+                }
             }
         }
     }
 
     #[inline]
     fn halts(&self, a: &mut Scope<'_, '_>, budget: &mut Budget<'_>) -> Halt {
-        let mut collected = false;
         while budget.interrupted || budget.spent() {
             if !core::mem::take(&mut budget.interrupted) {
                 return Halt::Pause;
             }
             self.serve_interrupts(a);
-            collected |= self.serve_collect(a);
+            // A collection takes blocks of its own, which under a small threshold makes the next one due at once: run on before serving that one,
+            // unless the heap is still over its limit, which stops the code here
+            if self.serve_collect(a) && !a.stop.is_terminating() {
+                return if budget.grant() { Halt::Pause } else { Halt::Collected };
+            }
         }
-        if collected { Halt::Collected } else { Halt::Go }
+        Halt::Go
     }
 
     fn raw_frame<'e>(&'e self, stop: &'e j8framework::Termination) -> RawFrame<'e> {
@@ -1691,10 +1636,23 @@ impl Executor<'_> {
             a.defer_heap_limit();
             return false;
         }
-        self.collect_at_safepoint(a)
+        self.collect_at_safepoint(a, false)
     }
 
-    fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>) -> bool {
+    fn collect_in_native<'scope>(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
+        if !self.collectible.get() || self.raw.get() > 0 {
+            return false;
+        }
+        let mark = a.handles.len();
+        a.handles.extend_from_slice(held);
+        a.stop.take_collect();
+        self.collect_at_safepoint(a, true);
+        held.copy_from_slice(&a.handles[mark..mark + held.len()]);
+        a.handles.truncate(mark);
+        true
+    }
+
+    fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, full: bool) -> bool {
         let mut states: Vec<NonNull<State<'scope>>> = Vec::new();
         let mut at = self.active.0.get();
         while let Some(running) = at {
@@ -1707,7 +1665,7 @@ impl Executor<'_> {
         for st in &states {
             let st = unsafe { st.as_ref() };
             values.extend_from_slice(&st.regs);
-            values.push(st.acc);
+            values.extend_from_slice(&st.side);
             values.push(st.message);
         }
         values.extend_from_slice(&a.handles);
@@ -1717,7 +1675,8 @@ impl Executor<'_> {
         let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
-        let full = a.stop.take_full_collect() | a.heap_limit_pending();
+        let answers = a.stop.take_reclaim();
+        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true
@@ -1728,10 +1687,9 @@ impl Executor<'_> {
         let mut back = cells.0.iter().map(j8framework::ValueCell::get);
         for st in &mut states {
             let st = unsafe { st.as_mut() };
-            for (r, v) in st.regs.iter_mut().zip(&mut back) {
+            for (r, v) in st.regs.iter_mut().chain(st.side.iter_mut()).zip(&mut back) {
                 *r = v;
             }
-            st.acc = back.next().unwrap_or_default();
             st.message = back.next().unwrap_or_default();
         }
         for h in &mut a.handles {
@@ -1748,6 +1706,12 @@ impl Executor<'_> {
         a.context = a.mc.fetch(&context);
         drop(codes);
         a.recheck_heap_limit();
+        if collected {
+            a.settle_heap_room(answers.is_some());
+        }
+        for answer in answers.into_iter().flatten() {
+            answer();
+        }
         collected
     }
 
@@ -1771,53 +1735,61 @@ impl Executor<'_> {
         values.len()
     }
 
+    /// Calls `callee` with the window at `base`; the result goes to `ret`.
+    /// After a call that returned without opening a frame (a native, or a tier): when the stop flags are set, the
+    /// call may have made a collection due that the next allocation needs, so leave the step loop and poll now.
     #[inline]
-    fn record_call(prepared: &ExecutionData, fb: OperandValue, f: FuncId) {
-        if let Some(ic) = prepared.call_ic(usize::try_from(fb).unwrap_or(usize::MAX)) {
-            let id = f.0.wrapping_add(1);
-            match ic.function.get() {
-                0 => ic.function.set(id),
-                x if x != id => ic.function.set(u32::MAX),
-                _ => {}
-            }
+    fn served<'scope>(budget: &mut Budget<'_>, r: Result<Flow<'scope>, Error>) -> Result<Flow<'scope>, Error> {
+        match r {
+            Ok(Flow::Next) if budget.poll_soon() => Ok(Flow::Frame),
+            r => r,
         }
     }
 
-    #[inline]
-    fn record_native(prepared: &ExecutionData, fb: OperandValue, f: j8framework::NativeFn) {
-        if let Some(ic) = prepared.call_ic(usize::try_from(fb).unwrap_or(usize::MAX)) {
-            let p = f as usize as u64;
-            let seen = ic.native.get();
-            if seen != p {
-                ic.native.set(if seen == 0 { p } else { u64::MAX });
-            }
-        }
-    }
-
-    fn call_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>) -> Result<Flow<'scope>, Error> {
+    fn call_from<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         match self.resolve(a, &st.regs, callee, this, args, level)? {
             Callee::Closure { closure, callee, this, args } => {
-                let next = Self::open(a, &mut st.regs, self.code(&closure), closure, callee, this, args.args(), Opening::Call);
-                st.push(next);
+                let next = Self::open(a, st, self.code(&closure), closure, callee, this, args.args(), Opening::Call, base, ret);
+                st.frames.push(next);
                 Ok(Flow::Frame)
             }
             Callee::Done(v) => {
-                st.acc = v;
+                st.regs[ret] = v;
                 Ok(Flow::Next)
             }
         }
     }
 
-    fn construct_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, args: Vec<Value<'scope>>, new_target: Value<'scope>) -> Result<Flow<'scope>, Error> {
+    /// Constructs `callee` with the window at `base`; the result goes to `ret`.
+    #[expect(clippy::too_many_arguments, reason = "the parts of a construction")]
+    fn construct_from<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        callee: Value<'scope>,
+        args: Vec<Value<'scope>>,
+        new_target: Value<'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
-        match self.prepare(a, &mut st.regs, callee, args, new_target, level)? {
+        match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
-                st.push(next);
+                st.frames.push(next);
                 Ok(Flow::Frame)
             }
             Prepared::Done(v) => {
-                st.acc = v;
+                st.regs[ret] = v;
                 Ok(Flow::Next)
             }
         }
@@ -1844,672 +1816,10 @@ impl Executor<'_> {
         }
     }
 
-    fn name_at(loaded: &Loaded, k: OperandValue) -> &str {
-        match loaded.func.bytecode.constants.get(usize::try_from(k).unwrap_or(usize::MAX)) {
+    fn name_at(loaded: &Loaded, k: usize) -> &str {
+        match loaded.func.code.constants.get(k) {
             Some(Constant::String(s)) => s,
             _ => "",
-        }
-    }
-
-    #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
-    #[expect(clippy::cast_precision_loss, reason = "small integer operands and lengths, below 2^53")]
-    fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
-        use Bytecode as B;
-        let o = &d.operands;
-        let State { regs, frames, acc, message, .. } = st;
-        let f = frames.last_mut().expect("a running frame");
-        macro_rules! r {
-            ($i:expr) => {
-                Self::reg(regs, f, o[$i])
-            };
-        }
-        let strict = loaded.func.strict;
-        macro_rules! arith {
-            ($l:expr, $r:expr, $op:ident, $sym:tt) => {{
-                let (l, r) = ($l, $r);
-                *acc = match (l.as_number(), r.as_number()) {
-                    (Some(x), Some(y)) => Value::Number(x $sym y),
-                    _ => a.binary(BinaryOp::$op, l, r)?,
-                };
-            }};
-        }
-        macro_rules! relational {
-            ($op:ident, $sym:tt) => {{
-                let l = r!(0);
-                *acc = match (l.as_number(), acc.as_number()) {
-                    (Some(x), Some(y)) => Value::Bool(x $sym y),
-                    _ => Value::Bool(a.compare(CompareOp::$op, l, *acc)?),
-                };
-            }};
-        }
-        let binary = |op: BinaryOp, a: &mut Scope<'scope, '_>, l: Value<'scope>, r: Value<'scope>| -> Result<Value<'scope>, Error> {
-            match (l.as_number(), r.as_number()) {
-                (Some(x), Some(y)) => Ok(op.numbers(x, y).into()),
-                _ => a.binary(op, l, r),
-            }
-        };
-        let compare = |op: CompareOp, a: &mut Scope<'scope, '_>, l: Value<'scope>, r: Value<'scope>| -> Result<Value<'scope>, Error> {
-            match (l.as_number(), r.as_number()) {
-                (Some(x), Some(y)) => Ok(op.numbers(x, y).into()),
-                _ => a.compare(op, l, r).map(Value::Bool),
-            }
-        };
-        match d.bytecode {
-            B::LdaZero => *acc = Value::Number(0.0),
-            B::LdaSmi => *acc = Value::Number(o[0] as f64),
-            B::LdaUndefined => *acc = Value::Undefined,
-            B::LdaNull => *acc = Value::Null,
-            B::LdaTheHole => *acc = Value::Uninit,
-            B::LdaTrue => *acc = Value::Bool(true),
-            B::LdaFalse => *acc = Value::Bool(false),
-            B::LdaConstant => {
-                let k = usize::try_from(o[0]).unwrap_or(0);
-                let slot = u32::try_from(k).unwrap_or(0);
-                *acc = match &loaded.func.bytecode.constants[k] {
-                    Constant::Class(_) => Value::Number(k as f64),
-                    Constant::String(s) => a.constant_string(loaded.id.0, slot, s).into(),
-                    Constant::Utf16(u) => a.constant_units(loaded.id.0, slot, u).into(),
-                    c => Self::constant(a, c),
-                };
-            }
-            B::Ldar => *acc = r!(0),
-            B::Star => Self::set_reg(regs, f, o[0], *acc),
-            B::Mov => {
-                let v = r!(0);
-                Self::set_reg(regs, f, o[1], v);
-            }
-            B::LdaGlobal | B::LdaGlobalInsideTypeof => {
-                let name = Self::name_at(loaded, o[0]);
-                let ic = prepared.global_ic(usize::try_from(o[1]).unwrap_or(0)).expect("a global feedback slot");
-                *acc = self.global_load(a, ic, name, d.bytecode == B::LdaGlobalInsideTypeof)?;
-            }
-            B::StaGlobal => {
-                let name = Self::name_at(loaded, o[0]);
-                let slot = usize::try_from(o[1]).unwrap_or(0);
-                let strict_slot = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::StoreGlobalStrict);
-                let ic = prepared.global_ic(slot).expect("a global feedback slot");
-                self.global_store(a, ic, name, *acc, strict_slot || strict)?;
-            }
-            B::LdaModuleVariable => {
-                let cell = o[0];
-                if cell >= 0 {
-                    return Err(a.throw(ErrorKind::Reference, "module export cells are context slots"));
-                }
-                *acc = self.import_value(a, loaded.base, u16::try_from(-1 - cell).unwrap_or(u16::MAX))?;
-            }
-            B::LdaCurrentContextSlot | B::LdaCurrentContextSlotNoCell | B::LdaImmutableCurrentContextSlot => {
-                let e = f.env(regs).ok_or_else(|| a.throw(ErrorKind::Reference, "no context"))?;
-                *acc = e.load(Self::env_index(o[0]));
-            }
-            B::LdaContextSlot | B::LdaContextSlotNoCell | B::LdaImmutableContextSlot => {
-                let e = Self::context_at(a, r!(0), o[2])?;
-                *acc = e.load(Self::env_index(o[1]));
-            }
-            B::StaCurrentContextSlot | B::StaCurrentContextSlotNoCell => {
-                let e = f.env(regs).ok_or_else(|| a.throw(ErrorKind::Reference, "no context"))?;
-                Env::set(e, a.mc, Self::env_index(o[0]), *acc);
-            }
-            B::StaContextSlot | B::StaContextSlotNoCell => {
-                let e = Self::context_at(a, r!(0), o[2])?;
-                Env::set(e, a.mc, Self::env_index(o[1]), *acc);
-            }
-            B::PushContext => {
-                let cur = f.env(regs).map_or(Value::Undefined, Value::context);
-                Self::set_reg(regs, f, o[0], cur);
-                f.set_env(regs, acc.as_context());
-            }
-            B::PopContext => {
-                let e = r!(0).as_context();
-                f.set_env(regs, e);
-            }
-            B::CreateFunctionContext | B::CreateEvalContext => {
-                let shape = loaded.scope_shape(o[0]).map(|(s, _)| s);
-                let n = usize::try_from(o[1]).unwrap_or(0);
-                let extension = loaded.extension.then(|| ObjectData::default().alloc(a.mc));
-                *acc = Value::context(Env::context(n, Value::Undefined, f.env(regs), shape, extension).alloc(a.mc));
-            }
-            B::CreateBlockContext => *acc = loaded.block_context(a, o[0], f.env(regs)),
-            B::CreateCatchContext => {
-                let shape = loaded.scope_shape(o[1]).map(|(s, _)| s);
-                let e = Env::context(1, r!(0), f.env(regs), shape, None).alloc(a.mc);
-                *acc = Value::context(e);
-            }
-            B::CreateWithContext => {
-                let obj = r!(0).as_object();
-                let shape = Some(self.with_shape.get().unwrap_or_else(|| {
-                    let id = ShapeId(u32::try_from(self.context_shapes.push(ContextShape { kind: ContextKind::With, names: Box::new([]) })).expect("fewer than 2^32 context shapes"));
-                    self.with_shape.set(Some(id));
-                    id
-                }));
-                *acc = Value::context(Env::context(0, Value::Undefined, f.env(regs), shape, obj).alloc(a.mc));
-            }
-            B::LdaLookupSlot
-            | B::LdaLookupSlotInsideTypeof
-            | B::LdaLookupGlobalSlot
-            | B::LdaLookupGlobalSlotInsideTypeof
-            | B::LdaLookupContextSlot
-            | B::LdaLookupContextSlotInsideTypeof
-            | B::LdaLookupContextSlotNoCell
-            | B::LdaLookupContextSlotNoCellInsideTypeof => {
-                let name = Self::name_at(loaded, o[0]);
-                let inside = matches!(d.bytecode, B::LdaLookupSlotInsideTypeof | B::LdaLookupGlobalSlotInsideTypeof | B::LdaLookupContextSlotInsideTypeof | B::LdaLookupContextSlotNoCellInsideTypeof);
-                *acc = self.lookup_load(a, f.env(regs), name, inside)?;
-            }
-            B::StaLookupSlot => {
-                let name = Self::name_at(loaded, o[0]);
-                let flags = u8::try_from(o[1]).unwrap_or(0);
-                let s = flags & j8bytecode::StoreLookupSlotFlags::STRICT != 0;
-                let mut env = f.env(regs);
-                if flags & j8bytecode::StoreLookupSlotFlags::INITIALIZE_THIS != 0 {
-                    let Found::Slot(c, i, _) = self.lexical_slot(env, "this") else {
-                        return Err(a.throw(ErrorKind::Reference, "Missing derived constructor this binding"));
-                    };
-                    if !matches!(c.load(i).kind(), ValueKind::Uninit) {
-                        return Err(a.throw(ErrorKind::Reference, "Super constructor may only be called once"));
-                    }
-                    Env::set(c, a.mc, i, *acc);
-                } else {
-                    if flags & j8bytecode::StoreLookupSlotFlags::LOOKUP_HOISTING != 0 {
-                        env = self.declaration_context(env);
-                    }
-                    self.lookup_store(a, env, name, *acc, s)?;
-                }
-            }
-            B::GetNamedProperty => {
-                let obj = r!(0);
-                let name = Self::name_at(loaded, o[1]);
-                let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
-                *acc = match obj.kind() {
-                    ValueKind::Object(ob) => match ic.get(ob) {
-                        Some(v) => v,
-                        None => {
-                            let v = a.get_named(obj, name)?;
-                            ic.fill_get(a.mc, ob, name);
-                            v
-                        }
-                    },
-                    ValueKind::String(s) if name == "length" => {
-                        ic.note_length();
-                        f64::from(u32::try_from(s.utf16_len()).unwrap_or(u32::MAX)).into()
-                    }
-                    ValueKind::String(_) => match ic.string_value(a.context.string_proto) {
-                        Some(v) => v,
-                        None => {
-                            let v = a.get_named(obj, name)?;
-                            ic.fill_primitive(a.mc, a.context.string_proto, name);
-                            v
-                        }
-                    },
-                    _ => a.get_named(obj, name)?,
-                };
-            }
-            B::SetNamedProperty => {
-                let obj = r!(0);
-                let name = Self::name_at(loaded, o[1]);
-                let slot = usize::try_from(o[2]).unwrap_or(0);
-                let s = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::SetNamedStrict);
-                let ic = prepared.property_ic(slot).expect("a property feedback slot");
-                match obj.kind() {
-                    ValueKind::Object(ob) => {
-                        if !ic.set(a.mc, ob, *acc, true) {
-                            let before = ic::Before::from(ob);
-                            a.put_named(obj, name, *acc, s)?;
-                            ic.fill_set(a.mc, ob, name, before, true);
-                        }
-                    }
-                    _ => a.put_named(obj, name, *acc, s)?,
-                }
-            }
-            B::DefineNamedOwnProperty => {
-                let name = Self::name_at(loaded, o[1]);
-                if let Some(ob) = r!(0).as_object() {
-                    let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
-                    if !ic.set(a.mc, ob, *acc, false) {
-                        let before = ic::Before::from(ob);
-                        a.define(ob, name, Property::data(*acc))?;
-                        ic.fill_set(a.mc, ob, name, before, false);
-                    }
-                }
-            }
-            B::GetKeyedProperty => *acc = a.get_keyed(r!(0), *acc)?,
-            B::SetKeyedProperty => {
-                let slot = usize::try_from(o[2]).unwrap_or(0);
-                let s = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::SetKeyedStrict);
-                a.put_keyed(r!(0), r!(1), *acc, s)?;
-            }
-            B::DefineKeyedOwnProperty | B::DefineKeyedOwnPropertyInLiteral | B::StaInArrayLiteral => {
-                if d.bytecode != B::StaInArrayLiteral
-                    && o[2] & SET_FUNCTION_NAME != 0
-                    && let Some(fo) = acc.as_object()
-                {
-                    a.set_function_name(fo, r!(1), None)?;
-                }
-                if let Some(ob) = r!(0).as_object() {
-                    a.define_keyed(ob, r!(1), Property::data(*acc))?;
-                }
-            }
-            B::DeletePropertyStrict | B::DeletePropertySloppy => {
-                let ok = a.delete_keyed(r!(0), *acc)?;
-                if d.bytecode == B::DeletePropertyStrict && !ok {
-                    return Err(a.throw(ErrorKind::Type, "Cannot delete a non-configurable property"));
-                }
-                *acc = Value::Bool(ok);
-            }
-            B::Add => arith!(r!(0), *acc, Add, +),
-            B::Sub => arith!(r!(0), *acc, Sub, -),
-            B::Mul => arith!(r!(0), *acc, Mul, *),
-            B::Div => arith!(r!(0), *acc, Div, /),
-            B::AddSmi => arith!(*acc, Value::Number(o[0] as f64), Add, +),
-            B::SubSmi => arith!(*acc, Value::Number(o[0] as f64), Sub, -),
-            B::MulSmi => arith!(*acc, Value::Number(o[0] as f64), Mul, *),
-            B::DivSmi => arith!(*acc, Value::Number(o[0] as f64), Div, /),
-            B::Mod | B::Exp | B::BitwiseOr | B::BitwiseXor | B::BitwiseAnd | B::ShiftLeft | B::ShiftRight | B::ShiftRightLogical => {
-                *acc = binary(Self::binary_op(d.bytecode), a, r!(0), *acc)?;
-            }
-            B::ModSmi | B::ExpSmi | B::BitwiseOrSmi | B::BitwiseXorSmi | B::BitwiseAndSmi | B::ShiftLeftSmi | B::ShiftRightSmi | B::ShiftRightLogicalSmi => {
-                *acc = binary(Self::binary_op(d.bytecode), a, *acc, Value::Number(o[0] as f64))?;
-            }
-            B::Inc => *acc = if let Some(x) = acc.as_number() { (x + 1.0).into() } else { a.increment(*acc, 1)? },
-            B::Dec => *acc = if let Some(x) = acc.as_number() { (x - 1.0).into() } else { a.increment(*acc, -1)? },
-            B::Negate => *acc = a.unary(j8framework::UnaryOp::Neg, *acc)?,
-            B::BitwiseNot => *acc = a.unary(j8framework::UnaryOp::BitNot, *acc)?,
-            B::TypeOf => *acc = a.unary(j8framework::UnaryOp::Typeof, *acc)?,
-            B::LogicalNot | B::ToBooleanLogicalNot => *acc = Value::Bool(!a.to_boolean(*acc)),
-            B::ToBoolean => *acc = Value::Bool(a.to_boolean(*acc)),
-            B::ToNumber => {
-                if !acc.is_number() {
-                    *acc = a.to_number(*acc)?.into();
-                }
-            }
-            B::ToNumeric => {
-                if !acc.is_number() {
-                    *acc = match a.to_numeric(*acc)? {
-                        j8framework::Numeric::Number(x) => x.into(),
-                        j8framework::Numeric::BigInt(b) => Value::BigInt(b),
-                    }
-                }
-            }
-            B::ToName => {
-                if !matches!(acc.kind(), ValueKind::Symbol(_)) {
-                    *acc = a.property_key(*acc)?.into();
-                }
-            }
-            B::ToString => *acc = a.to_string(*acc)?.into(),
-            B::ToObject => {
-                let ob = a.to_object(*acc)?;
-                Self::set_reg(regs, f, o[0], ob.into());
-            }
-            B::TestLessThan => relational!(Lt, <),
-            B::TestGreaterThan => relational!(Gt, >),
-            B::TestLessThanOrEqual => relational!(Le, <=),
-            B::TestGreaterThanOrEqual => relational!(Ge, >=),
-            B::TestEqual | B::TestEqualStrict => {
-                let op = if d.bytecode == B::TestEqual { CompareOp::Eq } else { CompareOp::StrictEq };
-                *acc = compare(op, a, r!(0), *acc)?;
-            }
-            B::TestReferenceEqual => *acc = Value::Bool(r!(0).bits() == acc.bits()),
-            B::TestInstanceOf => *acc = Value::Bool(a.instance_of(r!(0), *acc)?),
-            B::TestIn => *acc = Value::Bool(a.has_keyed(*acc, r!(0))?),
-            B::TestUndetectable => *acc = Value::Bool(acc.is_nullish()),
-            B::TestNull => *acc = Value::Bool(matches!(acc.kind(), ValueKind::Null)),
-            B::TestUndefined => *acc = Value::Bool(matches!(acc.kind(), ValueKind::Undefined)),
-            B::TestTypeOf => {
-                let want = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
-                let t = a.type_of(*acc);
-                *acc = Value::Bool(want.get(usize::try_from(o[0]).unwrap_or(99)).is_some_and(|w| *w == t));
-            }
-            B::Jump | B::JumpConstant => f.pc = d.target as usize,
-            B::JumpIfTrue
-            | B::JumpIfTrueConstant
-            | B::JumpIfFalse
-            | B::JumpIfFalseConstant
-            | B::JumpIfToBooleanTrue
-            | B::JumpIfToBooleanTrueConstant
-            | B::JumpIfToBooleanFalse
-            | B::JumpIfToBooleanFalseConstant
-            | B::JumpIfNull
-            | B::JumpIfNullConstant
-            | B::JumpIfNotNull
-            | B::JumpIfNotNullConstant
-            | B::JumpIfUndefined
-            | B::JumpIfUndefinedConstant
-            | B::JumpIfNotUndefined
-            | B::JumpIfNotUndefinedConstant
-            | B::JumpIfUndefinedOrNull
-            | B::JumpIfUndefinedOrNullConstant
-            | B::JumpIfJSReceiver
-            | B::JumpIfJSReceiverConstant => {
-                let take = match d.bytecode {
-                    B::JumpIfTrue | B::JumpIfTrueConstant => matches!(acc.kind(), ValueKind::Bool(true)),
-                    B::JumpIfFalse | B::JumpIfFalseConstant => matches!(acc.kind(), ValueKind::Bool(false)),
-                    B::JumpIfToBooleanTrue | B::JumpIfToBooleanTrueConstant => a.to_boolean(*acc),
-                    B::JumpIfToBooleanFalse | B::JumpIfToBooleanFalseConstant => !a.to_boolean(*acc),
-                    B::JumpIfNull | B::JumpIfNullConstant => matches!(acc.kind(), ValueKind::Null),
-                    B::JumpIfNotNull | B::JumpIfNotNullConstant => !matches!(acc.kind(), ValueKind::Null),
-                    B::JumpIfUndefined | B::JumpIfUndefinedConstant => matches!(acc.kind(), ValueKind::Undefined),
-                    B::JumpIfNotUndefined | B::JumpIfNotUndefinedConstant => !matches!(acc.kind(), ValueKind::Undefined),
-                    B::JumpIfUndefinedOrNull | B::JumpIfUndefinedOrNullConstant => acc.is_nullish(),
-                    _ => acc.as_object().is_some(),
-                };
-                if take {
-                    f.pc = d.target as usize;
-                }
-            }
-            B::JumpLoop => {
-                f.pc = d.target as usize;
-                if let Some(t) = &self.tier {
-                    let at = f.insn;
-                    let raw = self.raw_frame(a.stop);
-                    let r = t.osr(&mut Entry { exe: self, a, st, budget }, at);
-                    drop(raw);
-                    match r {
-                        Tiered::Interpret => {}
-                        Tiered::Resumed => return Ok(Flow::Frame),
-                        Tiered::Threw(e) => return Err(e),
-                    }
-                }
-                match self.halts(a, budget) {
-                    Halt::Pause => return Ok(Flow::Done(Outcome::Paused(Box::new(core::mem::take(st))))),
-                    Halt::Collected => return Ok(Flow::Frame),
-                    Halt::Go => {}
-                }
-            }
-            B::SwitchOnSmiNoFeedback => {
-                if let Some(x) = acc.as_number() {
-                    let (table, size, base) = (o[0], o[1], o[2]);
-                    #[expect(clippy::cast_possible_truncation, reason = "a case index")]
-                    let i = x as i64 - base;
-                    if x.fract() == 0.0
-                        && (0..size).contains(&i)
-                        && let Some(Constant::Offset(off)) = loaded.func.bytecode.constants.get(usize::try_from(table + i).unwrap_or(usize::MAX))
-                    {
-                        f.pc = loaded.index_of(d.start as usize + *off as usize);
-                    }
-                }
-            }
-            B::CallProperty0 | B::CallProperty1 | B::CallProperty2 | B::CallUndefinedReceiver0 | B::CallUndefinedReceiver1 | B::CallUndefinedReceiver2 => {
-                let callee = r!(0);
-                let (this, buf, n): (Value<'scope>, [Value<'scope>; 2], usize) = match d.bytecode {
-                    B::CallProperty0 => (r!(1), [Value::Undefined; 2], 0),
-                    B::CallProperty1 => (r!(1), [r!(2), Value::Undefined], 1),
-                    B::CallProperty2 => (r!(1), [r!(2), r!(3)], 2),
-                    B::CallUndefinedReceiver0 => (Value::Undefined, [Value::Undefined; 2], 0),
-                    B::CallUndefinedReceiver1 => (Value::Undefined, [r!(1), Value::Undefined], 1),
-                    _ => (Value::Undefined, [r!(1), r!(2)], 2),
-                };
-                return self.call_from(a, st, callee, this, Args::Values(&buf[..n]));
-            }
-            B::CallProperty | B::CallAnyReceiver | B::CallUndefinedReceiver => {
-                let callee = r!(0);
-                let first = Self::slot_of(f, o[1]).unwrap_or(regs.len());
-                let count = usize::try_from(o[2]).unwrap_or(0);
-                let (this, args) = match (d.bytecode, count) {
-                    (B::CallUndefinedReceiver, _) => (Value::Undefined, Args::Regs { first, count }),
-                    (_, 0) => (Value::Undefined, Args::Values(&[])),
-                    _ => (regs[first], Args::Regs { first: first + 1, count: count - 1 }),
-                };
-                return self.call_from(a, st, callee, this, args);
-            }
-            B::CallWithSpread => {
-                let callee = r!(0);
-                let mut list = Self::reg_list(regs, f, o[1], o[2]);
-                let spread = list.pop().unwrap_or_default();
-                let (this, mut args) = list.split_first().map_or((Value::Undefined, Vec::new()), |(t, rest)| (*t, rest.to_vec()));
-                args.extend(Self::spread(a, spread)?);
-                return self.call_from(a, st, callee, this, Args::Values(&args));
-            }
-            B::Construct | B::ConstructWithSpread => {
-                let callee = r!(0);
-                let mut args = Self::reg_list(regs, f, o[1], o[2]);
-                if d.bytecode == B::ConstructWithSpread {
-                    let spread = args.pop().unwrap_or_default();
-                    args.extend(Self::spread(a, spread)?);
-                }
-                let nt = *acc;
-                return self.construct_from(a, st, callee, args, nt);
-            }
-            B::CallJSRuntime => {
-                let list = Self::reg_list(regs, f, o[1], o[2]);
-                let arg = |i: usize| list.get(i).copied().unwrap_or_default();
-                return match NativeContextIndex::from_u8(u8::try_from(o[0]).unwrap_or(u8::MAX)) {
-                    Some(NativeContextIndex::ReflectApply) => {
-                        let args = a.list_from_array_like(arg(2))?;
-                        self.call_from(a, st, arg(0), arg(1), Args::Values(&args))
-                    }
-                    Some(NativeContextIndex::ReflectConstruct) => {
-                        let args = a.list_from_array_like(arg(1))?;
-                        let new_target = if list.len() > 2 { arg(2) } else { arg(0) };
-                        self.construct_from(a, st, arg(0), args, new_target)
-                    }
-                    _ => Err(a.throw(ErrorKind::Type, "unsupported native context function")),
-                };
-            }
-            B::CallRuntime | B::InvokeIntrinsic => {
-                let args = Self::reg_list(regs, f, o[1], o[2]);
-                st.acc = if d.bytecode == B::InvokeIntrinsic {
-                    let i = Intrinsic::from_u8(u8::try_from(o[0]).unwrap_or(u8::MAX)).ok_or_else(|| a.throw(ErrorKind::Type, "unknown intrinsic"))?;
-                    if i == Intrinsic::GetImportMetaObject { self.import_meta(a, loaded.base)? } else { self.intrinsic(a, i, &args)? }
-                } else {
-                    let rt = Runtime::from_u16(u16::try_from(o[0]).unwrap_or(u16::MAX)).ok_or_else(|| a.throw(ErrorKind::Type, "unknown runtime function"))?;
-                    self.runtime(a, st, loaded, rt, &args)?
-                };
-            }
-            B::CallRuntimeForPair => {
-                let rt = Runtime::from_u16(u16::try_from(o[0]).unwrap_or(u16::MAX)).ok_or_else(|| a.throw(ErrorKind::Type, "unknown runtime function"))?;
-                let args = Self::reg_list(regs, f, o[1], o[2]);
-                let (first, second) = match rt {
-                    Runtime::LoadLookupSlotForCall => {
-                        let name = alloc::string::String::from(&**a.to_string(args.first().copied().unwrap_or_default())?);
-                        self.lookup_for_call(a, f.env(regs), &name)?
-                    }
-                    rt => return Err(a.throw(ErrorKind::Type, &alloc::format!("runtime function {rt:?} does not return a pair"))),
-                };
-                Self::set_reg(regs, f, o[3], first);
-                Self::set_reg(regs, f, o[3] + 1, second);
-            }
-            B::CreateClosure => *acc = self.create_closure(a, loaded, o[0], f.env(regs)).into(),
-            B::CreateEmptyObjectLiteral => *acc = a.object().into(),
-            B::CreateObjectLiteral => *acc = Self::object_literal(a, loaded, o[0]).into(),
-            B::CreateEmptyArrayLiteral => *acc = a.array(Vec::new()).into(),
-            B::CreateArrayLiteral => {
-                let Some(Constant::Array(b)) = loaded.func.bytecode.constants.get(usize::try_from(o[0]).unwrap_or(0)) else { unreachable!("an array boilerplate") };
-                if b.elements.iter().any(|e| matches!(e, Some(LiteralValue::Hole))) {
-                    let arr = a.array(Vec::new());
-                    for (i, e) in b.elements.iter().enumerate() {
-                        if let Some(v) = e.as_ref().filter(|e| **e != LiteralValue::Hole) {
-                            let v = Self::literal(a, v);
-                            a.define_keyed(arr, Value::Number(i as f64), Property::data(v))?;
-                        }
-                    }
-                    a.put_named(arr.into(), "length", Value::Number(b.elements.len() as f64), true)?;
-                    *acc = arr.into();
-                } else {
-                    let items = b.elements.iter().map(|e| e.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v))).collect();
-                    *acc = a.array(items).into();
-                }
-            }
-            B::CreateRegExpLiteral => {
-                let (v, _) = Self::regexp_literal(a, loaded, o[0], o[2])?;
-                *acc = v;
-            }
-            B::GetTemplateObject => {
-                let key = (f.func.0, u32::try_from(o[0]).unwrap_or(0));
-                let cached = a.context.templates.get().get(&key).copied();
-                *acc = match cached {
-                    Some(t) => t.into(),
-                    None => {
-                        let Some(Constant::Template(t)) = loaded.func.bytecode.constants.get(usize::try_from(o[0]).unwrap_or(0)) else { unreachable!("a template description") };
-                        let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.string(s).into())).collect();
-                        let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
-                        let cooked = a.array(cooked);
-                        let raw = a.array(raw);
-                        let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-                        cooked.borrow_mut(a.mc).define("raw", frozen(raw.into()));
-                        a.context.templates.update(a.mc, |m| {
-                            let mut m = m.clone();
-                            m.insert(key, cooked);
-                            m
-                        });
-                        cooked.into()
-                    }
-                };
-            }
-            B::CloneObject => {
-                let ob = a.object();
-                a.copy_data(ob, r!(0), &[])?;
-                *acc = ob.into();
-            }
-            B::CreateRestParameter => {
-                let formals = usize::from(loaded.func.formal_parameters);
-                *acc = a.array(f.args(regs).get(formals..).unwrap_or(&[]).to_vec()).into();
-            }
-            B::CreateMappedArguments | B::CreateUnmappedArguments => {
-                let strict = loaded.func.strict || d.bytecode == B::CreateUnmappedArguments;
-                *acc = self.arguments(a, regs, f, strict)?;
-            }
-            B::GetIterator => *acc = a.iterator_object(r!(0))?,
-            B::ForInEnumerate => {
-                let keys = a.for_in_keys(r!(0))?;
-                *acc = a.array(keys).into();
-            }
-            B::ForInPrepare => {
-                let keys = *acc;
-                let len = keys.as_object().map_or(0, |k| k.elements().len());
-                let first = o[0];
-                Self::set_reg(regs, f, first, keys);
-                Self::set_reg(regs, f, first + 1, keys);
-                Self::set_reg(regs, f, first + 2, Value::Number(len as f64));
-            }
-            B::JumpIfForInDone | B::JumpIfForInDoneConstant => {
-                let (i, n) = (r!(1).as_number().unwrap_or(0.0), r!(2).as_number().unwrap_or(0.0));
-                if i >= n {
-                    f.pc = d.target as usize;
-                }
-            }
-            B::ForInNext => {
-                let receiver = r!(0);
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an index")]
-                let i = r!(1).as_number().unwrap_or(0.0) as usize;
-                let keys = Self::reg(regs, f, o[2] + 1);
-                let key = keys.as_object().and_then(|k| k.elements().get(i)).unwrap_or_default();
-                let still = a.has_keyed(receiver, key)?;
-                *acc = if still { key } else { Value::Undefined };
-            }
-            B::ForInStep => {
-                let i = r!(0).as_number().unwrap_or(0.0);
-                Self::set_reg(regs, f, o[0], Value::Number(i + 1.0));
-            }
-            B::SetPendingMessage => core::mem::swap(acc, message),
-            B::Throw => return Err(a.throw_value(*acc)),
-            B::ReThrow => return Err(a.rethrow(*acc)),
-            B::ThrowReferenceErrorIfHole => {
-                if matches!(acc.kind(), ValueKind::Uninit) {
-                    return Err(Self::uninitialized(a, Self::name_at(loaded, o[0])));
-                }
-            }
-            B::ThrowSuperAlreadyCalledIfNotHole => {
-                if !matches!(acc.kind(), ValueKind::Uninit) {
-                    return Err(a.throw(ErrorKind::Reference, "Super constructor may only be called once"));
-                }
-            }
-            B::ThrowIfNotSuperConstructor => {
-                let c = r!(0);
-                if !a.is_constructor(c) {
-                    let what = a.describe(c);
-                    return Err(a.throw(ErrorKind::Type, &alloc::format!("Super constructor {what} of anonymous class is not a constructor")));
-                }
-            }
-            B::GetSuperConstructor => {
-                let parent = match acc.as_object() {
-                    Some(fo) => a.get_prototype_of(fo)?.map_or(Value::Null, Value::Object),
-                    None => Value::Null,
-                };
-                Self::set_reg(regs, f, o[0], parent);
-            }
-            B::FindNonDefaultConstructorOrConstruct => {
-                let parent = match r!(0).as_object() {
-                    Some(fo) => a.get_prototype_of(fo)?.map_or(Value::Null, Value::Object),
-                    None => Value::Null,
-                };
-                Self::set_reg(regs, f, o[2], Value::Bool(false));
-                Self::set_reg(regs, f, o[2] + 1, parent);
-            }
-            B::ConstructForwardAllArgs => {
-                let callee = r!(0);
-                let args = f.args(regs);
-                let nt = *acc;
-                return self.construct_from(a, st, callee, args, nt);
-            }
-            B::GetNamedPropertyFromSuper => {
-                let receiver = r!(0);
-                let name = a.string(Self::name_at(loaded, o[1])).into();
-                *acc = a.super_get(*acc, name, receiver)?;
-            }
-            B::ThrowSuperNotCalledIfHole => {
-                if matches!(acc.kind(), ValueKind::Uninit) {
-                    return Err(a.throw(ErrorKind::Reference, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"));
-                }
-            }
-            B::SwitchOnGeneratorState => {
-                if let Some(co) = r!(0).as_object() {
-                    let (continuation, context) = Self::coroutine(co, |c| (c.frame.continuation, c.frame.context));
-                    f.set_env(regs, context);
-                    if let Some(Constant::Offset(off)) = loaded.func.bytecode.constants.get(usize::try_from(o[1] + i64::from(continuation)).unwrap_or(usize::MAX)) {
-                        f.pc = loaded.index_of(d.start as usize + *off as usize);
-                    }
-                }
-            }
-            B::SuspendGenerator => {
-                let Some(co) = r!(0).as_object() else { unreachable!("a generator object") };
-                let first = Self::slot_of(f, o[1]).unwrap_or(regs.len());
-                let count = usize::try_from(o[2]).unwrap_or(0);
-                let saved = regs[first..first + count].to_vec();
-                let params = regs[f.params..f.base - Frame::HEADER].to_vec();
-                let context = f.env(regs);
-                let continuation = u32::try_from(o[3]).unwrap_or(0);
-                Self::coroutine_mut(a, co, |c| {
-                    c.frame.params = params;
-                    c.frame.regs = saved;
-                    c.frame.context = context;
-                    c.frame.continuation = continuation;
-                    c.state = j8framework::CoroutineState::Suspended;
-                });
-                let v = *acc;
-                return Ok(st.returned(v));
-            }
-            B::ResumeGenerator => {
-                let Some(co) = r!(0).as_object() else { unreachable!("a generator object") };
-                let first = Self::slot_of(f, o[1]).unwrap_or(regs.len());
-                let (input, saved) = Self::coroutine(co, |c| (c.input, c.frame.regs.clone()));
-                regs[first..first + saved.len()].copy_from_slice(&saved);
-                *acc = input;
-            }
-            B::Return => {
-                let v = self.return_value(a, regs, f, *acc);
-                let flow = st.returned(v.as_ref().copied().unwrap_or_default());
-                return v.map(|_| flow);
-            }
-            B::Debugger => {}
-            b => return Err(a.throw(ErrorKind::Syntax, &alloc::format!("bytecode {b:?} is not supported by the executor yet"))),
-        }
-        Ok(Flow::Next)
-    }
-
-    fn binary_op(b: Bytecode) -> BinaryOp {
-        use Bytecode as B;
-        match b {
-            B::Add | B::AddSmi => BinaryOp::Add,
-            B::Sub | B::SubSmi => BinaryOp::Sub,
-            B::Mul | B::MulSmi => BinaryOp::Mul,
-            B::Div | B::DivSmi => BinaryOp::Div,
-            B::Mod | B::ModSmi => BinaryOp::Rem,
-            B::Exp | B::ExpSmi => BinaryOp::Exp,
-            B::BitwiseOr | B::BitwiseOrSmi => BinaryOp::BitOr,
-            B::BitwiseXor | B::BitwiseXorSmi => BinaryOp::BitXor,
-            B::BitwiseAnd | B::BitwiseAndSmi => BinaryOp::BitAnd,
-            B::ShiftLeft | B::ShiftLeftSmi => BinaryOp::Shl,
-            B::ShiftRight | B::ShiftRightSmi => BinaryOp::Shr,
-            _ => BinaryOp::UShr,
         }
     }
 
@@ -2517,10 +1827,13 @@ impl Executor<'_> {
         a.to_list(v)
     }
 
-    fn arguments<'scope>(&self, a: &mut Scope<'scope, '_>, regs: &[Value<'scope>], f: &Frame, strict: bool) -> Result<Value<'scope>, Error> {
-        let args = f.args(regs);
-        let outer = f.slot(regs, Frame::CLOSURE).as_object().and_then(|o| o.closure()).and_then(|c| c.env);
-        let map = if strict { None } else { self.arguments_map(f.env(regs), outer, args.len()) };
+    /// The `arguments` object of the running frame; a sloppy one aliases the parameters held in `env`.
+    fn arguments<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, env: Option<JsEnv<'scope>>, strict: bool) -> Result<Value<'scope>, Error> {
+        let f = st.f();
+        let args = f.args(&st.side);
+        let callee = f.closure(&st.regs);
+        let outer = callee.as_object().and_then(|o| o.closure()).and_then(|c| c.env);
+        let map = if strict { None } else { self.arguments_map(env, outer, args.len()) };
         let o = ObjectData { kind: ObjectKind::Arguments(map), proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
         let hidden = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: true, configurable: true };
         for (i, &v) in args.iter().enumerate() {
@@ -2535,7 +1848,7 @@ impl Executor<'_> {
             let thrower = a.context.named_native(a.mc, Self::throw_type_error, "", 0);
             dd.define("callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
         } else {
-            dd.define("callee", hidden(f.slot(regs, Frame::CLOSURE)));
+            dd.define("callee", hidden(callee));
         }
         dd.define_symbol(a.context.symbols.iterator, hidden(values));
         drop(dd);
@@ -2703,19 +2016,23 @@ impl Executor<'_> {
                 }
                 Ok(Value::Undefined)
             }
-            other => Err(a.throw(ErrorKind::Syntax, &alloc::format!("intrinsic {other:?} is not supported yet"))),
+            other @ Intrinsic::GetImportMetaObject => Err(a.throw(ErrorKind::Syntax, &alloc::format!("intrinsic {other:?} is not supported yet"))),
         }
     }
 
+    /// Runtime function `rt`. A function that needs the scope chain gets its context as an argument.
     #[expect(clippy::too_many_lines, reason = "one arm per runtime function")]
-    fn runtime<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, rt: Runtime, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    fn runtime<'scope>(&self, a: &mut Scope<'scope, '_>, loaded: &Loaded, rt: Runtime, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let arg = |n: usize| args.get(n).copied().unwrap_or_default();
         let text = |a: &mut Scope<'scope, '_>, v: Value<'scope>| -> Result<alloc::string::String, Error> { Ok(alloc::string::String::from(&**a.to_string(v)?)) };
+        if let Some(i) = Self::inline(rt) {
+            return if i == Intrinsic::GetImportMetaObject { self.import_meta(a, loaded.base) } else { self.intrinsic(a, i, args) };
+        }
         match rt {
             Runtime::DeclareGlobals => {
                 let decls = loaded
                     .func
-                    .bytecode
+                    .code
                     .constants
                     .iter()
                     .find_map(|c| match c {
@@ -2723,29 +2040,31 @@ impl Executor<'_> {
                         _ => None,
                     })
                     .unwrap_or_default();
-                self.declare_globals(a, st.f(), st.f().env(&st.regs), &decls)?;
+                let env = arg(1).as_object().and_then(|o| o.closure()).and_then(|c| c.env);
+                self.declare_globals(a, loaded.base, env, &decls)?;
                 Ok(Value::Undefined)
             }
             Runtime::DeclareEvalVar => {
                 let name = text(a, arg(0))?;
                 #[expect(clippy::cast_possible_truncation, reason = "a small integer the compiler wrote")]
-                let check = args.get(1).and_then(|v| v.as_number()).and_then(|n| j8bytecode::EvalDeclaration::try_from(n as i32).ok());
+                let check = arg(1).as_number().and_then(|n| j8bytecode::EvalDeclaration::try_from(n as i32).ok());
+                let env = arg(2).as_context();
                 match check {
-                    Some(kind) => self.check_eval(a, st.f().env(&st.regs), &name, kind)?,
-                    None => self.declare_eval(a, st.f().env(&st.regs), &name, None)?,
+                    Some(kind) => self.check_eval(a, env, &name, kind)?,
+                    None => self.declare_eval(a, env, &name, None)?,
                 }
                 Ok(Value::Undefined)
             }
             Runtime::DeclareEvalFunction => {
                 let name = text(a, arg(0))?;
-                self.declare_eval(a, st.f().env(&st.regs), &name, Some(arg(1)))?;
+                self.declare_eval(a, arg(2).as_context(), &name, Some(arg(1)))?;
                 Ok(Value::Undefined)
             }
             Runtime::ThrowConstAssignError => Err(a.throw(ErrorKind::Type, "Assignment to constant variable.")),
             Runtime::DefineClass => {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a constant pool index")]
                 let k = arg(0).as_number().map_or(usize::MAX, |k| k as usize);
-                let Some(Constant::Class(b)) = loaded.func.bytecode.constants.get(k) else { unreachable!("a class boilerplate") };
+                let Some(Constant::Class(b)) = loaded.func.code.constants.get(k) else { unreachable!("a class boilerplate") };
                 Self::define_class(a, b, args)
             }
             Runtime::CreatePrivateNameSymbol | Runtime::CreatePrivateBrandSymbol => {
@@ -2800,32 +2119,24 @@ impl Executor<'_> {
                 let src = s.source_text();
                 let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
-                    Some(index) => match loaded.func.bytecode.constants.get(index as usize - 1) {
+                    Some(index) => match loaded.func.code.constants.get(index as usize - 1) {
                         Some(Constant::Scope(scope)) => scope.variables.as_slice(),
                         _ => &[],
                     },
                     None => &[],
                 };
-                let module = match j8compiler::compile_direct_with_caller(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
+                let module = match j8compiler::compile_direct_unit(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
                     Ok(m) => m,
                     Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
                     Err(e) => return Err(e),
                 };
                 let main = self.load(a.mc, module, Arc::from(&*src));
-                let closure = Closure::new(main, st.f().env(&st.regs));
+                let closure = Closure::new(main, arg(6).as_context());
                 Ok(self.function_object(a, closure).into())
             }
             Runtime::DynamicImportCall => {
                 let referrer = self.referrer(a, loaded.base);
                 self.dynamic_import(a, &referrer, arg(1))
-            }
-            Runtime::DeleteLookupSlot => {
-                let name = text(a, arg(0))?;
-                Ok(Value::Bool(match self.lookup(a, st.f().env(&st.regs), &name)? {
-                    Found::Slot(..) | Found::Import(_) => false,
-                    Found::Object(o) | Found::With(o) => a.delete(Value::Object(o), &name)?,
-                    Found::Nothing => true,
-                }))
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
@@ -2852,9 +2163,55 @@ impl Executor<'_> {
         }
     }
 
-    fn state<'scope>(&self, regs: Vec<Value<'scope>>, f: Frame) -> State<'scope> {
+    /// An execution with no frame yet.
+    fn state<'scope>(&self, a: &mut Scope<'scope, '_>) -> State<'scope> {
         let frames = self.spare_frames.borrow_mut().pop().unwrap_or_else(|| Vec::with_capacity(FRAMES_RESERVED));
-        State::new(regs, frames, f)
+        let mut regs = a.take_regs();
+        regs.clear();
+        State { regs, side: Vec::new(), frames, ..State::default() }
+    }
+
+    /// An execution of `closure`, called (or resumed) with `this` and `args`.
+    #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
+    fn state_for<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        loaded: &Loaded,
+        closure: Closure<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        how: Opening<'scope>,
+    ) -> State<'scope> {
+        let mut st = self.state(a);
+        let f = Self::open(a, &mut st, loaded, closure, callee, this, args, how, 0, NO_RESULT);
+        st.frames.push(f);
+        st
+    }
+
+    /// The intrinsic a `Runtime::Inline…` function runs.
+    fn inline(rt: Runtime) -> Option<Intrinsic> {
+        use Intrinsic as I;
+        use Runtime as R;
+        Some(match rt {
+            R::InlineCopyDataProperties => I::CopyDataProperties,
+            R::InlineCopyDataPropertiesWithExcludedPropertiesOnStack => I::CopyDataPropertiesWithExcludedPropertiesOnStack,
+            R::InlineCreateJSGeneratorObject => I::CreateJSGeneratorObject,
+            R::InlineAsyncFunctionEnter => I::AsyncFunctionEnter,
+            R::InlineAsyncFunctionAwait => I::AsyncFunctionAwait,
+            R::InlineAsyncFunctionResolve => I::AsyncFunctionResolve,
+            R::InlineAsyncFunctionReject => I::AsyncFunctionReject,
+            R::InlineCreateAsyncFromSyncIterator => I::CreateAsyncFromSyncIterator,
+            R::InlineGeneratorGetResumeMode => I::GeneratorGetResumeMode,
+            R::InlineAsyncGeneratorAwait => I::AsyncGeneratorAwait,
+            R::InlineAsyncGeneratorYieldWithAwait => I::AsyncGeneratorYieldWithAwait,
+            R::InlineAsyncGeneratorResolve => I::AsyncGeneratorResolve,
+            R::InlineAsyncGeneratorReject => I::AsyncGeneratorReject,
+            R::InlineGeneratorYieldResult => I::GeneratorYieldResult,
+            R::InlineGeneratorClose => I::GeneratorClose,
+            R::InlineGetImportMetaObject => I::GetImportMetaObject,
+            _ => return None,
+        })
     }
 
     fn recycle<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>) {
@@ -2909,32 +2266,29 @@ impl Executor<'_> {
         }) else {
             unreachable!("a generator's function")
         };
-        let mut regs = a.take_regs();
-        regs.clear();
         let (this, args) = params.split_first().map_or((Value::Undefined, &[][..]), |(t, rest)| (*t, rest));
-        self.note_user();
-        let f = Self::open(a, &mut regs, self.function(closure.func), closure, callee, this, Args::Values(args), Opening::Resume(co));
-        Ok(Resumed::Frame(regs, f, level))
+        let st = self.state_for(a, self.function(closure.func), closure, callee, this, Args::Values(args), Opening::Resume(co));
+        Ok(Resumed::Frame(st, level))
     }
 
     #[inline(never)]
     fn resume_held<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
-            Resumed::Frame(regs, f, level) => {
+            Resumed::Frame(st, level) => {
                 let mut held = [Value::Object(co)];
                 let (r, _) = a.holding(&mut held, |a| {
                     a.gc_safe.set(false);
                     self.safe_next.set(true);
-                    self.run_frame(a, regs, f, level)
+                    self.run_frame(a, st, level)
                 });
                 let Some(co) = held[0].as_object() else { unreachable!("a coroutine") };
-                Self::resume_close(a, co, r)
+                self.resume_close(a, co, r)
             }
         }
     }
 
-    fn resume_close<'scope>(a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
+    fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let v = match r {
             Ok(v) => v,
@@ -2970,8 +2324,8 @@ impl Executor<'_> {
         states.flat_map(|st| st.frames.iter().rev().map(move |f| (st, f)))
     }
 
-    fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, regs: Vec<Value<'scope>>, f: Frame, level: usize) -> Result<Value<'scope>, Error> {
-        self.deep(level, || self.execute(a, self.state(regs, f), &mut None).map(Outcome::returned))
+    fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>, level: usize) -> Result<Value<'scope>, Error> {
+        self.deep(level, || self.execute(a, st, &mut None).map(Outcome::returned))
     }
 }
 
@@ -3023,49 +2377,28 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
                 }
             }
         };
-        let l = self.code(&closure);
-        if !safe
-            && l.tier.get() != 0
-            && let Some(t) = &self.tier
-            && let Some(r) = self.deep(level, || {
-                let _raw = self.raw_frame(a.stop);
-                t.call(self, a, closure.func, callee, this, Argv::Same(args).slice(&[]))
-            })
-        {
-            return r;
-        }
-        self.note_user();
-        let mut regs = a.take_regs();
-        regs.clear();
-        let f = Self::open(a, &mut regs, l, closure, callee, this, args, Opening::Call);
+        let st = self.state_for(a, self.code(&closure), closure, callee, this, args, Opening::Call);
         self.safe_next.set(safe);
-        self.run_frame(a, regs, f, level)
+        self.run_frame(a, st, level)
     }
 
-    fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        if let Some(t) = &self.tier
-            && let Some(c) = callee.as_object().and_then(|o| o.closure())
-            && let f = self.jit_closure_function(&c)
-            && !f.class_constructor()
-            && let Some(cb) = t.callback(self, a, f, callee, this)
-        {
-            return cb;
-        }
+    fn callback(&self, _: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
         j8framework::Callback::from((callee, this))
     }
 
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {
-        let captured = |(st, f): (&State<'_>, &Frame)| {
-            let loaded = unsafe { f.loaded.get() };
-            j8framework::Captured { code: f.loaded.0, at: loaded.prepared().insns.get(f.insn).map_or(0, |d| d.start), constructor: f.constructing(&st.regs) }
-        };
+        let captured = |(_, f): (&State<'_>, &Frame)| j8framework::Captured { code: f.loaded.0, at: u32::try_from(f.insn).unwrap_or(u32::MAX), constructor: f.construct };
         self.frames().take(limit).map(captured).collect()
     }
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
-        let (line, column) = loaded.func.bytecode.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
+        let (line, column) = loaded.func.code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
         j8framework::CallSite { function: loaded.func.name.clone(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
+    }
+
+    fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
+        self.collect_in_native(a, held)
     }
 
     fn source_text(&self, closure: &Closure<'scope>) -> Option<alloc::string::String> {
@@ -3086,14 +2419,13 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let safe = a.gc_safe.replace(false);
         let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
-        let module = match Module::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
+        let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
             Ok(m) => m,
             Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
             Err(e) => return Err(e),
         };
         let main = self.load_script(a.mc, module, file, Arc::from(src));
         let level = self.deeper(a)?;
-        self.note_user();
         self.deep(level, || self.run_script_from(a, main, safe))
     }
 
@@ -3103,9 +2435,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         }
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
-            Resumed::Frame(regs, f, level) => {
-                let r = self.run_frame(a, regs, f, level);
-                Self::resume_close(a, co, r)
+            Resumed::Frame(st, level) => {
+                let r = self.run_frame(a, st, level);
+                self.resume_close(a, co, r)
             }
         }
     }
@@ -3113,16 +2445,22 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let mut regs = Vec::new();
+        let mut st = self.state(a);
         // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
         let raw = self.raw_frame(a.stop);
-        let prepared = self.prepare(a, &mut regs, callee, args.to_vec(), new_target, level);
+        let prepared = self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, false);
         drop(raw);
-        match prepared? {
-            Prepared::Done(v) => Ok(v),
-            Prepared::Frame(f) => {
-                self.note_user();
-                self.run_frame(a, regs, f, level)
+        match prepared {
+            Ok(Prepared::Frame(f)) => {
+                st.frames.push(f);
+                self.run_frame(a, st, level)
+            }
+            r => {
+                self.recycle(a, st);
+                match r? {
+                    Prepared::Done(v) => Ok(v),
+                    Prepared::Frame(_) => unreachable!("handled above"),
+                }
             }
         }
     }
@@ -3132,6 +2470,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 #[collect(no_drop)]
 enum After<'scope> {
     Script,
+    Entry,
     Reaction(Option<j8framework::Capability<'scope>>),
     Await(JsObject<'scope>),
 }
@@ -3139,6 +2478,7 @@ enum After<'scope> {
 #[derive(Clone, Copy)]
 enum Held {
     Script,
+    Entry,
     Reaction(bool),
     Await,
 }
@@ -3147,6 +2487,7 @@ impl<'scope> After<'scope> {
     fn hold(self, a: &mut Scope<'scope, '_>) -> Held {
         match self {
             After::Script => Held::Script,
+            After::Entry => Held::Entry,
             After::Reaction(None) => Held::Reaction(false),
             After::Reaction(Some(c)) => {
                 a.handles.extend([c.promise, c.resolve, c.reject]);
@@ -3168,6 +2509,7 @@ impl Held {
             (Held::Await, &[co]) => After::Await(co.as_object().expect("a held coroutine")),
             (Held::Reaction(false), &[]) => After::Reaction(None),
             (Held::Script, &[]) => After::Script,
+            (Held::Entry, &[]) => After::Entry,
             _ => unreachable!("the held values match what was held"),
         }
     }
@@ -3187,8 +2529,9 @@ j8framework::paragc::brand!(
 type Parked<'p> = j8framework::ScopeGlobal<'p, ParkedBrand>;
 
 enum Work {
-    Script { module: Module, file: alloc::string::String, text: Arc<str> },
+    Script { module: CodeUnit, file: alloc::string::String, text: Arc<str> },
     Module { text: alloc::string::String, file: alloc::string::String },
+    Entry { text: alloc::string::String, file: alloc::string::String },
     Drain,
     Spent,
 }
@@ -3217,16 +2560,17 @@ impl<'p> Executor<'p> {
 
     pub fn start(&self, src: &j8framework::Source<'_>, kind: j8framework::ScriptKind) -> Result<Job<'p>, Error> {
         Ok(Job::from(match kind {
-            j8framework::ScriptKind::Classic => Work::Script { module: Module::compile(src, j8framework::CodeKind::Script, self.debug_info())?, file: src.file.into(), text: src.text.into() },
+            j8framework::ScriptKind::Classic => Work::Script { module: CodeUnit::compile(src, j8framework::CodeKind::Script, self.debug_info())?, file: src.file.into(), text: src.text.into() },
             j8framework::ScriptKind::Shared => Work::Script {
                 module: match &self.cache {
                     Some(cache) => cache.script(src, self.debug_info())?,
-                    None => Module::compile(src, j8framework::CodeKind::Script, self.debug_info())?,
+                    None => CodeUnit::compile(src, j8framework::CodeKind::Script, self.debug_info())?,
                 },
                 file: src.file.into(),
                 text: src.text.into(),
             },
             j8framework::ScriptKind::Module => Work::Module { text: src.text.into(), file: src.file.into() },
+            j8framework::ScriptKind::Entry => Work::Entry { text: src.text.into(), file: src.file.into() },
         }))
     }
 
@@ -3289,8 +2633,8 @@ impl<'p> Executor<'p> {
                     job.parked = Some(a.mc.stash::<ParkedBrand>(a.mc.alloc(j8framework::GcCell::new(a.mc, Some(Execution { state: *state, after })))));
                     return Ok(false);
                 }
-                Ok(Outcome::Return(v)) => Self::finished(a, job, after, Ok(v))?,
-                Err(e) => Self::finished(a, job, after, Err(e))?,
+                Ok(Outcome::Return(v)) => self.finished(a, job, after, Ok(v))?,
+                Err(e) => self.finished(a, job, after, Err(e))?,
             }
         }
     }
@@ -3310,6 +2654,27 @@ impl<'p> Executor<'p> {
                     let evaluation = a.evaluate_module(module)?;
                     a.set_promise_handled(evaluation, true);
                     job.entry = Some(a.global(evaluation.into()));
+                }
+                Work::Entry { .. } => {
+                    let Work::Entry { text, file } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("an entry module") };
+                    let module = self.load_entry(a, &file, &text)?;
+                    Self::link(a, module, &mut Vec::new())?;
+                    let namespace = a.evaluate_module_sync(module)?;
+                    let entry = a.get_named(namespace.into(), "default")?;
+                    if !a.is_callable(entry) {
+                        return Err(a.throw(ErrorKind::Type, &alloc::format!("{file}: an entry module's default export is a function that takes the host object")));
+                    }
+                    let host = a.host_object();
+                    if let ValueKind::Object(o) = entry.kind()
+                        && let Some(c) = o.closure()
+                        && let l = self.code(&c)
+                        && !l.class_constructor
+                    {
+                        let state = self.state_for(a, l, c, entry, Value::Undefined, Args::Values(&[host.into()]), Opening::Call);
+                        return Ok(Next::Run(Execution { state, after: After::Entry }));
+                    }
+                    let r = a.call(entry, Value::Undefined, &[host.into()]);
+                    self.finished(a, job, After::Entry, r)?;
                 }
                 Work::Drain => {
                     if *budget == Some(0) {
@@ -3339,18 +2704,15 @@ impl<'p> Executor<'p> {
                     && let l = self.code(&c)
                     && !l.class_constructor
                 {
-                    self.note_user();
-                    let mut regs = a.take_regs();
-                    regs.clear();
-                    let f = Self::open(a, &mut regs, l, c, handler, Value::Undefined, Args::Values(&[value]), Opening::Call);
-                    return Ok(Some(Execution { state: self.state(regs, f), after: After::Reaction(capability) }));
+                    let state = self.state_for(a, l, c, handler, Value::Undefined, Args::Values(&[value]), Opening::Call);
+                    return Ok(Some(Execution { state, after: After::Reaction(capability) }));
                 }
             }
             J::Reaction { reaction: R::Await { coroutine }, value, rejected } if !Self::coroutine(coroutine, |c| c.requests.is_some()) => {
                 let promise = Self::coroutine(coroutine, |c| c.promise);
                 let mode = if rejected { Resume::Throw } else { Resume::Next };
                 return match self.resume_open(a, coroutine, mode, value) {
-                    Ok(Resumed::Frame(regs, f, _)) => Ok(Some(Execution { state: self.state(regs, f), after: After::Await(coroutine) })),
+                    Ok(Resumed::Frame(state, _)) => Ok(Some(Execution { state, after: After::Await(coroutine) })),
                     Ok(Resumed::Step(step)) => a.driven(promise, Ok(step)).map(|()| None),
                     Err(e) => a.driven(promise, Err(e)).map(|()| None),
                 };
@@ -3361,14 +2723,14 @@ impl<'p> Executor<'p> {
         Ok(None)
     }
 
-    #[expect(clippy::needless_pass_by_value, reason = "a job's continuation, consumed by the match")]
-    fn finished<'scope>(a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
+    fn finished<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         match after {
             After::Script => job.value = Some(a.global(r?)),
+            After::Entry => job.entry = Some(a.global(r?)),
             After::Reaction(capability) => a.reacted(capability, r)?,
             After::Await(co) => {
                 let promise = Self::coroutine(co, |c| c.promise);
-                let step = Self::resume_close(a, co, r);
+                let step = self.resume_close(a, co, r);
                 a.driven(promise, step)?;
             }
         }
@@ -3405,149 +2767,6 @@ impl<'p> Executor<'p> {
             if let Some(g) = self.resume(isolate, cx, &mut job, &mut j8framework::Quota::from(Self::SLICE))? {
                 return Ok(g);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use j8compiler::Compile;
-
-    #[test]
-    fn scope_shape_keeps_the_original_constant_index() {
-        use j8bytecode::{ContextVariable, VariableMode, VariableRole};
-
-        let mut compiled = <Module as Compile>::compile_direct(&j8framework::Source { text: "", file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
-        let mut function = compiled.functions.remove(0);
-        let variable = ContextVariable { name: "captured".into(), mode: VariableMode::Let, role: VariableRole::Local };
-        function.bytecode.constants =
-            alloc::vec![Constant::Number(7.0), Constant::Scope(ScopeInfo::default()), Constant::Reserved, Constant::Scope(ScopeInfo { variables: alloc::vec![variable], ..ScopeInfo::default() }),];
-
-        let shapes = SegVec::default();
-        let loaded = Loaded::new(0, FuncId(0), function, &shapes);
-
-        for index in [-1, 0, 2, 4] {
-            assert!(loaded.scope_shape(index).is_none());
-        }
-        let (first, first_slots) = loaded.scope_shape(1).expect("first block shape");
-        let (last, last_slots) = loaded.scope_shape(3).expect("last block shape");
-        assert_ne!(first.0, last.0);
-        assert_eq!(first_slots, 0);
-        assert_eq!(last_slots, 1);
-    }
-
-    #[test]
-    fn execution_data_is_lazy_and_partitions_feedback_slots() {
-        use j8bytecode::FeedbackSlotKind as Kind;
-        let text = "function cold(o) { o.value = globalVar; const p = { value: o.prop }; return p.value + helper(arguments.length); }\nfunction helper(n) { return n + 1; }\nfunction warm(o) { return o.x; }\nwarm({ x: 42 });";
-        let compiled = <Module as Compile>::compile_direct(&j8framework::Source { text, file: "test.js" }, false, false, j8compiler::DebugInfo::default()).expect("script compiles");
-        let cold_func = compiled.functions.iter().find(|f| &*f.name == "cold").expect("cold function").clone();
-        let warm_func = compiled.functions.iter().find(|f| &*f.name == "warm").expect("warm function").clone();
-
-        let shapes = SegVec::default();
-        let cold = Loaded::new(0, FuncId(0), cold_func.clone(), &shapes);
-        assert!(cold.prepared.get().is_none());
-
-        let prepared = cold.prepared();
-        assert!(prepared.keeps_args);
-        assert_eq!(prepared.insns.last().map(|i| i.bytecode), Some(Bytecode::Illegal));
-
-        for (slot, kind) in cold_func.bytecode.feedback.iter().enumerate() {
-            match kind {
-                Kind::LoadProperty | Kind::SetNamedSloppy | Kind::SetNamedStrict | Kind::DefineNamedOwn => {
-                    assert!(prepared.property_ic(slot).is_some());
-                    assert!(prepared.global_ic(slot).is_none());
-                    assert!(prepared.call_ic(slot).is_none());
-                }
-                Kind::LoadGlobalInsideTypeof | Kind::LoadGlobalNotInsideTypeof | Kind::StoreGlobalSloppy | Kind::StoreGlobalStrict => {
-                    assert!(prepared.global_ic(slot).is_some());
-                    assert!(prepared.property_ic(slot).is_none());
-                    assert!(prepared.call_ic(slot).is_none());
-                }
-                Kind::Call => {
-                    assert!(prepared.call_ic(slot).is_some());
-                    assert!(prepared.property_ic(slot).is_none());
-                    assert!(prepared.global_ic(slot).is_none());
-                }
-                _ => {
-                    assert!(prepared.property_ic(slot).is_none());
-                    assert!(prepared.global_ic(slot).is_none());
-                    assert!(prepared.call_ic(slot).is_none());
-                }
-            }
-        }
-        assert!(prepared.property_ic(cold_func.bytecode.feedback.len()).is_none());
-
-        let mut named_ops = [false; 3];
-        for insn in &prepared.insns {
-            let i = match insn.bytecode {
-                Bytecode::GetNamedProperty => 0,
-                Bytecode::SetNamedProperty => 1,
-                Bytecode::DefineNamedOwnProperty => 2,
-                _ => continue,
-            };
-            named_ops[i] = true;
-            let slot = usize::try_from(insn.operands[2]).unwrap();
-            let original = prepared.property_ic(slot).expect("a property feedback slot");
-            let decoded = &prepared.ics[insn.property_cache as usize];
-            assert!(core::ptr::eq(original, decoded));
-        }
-        assert_eq!(named_ops, [true; 3]);
-
-        let warm = Loaded::new(0, FuncId(1), warm_func, &shapes);
-        assert!(warm.prepared.get().is_none());
-        assert!(!warm.prepared().keeps_args);
-
-        // Explicitly verify two interleaved slots per used kind and `Invalid` continuation slots.
-        let synthetic = j8bytecode::BytecodeArray {
-            code: Box::new([]),
-            constants: Vec::new(),
-            handlers: Vec::new(),
-            positions: Vec::new(),
-            debug: None,
-            parameter_count: 1,
-            register_count: 0,
-            feedback: alloc::vec![Kind::LoadProperty, Kind::LoadGlobalNotInsideTypeof, Kind::Call, Kind::Invalid, Kind::SetNamedSloppy, Kind::StoreGlobalStrict, Kind::Call, Kind::Invalid,],
-            new_target_or_generator: None,
-        };
-        let data = ExecutionData::new(&synthetic);
-
-        let p0 = data.property_ic(0).expect("slot 0 property");
-        let p1 = data.property_ic(4).expect("slot 4 property");
-        assert!(!core::ptr::eq(p0, p1));
-        p0.note_length();
-        assert!(p0.names_length());
-        assert!(!p1.names_length());
-
-        let g0 = data.global_ic(1).expect("slot 1 global");
-        let g1 = data.global_ic(5).expect("slot 5 global");
-        assert!(!core::ptr::eq(g0, g1));
-        let platform = j8platform::DefaultPlatform::default();
-        let mut isolate = j8framework::Isolate::new(&platform, j8framework::CreateParams::default());
-        let cx = isolate.create_context(&j8builtins::Builtins);
-        let executor = Executor::default();
-        isolate.enter(&cx, &executor, |a| {
-            a.define(a.context.script_scope, "gX", j8framework::Property::data(Value::Number(7.0))).expect("global slot property");
-            g0.fill(a.mc, a.context.script_scope, a.context.global, "gX");
-            assert!(g0.feedback().is_some());
-            assert!(g1.feedback().is_none());
-        });
-
-        let c0 = data.call_ic(2).expect("slot 2 call");
-        let c1 = data.call_ic(6).expect("slot 6 call");
-        assert!(!core::ptr::eq(c0, c1));
-        c0.function.set(11);
-        c0.native.set(22);
-        assert_eq!(c0.function.get(), 11);
-        assert_eq!(c0.native.get(), 22);
-        assert_eq!(c1.function.get(), 0);
-        assert_eq!(c1.native.get(), 0);
-
-        for invalid in [3usize, 7, 8] {
-            assert!(data.property_ic(invalid).is_none());
-            assert!(data.global_ic(invalid).is_none());
-            assert!(data.call_ic(invalid).is_none());
         }
     }
 }

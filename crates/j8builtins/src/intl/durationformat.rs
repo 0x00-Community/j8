@@ -340,6 +340,7 @@ impl Durations {
         let strings: Vec<String> = groups.iter().map(|g| g.iter().map(|(_, t, _)| t.as_str()).collect()).collect();
         let mut groups = groups.into_iter();
         let mut out = Vec::new();
+        let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
         for (kind, text) in lists.pieces(&strings).0 {
             if kind == LITERAL {
                 out.push((LITERAL, text, None));
@@ -486,9 +487,5 @@ impl DurationFormats {
             Tags::put(a, o, k, v)?;
         }
         Ok(o.into())
-    }
-
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
     }
 }

@@ -512,9 +512,16 @@ impl<'scope> ValueArray<'scope> {
     }
 
     pub fn to_vec(&self) -> alloc::vec::Vec<Value<'scope>> {
+        let mut out = alloc::vec::Vec::new();
+        self.extend_into(&mut out);
+        out
+    }
+
+    /// Appends the elements to `out`, which a caller may keep and reuse instead of making a vector for each array.
+    pub fn extend_into(&self, out: &mut alloc::vec::Vec<Value<'scope>>) {
         let n = self.len();
-        let Some(s) = self.store() else { return alloc::vec::Vec::new() };
-        (0..n).map(|i| s.cell(i).map_or(Value::Undefined, ValueCell::get)).collect()
+        let Some(s) = self.store() else { return };
+        out.extend((0..n).map(|i| s.cell(i).map_or(Value::Undefined, ValueCell::get)));
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Value<'scope>> + '_ {

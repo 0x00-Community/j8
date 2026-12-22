@@ -2,12 +2,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8compiler::Compile;
 
-use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
+use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
 use crate::Executor;
 
 pub const EVAL_FILE: &str = "[eval]";
 const SOURCE_URL: &str = "//# sourceURL=";
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '$' || c == '_' || c.is_alphabetic()) && chars.all(|c| c == '$' || c == '_' || c.is_alphanumeric())
+}
 
 struct ResolvingGuard<'a>(&'a core::cell::Cell<bool>);
 
@@ -19,21 +24,43 @@ impl Drop for ResolvingGuard<'_> {
 
 impl Executor<'_> {
     pub fn load_module(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
-        self.load_module_source(a, path, text, None)
+        self.load_module_source(a, path, text, None, ModuleKind::Source)
     }
 
-    fn load_module_source(&self, a: &mut Scope<'_, '_>, path: &str, text: &str, source_fingerprint: Option<ModuleFingerprint>) -> Result<u32, Error> {
+    /// Load a host's entry module (`ScriptKind::Entry`) as a new private record, whatever is loaded at `path`.
+    pub fn load_entry(&self, a: &mut Scope<'_, '_>, path: &str, text: &str) -> Result<u32, Error> {
+        self.load_module_source(a, path, text, None, ModuleKind::Entry)
+    }
+
+    /// The record a load of `path` as `kind` shares. Entry records are never shared, and a path loaded as one kind
+    /// cannot be loaded as another: a host module cannot be replaced by source, nor source by a host module.
+    fn loaded(a: &mut Scope<'_, '_>, path: &str, kind: ModuleKind) -> Result<Option<u32>, Error> {
+        if kind == ModuleKind::Entry {
+            return Ok(None);
+        }
+        let found = a.modules().iter().enumerate().find(|(_, m)| m.kind != ModuleKind::Entry && **m.path == *path).map(|(i, m)| (i, m.kind));
+        match found {
+            None => Ok(None),
+            Some((i, existing)) if existing == kind => Ok(Some(u32::try_from(i).unwrap_or(u32::MAX))),
+            Some(_) => Err(a.throw(ErrorKind::Type, &alloc::format!("{path} is already loaded as a {} module", if kind == ModuleKind::Host { "source" } else { "host" }))),
+        }
+    }
+
+    fn load_module_source(&self, a: &mut Scope<'_, '_>, path: &str, text: &str, source_fingerprint: Option<ModuleFingerprint>, kind: ModuleKind) -> Result<u32, Error> {
         if self.resolving.get() {
             return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
         }
-        if let Some(i) = a.modules().iter().position(|m| **m.path == *path) {
-            return Ok(u32::try_from(i).unwrap_or(u32::MAX));
+        if let Some(i) = Self::loaded(a, path, kind)? {
+            return Ok(i);
         }
         let src = j8framework::Source { text, file: path };
         let (module, info) = match &self.cache {
             Some(cache) => cache.module(&src, self.debug_info())?,
-            None => <j8bytecode::Module as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
+            None => <j8bytecode::Unit as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
+        if kind == ModuleKind::Entry && !info.requests.is_empty() {
+            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{path}: an entry module is self-contained; its static imports would be modules script can load first")));
+        }
         let main = self.load(a.mc, module, alloc::sync::Arc::from(text));
         let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
         for &s in &info.lexical {
@@ -42,6 +69,7 @@ impl Executor<'_> {
         let function = self.function_object(a, Closure::new(main, Some(env)));
         let record = j8framework::ModuleRecord {
             path: a.string(path),
+            kind,
             source_fingerprint,
             env,
             info: alloc::sync::Arc::clone(&info),
@@ -60,7 +88,7 @@ impl Executor<'_> {
         };
         let mark = a.modules().len();
         let index = a.push_module(record);
-        self.module_of.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, index);
+        self.module_of.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
         for spec in &info.requests {
             let loaded = self.request_module(a, path, spec).and_then(|load| self.load_request(a, load));
@@ -90,7 +118,7 @@ impl Executor<'_> {
                     .module_table()
                     .iter()
                     .enumerate()
-                    .find(|(_, m)| **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
+                    .find(|(_, m)| m.kind == ModuleKind::Source && **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
                     .and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
                 last_match.set(found);
                 found.map(|(id, _)| id)
@@ -111,15 +139,55 @@ impl Executor<'_> {
                 }
                 Ok(ModuleLoad::Cached(index))
             }
-            load @ ModuleLoad::Source { .. } => Ok(load),
+            load => Ok(load),
         }
     }
 
     fn load_request(&self, a: &mut Scope<'_, '_>, load: ModuleLoad) -> Result<u32, Error> {
         match load {
             ModuleLoad::Cached(index) => Ok(index),
-            ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint),
+            ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint, ModuleKind::Source),
+            ModuleLoad::Host { path, exports } => self.load_host_module(a, &path, &exports),
         }
+    }
+
+    /// A module whose exports the host binds from Rust (`ModuleLoad::Host`). Its record comes from a body that only
+    /// declares the bindings and never runs; each binding gets `Platform::host_module`'s value as the record is made.
+    fn load_host_module(&self, a: &mut Scope<'_, '_>, path: &str, exports: &[String]) -> Result<u32, Error> {
+        if let Some(i) = Self::loaded(a, path, ModuleKind::Host)? {
+            return Ok(i);
+        }
+        let mut text = String::new();
+        for (i, name) in exports.iter().enumerate() {
+            if name != "default" && !is_identifier(name) {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("{path}: '{name}' is not an export name a host module can have")));
+            }
+            if exports[..i].contains(name) {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("{path}: '{name}' is exported twice")));
+            }
+            let _ = core::fmt::Write::write_fmt(&mut text, format_args!("let ${i};export{{${i} as {name}}};"));
+        }
+        let mark = a.modules().len();
+        let index = self.load_module_source(a, path, &text, None, ModuleKind::Host)?;
+        if (index as usize) < mark {
+            return Ok(index);
+        }
+        let platform = a.platform;
+        let (info, env) = {
+            let record = &a.modules()[index as usize];
+            (alloc::sync::Arc::clone(&record.info), record.env)
+        };
+        for (name, slot) in &info.local_exports {
+            match platform.host_module(a, path, name) {
+                Ok(value) => Env::set(env, a.mc, usize::from(*slot), value),
+                Err(e) => {
+                    self.rollback_modules(a, mark);
+                    return Err(e);
+                }
+            }
+        }
+        a.update_module(index, |r| r.status = ModuleStatus::Evaluated);
+        Ok(index)
     }
 
     fn rollback_modules(&self, a: &mut Scope<'_, '_>, mark: usize) {
@@ -127,7 +195,7 @@ impl Executor<'_> {
         if mods.len() > mark {
             let mut map = self.module_of.borrow_mut();
             for r in &mods[mark..] {
-                map.remove(&(r.main.0 - j8bytecode::Module::MAIN));
+                map.remove(&(r.main.0 - j8bytecode::Unit::MAIN));
             }
             drop(mods);
             a.truncate_modules(mark);
@@ -171,9 +239,9 @@ impl Executor<'_> {
         Ok(())
     }
 
-    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Module, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
+    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Unit, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
         let main = self.load(mc, module, text);
-        self.script_files.borrow_mut().insert(main.0 - j8bytecode::Module::MAIN, file.into());
+        self.script_files.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, file.into());
         main
     }
 

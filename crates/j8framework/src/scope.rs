@@ -74,6 +74,12 @@ pub trait Invoke<'scope> {
     fn source_text(&self, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
         None
     }
+
+    /// Collect the heap at once from inside the running native, keeping `held` and updating it in place, when the native was called straight from running
+    /// code at a safe point and nothing else on the stack keeps values the collector cannot see. Returns whether it collected.
+    fn collect(&self, _agent: &mut Scope<'scope, '_>, _held: &mut [Value<'scope>]) -> bool {
+        false
+    }
 }
 
 pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callback<'scope>, &[Value<'scope>]) -> Option<Result<Value<'scope>, Error>>;
@@ -181,29 +187,91 @@ impl<'scope> Scope<'scope, '_> {
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();
-        if gc.used() > limit.current() {
+        let bound = limit.bound(gc.external());
+        if gc.used() > bound {
             limit.pending().set(true);
             self.stop.request_collect();
         } else {
-            gc.set_limit(Some(limit.current()));
+            gc.set_limit(Some(bound));
         }
+    }
+
+    /// Count `bytes` that an object is about to own outside the heap (a buffer's bytes) in the heap's use, or refuse them with a RangeError when they would take
+    /// the heap past its limit (see [`crate::Isolate::set_heap_limit`]). Ask before taking the memory, and keep the charge with it: dropping the charge gives
+    /// the bytes back. Under a limit, once the bytes taken since the last collection could fill the room left, the limit asks for a full collection at the
+    /// next safe point, so that the next buffer is judged on what is live rather than on garbage.
+    pub fn charge_external(&self, bytes: usize) -> Result<crate::ExternalCharge, Error> {
+        self.try_charge_external(bytes).ok_or_else(|| self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+    }
+
+    /// As [`Scope::charge_external`], refusing with None (and no exception), for an operation that reports failure itself (a WebAssembly memory's grow).
+    pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
+        self.charge_or_refuse(bytes, true)
+    }
+
+    /// As [`Scope::charge_external`], for a native called straight from running code whose only live values are `held`: when the bytes are refused, the
+    /// heap is collected at once, keeping `held` (updated in place, as objects move), and they are asked for again, so that buffers dropped since the last
+    /// collection do not make this one fail. Every other value the caller kept is stale once this returns. Where no collection can run (the native was
+    /// called by other Rust code, or compiled code is on the stack) it refuses as [`Scope::charge_external`] does.
+    pub fn charge_external_holding(&mut self, bytes: usize, held: &mut [Value<'scope>]) -> Result<crate::ExternalCharge, Error> {
+        if let Some(charge) = self.try_charge_external(bytes) {
+            return Ok(charge);
+        }
+        let invoke = self.invoke;
+        if invoke.collect(self, held)
+            && let Some(charge) = self.charge_or_refuse(bytes, false)
+        {
+            return Ok(charge);
+        }
+        Err(self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+    }
+
+    fn charge_or_refuse(&self, bytes: usize, collect_if_refused: bool) -> Option<crate::ExternalCharge> {
+        let gc = self.mc.gc_scope();
+        let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
+        let external = gc.external();
+        if !limit.admits(gc.used(), external, bytes) {
+            if collect_if_refused {
+                limit.pending().set(true);
+                self.stop.request_collect();
+            }
+            return None;
+        }
+        let bound = limit.bound(external.saturating_add(bytes));
+        if !limit.pending().get() {
+            gc.set_limit(Some(bound));
+        }
+        let charge = gc.charge_external(bytes);
+        if gc.taken_since_collection() >= bound.saturating_sub(gc.used()) {
+            limit.pending().set(true);
+            self.stop.request_collect();
+        }
+        Some(charge)
     }
 
     pub fn heap_limit_pending(&self) -> bool {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }
 
+    /// After a collection at a safe point, give back the buffer room that what buffers still hold leaves mostly unused, or, when another isolate asked
+    /// for the collection (`short`), all room past what they hold, so that isolates drawing on the same budget can have it while this one runs on.
+    pub fn settle_heap_room(&self, short: bool) {
+        if let Some(limit) = self.heap_limit {
+            limit.settle(self.mc.gc_scope().external(), short);
+        }
+    }
+
     /// The collection the heap limit asked for cannot run yet: raw frames are on the stack (compiled code that called JS through a helper,
-    /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the limit is watched at twice
-    /// its value: a heap that doubles past the limit without a chance to collect is judged as it is (the callback may still raise it),
-    /// instead of growing without bound. Garbage made in the meantime gets the other half as room.
+    /// a nested execute) and nothing can be collected until they return, however long that takes. Until then the objects' limit is watched at
+    /// twice its value: a heap whose objects double past the limit without a chance to collect is judged as it is (the callback may still raise
+    /// it), instead of growing without bound. Garbage made in the meantime gets the other half as room.
     pub fn defer_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         if !limit.pending().get() {
             return;
         }
         let gc = self.mc.gc_scope();
-        let doubled = limit.current().saturating_mul(2);
+        let doubled = limit.bound(gc.external()).saturating_add(limit.current());
         if gc.used() > doubled {
             self.recheck_heap_limit();
         } else {
@@ -217,10 +285,12 @@ impl<'scope> Scope<'scope, '_> {
             return;
         }
         let gc = self.mc.gc_scope();
-        if limit.exceeded(gc.used()) {
+        let external = gc.external();
+        if limit.exceeded(gc.used(), external) {
+            limit.stopped().set(true);
             self.stop.request();
         } else {
-            gc.set_limit(Some(limit.current()));
+            gc.set_limit(Some(limit.bound(external)));
         }
     }
 
@@ -298,6 +368,17 @@ impl<'scope> Scope<'scope, '_> {
     pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.call(self, callee, this, args)
+    }
+
+    /// The realm's host object (`Context::host`), made on first use as a plain object with no prototype. Script
+    /// cannot reach it; the host passes it to code it trusts (`ScriptKind::Entry`).
+    pub fn host_object(&mut self) -> JsObject<'scope> {
+        if let Some(o) = *self.context.host.get() {
+            return o;
+        }
+        let o = crate::ObjectData { proto: None, ..crate::ObjectData::default() }.alloc(self.mc);
+        self.context.host.set(self.mc, Some(o));
+        o
     }
 
     /// Load and evaluate an ES module synchronously, returning its namespace object.

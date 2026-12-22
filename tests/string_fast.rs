@@ -167,8 +167,8 @@ fn completion(text: &str, tier: Tier) -> String {
     let mut isolate = Isolate::new(&platform, CreateParams::default());
     let executor = match tier {
         Tier::Interpreter => Executor::default(),
-        Tier::Immediate => Executor::default().with_tier(j8jit::Jit::from(0)),
-        Tier::Default => Executor::default().with_tier(j8jit::Jit::default()),
+        Tier::Immediate => Executor::default(),
+        Tier::Default => Executor::default(),
     };
     let cx = isolate.create_context(&Builtins);
     let r = executor.eval(&mut isolate, &cx, &Source { text, file: "string_fast.js" });

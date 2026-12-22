@@ -850,10 +850,6 @@ impl NumberFormats {
         settings.resolved(a)
     }
 
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
-    }
-
     pub(crate) fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, x: &Numeric, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let nf = NumberFormat::new(a, args.at(0), args.at(1))?;
         Ok(a.string(&nf.format(x)).into())

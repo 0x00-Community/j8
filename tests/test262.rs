@@ -22,9 +22,18 @@ const CASE_ENV: &str = "J8_TEST262_CASE";
 const UPDATE_ENV: &str = "J8_TEST262_UPDATE";
 const VERBOSE_ENV: &str = "J8_TEST262_VERBOSE";
 
+const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
+/// `J8_TEST262_JIT=n`: run every case through the JIT with threshold `n`.
 const JIT_ENV: &str = "J8_TEST262_JIT";
 
-const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
+/// The executor a case runs on: the interpreter, or the JIT when `JIT_ENV` names a threshold.
+fn executor<'p>() -> Executor<'p> {
+    match std::env::var(JIT_ENV).ok().and_then(|n| n.parse::<u32>().ok()) {
+        Some(n) => Executor::default().with_tier(j8jit::Jit::from(n)),
+        None => Executor::default(),
+    }
+}
+
 const COLLECT_THRESHOLD_ENV: &str = "J8_TEST262_COLLECT_THRESHOLD";
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -271,7 +280,7 @@ impl Case {
         }
         #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
         assert!(!crossheap, "{CROSSHEAP_ENV} needs the crossheap feature on Linux");
-        let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let executor = executor();
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
         let cx = isolate.create_context(&Builtins);
@@ -338,7 +347,7 @@ impl Case {
 
     fn run_async_atomics(&self, platform: &Capture, strict: bool, allow_atomics_wait: bool) -> (Outcome, String) {
         let result = EventLoopSet::scope(platform, std::num::NonZeroUsize::MIN, |set| {
-            let executor = if std::env::var_os(JIT_ENV).is_some() { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+            let executor = executor();
             let loop_ = set.spawn_with_params(executor, &Builtins, agent::params(allow_atomics_wait));
             loop_.enter(|a| agent::install_main(a, true)).map_err(|e| format!("install async main agent: {e:?}"))?;
             loop_.enter(agent::install_gc).map_err(|e| format!("install $262.gc: {e:?}"))?;

@@ -8,7 +8,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![test262](https://img.shields.io/badge/test262-43%2C983%20passing-success?style=for-the-badge)](#-test262)
-[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-license)
+[![License](https://img.shields.io/badge/License-BSD--3--Clause-brightgreen?style=for-the-badge)](#-license)
 
 **🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md)
 
@@ -20,7 +20,7 @@
 
 A JavaScript engine in Rust, layered like V8:
 
-- **Bytecode:** all JS (including `eval` and `Function`) compiles to V8 Ignition bytecode, byte for byte. There is no AST interpreter.
+- **Bytecode:** all JS (including `eval` and `Function`) compiles to fixed-width three-address bytecode, the same instruction set WebAssembly compiles to. There is no AST interpreter.
 - **JIT:** hot functions and loops become a speculative SSA graph, emitted as x86-64 or AArch64 machine code.
 - **Heap:** [paragc](https://crates.io/crates/paragc). There is no `'static` and no global state.
 - **Parsing:** oxc.
@@ -35,6 +35,8 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 | vs V8 (with JIT) | **1.1×** the time, see [benchmark.md](samples/benchv8/benchmark.md) |
 
 ## 📦 Install
+
+j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nightly-2026-12-17`.
 
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
@@ -60,14 +62,14 @@ isolate.enter(&cx, &executor, |scope| {
 });
 ```
 
-Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/macros/USAGE.md](crates/macros/USAGE.md).
+Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
 
 ## 🚀 Quick start
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
-cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # benchmarks against V8
 ```
 
@@ -77,7 +79,7 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 |---|---|
 | `j8` | Root package: re-exports the crates below by feature, plus the binding macros |
 | `j8framework` | Core types and traits: `Isolate`, `Scope`, `Context`, `Value`, `Platform`, `Intrinsics`, JS operation semantics |
-| `j8bytecode` | Ignition bytecode, encoder / decoder (tables generated from V8's headers) |
+| `j8bytecode` | The instruction set shared by JS and WebAssembly, text assembler / printer |
 | `j8compiler` | JS ⇒ bytecode |
 | `j8executor` | Bytecode executor, event loops |
 | `j8jit` | The JIT tier |
@@ -136,7 +138,7 @@ J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # with the wasm J
 
 ## 📄 License
 
-MIT.
+BSD-3-Clause.
 
 <div align="center">
 

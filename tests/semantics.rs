@@ -242,7 +242,11 @@ const INTL_HOST: &[(&str, &str)] = &[
 
 fn outcome<P: Platform>(platform: &P, text: &str) -> String {
     let mut isolate = Isolate::new(platform, CreateParams::default());
-    let executor = Executor::default();
+    // `J8_JIT=n`: through the JIT with threshold `n`.
+    let executor = match std::env::var("J8_JIT").ok().and_then(|n| n.parse::<u32>().ok()) {
+        Some(n) => Executor::default().with_tier(j8jit::Jit::from(n)),
+        None => Executor::default(),
+    };
     let cx = isolate.create_context(&Builtins);
     let r = executor.eval(&mut isolate, &cx, &Source { text, file: "semantics.js" });
     isolate.enter(&cx, &executor, |a| match r {
@@ -292,4 +296,15 @@ fn intl_formats() {
 #[test]
 fn intl_host_locale_and_time_zone() {
     check(&Host { inner: DefaultPlatform::default(), locale: "de-DE", time_zone: "Asia/Shanghai" }, INTL_HOST);
+}
+
+/// Evaluates `J8_EVAL` and prints the completion: `J8_EVAL='1+1' cargo test --test semantics eval -- --ignored --nocapture`
+/// (with `J8_JIT=64`, through the JIT).
+#[test]
+#[ignore = "a tool, driven by J8_EVAL"]
+fn eval() {
+    let text = std::env::var("J8_EVAL").unwrap_or_default();
+    for t in text.split("\n---\n") {
+        println!("{t}\n  => {}", outcome(&DefaultPlatform::default(), t));
+    }
 }

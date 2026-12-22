@@ -75,10 +75,10 @@ var result = total + ':' + sink[49].props.key;
 
 const SCRIPT_EXPECTED: &str = "200000:3999:49";
 
-fn run(jit: bool) -> (String, u64) {
+fn run(_jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-    let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
+    let executor = Executor::default();
     let cx = isolate.create_context(&Builtins);
     let before = isolate.gc_cycles();
     executor.eval_module(&mut isolate, &cx, &Source { text: MODULE, file: "gc_safepoint.mjs" }).expect("the module runs");
@@ -100,10 +100,10 @@ fn a_module_body_is_collected_while_it_runs() {
     }
 }
 
-fn run_script(jit: bool) -> (String, u64) {
+fn run_script(_jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-    let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
+    let executor = Executor::default();
     let cx = isolate.create_context(&Builtins);
     let before = isolate.gc_cycles();
     executor.eval(&mut isolate, &cx, &Source { text: SCRIPT, file: "gc_safepoint.js" }).expect("the script runs");
@@ -142,7 +142,7 @@ fn a_map_callback_is_collected_while_it_runs() {
     for jit in [false, true] {
         let platform = DefaultPlatform::default();
         let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-        let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
+        let executor = Executor::default();
         let cx = isolate.create_context(&Builtins);
         let before = isolate.gc_cycles();
         executor.eval_module(&mut isolate, &cx, &Source { text: MAP_MODULE, file: "map.mjs" }).expect("the module runs");

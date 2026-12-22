@@ -1,6 +1,6 @@
 # 绑定宏
 
-宏在 `crates/macros`（j8macros），经门面 crate 写成 `#[j8::class]` 等；运行时支撑在 `crates/j8binding`，对应 V8 的
+宏在 `crates/j8macros`（j8macros），经门面 crate 写成 `#[j8::class]` 等；运行时支撑在 `crates/j8binding`，对应 V8 的
 `FunctionTemplate` / `ObjectTemplate`。三个宏各一个文件（`class.rs` / `object.rs` / `function.rs`），读 `#[js(…)]`、
 分析签名、生成转换包装的共用代码在 `method.rs`。
 迭代器与异步双向交互的完整示例见[用宏开发自定义内容](custom-host.md)。
@@ -75,7 +75,7 @@ greet::install(&mut scope, global);   // 原函数保留，旁边生成同名模
 ## `#[j8::module]`：原生模块
 
 和 `#[j8::object]` 一样，但应答一个或多个模块说明符（第一个是规范名）。在 `j8::runtime!` 声明的运行时里，它供给
-`import`（一个缺省导出加每个成员一个具名导出），并放进隐藏注册表 `__j8_native["node:fs"]`，供序言的 `require` 使用。
+`import`（一个缺省导出加每个成员一个具名导出），并放进隐藏注册表（序言里是 `native["node:fs"]`），供序言的 `require` 使用；导入在 Rust 里绑定，没有源码文本。
 
 ```rust,ignore
 #[j8::module("node:fs", "fs")]

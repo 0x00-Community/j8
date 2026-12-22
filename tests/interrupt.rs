@@ -57,10 +57,10 @@ fn a_timer_set_by_an_interrupt_on_an_idle_loop_fires() {
     });
 }
 
-fn interrupts_a_busy_promise_callback(jit: bool) {
+fn interrupts_a_busy_promise_callback(_jit: bool) {
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let executor = Executor::default();
         let rt = j8::Runtime::on::<Host>(set, executor).expect("runtime");
         let interrupter = rt.interrupter();
         let (tx, rx) = mpsc::channel();

@@ -1,6 +1,6 @@
 # 执行器：解释字节码
 
-`crates/j8executor` 执行 [V8 字节码](bytecode.md)：`Executor<'p>` 是执行入口，事件循环也在这里。它目前是 j8 的最后一层：固定带着
+`crates/j8executor` 执行 [j8 字节码](bytecode.md)：`Executor<'p>` 是执行入口，事件循环也在这里。它目前是 j8 的最后一层：固定带着
 [编译器](compiler.md)，脚本、模块、`eval` / `Function` 都先编成字节码再跑。
 
 ## 一个 Executor 服务一个 isolate
@@ -18,31 +18,22 @@
   isolate 时深了 `CreateParams::stack_size`（默认 984 KiB，即 V8 的 `--stack-size`）时抛 `RangeError`。检查点在宿主
   调回 JS 的地方（`Invoke` 的 call / construct / resume）、每次查 Proxy 陷阱时，以及上面那些递归的每一步。进入
   isolate 的线程在进入点以下要留出这么多栈，再加上检查失败时正在运行的宿主函数要用的一点：默认设置下 1 MiB。
-- **一个寄存器文件**：全部帧共用。一帧占其中一段：receiver、形参、r0 起的寄存器。字节码里的寄存器操作数是 V8
-  的帧槽号（r0 是 −7、receiver 是 +2、上下文 −1、闭包 −2），加载时映射到这段上。
-- **上下文**就是堆上的 `Env`：寄存器与累加器在 `CreateFunctionContext` / `PushContext` / `PopContext` 之间以
-  `Value::context` 字携带它们。
+- **一个值栈**：全部帧共用。一帧是其中从 `base` 起的一段窗口：`r0` 被调函数、`r1` receiver、形参，然后是局部变量
+  与临时值。调用窗口就是调用者最顶上的活寄存器，所以被调帧正好从调用者放被调函数和实参的地方开始，什么都不用复制。
+- **上下文**就是堆上的 `Env`，以 `Value::context` 字放在寄存器里；`ctx.fn` / `ctx.block` / `ctx.catch` /
+  `ctx.with` 创建，`ctx.of` 读出闭包的上下文。
 
-## 线程化代码
+## 解释循环
 
-函数加载时字节码只解码一次，每条解码后的指令带着跑它的**处理函数**（`threaded.rs` 的 `Handler`）：
+`interp.rs` 一个运算一个 `match` 分支，执行 generic 档。`Executor::run` 取当前帧的下一个 64 位字交给 `step`，
+`step` 按帧的 `base` 读 `d`、`a`、`b`。帧变化（调用、返回）、发生回收（代码可能被搬动）、异常、执行结束时离开内层
+循环。执行 `TypeHistory` 指令前，先把操作数类型记进这条指令的反馈项。
 
-```text
-handler(cx, pc, regs, acc)  ─ 做完 ─▶  直接跳到下一条指令的 handler
-```
-
-处理函数把热状态（当前指令、本帧 r0 指针、累加器）放在机器寄存器里传。用 nightly 编译器时是有保证的尾调用
-（`become`，`build.rs` 探测到 nightly 就打开 `cfg(tail_calls)`）；稳定版编译器上则返回到 `Executor::run` 的循环，
-由它调下一个。
-
-热门字节码有自己的处理函数；其余字节码、以及热门字节码离开快路时，经 `slow` 同步状态后走通用的 `Executor::step`。
-帧变化（调用、返回）、异常、执行结束时离开处理函数链。
-
-处理函数放在 `Cell` 里：[调试器](debugger.md)设断点时把它换掉，清除时换回，不碰的指令不做任何检查。
+断点是每条指令一个标志（`armed`），只在接了[调试器](debugger.md)时才检查。
 
 ## 内联缓存
 
-`ic.rs`：每个 `GetNamedProperty` / `SetNamedProperty` / `DefineNamedOwnProperty` 点一个缓存。
+`ic.rs`：每个 `get.named` / `set.named` / `def.named` 点一个缓存。
 
 - **只按 shape 地址识别**：GC 会搬对象，缓存里不能存对象指针；另存一个 `Weak`，防止认出的地址被别的 shape 复用。
 - 字典模式的 shape 原地修改（地址不变、内容变了），所以从不缓存。
@@ -67,7 +58,7 @@ handler(cx, pc, regs, acc)  ─ 做完 ─▶  直接跳到下一条指令的 ha
 
 ## 生成器与 async
 
-生成器、async 函数、async 生成器都是同一套字节码（`SuspendGenerator` / `ResumeGenerator` / `SwitchOnGeneratorState`），
+生成器、async 函数、async 生成器都是同一套指令（`gen.suspend` / `gen.resume` / `gen.switch`），
 挂起时把寄存器存进生成器对象。`await` 经 `j8framework` 的 Promise 机制驱动协程；脚本跑完后排空微任务队列。
 
 ## ES 模块
@@ -95,13 +86,12 @@ let executor = Executor::default().with_cache(Arc::clone(&code));
 
 | 时机 | 调用 |
 |---|---|
-| 一次调用即将从第一条指令跑一帧（每 64 次调用问一次） | `Tier::enter` |
-| 某个 `JumpLoop` 回跳了很多次 | `Tier::osr` |
-| 帧从中途继续（暂停后、机器码交回来后） | `Tier::resume` |
-| 已编译函数之间的普通调用，不建解释器帧 | `Tier::call` |
+| 一次调用即将从第一条指令跑一帧，且函数已热（`Tier::threshold`） | `Tier::enter` |
+| 某个 `jloop` / `loopinc` 回跳次数够多 | `Tier::osr` |
+| 某个 WebAssembly 函数热了 | `Tier::wasm` 给出的 `WasmTier` |
 
 回答 `Interpret` 就照常解释；`Resumed` 表示机器码跑过了，帧已经按 `Entry::resume` 设好，解释器从栈顶那帧接着跑；
-`Threw` 表示机器码里抛了异常。`jit.rs` 定义了 JIT 能看到的全部东西：解码后的字节码与反馈（`Function`）、
+`Threw` 表示机器码里抛了异常。`jit.rs` 定义了 JIT 能看到的全部东西：函数、它的代码与反馈（`Function`）、
 即将跑的帧（`Entry`）、机器码把执行交回解释器的方式（`DeoptFrame`）。
 
 ## 用法

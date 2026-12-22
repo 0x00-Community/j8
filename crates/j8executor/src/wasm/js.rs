@@ -494,6 +494,10 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         })();
         r.map_err(|e| Js::catch(a, realm, &e))
     }
+
+    fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
+        self.a.try_charge_external(bytes)
+    }
 }
 
 enum Fault {
@@ -788,8 +792,11 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "customSections requires a section name"));
         }
         let name = a.to_string(Self::arg(args, 1))?.units().to_vec();
-        let items: Vec<Value<'scope>> =
-            m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
+        let mut items: Vec<Value<'scope>> = Vec::new();
+        for c in m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())) {
+            let charge = a.charge_external(c.bytes.len())?;
+            items.push(Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false, charge)).into());
+        }
         Ok(a.array_from_slice(&items).into())
     }
 
@@ -886,6 +893,7 @@ impl Js {
             Ok(i) => i,
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
+            Err(WasmInstantiateError::Memory) => return Err(a.throw(ErrorKind::Range, "WebAssembly.Instance(): could not allocate memory")),
         };
         let exports = Self::exports_object(a, realm, inst.get());
         let proto = proto.unwrap_or_else(|| realm.proto(Kind::Instance));
@@ -969,7 +977,7 @@ impl Js {
         let int = |i: usize| super::Slot(word(i)).u32();
         let js = |a: &mut Scope<'scope, '_>, i: usize| Self::any_to_js(a, realm, word(i));
         let out = |v: u64| Ok(alloc::vec![(v, 0)]);
-        let make = |a: &mut Scope<'scope, '_>, units: &[u16]| Value::from(j8framework::JsStr::alloc_units(a.mc, units)).bits();
+        let make = |a: &mut Scope<'scope, '_>, units: &[u16]| a.try_string_units(units).map(|s| Value::from(s).bits()).map_err(Fault::Js);
         let layout = |o: &WasmObject<'_>| realm.types.get().0.borrow().get(o.head()).layout.clone();
         match b {
             Builtin::Test => out(u64::from(js(a, 0).as_string().is_some())),
@@ -980,7 +988,7 @@ impl Js {
             Builtin::Length => out(u64::try_from(Self::string(js(a, 0))?.units().len()).unwrap_or(0)),
             Builtin::FromCharCode => {
                 let u = u16::try_from(int(0) & UNIT_MASK).unwrap_or(0);
-                out(make(a, &[u]))
+                out(make(a, &[u])?)
             }
             Builtin::FromCodePoint => {
                 let cp = int(0);
@@ -995,7 +1003,7 @@ impl Js {
                         &buf[..1]
                     }
                 };
-                out(make(a, units))
+                out(make(a, units)?)
             }
             Builtin::CharCodeAt | Builtin::CodePointAt => {
                 let u = Self::units(Self::string(js(a, 0))?);
@@ -1011,17 +1019,17 @@ impl Js {
             }
             Builtin::Concat => {
                 let (x, y) = (Self::string(js(a, 0))?, Self::string(js(a, 1))?);
-                out(Value::from(j8framework::JsStr::concat(a.mc, x, y)).bits())
+                out(Value::from(a.concat_strings(x, y).map_err(Fault::Js)?).bits())
             }
             Builtin::Substring => {
                 let s = Self::string(js(a, 0))?;
                 let u = Self::units(s);
                 let (start, end) = (int(1) as usize, int(2) as usize);
                 if end < start {
-                    return out(make(a, &[]));
+                    return out(make(a, &[])?);
                 }
                 let (start, end) = (start.min(u.len()), end.min(u.len()));
-                out(make(a, &u[start..end]))
+                out(make(a, &u[start..end])?)
             }
             Builtin::Equals => {
                 let (x, y) = (js(a, 0), js(a, 1));
@@ -1043,7 +1051,7 @@ impl Js {
                 let end = start.checked_add(count).filter(|&e| e <= arr.length()).ok_or(Fault::Trap)?;
                 let l = layout(arr);
                 let units: Vec<u16> = (start..end).map(|i| u16::try_from(arr.read(l.fields[0], i, &l).0 & u64::from(UNIT_MASK)).unwrap_or(0)).collect();
-                out(make(a, &units))
+                out(make(a, &units)?)
             }
             Builtin::IntoCharCodeArray => {
                 let u = Self::units(Self::string(js(a, 0))?);
@@ -1349,7 +1357,10 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
-        let mem = a.mc.alloc(WasmMemory::new(ty));
+        let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
+        let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
+        let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;
+        let mem = a.mc.alloc(WasmMemory::new(ty, charge).ok_or_else(no_room)?);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1387,7 +1398,7 @@ impl Js {
         let m = Self::memory_of(a, this)?;
         let wide = m.ty.memory64;
         let delta = Self::address(a, wide, Self::arg(args, 0), "delta")?;
-        let old = WasmStore::grow_memory(a.mc, m, delta);
+        let old = WasmStore::grow_memory(a.mc, m, delta, |bytes| a.try_charge_external(bytes));
         if old == u64::MAX {
             return Err(a.throw(ErrorKind::Range, "failed to grow memory"));
         }

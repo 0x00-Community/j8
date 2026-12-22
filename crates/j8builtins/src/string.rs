@@ -6,9 +6,11 @@ use j8framework::ValueKind;
 use j8framework::{Error, ErrorKind, JsString, Scope, Units, Value};
 use memchr::memmem;
 
+use crate::charged::{Charged, Refused};
 use crate::{Args, Installer};
 
-const MAX_STRING_LENGTH: f64 = 536_870_888.0;
+#[expect(clippy::cast_precision_loss, reason = "2^29 - 24 is exact in an f64")]
+const MAX_STRING_LENGTH: f64 = j8framework::MAX_STRING_LENGTH as f64;
 
 // haystacks shorter than this (in bytes) are searched without building a memmem::Finder
 const SHORT: usize = 64;
@@ -69,8 +71,24 @@ impl Strings {
         Ok(r)
     }
 
-    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: fn(&str) -> String) -> Value<'scope> {
-        let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return a.string(&map(&s)).into() };
+    /// The code units `s` takes case-mapped, counted without mapping it (a code point maps to three at most, and Σ to a final ς or σ alike).
+    fn mapped_units(s: JsString<'_>, upper: bool) -> usize {
+        char::decode_utf16(s.encode_utf16())
+            .map(|c| match c {
+                Ok(c) if upper => c.to_uppercase().map(char::len_utf16).sum(),
+                Ok(c) => c.to_lowercase().map(char::len_utf16).sum(),
+                Err(_) => 1,
+            })
+            .sum()
+    }
+
+    /// `s` case-mapped. A mapping can take a string three times longer, so a string that long is measured first and refused before it is mapped.
+    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, upper: bool) -> Result<Value<'scope>, Error> {
+        if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 && Self::mapped_units(s, upper) > j8framework::MAX_STRING_LENGTH {
+            return Err(a.string_too_long());
+        }
+        let map: fn(&str) -> String = if upper { str::to_uppercase } else { str::to_lowercase };
+        let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.try_string(&map(&s))?.into()) };
         let mut out = Vec::with_capacity(w.len());
         let mut run = String::new();
         for c in char::decode_utf16(w.iter().copied()) {
@@ -84,7 +102,7 @@ impl Strings {
             }
         }
         out.extend(map(&run).encode_utf16());
-        a.string_units(&out).into()
+        Ok(a.try_string_units(&out)?.into())
     }
 
     fn trim_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, start: bool, end: bool) -> Value<'scope> {
@@ -291,12 +309,12 @@ impl Strings {
 
     fn to_upper_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Ok(Self::case(a, s, str::to_uppercase))
+        Self::case(a, s, true)
     }
 
     fn to_lower_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Ok(Self::case(a, s, str::to_lowercase))
+        Self::case(a, s, false)
     }
 
     fn trim<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -329,44 +347,52 @@ impl Strings {
             ValueKind::Undefined => usize::MAX,
             v => a.to_uint32(Value::from(v))? as usize,
         };
-        let items: Vec<Value<'scope>> = match args.at(0).kind() {
-            ValueKind::Undefined if limit == 0 => Vec::new(),
-            ValueKind::Undefined => alloc::vec![s.into()],
+        let mut items = Charged::new();
+        let mut put = |a: &Scope<'scope, '_>, v: Value<'scope>| items.push(a, v, 0).map_err(|Refused| Refused::array(a));
+        match args.at(0).kind() {
+            ValueKind::Undefined if limit == 0 => {}
+            ValueKind::Undefined => put(a, s.into())?,
             sep => {
                 let sep = a.to_string(Value::from(sep))?;
                 if sep.is_empty() {
                     if s.unit_ascii() {
-                        s.as_bytes().iter().take(limit).map(|&c| a.string(core::str::from_utf8(&[c]).unwrap_or_default()).into()).collect()
+                        for &c in s.as_bytes().iter().take(limit) {
+                            put(a, a.string(core::str::from_utf8(&[c]).unwrap_or_default()).into())?;
+                        }
                     } else {
-                        s.encode_utf16().take(limit).map(|c| Self::from_units(a, &[c])).collect()
+                        for c in s.encode_utf16().take(limit) {
+                            put(a, Self::from_units(a, &[c]))?;
+                        }
                     }
                 } else {
-                    Self::split_by(a, s, &sep, limit)
+                    Self::split_by(a, s, &sep, limit, &mut put)?;
                 }
             }
-        };
+        }
+        let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
     }
 
     // UTF-8 on both sides: every byte match starts and ends on a char boundary, as str::split finds them
-    fn split_by<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, sep: &str, limit: usize) -> Vec<Value<'scope>> {
+    fn split_by<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, sep: &str, limit: usize, put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>) -> Result<(), Error> {
         let text: &str = &s;
         let (bytes, nb) = (text.as_bytes(), sep.as_bytes());
         // one searcher for every occurrence
         let finder = (bytes.len() >= SHORT).then(|| memmem::Finder::new(nb));
-        let mut items = Vec::new();
+        let mut n = 0;
         let mut at = 0;
         while let Some(i) = finder.as_ref().map_or_else(|| memmem::find(&bytes[at..], nb), |f| f.find(&bytes[at..])) {
-            if items.len() == limit {
-                return items;
+            if n == limit {
+                return Ok(());
             }
-            items.push(a.piece(s, &text[at..at + i]).into());
+            put(a, a.piece(s, &text[at..at + i]).into())?;
+            n += 1;
             at += i + nb.len();
         }
-        if items.len() < limit {
-            items.push(a.piece(s, &text[at..]).into());
+        if n < limit {
+            put(a, a.piece(s, &text[at..]).into())?;
         }
-        items
+        Ok(())
     }
 
     fn repeat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -385,7 +411,7 @@ impl Strings {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked non-negative and the product within the string limit")]
-        Ok(a.string(&s.repeat(n as usize)).into())
+        Ok(a.try_string(&s.repeat(n as usize))?.into())
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
@@ -407,7 +433,7 @@ impl Strings {
         let target = target as usize;
         let pad: Vec<u16> = fill.iter().copied().cycle().take(target - u.len()).collect();
         let out = if start { [pad, u].concat() } else { [u, pad].concat() };
-        Ok(Self::from_units(a, &out))
+        Ok(a.try_string_units(&out)?.into())
     }
 
     fn pad_start<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -419,11 +445,12 @@ impl Strings {
     }
 
     fn concat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let mut out = String::from(&**Self::this(a, this)?);
+        let mut s = Self::this(a, this)?;
         for &v in args {
-            out.push_str(&a.to_string(v)?);
+            let next = a.to_string(v)?;
+            s = a.concat_strings(s, next)?;
         }
-        Ok(a.string(&out).into())
+        Ok(s.into())
     }
 
     fn number<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

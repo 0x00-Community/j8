@@ -20,7 +20,7 @@
 | crate | 职责 |
 |---|---|
 | `j8framework` | 核心框架层：定义各层要实现的 trait（`Platform`、`Invoke`、`Intrinsics`）和共用的结构体（`Isolate`、`Scope`、`Scope`、`Context`、`Value`、对象模型、宿主对象）。JS 运算语义挂在 `Scope` 上。不依赖任何其他层 |
-| `j8bytecode` | 字节码定义，与 V8 Ignition 逐字节一致；依赖根，不依赖其他 j8 crate |
+| `j8bytecode` | JS 与 WebAssembly 共用的指令集；依赖根，不依赖其他 j8 crate |
 | `j8compiler` | JS ⇒ 字节码（oxc 解析，代码生成照 V8 的 `BytecodeGenerator`） |
 | `j8executor` | 字节码执行器 `Executor<'p>`（`eval`，可续跑的 `start` / `resume`），带内联缓存、分片执行、JIT 钩子，以及驱动它的事件循环 |
 | `j8jit` | 推测式 JIT（x86-64 Unix 和 Windows）：实现执行器的 `Tier` |
@@ -54,10 +54,10 @@
 1. **宿主建环境。** dune 用 `j8::runtime!` 声明的运行时在一个事件循环线程上建 `Isolate`（一个 GC 堆）、
    `Executor`、`Context`（`Builtins` 装好全局对象），跑完 JS 序言（[搭一个宿主](embedding.md)）。
 2. **编译。** 执行器拿到源码，交给 `j8compiler`：oxc 解析并做语义检查（早期错误在这里报 `SyntaxError`），
-   作用域分析决定每个变量放寄存器、上下文槽还是全局对象，代码生成器照 V8 的 `BytecodeGenerator` 出字节码，
-   结果是 `j8bytecode::Module`（一组 `SharedFunction`，每个带 `BytecodeArray`）。
+   作用域分析决定每个变量放寄存器、上下文槽还是全局对象，代码生成器出三地址指令，
+   结果是 `j8bytecode::Unit`（一组 `Function`，每个带自己的 `Code`）。
    多个运行时跑同样的序言时，`CodeCache` 让同一份源码只编译一次（[执行器](executor.md)）。
-3. **解释。** 执行器把字节码解码成「线程化代码」：每条指令带着跑它的处理函数，处理函数之间直接跳转。
+3. **解释。** 执行器一次取一个 64 位指令字执行，寄存器从帧的窗口里读。
    属性访问经内联缓存按 shape 命中。每跑一千来条指令检查一次事件队列，每一万条让出一次（分片），让 GC 有机会回收。
 4. **升层。** 循环每次往回跳都给 profiler 计数。过阈值后执行器问 `Tier`：JIT 依据内联缓存的反馈把函数建成
    推测性 SSA 图（`s`、`i` 猜成 int32），优化后直接出 x86-64 机器码，从循环头切进去跑（OSR）。

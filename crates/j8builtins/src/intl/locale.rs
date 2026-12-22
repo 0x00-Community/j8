@@ -7,6 +7,8 @@ use icu_locale_core::extensions::unicode::{Key, Keywords, Value as Keyword};
 use icu_locale_core::{LanguageIdentifier, Locale};
 use j8framework::{Error, ErrorKind, JsObject, Key as PropertyKey, Scope, Value, ValueKind};
 
+use crate::Args;
+
 macro_rules! choices {
     ($($name:ident { $($variant:ident = $text:literal),* $(,)? })*) => {$(
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,9 +336,10 @@ impl Tags {
         }
     }
 
-    pub(crate) fn supported<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>, options: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let requested = Self::list(a, locales)?;
-        let options = Options::coerce(a, options)?;
+    /// `supportedLocalesOf(locales, options)`, the same on every Intl service constructor.
+    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let requested = Self::list(a, args.at(0))?;
+        let options = Options::coerce(a, args.at(1))?;
         options.matcher(a)?;
         let found: Vec<Value<'scope>> = requested.iter().filter(|l| Self::available(&l.id)).map(|l| a.string(&l.to_string()).into()).collect();
         Ok(a.array_from_slice(&found).into())

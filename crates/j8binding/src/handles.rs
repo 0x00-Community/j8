@@ -79,7 +79,8 @@ impl Bytes {
 impl<'scope> IntoJs<'scope> for Bytes {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let len = self.0.len();
-        let data = BufferData::new(self.0.into(), None, false);
+        let charge = a.charge_external(len)?;
+        let data = BufferData::new(self.0.into(), None, false, charge);
         let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).expect("Uint8 is a typed array kind");
         let view = ViewData { buffer, offset: 0, length: Some(len) };
@@ -114,7 +115,7 @@ impl<'scope, T: serde::de::DeserializeOwned> FromJs<'scope> for Json<T> {
 impl<'scope, T: serde::Serialize> IntoJs<'scope> for Json<T> {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let text = serde_json::to_string(&self.0).map_err(|e| a.throw(ErrorKind::Type, &alloc::format!("cannot write this value: {e}")))?;
-        let s = a.string(&text);
+        let s = a.try_string(&text)?;
         Self::json(a, "parse", s.into())
     }
 }

@@ -536,10 +536,6 @@ impl DateTimeFormats {
         settings.resolved(a)
     }
 
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
-    }
-
     fn this_time<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<f64, Error> {
         match this.as_object().map(|o| match o.borrow().kind {
             ObjectKind::Date(t) => Some(t),

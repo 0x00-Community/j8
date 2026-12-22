@@ -6,7 +6,7 @@ j8 是**用 Rust 从头写的 JavaScript 引擎**。除了解析器用 [oxc](htt
 它照着 V8 的分层来：
 
 ```text
-JS 源码 ─ oxc 解析 ─ j8compiler ─▶ V8 Ignition 字节码 ─ j8executor 解释 ─┐
+JS 源码 ─ oxc 解析 ─ j8compiler ─▶ j8 字节码 ─ j8executor 解释 ───────────┐
                                                                          ├─▶ 结果
                        热函数 / 热循环 ─ j8jit 推测式编译 ─▶ 机器码 ─────┘
 ```
@@ -17,7 +17,7 @@ JS 源码 ─ oxc 解析 ─ j8compiler ─▶ V8 Ignition 字节码 ─ j8execu
 |---|---|
 | 🦀 **全 Rust** | 解析用 oxc，其余都是自己的代码。 |
 | 🧱 **字节码先行** | 不设 AST 解释层：所有 JS（包括 `eval`、`Function`）都先编成字节码再跑。 |
-| 🔣 **V8 的字节码** | 字节码表、操作数编码、寄存器与帧布局都与 V8 Ignition 逐字节一致，表格直接从 V8 头文件生成。 |
+| 🔣 **一套指令** | 定长 64 位三地址指令，JS 与 WebAssembly 共用，分 generic、guarded、raw 三档；解释器和 JIT 读的是同一批字。 |
 | 🧬 **推测式 JIT** | 依据内联缓存收集的反馈，把字节码建成推测性的 SSA 图：内联、逃逸分析、循环不变量外提、OSR、去优化。 |
 | ♻️ **paragc 堆** | Immix 式块 / 行堆，年轻回收 + 老对象引用计数，标记与清扫并行；`'scope` 品牌生命周期在编译期保证句柄不逃逸。 |
 | 🚫 **没有全局状态** | 不用 `static` 与 `'static`；后台任务借用调用方的数据，多个 Isolate 共用一个线程池。 |
@@ -35,12 +35,11 @@ j8 的主线是 [test262](https://github.com/tc39/test262) 通过率。基线 `t
 | `crates/` | 引擎本身，十几个 crate（见[总体架构](architecture.md)） |
 | `src/` | 门面包 `j8`：按 feature 汇总各 crate，导出绑定宏 |
 | `dune/` | 对标 Node 与 Bun 的运行时，附带 `dunx`（对标 npx / bunx） |
-| `samples/` | 样例宿主与工具：workerd、jumpheap、j8bcdbg、三组基准 |
+| `samples/` | 样例宿主与工具：workerd、jumpheap、三组基准 |
 | `tests/` | 集成测试与 test262 运行器 |
-| `tools/` | `v8bytecodes.py`：从 V8 头文件生成字节码表 |
 | `mdbook/` | 本书 |
 
 ## 发布
 
 全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8compiler`、`j8executor` ……）
-也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 MIT。
+也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 BSD-3-Clause。

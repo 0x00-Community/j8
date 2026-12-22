@@ -49,7 +49,7 @@ The `ValueTag`s: `UNDEFINED`, `NULL`, `BOOL`, `NUMBER`, `UNINIT` (a binding in i
 and environment slots, checked away before reads and writes, it never reaches JS), `LAZY` (a property value computed on
 first read), `STRING`, `SYMBOL`, `BIGINT`, `OBJECT`, `ACCESSOR`, `CONTEXT`.
 
-"Is it a number", "is it an object" are one compare each, without a full decode. Registers, the accumulator,
+"Is it a number", "is it an object" are one compare each, without a full decode. Registers,
 environment slots and property slots all hold the same word, so JIT code reads and writes it directly and a `ValueCell`
 stores it as is.
 

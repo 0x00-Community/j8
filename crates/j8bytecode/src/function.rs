@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::{FeedbackSlotKind, FunctionKind, ScopeType, VariableMode};
+use crate::{Op, ScopeType, VariableMode, WasmRefType};
 
 #[derive(Clone, Debug)]
 pub enum Constant {
@@ -17,6 +17,28 @@ pub enum Constant {
     Class(ClassBoilerplate),
     Declarations(Vec<GlobalDeclaration>),
     Offset(u32),
+    /// A `jtab` table: one offset from the `jtab` instruction per case, `u32::MAX` for a case that falls through.
+    JumpTable(Box<[u32]>),
+    /// Raw 64-bit bits: a WebAssembly `i64` / `f64` constant.
+    Bits(u64),
+    /// A WebAssembly `v128`: a constant, or the lane indices of `i8x16.shuffle`.
+    V128(u128),
+    /// The memory argument of `mem.ld` / `mem.st` and the lane loads and stores.
+    MemArg(WasmMemArg),
+    /// `call.ind`: the table and the signature's type index.
+    Indirect {
+        table: u32,
+        ty: u32,
+    },
+    /// A WebAssembly reference type: of `ref.null`, `ref.test`, `ref.cast`.
+    RefType(WasmRefType),
+    /// The source and target types of `br.cast` / `br.castfail`.
+    Cast {
+        from: WasmRefType,
+        to: WasmRefType,
+    },
+    /// A WebAssembly type index: of `struct.new`, `array.new`, ….
+    Type(u32),
     AsyncIteratorSymbol,
     Reserved,
 }
@@ -31,6 +53,16 @@ impl PartialEq for Constant {
             _ => false,
         }
     }
+}
+
+/// A WebAssembly memory access: which access (`I32Load`, `S128Load8Lane`, …), the memory, the static offset and,
+/// for the lane accesses, the lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WasmMemArg {
+    pub op: Op,
+    pub memory: u32,
+    pub offset: u64,
+    pub lane: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,134 +205,6 @@ pub struct LocalVariable {
 pub struct DebugTable {
     pub statements: Vec<SourcePosition>,
     pub locals: Vec<LocalVariable>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BytecodeArray {
-    pub code: Box<[u8]>,
-    pub constants: Vec<Constant>,
-    pub handlers: Vec<HandlerEntry>,
-    pub positions: Vec<SourcePosition>,
-    pub debug: Option<Box<DebugTable>>,
-    pub parameter_count: u16,
-    pub register_count: u32,
-    pub feedback: Vec<FeedbackSlotKind>,
-    pub new_target_or_generator: Option<i32>,
-}
-
-impl BytecodeArray {
-    pub fn position_at(&self, offset: u32) -> Option<SourcePosition> {
-        let i = self.positions.partition_point(|p| p.offset <= offset);
-        i.checked_sub(1).map(|i| self.positions[i])
-    }
-
-    pub fn statements(&self) -> &[SourcePosition] {
-        self.debug.as_ref().map_or(&[], |d| &d.statements)
-    }
-
-    pub fn locals_at(&self, offset: u32) -> impl Iterator<Item = &LocalVariable> {
-        self.debug.iter().flat_map(|d| &d.locals).filter(move |l| (l.start..l.end).contains(&offset))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SharedFunction {
-    pub name: Box<str>,
-    pub kind: FunctionKind,
-    pub strict: bool,
-    pub length: u16,
-    pub formal_parameters: u16,
-    pub scope: Option<ScopeInfo>,
-    pub source: Option<core::ops::Range<u32>>,
-    pub bytecode: BytecodeArray,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Module {
-    pub functions: Vec<SharedFunction>,
-}
-
-impl Module {
-    pub const MAIN: u32 = 0;
-}
-
-pub struct CreateArrayLiteralFlags;
-
-impl CreateArrayLiteralFlags {
-    pub const FLAGS_MASK: u8 = 0x1f;
-    pub const FAST_CLONE_SUPPORTED: u8 = 1 << 5;
-
-    pub const fn encode(fast_clone: bool, runtime_flags: u8) -> u8 {
-        (runtime_flags & Self::FLAGS_MASK) | if fast_clone { Self::FAST_CLONE_SUPPORTED } else { 0 }
-    }
-}
-
-pub struct CreateObjectLiteralFlags;
-
-impl CreateObjectLiteralFlags {
-    pub const FLAGS_MASK: u8 = 0x1f;
-    pub const FAST_CLONE_SUPPORTED: u8 = 1 << 5;
-
-    pub const fn encode(runtime_flags: u8, fast_clone: bool) -> u8 {
-        (runtime_flags & Self::FLAGS_MASK) | if fast_clone { Self::FAST_CLONE_SUPPORTED } else { 0 }
-    }
-}
-
-pub struct LiteralFlags;
-
-impl LiteralFlags {
-    pub const NO_FLAGS: u8 = 0;
-    pub const IS_SHALLOW: u8 = 1;
-}
-
-pub struct CreateClosureFlags;
-
-impl CreateClosureFlags {
-    pub const PRETENURED: u8 = 1;
-    pub const FAST_NEW_CLOSURE: u8 = 1 << 1;
-
-    pub const fn encode(pretenure: bool, is_function_scope: bool) -> u8 {
-        let fast = !pretenure && is_function_scope;
-        (if pretenure { Self::PRETENURED } else { 0 }) | if fast { Self::FAST_NEW_CLOSURE } else { 0 }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TypeOfLiteral {
-    Number,
-    String,
-    Symbol,
-    Boolean,
-    BigInt,
-    Undefined,
-    Function,
-    Object,
-    Other,
-}
-
-impl From<&str> for TypeOfLiteral {
-    fn from(s: &str) -> Self {
-        match s {
-            "number" => Self::Number,
-            "string" => Self::String,
-            "symbol" => Self::Symbol,
-            "boolean" => Self::Boolean,
-            "bigint" => Self::BigInt,
-            "undefined" => Self::Undefined,
-            "function" => Self::Function,
-            "object" => Self::Object,
-            _ => Self::Other,
-        }
-    }
-}
-
-pub struct StoreLookupSlotFlags;
-
-impl StoreLookupSlotFlags {
-    pub const STRICT: u8 = 1;
-    pub const LOOKUP_HOISTING: u8 = 1 << 1;
-    pub const INITIALIZE_THIS: u8 = 1 << 2;
 }
 
 pub struct ContinuationToken;

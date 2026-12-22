@@ -23,7 +23,7 @@ j8 = "0.4"                                          # 缺省 feature `runtime`�
 | `j8::executor::Executor` | 字节码执行器；`with_tier` 加 JIT |
 | `j8::Promise<T>` | 在 Rust 里 await 的 JS promise |
 | `j8::Glue` | `Glue::spawn` / `Glue::settle`：手工做的 promise |
-| `j8::NATIVE` | `"__j8_native"`，隐藏注册表对象的名字 |
+| `j8::Glue::natives` / `Glue::seal` | realm 的隐藏注册表（没有全局量通向它）/ 装完后把它冻结 |
 
 ## 最小的宿主
 
@@ -35,7 +35,7 @@ use j8::executor::Executor;
 use j8::frame::{Scope, Error, ErrorKind};
 use j8::platform::DefaultPlatform;
 
-/// 碰机器的部分，放在 `__j8_native.env`
+/// 碰机器的部分，放在注册表的 `env` 里
 struct Env;
 
 #[j8::object("env")]
@@ -55,7 +55,7 @@ const PRELUDE: &str = r#"
 (function (native) {
   'use strict';
   globalThis.home = () => native.env.var('HOME');
-})(globalThis.__j8_native);
+})
 "#;
 
 j8::runtime! {
@@ -117,15 +117,15 @@ fn main() -> ExitCode {
 | 段 | 收什么 | 落在哪里 |
 |---|---|---|
 | `globals: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 全局对象：`globalThis.Process` |
-| `modules: [..]` | `#[j8::module("node:x", "x")]` 类型 | `import … from "node:x"` 与 `__j8_native["node:x"]` |
-| `natives: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 隐藏注册表：`__j8_native.env`、`__j8_native.KvStore` |
-| `prelude: EXPR` | 一段 JavaScript（`&'static str`） | 全部装好之后作为脚本跑一次 |
+| `modules: [..]` | `#[j8::module("node:x", "x")]` 类型 | `import … from "node:x"` 与序言里的 `native["node:x"]` |
+| `natives: [..]` | `#[j8::class]` / `#[j8::object]` 类型 | 序言收到的隐藏注册表：`native.env`、`native.KvStore` |
+| `prelude: EXPR` | 一段 JavaScript（`&'static str`） | 全部装好之后求值一次：一个函数表达式，j8 用注册表调用它 |
 
 JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 类型名。方法名转成 camelCase（`exists_sync` ⇒ `existsSync`），
 除非 `#[js(name = "…")]` 另有指定。
 
-`__j8_native` 是全局对象上不可枚举的属性。用户代码仍然拿得到它，所以只当作「随手碰不到」，不是安全边界。惯用的序言形状是
-一个接收它的 IIFE：
+注册表放在 realm 的宿主槽里，不在全局对象上：没有属性、原型或绑定通向它，`eval`、`import()` 和从 `globalThis` 出发的遍历
+都找不到它。序言是一个函数表达式（不是调用），j8 用注册表调用它：
 
 ```js
 (function (native) {
@@ -133,8 +133,14 @@ JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 
   const { clock, Timer } = native;        // Rust 里绑定的原生对象
   globalThis.setTimeout = (f, ms) => { /* … */ };
   native.runMain = (file) => { /* … */ }; // 宿主调用的入口
-})(globalThis.__j8_native);
+})
 ```
+
+序言从注册表拿到的东西，只和序言保管得一样私密：别存到用户代码读得到的地方，也别经用户代码能替换的方法去调用
+（`Function.prototype.call`、`Array.prototype.map` ……）。全部装好后，`Glue::seal(a, Glue::natives(a))` 把注册表和其中的
+普通对象的原型设为 null 并冻结。胶水是 ES 模块的宿主用 `rt.boot_module(text, file)`（`ScriptKind::Entry`）启动它：同步求值，再用注册表调用缺省导出，
+返回的 promise 被拒绝就是启动失败。入口模块不能有静态导入，它的模块记录是私有的：没有说明符解析得到它，脚本事先在同一路径
+载入的模块也不会被拿来代替它。
 
 长序言可以拆成几个文件，用 `concat!(include_str!("a.js"), include_str!("b.js"))` 拼起来（`dune/src/node/mod.rs` 就是这样）。
 
@@ -152,11 +158,10 @@ rt.set("process.env", std::env::vars().collect::<BTreeMap<_, _>>())?; // map ⇒
 
 ### 调用序言里的入口
 
-把函数挂到 `__j8_native` 上，再 `eval` 一个对它的调用；参数要写成 JS 字符串字面量（见 dune 的 `Session::quote`）：
+把函数挂到注册表上，用 `rt.call_native` 调用它；参数经 `IntoJs` 转换：
 
 ```rust,ignore
-let call = format!("__j8_native.runMain({})", quote(file));
-rt.eval(&call, file)?;
+rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 
@@ -185,7 +190,7 @@ Error: boom
 - `stack` 照 TC39 提案是 `Error.prototype` 上的访问器属性（V8 则给每个错误各放一个）：读的时候按错误当时的 `name` 和 `message` 生成；赋一个字符串会在实例上放一个自有的 `stack` 挡在前面。`Error.stackTraceLimit`（10，建错误时从 `Error` 本身读）限制帧数；`Error.captureStackTrace(obj)` 给任意对象加上 `stack`。
 - 错误只记下帧（代码、字节码偏移、是否构造调用），函数名、脚本、行列等到读 `stack` 时才查，所以建了没人读的错误不花格式化的开销。
 - `a.stack_trace(limit)` 给出正在运行的 JS 帧，最内层在前，类型是 `CallSite { function, script, line, column, constructor }`（从 1 数，列按 UTF-16 码元；`Display` 按 `stack` 里的样子打印一帧）。`a.stack_text(v)` 取抛出值的 `stack`，没有时取 ToString；`Runtime::exception_text` 用的就是它。
-- 位置来自编译器写在字节码旁的表（`BytecodeArray::positions`，字节码偏移 ⇒ 源码里的字节偏移），和 V8 一样标在语句、调用、`new` 和属性读取上。编译时不算行列：每个加载的脚本把源码和它的代码放在一起（一份 `Arc<str>`，随脚本的函数一起释放），第一次有人问这个脚本里的位置时，才为它建行首表，外加每 4 KB 一个检查点；之后每次查找是一次二分加最多 4 KB 的计数，压成一行的脚本也一样。代价是源码常驻内存，V8 也是这样。
+- 位置来自编译器写在字节码旁的表（`Code::positions`，指令下标 ⇒ 源码里的字节偏移），和 V8 一样标在语句、调用、`new` 和属性读取上。编译时不算行列：每个加载的脚本把源码和它的代码放在一起（一份 `Arc<str>`，随脚本的函数一起释放），第一次有人问这个脚本里的位置时，才为它建行首表，外加每 4 KB 一个检查点；之后每次查找是一次二分加最多 4 KB 的计数，压成一行的脚本也一样。代价是源码常驻内存，V8 也是这样。
 - 还不显示：内置函数的帧、接收者的类型名（`Object.method`）、异步帧、`captureStackTrace` 要隐藏的帧。打开 JIT 时，以编译代码运行的函数可能缺帧，或者指向进入它时的那一行。
 
 ## 在别的运行时上扩展

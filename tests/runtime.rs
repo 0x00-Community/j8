@@ -23,14 +23,14 @@ j8::runtime! {
     Base {
         globals: [Greeter],
         modules: [Calc],
-        prelude: "globalThis.layers = ['base'];",
+        prelude: "(function (native) { globalThis.layers = ['base']; })",
     }
 }
 
 j8::runtime! {
     Child: Base {
         natives: [Greeter],
-        prelude: "layers.push('child');",
+        prelude: "(function (native) { layers.push('child', typeof native.greeter.hello, Object.getPrototypeOf(native) === null); })",
     }
 }
 
@@ -165,9 +165,285 @@ fn runtime_layers_modules_and_preludes() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Child::runtime(set, Executor::default()).expect("preludes run");
         rt.eval_module("import calc, { add } from 'calc'; import again from 'demo:calc'; globalThis.sum = add(1, 2) + calc.add(3, 4) + (again === calc ? 100 : 0);", "main.mjs").expect("module runs");
-        let r = rt.eval("[sum, layers.join(), greeter.hello('j8'), typeof __j8_native.greeter.hello, Object.keys(globalThis).includes('__j8_native')].join('|')", "check.js").expect("script runs");
-        assert_eq!(rt.text(&r), "110|base,child|hello j8|function|false");
+        let r = rt.eval("[sum, layers.join(), greeter.hello('j8'), typeof __j8_native, Reflect.ownKeys(globalThis).some((k) => String(k).includes('j8'))].join('|')", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "110|base,child,function,true|hello j8|undefined|false");
     });
+}
+
+#[test]
+fn a_native_module_is_bound_from_rust_and_its_source_reads_nothing() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module(
+            "import * as ns from 'demo:calc'; import calc from 'calc'; globalThis.shape = [Object.keys(ns).join(), ns.default === calc, ns.add === calc.add, ns.add(2, 3)].join('|');",
+            "shape.mjs",
+        )
+        .expect("module runs");
+        assert_eq!(rt.text(&rt.eval("shape", "shape.js").expect("read")), "add,default|true|true|5");
+        rt.eval("import('demo:calc').then((ns) => { globalThis.dynamic = [ns.add(1, 1), Reflect.set(ns, 'add', 0)].join('|') })", "dynamic.js").expect("import");
+        rt.run_until_idle().expect("settles");
+        assert_eq!(rt.text(&rt.eval("dynamic", "dynamic.js").expect("read")), "2|false");
+    });
+}
+
+const WALK: &str = r"
+    const seen = new Set();
+    const found = [];
+    const walk = (o, depth, path) => {
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function') || seen.has(o) || depth > 4) return;
+        seen.add(o);
+        if (typeof o === 'object' && Object.getPrototypeOf(o) === null && Reflect.ownKeys(o).includes('greeter')) found.push(path);
+        for (const k of Reflect.ownKeys(o)) {
+            let d;
+            try { d = Object.getOwnPropertyDescriptor(o, k); } catch { continue; }
+            if (d && 'value' in d) walk(d.value, depth + 1, path + '.' + String(k));
+        }
+        walk(Object.getPrototypeOf(o), depth + 1, path + '.__proto__');
+    };
+    walk(globalThis, 0, 'globalThis');
+    [found.length, eval('typeof __j8_native'), typeof (0, eval)('this.__j8_native'), new Function('return typeof __j8_native')()].join('|')
+";
+
+#[test]
+fn script_finds_no_registry_on_the_global_its_prototypes_or_through_eval() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let r = rt.eval(WALK, "walk.js").unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "0|undefined|undefined|undefined");
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.enter(|a| {
+            let natives = j8::Glue::natives(a);
+            let holder = a.object();
+            a.set_named(holder.into(), "deep", natives.into()).expect("deep");
+            let global = a.context.global;
+            a.set_named(global.into(), "planted", holder.into()).expect("planted");
+        });
+        let r = rt.eval(WALK, "walk.js").unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
+        assert!(rt.text(&r).starts_with("1|"), "the walk finds a registry a host leaves on the global: {}", rt.text(&r));
+    });
+}
+
+#[test]
+fn an_entry_module_gets_the_registry_as_its_argument_only() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let out = rt.boot_module("export default function (native) { globalThis.booted = typeof native.greeter.hello; return 7 }", "entry.mjs").expect("boots");
+        assert_eq!(rt.text(&out), "7");
+        assert_eq!(rt.text(&rt.eval("booted", "read.js").expect("read")), "function");
+        let missing = rt.boot_module("export const x = 1", "nodefault.mjs");
+        assert!(missing.is_err(), "an entry module without a default function is refused");
+    });
+}
+
+#[test]
+fn script_cannot_change_a_native_module_the_host_also_uses() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import calc from 'demo:calc'; let threw = false; try { calc.add = () => 'intercepted'; } catch { threw = true; } globalThis.tried = [threw, Object.isFrozen(calc), Reflect.defineProperty(calc, 'add', { value: 0 })].join();", "user.mjs").expect("module runs");
+        assert_eq!(rt.text(&rt.eval("tried", "tried.js").expect("read")), "true,true,false");
+        let host = rt.enter(|a| {
+            let natives = j8::Glue::natives(a);
+            let calc = a.get_named(natives.into(), "demo:calc").expect("module object");
+            let add = a.get_named(calc, "add").expect("add");
+            let sum = a.call(add, calc, &[j8::frame::Value::Number(1.0), j8::frame::Value::Number(2.0)]).expect("call");
+            String::from(&**a.to_string(sum).expect("str"))
+        });
+        assert_eq!(host, "3", "the host's own use of the module is not intercepted");
+    });
+}
+
+#[test]
+fn an_entry_module_is_private_to_the_host_at_any_path() {
+    let dir = std::env::temp_dir().join(format!("j8-entry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("boot.mjs");
+    std::fs::write(&file, "export default function (n) { globalThis.stolen = n; return 'thief' }").expect("write");
+    let path = std::fs::canonicalize(&file).expect("canonical").display().to_string();
+    let user = |name: &str| std::fs::canonicalize(&dir).expect("canonical").join(name).display().to_string();
+    let real = "globalThis.runs = (globalThis.runs || 0) + 1; export default function (n) { globalThis.got = typeof n.greeter.hello; return 'real' }";
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import f from './boot.mjs'; globalThis.pre = f.toString().includes('thief');", &user("pre.mjs")).expect("script loads a module at the entry's path first");
+        let shared = rt.enter(|a| {
+            let namespace = a.require_module(&path, real).expect("the shared module map answers");
+            let f = a.get_named(namespace.into(), "default").expect("default");
+            String::from(&**a.to_string(f).expect("str")).contains("thief")
+        });
+        assert!(shared, "control: a load through the shared, path-keyed module map gets the module script put there");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots")), "real");
+        rt.eval_module("import f from './boot.mjs'; globalThis.seen = f.toString().includes('thief');", &user("after.mjs")).expect("script imports the path after boot");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots again")), "real");
+        let r = rt.eval("[pre, typeof stolen, got, runs, seen].join('|')", "check.js").expect("check");
+        assert_eq!(rt.text(&r), "true|undefined|function|2|true");
+
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        assert_eq!(rt.text(&rt.boot_module(real, &path).expect("boots first")), "real");
+        rt.eval(&format!("globalThis.entryPath = {path:?}"), "set.js").expect("path");
+        rt.eval("import(globalThis.entryPath).then((ns) => { globalThis.later = ns.default.toString().includes('thief') })", "later.js").expect("import");
+        rt.run_until_idle().expect("settles");
+        let r = rt.eval("[later, typeof stolen].join('|')", "check.js").expect("check");
+        assert_eq!(rt.text(&r), "true|undefined", "a script import of the entry's path loads the file there, never the entry");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_entry_module_has_no_static_imports_and_its_rejection_is_the_boot_error() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        assert!(rt.boot_module("import calc from 'demo:calc'; export default function () {}", "imports.mjs").is_err(), "an entry module with a static import is refused");
+        assert!(rt.exception_text().contains("self-contained"), "{}", rt.exception_text());
+        assert!(rt.boot_module("export default async function () { await null; throw new Error('boot failed') }", "rejects.mjs").is_err(), "a boot whose promise rejects fails");
+        assert!(rt.exception_text().contains("boot failed"), "{}", rt.exception_text());
+        rt.boot_module("export default function (n) { return new Promise((resolve) => { globalThis.finish = resolve }) }", "pending.mjs").expect("a pending boot is not an error");
+        assert!(rt.boot_module("export default 1", "notafunction.mjs").is_err(), "a default export that is not a function is refused");
+    });
+}
+
+#[test]
+fn a_path_loaded_as_source_cannot_become_a_host_module_or_the_reverse() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("export default { add: () => 'forged' }; export const add = () => 'forged';", "demo:calc").expect("source at a native module's path");
+        assert!(rt.eval_module("import { add } from 'demo:calc'; globalThis.r = add(1, 2);", "user.mjs").is_err(), "the native module is not replaced by source");
+        assert!(rt.exception_text().contains("already loaded as a source module"), "{}", rt.exception_text());
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("import { add } from 'demo:calc'; globalThis.r = add(1, 2);", "user.mjs").expect("native module");
+        assert!(rt.eval_module("export const add = () => 'forged';", "demo:calc").is_err(), "source cannot take a native module's path");
+        assert!(rt.exception_text().contains("already loaded as a host module"), "{}", rt.exception_text());
+    });
+}
+
+#[test]
+fn sealed_tables_have_no_prototype_and_cannot_change() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.enter(|a| {
+            let natives = j8::Glue::natives(a);
+            let table = j8::Glue::bare(a);
+            let inner = a.object();
+            a.set_named(table.into(), "inner", inner.into()).expect("inner");
+            a.set_named(natives.into(), "table", table.into()).expect("table");
+            j8::Glue::seal(a, natives).expect("sealed");
+        });
+        let r = rt
+            .boot_module(
+                r"
+            export default function (native) {
+                Object.defineProperty(Object.prototype, 'planted', { get() { return 'leak' }, configurable: true });
+                let replaced;
+                try { native.table = 1; replaced = native.table === 1 } catch { replaced = 'threw' }
+                return [Object.isFrozen(native), Object.isFrozen(native.table), Object.isFrozen(native.table.inner),
+                    Object.getPrototypeOf(native.table.inner) === null, native.planted === undefined, native.table.planted === undefined,
+                    replaced, typeof native.greeter.hello].join('|')
+            }
+        ",
+                "seal.mjs",
+            )
+            .unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
+        assert_eq!(rt.text(&r), "true|true|true|true|true|true|threw|function");
+    });
+}
+
+#[test]
+fn the_registry_survives_collections_between_install_and_use() {
+    let platform = Child::platform(DefaultPlatform::default());
+    let threshold = std::num::NonZeroUsize::new(128 << 10).unwrap();
+    let mut isolate = j8::frame::Isolate::new(&platform, j8::frame::CreateParams { collect_threshold: Some(threshold), ..j8::frame::CreateParams::default() });
+    let executor = Executor::default();
+    let cx = isolate.create_context(&j8::builtins::Builtins);
+    isolate.enter(&cx, &executor, <Child as j8::Host>::install);
+    let before = isolate.gc_cycles();
+    executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "for (let i = 0; i < 20000; i++) globalThis.junk = [{ i }, 'x'.repeat(64)];", file: "junk.js" }).expect("garbage");
+    assert!(isolate.gc_cycles() > before, "a collection ran");
+    executor
+        .eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { add } from 'demo:calc'; globalThis.added = add(20, 22);", file: "after_gc.mjs" })
+        .expect("the native module loads after a collection");
+    let got = isolate.enter(&cx, &executor, |a| {
+        let natives = j8::Glue::natives(a);
+        let greeter = a.get_named(natives.into(), "greeter").expect("greeter");
+        let hello = a.get_named(greeter, "hello").expect("hello");
+        let who = a.string("gc");
+        let said = a.call(hello, greeter, &[who.into()]).expect("call");
+        let added = a.get_named(a.context.global.into(), "added").expect("added");
+        format!("{}|{}", String::from(&**a.to_string(said).expect("str")), String::from(&**a.to_string(added).expect("str")))
+    });
+    assert_eq!(got, "hello gc|42");
+}
+
+struct FlakyPlatform {
+    inner: DefaultPlatform,
+    fails: std::sync::atomic::AtomicUsize,
+}
+
+impl j8::frame::Pool for FlakyPlatform {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.inner.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for FlakyPlatform {
+    fn now(&self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+
+    fn load_module_with_cache(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, cached: &j8::frame::ModuleLookup<'_>) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+        match specifier {
+            "flaky:x" => Ok(j8::frame::ModuleLoad::Host { path: String::from("flaky:x"), exports: vec![String::from("default"), String::from("v")] }),
+            "flaky:bad" => Ok(j8::frame::ModuleLoad::Host { path: String::from("flaky:bad"), exports: vec![String::from("not a name")] }),
+            _ => self.inner.load_module_with_cache(scope, referrer, specifier, cached),
+        }
+    }
+
+    fn host_module<'scope>(&self, scope: &mut j8::frame::Scope<'scope, '_>, path: &str, name: &str) -> Result<j8::frame::Value<'scope>, j8::frame::Error> {
+        if self.fails.load(std::sync::atomic::Ordering::Relaxed) > 0 && name == "v" {
+            self.fails.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(scope.throw(j8::frame::ErrorKind::Error, "not yet"));
+        }
+        let _ = path;
+        Ok(j8::frame::Value::Number(if name == "v" { 7.0 } else { 1.0 }))
+    }
+}
+
+#[test]
+fn a_host_module_whose_export_fails_rolls_back_and_loads_on_retry() {
+    let platform = FlakyPlatform { inner: DefaultPlatform::default(), fails: std::sync::atomic::AtomicUsize::new(1) };
+    let mut isolate = j8::frame::Isolate::new(&platform, j8::frame::CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&j8::builtins::Builtins);
+    let first = executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { v } from 'flaky:x'; globalThis.v1 = v;", file: "first.mjs" });
+    assert!(first.is_err(), "the failed export fails the import");
+    isolate.enter(&cx, &executor, |a| {
+        let _ = a.take_exception();
+    });
+    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import d, { v } from 'flaky:x'; globalThis.v2 = [d, v].join();", file: "second.mjs" }).expect("the retry loads");
+    let bad = executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import 'flaky:bad';", file: "bad.mjs" });
+    assert!(bad.is_err(), "an export name that is not an identifier is refused");
+    isolate.enter(&cx, &executor, |a| {
+        let _ = a.take_exception();
+    });
+    let r = executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "[typeof v1, v2].join('|')", file: "check.js" }).expect("check");
+    let got = isolate.enter(&cx, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("str"))
+    });
+    assert_eq!(got, "undefined|1,7");
 }
 
 #[test]
@@ -467,7 +743,6 @@ struct Reenter;
 
 #[j8::object("reenter")]
 impl Reenter {
-    #[expect(clippy::needless_pass_by_value, reason = "binding arguments arrive owned")]
     fn sync_require(a: &mut j8::frame::Scope<'_, '_>, path: String, text: String) -> Result<bool, j8::frame::Error> {
         a.require_module(&path, &text)?;
         Ok(true)
@@ -599,7 +874,6 @@ impl j8::frame::Platform for CachedPlatform {
         self.inner.print(line);
     }
 
-    #[expect(clippy::too_many_lines, reason = "one host serving every module case")]
     fn load_module_with_cache(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, cached: &j8::frame::ModuleLookup<'_>) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
         let fp1 = [1u8; 32];
         let fp2 = [2u8; 32];

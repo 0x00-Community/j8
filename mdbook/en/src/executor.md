@@ -1,6 +1,6 @@
 # Executor: interpreting bytecode
 
-`crates/j8executor` runs [V8 bytecode](bytecode.md): `Executor<'p>` is the execution entry, and the event loops live
+`crates/j8executor` runs [j8 bytecode](bytecode.md): `Executor<'p>` is the execution entry, and the event loops live
 here too. It is j8's last layer for now: it always carries the [compiler](compiler.md), and scripts, modules and `eval` /
 `Function` are all compiled to bytecode before they run.
 
@@ -21,35 +21,24 @@ executor serves one isolate only; isolates share compiled code through a `CodeCa
   `--stack-size`). It runs where host code calls into JS (`Invoke` call / construct / resume), at each Proxy trap
   lookup, and in the recursive steps above. The thread that enters the isolate needs that much stack free below the
   point of entry, plus some room for the host function that is running when the check fails: 1 MiB with the default.
-- **One register file** shared by all frames. A frame owns a stretch of it: the receiver, the formal parameters, the
-  registers from r0. Register operands in the bytecode are V8 frame slots (r0 is −7, the receiver +2, the context −1,
-  the closure −2) and are mapped onto that stretch at load time.
-- **Contexts** are heap `Env`s: registers and the accumulator carry them as `Value::context` words between
-  `CreateFunctionContext` / `PushContext` / `PopContext`.
+- **One value stack** shared by all frames. A frame is a window of it from its `base`: `r0` the callee, `r1` the
+  receiver, the parameters, then locals and temporaries. A call's window is the caller's topmost live registers, so the
+  callee's frame starts where the caller put the callee and arguments, and nothing is copied.
+- **Contexts** are heap `Env`s held in registers as `Value::context` words; `ctx.fn` / `ctx.block` / `ctx.catch` /
+  `ctx.with` create them, `ctx.of` reads a closure's.
 
-## Threaded code
+## The interpreter loop
 
-A function's bytecode is decoded once, at load time, and every decoded instruction carries the **handler** that runs
-it (`Handler` in `threaded.rs`):
+`interp.rs` is one `match` arm per operation, generic tier. `Executor::run` fetches the next 64-bit word of the running
+frame and calls `step`, which reads `d`, `a`, `b` relative to the frame's `base`. It leaves the inner loop when the
+frame changes (calls and returns), after a collection (code may have moved), on an exception, or when the execution
+ends. Before running a `TypeHistory` instruction it records the operand types in the instruction's feedback entry.
 
-```text
-handler(cx, pc, regs, acc)  ─ done ─▶  jumps straight to the next instruction's handler
-```
-
-Handlers get the hot state (the instruction, the frame's r0, the accumulator) in machine registers. With a nightly
-compiler the jump is a guaranteed tail call (`become`; `build.rs` turns on `cfg(tail_calls)` when it sees a nightly);
-on stable it returns to the loop in `Executor::run`, which calls the next one.
-
-Hot bytecodes have handlers of their own; the rest, and hot ones off their fast path, go through `slow`, which syncs the
-state and runs the general `Executor::step`. The chain is left when the frame changes (calls and returns), on an
-exception, or when the execution ends.
-
-The handler sits in a `Cell`: the [debugger](debugger.md) swaps it for a breakpoint and swaps it back, with no check on
-the instructions it leaves alone.
+A breakpoint is a flag per instruction (`armed`), checked only when a [debugger](debugger.md) is attached.
 
 ## Inline caches
 
-`ic.rs`: one cache per `GetNamedProperty` / `SetNamedProperty` / `DefineNamedOwnProperty` site.
+`ic.rs`: one cache per `get.named` / `set.named` / `def.named` site.
 
 - **Keyed only by shape address**: the GC moves objects, so a cache must not hold object pointers; it also holds a
   `Weak` so a recognized address is not reused by another shape.
@@ -81,8 +70,8 @@ restores the context register and jumps to the handler, otherwise it unwinds to 
 
 ## Generators and async
 
-Generators, async functions and async generators share the same bytecodes (`SuspendGenerator` / `ResumeGenerator` /
-`SwitchOnGeneratorState`); suspending saves the registers into the generator object. `await` drives the coroutine
+Generators, async functions and async generators share the same instructions (`gen.suspend` / `gen.resume` /
+`gen.switch`); suspending saves the registers into the generator object. `await` drives the coroutine
 through `j8framework`'s promise machinery; after a script, the microtask queue is drained.
 
 ## ES modules
@@ -113,14 +102,13 @@ let executor = Executor::default().with_cache(Arc::clone(&code));
 
 | When | Call |
 |---|---|
-| a call is about to run a frame from its first instruction (asked every 64 calls) | `Tier::enter` |
-| a `JumpLoop` has been taken many times | `Tier::osr` |
-| a frame continues mid-way (after a pause, or a hand-over from machine code) | `Tier::resume` |
-| an ordinary call between compiled functions, without an interpreter frame | `Tier::call` |
+| a call is about to run a frame from its first instruction and the function is hot (`Tier::threshold`) | `Tier::enter` |
+| a `jloop` / `loopinc` back edge has been taken often enough | `Tier::osr` |
+| a WebAssembly function is hot | the `WasmTier` from `Tier::wasm` |
 
 `Interpret` means interpret as usual; `Resumed` means machine code ran and the frames were set with `Entry::resume`, so
 the interpreter continues with the top one; `Threw` means the machine code threw. `jit.rs` defines everything a JIT sees:
-the decoded bytecode and its feedback (`Function`), the frame about to run (`Entry`), and how machine code hands an
+the function, its code and feedback (`Function`), the frame about to run (`Entry`), and how machine code hands an
 execution back (`DeoptFrame`).
 
 ## Use

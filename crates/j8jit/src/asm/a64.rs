@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 
 #[cfg(windows)]
 use super::R11;
-use super::{Alu, Cc, Label, R, RAX, RBP, RDX, RSP, SAVED, SAVED_END};
+#[cfg(windows)]
+use super::RSP;
+use super::{Alu, Cc, Label, R, RAX, RBP, RDX, SAVED, SAVED_END};
 
 type H = u32;
 
@@ -26,8 +28,10 @@ enum Fix {
 
 #[derive(Clone, Copy)]
 enum Cond {
+    #[cfg(windows)]
     Eq = 0,
     Ne = 1,
+    #[cfg(windows)]
     Hs = 2,
 }
 
@@ -199,9 +203,12 @@ impl Asm {
     fn alu(&mut self, op: Alu, w: bool, d: H, n: H, m: H) {
         let s = sf(w);
         match op {
+            #[cfg(windows)]
             Alu::Add => self.put(s | 0x2B00_0000 | m << 16 | n << 5 | d),
+            #[cfg(windows)]
             Alu::Sub => self.put(s | 0x6B00_0000 | m << 16 | n << 5 | d),
             Alu::Cmp => self.put(s | 0x6B00_0000 | m << 16 | n << 5 | ZR),
+            #[cfg(windows)]
             Alu::And => self.put(s | 0x6A00_0000 | m << 16 | n << 5 | d),
             Alu::Or => {
                 self.put(s | 0x2A00_0000 | m << 16 | n << 5 | d);
@@ -212,7 +219,9 @@ impl Asm {
 
     fn cond(cc: Cc) -> Cond {
         match cc {
+            #[cfg(windows)]
             Cc::Ae => Cond::Hs,
+            #[cfg(windows)]
             Cc::E => Cond::Eq,
             Cc::Ne => Cond::Ne,
         }
@@ -238,14 +247,11 @@ impl Asm {
         self.mem(Mem::X, false, hw(src), hw(base), disp);
     }
 
-    pub fn lea(&mut self, dst: R, base: R, disp: i32) {
-        self.add_imm(hw(dst), hw(base), i64::from(disp));
-    }
-
     pub fn alu_rr(&mut self, op: Alu, w: bool, dst: R, src: R) {
         self.alu(op, w, hw(dst), hw(dst), hw(src));
     }
 
+    #[cfg(windows)]
     pub fn alu_ri(&mut self, op: Alu, w: bool, dst: R, imm: i32) {
         let d = hw(dst);
         let v = i64::from(imm);
@@ -274,6 +280,7 @@ impl Asm {
         self.alu(Alu::Cmp, w, ZR, T0, T1);
     }
 
+    #[cfg(windows)]
     pub fn test_rr(&mut self, w: bool, a: R, b: R) {
         self.alu(Alu::And, w, ZR, hw(a), hw(b));
     }
@@ -289,12 +296,6 @@ impl Asm {
         let at = self.here();
         self.put(0x1400_0000);
         self.fixups.push((at, l, Fix::Jump));
-    }
-
-    pub fn call_r(&mut self, r: R) {
-        self.put(0xD63F_0000 | hw(r) << 5);
-        self.mov(hw(RAX), RET0);
-        self.mov(hw(RDX), RET1);
     }
 
     pub fn call_abs(&mut self, target: u64) -> usize {

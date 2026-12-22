@@ -1,19 +1,23 @@
 extern crate alloc;
+extern crate self as j8bytecode;
 
-mod codec;
+mod asm;
+mod code;
 mod function;
+mod insn;
+mod isa;
 mod v8;
-mod wasm;
 mod wasm_module;
 
-pub use codec::{BytecodeError, Decoded, Decoder, Encoder, Opcode, OperandScale, OperandSize, OperandValue, Operands};
+pub use asm::{Asm, AsmError};
+pub use code::{Code, Function, Kind, KindMap, Unit};
 pub use function::{
-    ArrayBoilerplate, BytecodeArray, CatchPrediction, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, ContinuationToken, CreateArrayLiteralFlags, CreateClosureFlags,
-    CreateObjectLiteralFlags, DebugTable, EvalDeclaration, GlobalDeclaration, HandlerEntry, LiteralFlags, LiteralValue, LocalVariable, MemberKind, Module, ObjectBoilerplate, ScopeInfo,
-    SharedFunction, SourcePosition, StoreLookupSlotFlags, TemplateObject, TypeOfLiteral, VariableRole,
+    ArrayBoilerplate, CatchPrediction, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, ContinuationToken, DebugTable, EvalDeclaration, GlobalDeclaration, HandlerEntry,
+    LiteralValue, LocalVariable, MemberKind, ObjectBoilerplate, ScopeInfo, SourcePosition, TemplateObject, VariableRole, WasmMemArg,
 };
-pub use v8::{Bytecode, FeedbackSlotKind, FunctionKind, ImplicitRegisterUse, Intrinsic, NativeContextIndex, OperandType, OperandTypeInfo, Register, Runtime, ScopeType, VariableMode};
-pub use wasm::{WasmBytecode, WasmOperandType};
+pub use insn::{Arg, Ext, FeedbackKind, Fmt, Insn, InsnError, OpSpec, Tier, Tiers};
+pub use isa::Op;
+pub use v8::{FunctionKind, Intrinsic, NativeContextIndex, Runtime, ScopeType, VariableMode};
 pub use wasm_module::{
     WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler,
     WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,

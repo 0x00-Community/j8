@@ -19,6 +19,7 @@ mod array;
 mod asyncgen;
 mod bigint;
 mod buffer;
+mod charged;
 mod collections;
 mod date;
 mod dfa;
@@ -186,21 +187,22 @@ struct LocaleJoin;
 impl LocaleJoin {
     fn join<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, len: f64, args: &[Value<'scope>]) -> Result<alloc::string::String, Error> {
         let passed: alloc::vec::Vec<Value<'scope>> = (0..LOCALE_ARGS).map(|i| args.at(i)).collect();
-        let mut out = alloc::string::String::new();
+        let mut out = j8framework::TextBuilder::new();
         let mut k = 0.0;
         while k < len {
             if k > 0.0 {
-                out.push(',');
+                out.push(',').map_err(|_| a.string_too_long())?;
             }
             let v = a.get_index(o.into(), k)?;
             if !v.is_nullish() {
                 let f = a.get_named(v, "toLocaleString")?;
                 let s = a.call(f, v, &passed)?;
-                out.push_str(&a.to_string(s)?);
+                let s = a.to_string(s)?;
+                out.push_js(&s).map_err(|_| a.string_too_long())?;
             }
             k += 1.0;
         }
-        Ok(out)
+        Ok(out.into_string())
     }
 }
 

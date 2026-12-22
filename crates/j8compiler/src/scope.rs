@@ -509,6 +509,8 @@ pub(crate) struct Resolver<'a> {
     pub suspends: HashMap<u32, u32>,
     pub suspend_count: u32,
     async_generator: bool,
+    /// The symbols assigned in exactly one place (`for` counters, see `Compiler::counter`).
+    pub written_once: HashSet<oxc_syntax::symbol::SymbolId>,
 }
 
 impl<'a> Resolver<'a> {
@@ -535,6 +537,7 @@ impl<'a> Resolver<'a> {
             suspends: HashMap::new(),
             suspend_count: 0,
             async_generator: false,
+            written_once: HashSet::new(),
         };
         let mut n = 0;
         for level in outer.unwrap_or(&[]).iter().rev() {
@@ -896,7 +899,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "one match over the statement kinds")]
     fn statement(&mut self, s: &'a Statement<'a>) {
         match s {
             Statement::ExpressionStatement(e) => self.expr(&e.expression),

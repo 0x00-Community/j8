@@ -1,10 +1,9 @@
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::Range;
 use j8framework::ValueKind;
 
-use j8framework::{Backing, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Value, ViewData};
+use j8framework::{Backing, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, TextBuilder, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -59,6 +58,18 @@ impl Typed {
         Ok(ObjectData { kind: ObjectKind::TypedArray(kind, ViewData { buffer, offset: 0, length: Some(len) }), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc))
     }
 
+    /// As [`Typed::create`], for the constructor called straight from running code with a length, which keeps no value but `proto` (see
+    /// [`Scope::charge_external_holding`]).
+    fn create_collecting<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, proto: JsObject<'scope>, len: usize) -> Result<JsObject<'scope>, Error> {
+        let Some(bytes) = len.checked_mul(kind.size()) else { return Err(a.throw(ErrorKind::Range, "Invalid typed array length")) };
+        Buffers::check_size(a, bytes, None)?;
+        let mut held = [Value::from(proto)];
+        let charge = a.charge_external_holding(bytes, &mut held)?;
+        let proto = held[0].as_object().expect("an object stays an object across a collection");
+        let buffer = Buffers::made(a, a.context.array_buffer_proto, bytes, None, false, charge)?;
+        Ok(ObjectData { kind: ObjectKind::TypedArray(kind, ViewData { buffer, offset: 0, length: Some(len) }), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc))
+    }
+
     fn index_of_kind(kind: ElementKind) -> usize {
         ElementKind::ALL.iter().position(|&k| k == kind).unwrap_or(0)
     }
@@ -74,7 +85,7 @@ impl Typed {
         let Some(src) = first.as_object() else {
             let len = a.to_index(first)?;
             let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
-            return Ok(Self::create(a, kind, proto, len)?.into());
+            return Ok(Self::create_collecting(a, kind, proto, len)?.into());
         };
         if matches!(src.borrow().kind, ObjectKind::ArrayBuffer(_)) {
             let proto = a.proto_from_ctor(new_target, a.context.typed_protos[K])?;
@@ -550,23 +561,24 @@ impl Typed {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
-        let mut out = String::new();
+        let mut out = TextBuilder::new();
         for k in 0..len {
             if k > 0 {
-                out.push_str(&sep);
+                out.push_js(&sep).map_err(|_| a.string_too_long())?;
             }
             let v = a.get_index(o.into(), Self::f(k))?;
             if v != Value::Undefined {
-                out.push_str(&a.to_string(v)?);
+                let s = a.to_string(v)?;
+                out.push_js(&s).map_err(|_| a.string_too_long())?;
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.try_string(out.as_str())?.into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, _, _, len) = Self::validate(a, this)?;
         let joined = crate::LocaleJoin::join(a, o, Self::f(len), args)?;
-        Ok(a.string(&joined).into())
+        Ok(a.try_string(&joined)?.into())
     }
 
     fn elements<'scope>(a: &Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize) -> Vec<Value<'scope>> {

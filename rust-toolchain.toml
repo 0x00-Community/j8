@@ -1,4 +1,5 @@
-# The toolchain CI and the release build with, so a new Rust release does not change lints or formatting by surprise.
+# The toolchain CI builds with, so a new nightly does not change lints or formatting by surprise. mlirpass passes safe
+# extern functions as closures, which 1.100.1 refuses and nightlies from 2026-11-20 on compile.
 [toolchain]
-channel = "1.100.1"
+channel = "nightly-2026-12-17"
 components = ["clippy", "rustfmt"]

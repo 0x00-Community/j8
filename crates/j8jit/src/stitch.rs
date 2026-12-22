@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::stencil::{HoleKind, Stencil, Stencils};
-use j8executor::FrameSlots;
 use j8framework::{Layout, Value, ValueBits};
 
 use crate::asm::{Asm, Label, R8, R9, R15, RAX, RBP, RCX, RDI, RDX, RSI};
@@ -267,7 +266,6 @@ impl Tpl {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn build(&mut self, st: St) {
         match st {
             St::Int(op, checked) => self.int(op, checked),
@@ -1040,7 +1038,6 @@ impl<'g, 't> Stitch<'g, 't> {
         self.a.jmp(l);
     }
 
-    #[expect(clippy::too_many_lines, reason = "one pass over the stencil holes")]
     fn inst(&mut self, b: B, v: V) -> Stitching<()> {
         let op = self.g.op(v).clone();
         match op {
@@ -1196,31 +1193,16 @@ impl<'g, 't> Stitch<'g, 't> {
         Ok(())
     }
 
+    /// `Param(i)`: register `ri` of the window for `i` below the frame's registers, then new.target and the
+    /// constructed `this` from the frame header.
     fn param(&mut self, v: V, i: usize) -> Stitching<()> {
         let d = self.dest(v)?;
-        let (p, r) = (self.g.entry_params, self.g.entry_regs);
-        let below = |s: usize| -8 * i32::try_from(s).unwrap_or(0);
+        let r = self.g.entry_regs;
         let at = |k: usize| 8 * i32::try_from(k).unwrap_or(0);
-        let (base, off) = if i < p {
-            (Some(self.params), at(i))
-        } else if i < p + r {
-            (Some(self.regs), at(i - p))
-        } else {
-            match i - p - r {
-                0 => (Some(self.regs), below(FrameSlots::CONTEXT)),
-                1 => (Some(self.regs), below(FrameSlots::CLOSURE)),
-                2 => (None, Ctx::ACC),
-                3 => (Some(self.regs), below(FrameSlots::NEW_TARGET)),
-                _ => (Some(self.regs), below(FrameSlots::NEW_THIS)),
-            }
-        };
-        match base {
-            Some(slot) => {
-                self.a.load(RCX, RBP, slot);
-                self.a.load(RAX, RCX, off);
-            }
-            None => self.a.load(RAX, R15, off),
-        }
+        // The entry stores the window (its second argument) in `params` and the header (its third) in `regs`.
+        let (slot, off) = if i < r { (self.params, at(i)) } else { (self.regs, at(i - r)) };
+        self.a.load(RCX, RBP, slot);
+        self.a.load(RAX, RCX, off);
         self.a.store(RBP, d, RAX);
         Ok(())
     }
@@ -1286,11 +1268,7 @@ impl<'g, 't> Stitch<'g, 't> {
             }
         };
         for fr in &st.frames {
-            add(&fr.callee, out);
-            fr.params.iter().for_each(|s| add(s, out));
             fr.regs.iter().for_each(|s| add(s, out));
-            add(&fr.context, out);
-            add(&fr.acc, out);
             if let Some((a, b)) = &fr.construct {
                 add(a, out);
                 add(b, out);

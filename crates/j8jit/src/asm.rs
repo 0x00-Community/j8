@@ -4,6 +4,7 @@ pub const RAX: R = 0;
 pub const RCX: R = 1;
 pub const RDX: R = 2;
 pub const RBX: R = 3;
+#[cfg(any(windows, not(target_arch = "aarch64")))]
 pub const RSP: R = 4;
 pub const RBP: R = 5;
 pub const RSI: R = 6;
@@ -19,17 +20,21 @@ pub const R15: R = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cc {
+    #[cfg(windows)]
     Ae = 3,
+    #[cfg(windows)]
     E = 4,
     Ne = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alu {
+    #[cfg(windows)]
     Add = 0,
     Or = 1,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(windows, target_arch = "aarch64"))]
     And = 4,
+    #[cfg(any(windows, not(target_arch = "aarch64")))]
     Sub = 5,
     #[cfg(any(windows, target_arch = "aarch64"))]
     Cmp = 7,

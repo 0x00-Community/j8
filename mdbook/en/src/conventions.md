@@ -22,7 +22,7 @@ j8 has explicit code rules; pull requests follow them.
 - Prefer references, borrows and slices.
 - Coefficients, thresholds and field encodings are named `const`s, ⛔ bare numbers.
 - No provenance in code (measurement dates, machines, commit ids): that goes in commit messages.
-- Reduce code with macros and generators: the bytecode tables come from V8's headers, heap structs use `#[heap]`,
+- Reduce code with macros and generators: the instruction table comes from `#[j8macros::isa]`, heap structs use `#[heap]`,
   bindings use `#[j8::class]`.
 - Source code carries no comments; documentation lives in the READMEs, the guides and this book.
 

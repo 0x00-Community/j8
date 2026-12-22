@@ -2,7 +2,6 @@
 
 | 术语 | 含义 |
 |---|---|
-| **acc（累加器）** | 字节码隐式的结果寄存器，大多数指令读写它 |
 | **Scope** | 带着 `Context` 和执行器进入 isolate 的一次；JS 运算语义挂在它上面（V8 的 `HandleScope` + `Context::Scope`；规范里的 agent） |
 | **Context** | 执行上下文：全局对象与内建原型 |
 | **上下文槽 / Env** | 被闭包捕获的变量所在的堆上环境 |
@@ -16,7 +15,7 @@
 | **ScopeGlobal** | 根（paragc 的），跨多次 `enter` 存活；`B` 标明类型（`ValueBrand`、`ContextBrand`） |
 | **待处理异常** | 抛出的值等待的槽，照 V8；`Error::Exception` 只表示槽里有值 |
 | **IC（内联缓存）** | 每个属性访问点按 shape 缓存的结果 |
-| **Ignition** | V8 的解释器；j8 的字节码与它逐字节一致 |
+| **Ignition** | V8 的解释器及其累加器式字节码，j8 在 0.6 及以前用它 |
 | **Intrinsics** | 往 `Context` 装内建对象的接口，j8builtins 实现 |
 | **Isolate** | 独立的 JS 世界：一个 GC 堆 |
 | **NaN-boxing** | 把非数的值塞进 NaN 位模式的一个 64 位字表示 |
@@ -27,8 +26,8 @@
 | **Realm** | 规范里的领域：一套全局对象与内建；j8 照 V8 叫它 `Context` |
 | **rope** | 字符串拼接的延迟表示：两半加总长 |
 | **Shape（隐藏类）** | 对象属性的布局，相同建法的对象共享 |
-| **短 Star** | `Star0` … `Star15`：不带操作数的单字节寄存器写 |
+| **档位（指令的）** | generic、guarded（`.g`）或 raw（`.r`）：一条指令按哪种语义执行 |
 | **Tier** | 执行器的 JIT 钩子 |
 | **TDZ（暂时性死区）** | `let` / `const` / `class` 初始化之前的区域 |
 | **蹦床（trampoline）** | 每个函数一个跳转，指向它的机器码或解释器 |
-| **`__j8_native`** | 运行时的隐藏注册表对象 |
+| **原生注册表** | 一个 realm 的隐藏对象，装原生对象和原生模块；放在 realm 的宿主槽里，作为参数交给序言 |

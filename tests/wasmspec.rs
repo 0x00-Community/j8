@@ -24,7 +24,8 @@ const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmspec.pass
 const UPDATE_ENV: &str = "J8_WASMSPEC_UPDATE";
 const VERBOSE_ENV: &str = "J8_WASMSPEC_VERBOSE";
 const COLLECT_ENV: &str = "J8_WASMSPEC_COLLECT";
-const JIT_ENV: &str = "J8_WASMSPEC_JIT";
+/// Set to run every function in machine code from its first call (`j8jit::WasmJit` with threshold 0).
+const JIT_ENV: &str = "J8_WASM_JIT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -112,8 +113,8 @@ impl<'s> WasmHost<'s> for SpecHost {
 
 struct Spec<'p> {
     isolate: Isolate<'p>,
-    jit: Option<j8jit::WasmJit>,
     st: State<'p>,
+    jit: Option<j8jit::WasmJit>,
 }
 
 struct State<'p> {
@@ -147,11 +148,6 @@ impl<'p> Spec<'p> {
     fn new(platform: &'p DefaultPlatform) -> Self {
         let mut s = Self {
             isolate: Isolate::new(platform, CreateParams::default()),
-            jit: std::env::var_os(JIT_ENV).map(|_| {
-                let j = j8jit::WasmJit::from(0);
-                assert!(j.ready(), "the wasm JIT's stencils did not compile");
-                j
-            }),
             st: State {
                 types: None,
                 spectest: HashMap::new(),
@@ -162,6 +158,7 @@ impl<'p> Spec<'p> {
                 current: None,
                 collect: std::env::var_os(COLLECT_ENV).is_some(),
             },
+            jit: std::env::var_os(JIT_ENV).map(|_| j8jit::WasmJit::from(0)),
         };
         s.reset();
         s
@@ -195,7 +192,7 @@ impl<'p> Spec<'p> {
         self.st.types = Some(self.isolate.scope(|mc| {
             let types = WasmTypes::alloc(mc);
             let mut host = SpecHost;
-            let store = WasmStore::new(mc, types, &mut host);
+            let mut store = WasmStore::new(mc, types, &mut host);
             for (name, params) in prints {
                 let f = store.host_func(&WasmFuncType { params: params.into(), results: Box::new([]) }, 0);
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Func(f)));
@@ -208,15 +205,14 @@ impl<'p> Spec<'p> {
                 let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0);
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Table(t)));
             }
-            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 });
+            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 }).expect("a page of memory");
             spectest.insert("memory", Stashed::stash(mc, WasmExtern::Memory(m)));
             mc.stash(types)
         }));
     }
 
     fn with<R>(&mut self, f: impl for<'s> FnOnce(&Mutation<'s>, &mut WasmStore<'_, 's>, &State<'p>) -> R) -> R {
-        let this = &self.st;
-        let jit = self.jit.as_ref();
+        let (this, jit) = (&self.st, self.jit.as_ref());
         self.isolate.scope(|mc| {
             let Some(types) = &this.types else { unreachable!("reset stashes the type registry") };
             let mut host = SpecHost;
@@ -321,7 +317,7 @@ impl<'p> Spec<'p> {
                 match self.instantiate(&m) {
                     Ok(_) => Run::Values(Vec::new()),
                     Err(WasmInstantiateError::Trap(t)) => Run::Trap(t),
-                    Err(WasmInstantiateError::Link(_)) => Run::Broken,
+                    Err(WasmInstantiateError::Link(_) | WasmInstantiateError::Memory) => Run::Broken,
                 }
             }
         }

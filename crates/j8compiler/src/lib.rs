@@ -1,12 +1,15 @@
 extern crate alloc;
 
-mod builder;
-mod compiler;
+mod class_info;
+mod completion;
+mod emit;
 mod eval;
-mod expr;
+mod flavor;
+mod js;
+mod layout;
 mod scope;
 mod wasm;
 
-pub use compiler::{Compile, DebugInfo, compile_direct_with_caller, compile_direct_with_parameters};
 pub use eval::EvalCaller;
+pub use js::{Compile, DebugInfo, compile_direct_unit};
 pub use wasm::{CompileWasm, WasmError, WasmErrorKind};

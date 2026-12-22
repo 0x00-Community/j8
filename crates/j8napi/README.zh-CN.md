@@ -34,4 +34,4 @@ scope.set_named(scope.context.global.into(), "addon", exports)?;
 
 ## 许可
 
-MIT，随 [j8](https://github.com/0x00-Community/j8) 一起。
+BSD-3-Clause，随 [j8](https://github.com/0x00-Community/j8) 一起。

@@ -45,22 +45,23 @@ pub use gc::{
 };
 pub use handle::{ContextBrand, ValueBrand};
 pub(crate) use isolate::HeapLimit;
-pub use isolate::{CreateParams, HeapLimitCallback, Isolate, Parked};
+pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Parked};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 pub use isolate::{ErasedBrand, Shares};
 pub use j8macros::heap;
 pub use j8taskqueue::Quota;
 pub use layout::Layout;
 pub use lazy::Lazy;
-pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
+pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
 pub use object::{
     Accessor, ArgumentsMap, BigIntData, Bound, BufferData, Capability, Closure, ClosureFn, Code, Collection, ContextKind, ContextName, ContextShape, Coroutine, CoroutineState, ElementKind, Env, Few,
     Forward, FunctionInfo, HelperKind, HelperState, HiddenSurrogates, Host, HostData, HostHook, HostObject, HostReaction, IterKind, IteratorHelper, IteratorState, Job, JsBigInt, JsEnv, JsObject,
-    JsStr, JsString, JsSymbol, MapKey, Native, NativeClosure, NativeFn, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, Pieces, Property, ProxyData, Reaction, RegExpData, RegExpShared,
-    Request, Settled, Settlement, ShapeId, Shift, Slot, SmallStr, Suspended, SymbolData, Units, ViewData, Waiting,
+    JsStr, JsString, JsSymbol, MAX_STRING_LENGTH, MapKey, Native, NativeClosure, NativeFn, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, Pieces, Property, ProxyData, Reaction,
+    RegExpData, RegExpShared, Request, Settled, Settlement, ShapeId, Shift, Slot, SmallStr, StringTooLong, Suspended, SymbolData, TextBuilder, Units, ViewData, Waiting,
 };
 pub use ops::{BinaryOp, CompareOp, ErrorKind, Hint, IterRecord, Numbers, UnaryOp, number_text};
 pub use paragc;
+pub use paragc::ExternalCharge;
 pub use parallel::Par;
 pub use platform::Pool;
 pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, Task, TimerRequest, Timers};
@@ -70,7 +71,7 @@ pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Vi
 pub use shape::{Attrs, Dict, Props, Shape, ShapeBrand, ShapeKey, ShapeRef};
 pub use stack::{CallSite, Captured};
 pub use store::{ElementRun, Store, StorePath, ValueArray, indexed_stamp_addr};
-pub use terminate::{IsolateHandle, Termination};
+pub use terminate::{Answer, IsolateHandle, Termination, Wake};
 pub use typed::{Element, canonical_numeric, f16_to_f64, f64_to_f16};
 pub use value::{Value, ValueBits, ValueKind, ValueTag};
 pub use weak::{ObjectBrand, RegistryCell, SymbolBrand, WeakState, WeakTable, WeakTarget};

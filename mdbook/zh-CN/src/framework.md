@@ -47,7 +47,7 @@ isolate.enter(&cx, &executor, |scope| {
 `ValueTag` 的取值：`UNDEFINED`、`NULL`、`BOOL`、`NUMBER`、`UNINIT`（TDZ 里还没初始化的绑定，只出现在寄存器与环境槽里，
 读写前被检查掉，永远到不了 JS）、`LAZY`（首次读才计算的属性值）、`STRING`、`SYMBOL`、`BIGINT`、`OBJECT`、`ACCESSOR`、`CONTEXT`。
 
-判断「是不是数」「是不是对象」都是一次比较，不必完整解码。寄存器、累加器、环境槽、属性槽存的都是同一个字，
+判断「是不是数」「是不是对象」都是一次比较，不必完整解码。寄存器、环境槽、属性槽存的都是同一个字，
 所以 JIT 的机器码直接读写它，`ValueCell` 原样存它。
 
 ```rust,ignore

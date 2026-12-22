@@ -3,11 +3,11 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use j8bytecode::{CatchPrediction, Module, Register};
+use j8bytecode::{CatchPrediction, Unit as Module};
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CallSite, Closure, ContextKind, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, Value, ValueKind};
 
-use crate::{Executor, Frame, Loaded, State, threaded};
+use crate::{Executor, Frame, Loaded, State};
 
 pub trait Debugger {
     fn paused(&self, p: &mut Paused<'_, '_, '_, '_>) -> Action;
@@ -154,16 +154,14 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
 
     pub fn this(&self, frame: usize) -> Option<Value<'scope>> {
         let (st, f) = self.frame(frame)?;
-        let loaded = unsafe { f.loaded.get() };
-        let k = Loaded::register(i64::from(i32::from(Register::receiver())), loaded.func.bytecode.parameter_count);
-        Some(Executor::reg(&st.regs, f, k))
+        Some(st.regs[f.base + 1])
     }
 
     pub fn scopes(&self, frame: usize) -> Vec<ScopeView<'scope>> {
         let Some((st, f)) = self.frame(frame) else { return Vec::new() };
         let loaded = unsafe { f.loaded.get() };
         let mut views = alloc::vec![ScopeView { kind: ScopeKind::Local, variables: Executor::locals(st, f, loaded), object: None }];
-        let mut env = f.env(&st.regs);
+        let mut env = Executor::frame_env(st, f);
         while let Some(e) = env {
             let shape = e.shape.map(|s| self.exe.context_shape(s));
             let variables: Vec<(Box<str>, Value<'scope>)> = shape.map_or_default(|s| s.names.iter().enumerate().map(|(i, n)| (Box::from(&*n.name), e.load(i))).collect());
@@ -182,7 +180,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         let this = self.this(frame).unwrap_or(Value::Undefined);
         let Some((locals, parent, strict)) = self.frame(frame).map(|(st, f)| {
             let loaded = unsafe { f.loaded.get() };
-            (Executor::locals(st, f, loaded), f.env(&st.regs), loaded.func.strict)
+            (Executor::locals(st, f, loaded), Executor::frame_env(st, f), loaded.func.strict)
         }) else {
             return Err(self.scope.throw(ErrorKind::Range, "no such frame"));
         };
@@ -204,7 +202,6 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
 impl<'p> Executor<'p> {
     #[must_use]
     pub fn with_debugger(mut self, hook: &'p (dyn Debugger + Sync)) -> Self {
-        self.tier = None;
         self.debug = Some(Box::new(Debug::new(hook)));
         self
     }
@@ -264,7 +261,7 @@ impl Executor<'_> {
         };
         let functions = (from..to).filter_map(|f| Some((FuncId(f), self.live_function(FuncId(f))?))).filter_map(|(f, l)| Some((f, l, target(l)?)));
         let (source, f, i) = functions
-            .flat_map(|(f, l, at)| l.func.bytecode.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, l.index_of(p.offset as usize))))
+            .flat_map(|(f, l, at)| l.func.code.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, p.offset as usize)))
             .min_by_key(|&(source, f, i)| (source, f.0, i))?;
         r.site = Some((f, i));
         self.arm((f, i));
@@ -289,9 +286,8 @@ impl Executor<'_> {
     }
 
     fn arm(&self, (f, i): Site) {
-        if let Some(d) = self.live_function(f).and_then(|l| l.prepared().insns.get(i)) {
-            d.handler.set(threaded::brk);
-            d.op.set(threaded::Op::Indirect);
+        if let Some(armed) = self.live_function(f).and_then(|l| l.prepared().armed.get(i)) {
+            armed.set(true);
         }
     }
 
@@ -299,9 +295,8 @@ impl Executor<'_> {
         if d.has_breakpoint(site) {
             return;
         }
-        if let Some(insn) = self.live_function(site.0).and_then(|l| l.prepared().insns.get(site.1)) {
-            insn.handler.set(crate::Insn::handler(insn.bytecode));
-            insn.op.set(crate::Insn::op(insn.bytecode));
+        if let Some(armed) = self.live_function(site.0).and_then(|l| l.prepared().armed.get(site.1)) {
+            armed.set(false);
         }
     }
 
@@ -313,8 +308,8 @@ impl Executor<'_> {
     fn arm_entries(&self, d: &Debug<'_>, functions: core::ops::Range<u32>) {
         for f in functions.map(FuncId) {
             let Some(l) = self.live_function(f) else { continue };
-            if let Some(p) = l.func.bytecode.statements().first() {
-                self.arm_for_step(d, (f, l.index_of(p.offset as usize)));
+            if let Some(p) = l.func.code.statements().first() {
+                self.arm_for_step(d, (f, p.offset as usize));
             }
         }
     }
@@ -327,8 +322,8 @@ impl Executor<'_> {
                 continue;
             }
             let loaded = unsafe { frame.loaded.get() };
-            for p in loaded.func.bytecode.statements() {
-                self.arm_for_step(d, (frame.func, loaded.index_of(p.offset as usize)));
+            for p in loaded.func.code.statements() {
+                self.arm_for_step(d, (frame.func, p.offset as usize));
             }
         }
         if stepping.action == Action::StepInto {
@@ -346,17 +341,21 @@ impl Executor<'_> {
     }
 
     fn locals<'scope>(st: &State<'scope>, f: &Frame, loaded: &Loaded) -> Vec<(Box<str>, Value<'scope>)> {
-        let at = loaded.prepared().insns.get(f.insn).map_or(0, |d| d.start);
-        let count = loaded.func.bytecode.parameter_count;
+        let at = u32::try_from(f.insn).unwrap_or(u32::MAX);
         loaded
             .func
-            .bytecode
+            .code
             .locals_at(at)
-            .map(|l| {
-                let v = Executor::reg(&st.regs, f, Loaded::register(i64::from(i32::from(Register(l.register))), count));
-                (l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v })
+            .filter_map(|l| {
+                let v = *st.regs.get(f.base + usize::try_from(l.register).ok()?)?;
+                Some((l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v }))
             })
             .collect()
+    }
+
+    /// The scope chain a debugger shows for a frame: the one its function was created in.
+    fn frame_env<'scope>(st: &State<'scope>, f: &Frame) -> Option<j8framework::JsEnv<'scope>> {
+        f.closure(&st.regs).as_object().and_then(|o| o.closure()).and_then(|c| c.env)
     }
 
     pub(crate) fn debug_break<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, level: usize, statement: bool) {
@@ -400,8 +399,8 @@ impl Executor<'_> {
     fn caught(&self) -> bool {
         for (st, f) in self.frames() {
             let loaded = unsafe { f.loaded.get() };
-            let at = loaded.prepared().insns.get(f.insn).map_or(u32::MAX, |d| d.start);
-            let mut handlers: Vec<_> = loaded.func.bytecode.handlers.iter().filter(|h| h.start <= at && at < h.end).collect();
+            let at = u32::try_from(f.insn).unwrap_or(u32::MAX);
+            let mut handlers: Vec<_> = loaded.func.code.handlers.iter().filter(|h| h.start <= at && at < h.end).collect();
             handlers.sort_by_key(|h| h.end - h.start);
             for h in handlers {
                 match h.prediction {
@@ -420,8 +419,8 @@ impl Executor<'_> {
     }
 
     fn awaited(st: &State<'_>, f: &Frame, loaded: &Loaded) -> bool {
-        let Some(r) = loaded.func.bytecode.new_target_or_generator else { return false };
-        let Some(co) = st.regs.get(f.base + usize::try_from(r).unwrap_or(usize::MAX)).and_then(|v| v.as_object()) else { return false };
+        let Some(r) = loaded.prepared().generator else { return false };
+        let Some(co) = st.regs.get(f.base + usize::from(r)).and_then(|v| v.as_object()) else { return false };
         let promise = match &co.borrow().kind {
             ObjectKind::Coroutine(c) => c.promise,
             _ => None,

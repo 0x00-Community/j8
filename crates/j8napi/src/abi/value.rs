@@ -47,13 +47,6 @@ impl Env<'_> {
         }
     }
 
-    fn strict_equals<'scope>(x: Value<'scope>, y: Value<'scope>) -> bool {
-        match (x.as_number(), y.as_number()) {
-            (Some(a), Some(b)) => a == b,
-            _ => x.same_value(y),
-        }
-    }
-
     fn kind_is(&self, h: Handle, test: impl FnOnce(&ObjectKind<'_>) -> bool) -> Result<bool, Status> {
         Ok(self.value(h)?.as_object().is_some_and(|o| test(&o.borrow().kind)))
     }
@@ -249,7 +242,6 @@ napi! {
 
     fn napi_get_value_string_latin1(env, value: Handle, buf: *mut c_char, bufsize: usize, result: *mut usize) {
         let s = env.string(value)?;
-        #[expect(clippy::cast_possible_truncation, reason = "Latin-1 keeps the low byte of each unit, as Node-API does")]
         let bytes: Vec<u8> = s.encode_utf16().map(|u| u as u8).collect();
         Env::write_units(&bytes, buf.cast::<u8>(), bufsize, result)
     }
@@ -281,7 +273,7 @@ napi! {
     }
 
     fn napi_strict_equals(env, lhs: Handle, rhs: Handle, result: *mut bool) {
-        Ffi::put(result, Env::strict_equals(env.value(lhs)?, env.value(rhs)?))
+        Ffi::put(result, env.value(lhs)? == env.value(rhs)?)
     }
 
     fn napi_coerce_to_bool(env, value: Handle, result: *mut Handle) {

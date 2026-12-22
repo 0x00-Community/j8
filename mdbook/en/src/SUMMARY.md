@@ -11,7 +11,7 @@
 
 # Inside the engine
 
-- [Bytecode: V8 Ignition, byte for byte](bytecode.md)
+- [Bytecode: one instruction set for JS and WebAssembly](bytecode.md)
 - [Compiler: JS ⇒ bytecode](compiler.md)
 - [Executor: interpreting bytecode](executor.md)
 - [JIT: the speculative optimizing tier](jit.md)

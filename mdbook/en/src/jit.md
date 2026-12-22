@@ -56,8 +56,8 @@ The bytecode is walked region by region (`Region`), each region's blocks in orde
 not walked yet, so a block's state is the merge of its predecessors'; a loop header speculates on its back edges (phis
 for everything live), and the walk restarts with a hint when a back edge disagrees (at most 12 times).
 
-`cfg.rs` gives the blocks, loops and liveness: for the analysis, the receiver and parameters are `0 .. P`, r`i` is
-`P + i`, the accumulator `P + R`; the context register is always live (not tracked).
+`cfg.rs` gives the blocks, loops and liveness over the frame's registers (`r0 … r(R-1)`, the same window the
+interpreter uses), from the uses and definitions each instruction's operand kinds declare.
 
 ## The IR
 
@@ -103,8 +103,9 @@ Guards jump to cold stubs that store the frame state's values into `Ctx::BUF` an
 `runtime.rs`: what machine code calls and reads.
 
 ```text
-Ctx  +0 budget  +8 pending  +16 global  +24 script scope  +32 Object.prototype  +40 ret  +48 ret pc  +56 acc
-     +64 depth  +72 depth limit  +128 ARGS (16 words)  +256 BUF (deopt values)
+Ctx  +0 budget  +8 pending  +16 global  +24 script scope  +32 Object.prototype  +40 ret  +48 ret pc
+     +64 depth  +72 depth limit  +80 epoch  +88 miss  +96 stack floor  +120 String.prototype
+     +144 ARGS (16 words)  +272 BUF (deopt values)
 ```
 
 - `j8_helper`: slow-path runtime functions (property access, allocation, generic operators);

@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
-use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
+use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
-use j8framework::{Collect, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
+use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::types::Types;
@@ -15,61 +15,56 @@ use super::{WasmMachine, WasmTrap};
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
 const TAG_MASK: u64 = 0xFFFF << 48;
 
+/// A function's code as the interpreter runs it.
 pub struct Code {
-    pub ops: Vec<Decoded<WasmBytecode>>,
-    pub at: Vec<u32>,
-    pub bits: Box<[u64]>,
-    pub tables: Box<[Box<[u32]>]>,
+    pub code: j8bytecode::Code,
     pub handlers: Box<[WasmHandler]>,
+    /// Parameter and result values; a `v128` is one value in two registers.
     pub params: u32,
     pub results: u32,
     pub registers: u32,
-    pub vector: bool,
+    /// Result words: the most a `retn` returns.
+    pub outputs: u32,
     pub memory64: Option<bool>,
-    pub jit: OnceBox<WasmMachine>,
+    /// Imported functions of the module.
+    pub imports: u32,
+    /// The module's machine entries (`WasmCompiled::entries`), by defined function.
+    pub entries: u64,
+    /// The type of each global of the module.
+    pub globals: Arc<[j8bytecode::WasmValType]>,
+    /// This function's machine entry in `entries`, if it is a defined function.
+    entry: Option<usize>,
+    /// The machine code, once compiled (zero entries if it could not be).
+    pub machine: OnceBox<WasmMachine>,
     pub calls: AtomicU32,
     pub loops: AtomicU32,
-    pub imports: u32,
-    pub entries: usize,
-    entry: usize,
 }
 
 impl Code {
-    pub fn entry(&self) -> Option<&AtomicU64> {
-        (self.entry != 0).then(|| unsafe { &*(self.entry as *const AtomicU64) })
-    }
-
-    pub fn target(&self, d: &Decoded<WasmBytecode>, rel: OperandValue) -> usize {
-        let byte = usize::try_from(OperandValue::try_from(d.offset).unwrap_or(0) + rel).unwrap_or(0);
-        self.at.get(byte).map_or(usize::MAX, |&i| i as usize)
-    }
-}
-
-impl Code {
-    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], index: Option<usize>) -> Self {
-        let ops: Vec<Decoded<WasmBytecode>> = Decoder::<WasmBytecode>::from(&f.code[..]).map_while(Result::ok).collect();
-        let mut at = alloc::vec![u32::MAX; f.code.len() + 1];
-        for (i, d) in ops.iter().enumerate() {
-            at[d.offset] = u32::try_from(i).unwrap_or(u32::MAX);
-        }
+    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], globals: &Arc<[j8bytecode::WasmValType]>, index: Option<usize>) -> Self {
+        let outputs = f.code.insns.iter().filter(|w| w.op() == Some(j8bytecode::Op::ReturnN)).map(|w| u32::from(w.b())).max().unwrap_or(0);
         Self {
-            ops,
-            at,
-            bits: f.bits.clone(),
-            tables: f.tables.clone(),
+            code: f.code.clone(),
             handlers: f.handlers.clone(),
             params: f.params,
             results: f.results,
-            registers: f.registers,
-            vector: f.vector,
+            registers: u32::from(f.code.registers),
+            outputs,
             memory64,
-            jit: OnceBox::default(),
+            imports,
+            entries: entries.as_ptr() as usize as u64,
+            globals: Arc::clone(globals),
+            entry: index.filter(|&i| i < entries.len()).map(|i| core::ptr::from_ref(&entries[i]) as usize),
+            machine: OnceBox::default(),
             calls: AtomicU32::new(0),
             loops: AtomicU32::new(0),
-            imports,
-            entries: entries.as_ptr() as usize,
-            entry: index.and_then(|i| entries.get(i)).map_or(0, |c| core::ptr::from_ref(c) as usize),
         }
+    }
+
+    /// The word holding this function's machine entry, which calls from machine code read.
+    pub fn entry(&self) -> Option<&AtomicU64> {
+        // SAFETY: the cell is in the module's `entries`, which outlive every `Code` the module made.
+        self.entry.map(|a| unsafe { &*(a as *const AtomicU64) })
     }
 }
 
@@ -77,8 +72,11 @@ pub struct WasmCompiled {
     pub module: WasmModule,
     code: Box<[OnceBox<Arc<Code>>]>,
     inits: Box<[OnceBox<Arc<Code>>]>,
+    /// The machine entry of each defined function, zero until it has one.
     entries: Box<[AtomicU64]>,
     imports: u32,
+    /// The type of each global, imported ones first.
+    globals: Arc<[j8bytecode::WasmValType]>,
 }
 
 impl From<WasmModule> for WasmCompiled {
@@ -87,7 +85,9 @@ impl From<WasmModule> for WasmCompiled {
         let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
         let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
         let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
-        Self { module, code, inits, entries, imports }
+        let imported = module.imports.iter().filter_map(|i| if let j8bytecode::WasmImportKind::Global(g) = &i.kind { Some(g.content) } else { None });
+        let globals = imported.chain(module.globals.iter().map(|g| g.ty.content)).collect();
+        Self { module, code, inits, entries, imports, globals }
     }
 }
 
@@ -98,11 +98,11 @@ impl WasmCompiled {
     }
 
     pub fn code(&self, index: u32) -> Arc<Code> {
-        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, Some(index as usize)))).clone()
+        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, &self.globals, Some(index as usize)))).clone()
     }
 
     pub fn init(&self, index: u32) -> Arc<Code> {
-        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &[], None))).clone()
+        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &self.entries, &self.globals, None))).clone()
     }
 }
 
@@ -148,8 +148,10 @@ impl<'scope> WasmTable<'scope> {
     }
 }
 
+/// A linear memory's bytes, counted in its heap's use by `charge` for as long as they live (buffer views share them).
 pub struct Bytes {
     data: UnsafeCell<Vec<u8>>,
+    charge: UnsafeCell<ExternalCharge>,
 }
 
 unsafe impl Send for Bytes {}
@@ -162,8 +164,15 @@ impl Bytes {
         unsafe { &mut *self.data.get() }
     }
 
-    pub fn resize(&self, len: usize) {
-        unsafe { &mut *self.data.get() }.resize(len, 0);
+    /// Grow to `len` bytes, counting the new ones with `more`. False, and nothing changed, when there is no memory for them.
+    pub fn grow(&self, len: usize, more: ExternalCharge) -> bool {
+        let data = unsafe { &mut *self.data.get() };
+        if len > data.len() && data.try_reserve_exact(len - data.len()).is_err() {
+            return false;
+        }
+        data.resize(len, 0);
+        unsafe { &mut *self.charge.get() }.merge(more);
+        true
     }
 }
 
@@ -177,9 +186,19 @@ pub struct WasmMemory<'scope> {
 }
 
 impl WasmMemory<'_> {
-    pub fn new(ty: WasmMemoryType) -> Self {
-        let n = usize::try_from(ty.limits.min << ty.page_size_log2).unwrap_or(0);
-        Self { ty: Static(ty), bytes: Static(Arc::new(Bytes { data: UnsafeCell::new(alloc::vec![0; n]) })), buffer: WordSlot::new(0), js: WordSlot::new(0) }
+    /// The bytes a memory of type `ty` starts with (None past the address space).
+    pub fn initial_bytes(ty: WasmMemoryType) -> Option<usize> {
+        usize::try_from(ty.limits.min.checked_mul(1 << ty.page_size_log2)?).ok()
+    }
+
+    /// A memory of type `ty`, its bytes counted by `charge` (for [`WasmMemory::initial_bytes`]); None when there is no memory for them.
+    pub fn new(ty: WasmMemoryType, charge: ExternalCharge) -> Option<Self> {
+        let n = Self::initial_bytes(ty)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).ok()?;
+        data.resize(n, 0);
+        let bytes = Bytes { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) };
+        Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
     }
 
     pub fn data(&self) -> &mut [u8] {
@@ -194,8 +213,8 @@ impl WasmMemory<'_> {
         u64::try_from(self.data().len()).unwrap_or(0) >> self.ty.page_size_log2
     }
 
-    pub fn address(&self, addr: u64, offset: OperandValue, size: usize) -> Result<usize, WasmTrap> {
-        let ea = u128::from(self.index(addr)) + u128::try_from(offset).unwrap_or(0);
+    pub fn address(&self, addr: u64, offset: u64, size: usize) -> Result<usize, WasmTrap> {
+        let ea = u128::from(self.index(addr)) + u128::from(offset);
         if ea + size as u128 > self.data().len() as u128 {
             return Err(WasmTrap::OutOfBoundsMemory);
         }

@@ -23,25 +23,23 @@ impl Later {
     }
 }
 
-static RELEASED: AtomicBool = AtomicBool::new(false);
-static HELD: std::sync::Mutex<Vec<std::task::Waker>> = std::sync::Mutex::new(Vec::new());
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn release_held() {
-    RELEASED.store(true, Ordering::Release);
-    for waker in HELD.lock().expect("held wakers").drain(..) {
-        waker.wake();
-    }
-}
-
-struct Held;
+/// Host work that is still out when the agent exits. It settles after [`HELD`] all the same, so a loop that waits for it fails the test instead of hanging.
+struct Held(Instant);
 
 impl Future for Held {
     type Output = f64;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
-        HELD.lock().expect("held wakers").push(cx.waker().clone());
-        if RELEASED.load(Ordering::Acquire) { Poll::Ready(1.0) } else { Poll::Pending }
+        let left = self.0.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Poll::Ready(1.0);
+        }
+        let waker = cx.waker().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(left);
+            waker.wake();
+        });
+        Poll::Pending
     }
 }
 
@@ -50,7 +48,7 @@ struct Leaving;
 #[j8::object("leaving")]
 impl Leaving {
     async fn held() -> f64 {
-        Held.await
+        Held(Instant::now() + HELD).await
     }
 
     fn exit(a: &mut j8framework::Scope<'_, '_>) -> Result<(), j8framework::Error> {
@@ -412,45 +410,35 @@ fn rebalances_racing_with_pulls_still_even_out() {
     });
 }
 
-const EXIT_BOUND: Duration = Duration::from_secs(5);
+const HELD: Duration = Duration::from_secs(3);
 
 fn ended_while_host_work_was_out(script: &str, exit: impl FnOnce(IsolateHandle) + Send) -> (Duration, Result<(), j8framework::Error>, String) {
-    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    RELEASED.store(false, Ordering::Release);
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let lp = set.spawn(Executor::default(), &Builtins);
         lp.enter(<Host as j8::Host>::install);
         lp.eval(&Source { text: "globalThis.log = []; leaving.held().then(() => log.push('held settled'));", file: "held.js" }, ScriptKind::Classic).expect("runs");
         let evaluated = lp.eval(&Source { text: script, file: "exit.js" }, ScriptKind::Classic).map(drop);
-        let (handle, ended) = (lp.handle(), AtomicBool::new(false));
+        let handle = lp.handle();
         let (took, ran) = std::thread::scope(|s| {
-            s.spawn(|| {
-                exit(handle);
-                let deadline = Instant::now() + EXIT_BOUND;
-                while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                release_held();
-            });
+            s.spawn(|| exit(handle));
             let started = Instant::now();
             let ran = lp.run();
-            ended.store(true, Ordering::Release);
             (started.elapsed(), ran)
         });
-        let log = lp.enter(|a| {
+        let logged = lp.enter(|a| {
             let log = a.get_named(a.context.global.into(), "log").expect("the log");
-            let joined = a.get_named(log, "length").expect("its length");
-            String::from(&**a.to_string(joined).expect("ToString"))
+            let length = a.get_named(log, "length").expect("its length");
+            String::from(&**a.to_string(length).expect("ToString"))
         });
-        (took, evaluated.and(ran), log)
+        (took, evaluated.and(ran), logged)
     })
 }
 
 #[test]
 fn exit_from_a_native_ends_the_loop_while_host_work_is_still_out() {
     let (took, outcome, logged) = ended_while_host_work_was_out("log.push('before'); leaving.exit(); log.push('after exit')", |_| {});
-    assert!(took < EXIT_BOUND, "run waited {took:?} for the host job after exit");
+    assert!(took < HELD / 2, "run waited {took:?} for the host job after exit");
     assert!(matches!(outcome, Err(j8framework::Error::Terminated)), "{outcome:?}");
     assert_eq!(logged, "1", "only what ran before exit is logged");
 }
@@ -461,7 +449,36 @@ fn exit_from_another_thread_ends_the_loop_while_host_work_is_still_out() {
         std::thread::sleep(Duration::from_millis(50));
         handle.exit();
     });
-    assert!(took < EXIT_BOUND, "run waited {took:?} for the host job after exit");
+    assert!(took < HELD / 2, "run waited {took:?} for the host job after exit");
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(logged, "1", "the held job never settled into JS after exit");
+}
+
+#[test]
+fn a_termination_is_not_an_exit_and_the_loop_still_waits_for_host_work() {
+    let (took, outcome, _) = ended_while_host_work_was_out("log.push('before')", |handle| handle.terminate());
+    assert!(took > HELD / 2, "run returned after {took:?} with the host job still out");
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+#[test]
+fn an_exit_is_for_good_and_a_termination_can_be_cancelled() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let handle = lp.handle();
+        let runs = || lp.eval(&Source { text: "{ let n = 0; for (let i = 0; i < 100000; i++) n += i; }", file: "loop.js" }, ScriptKind::Classic);
+        handle.terminate();
+        handle.cancel_terminate();
+        assert!(!handle.has_exited());
+        let ran = runs().map(drop);
+        assert!(ran.is_ok(), "a cancelled termination leaves the agent running: {ran:?}");
+        handle.exit();
+        handle.cancel_terminate();
+        assert!(handle.has_exited());
+        for _ in 0..2 {
+            let ran = runs().map(drop);
+            assert!(matches!(ran, Err(j8framework::Error::Terminated)), "nothing runs after an exit: {ran:?}");
+        }
+    });
 }

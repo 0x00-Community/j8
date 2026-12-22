@@ -1,20 +1,25 @@
 # 编译器：JS ⇒ 字节码
 
-`crates/j8compiler` 把 JavaScript 编成 [V8 字节码](bytecode.md)（`j8bytecode::Module`），用 [oxc](https://oxc.rs) 解析。
+`crates/j8compiler` 把 JavaScript 编成 [j8 字节码](bytecode.md)（`j8bytecode::Unit`），用 [oxc](https://oxc.rs) 解析。
 **所有 JS 运行前都先过这里**——脚本、ES 模块、动态代码（`eval`、`Function`）。j8 不设 AST 解释层。
 
 ```text
-源码 ─ oxc 解析 + 语义检查 ─▶ AST ─ 作用域解析 ─▶ 代码生成（BytecodeGenerator）─ BytecodeArrayBuilder ─▶ Module
+源码 ─ oxc 解析 + 语义检查 ─▶ AST ─ 作用域解析 ─▶ js/（目标驱动的代码生成）─ Emitter ─▶ Unit
 ```
 
 ## 文件
 
-| 文件 | 内容 | 照 V8 的 |
-|---|---|---|
-| `scope.rs` | 每层作用域声明了哪些名字（`Decls`），哪些绑定被内层函数捕获（`Resolver`） | `Scope` 分析 |
-| `compiler.rs` | 作用域、函数、语句 | `BytecodeGenerator` |
-| `expr.rs` | 表达式（结果总是留在 acc） | `BytecodeGenerator` |
-| `builder.rs` | 发射一个函数的字节码 | `BytecodeArrayBuilder` / `BytecodeArrayWriter` / `BytecodeRegisterAllocator` / `ConstantArrayBuilder` / `HandlerTableBuilder` / `FeedbackVectorSpec` |
+| 文件 | 内容 |
+|---|---|
+| `scope.rs` | 每层作用域声明了哪些名字（`Decls`），哪些绑定被内层函数捕获（`Resolver`） |
+| `js/mod.rs` | 编译器状态、函数与作用域层；`Unit` 的 `Compile` 实现 |
+| `js/stmt.rs`、`expr.rs`、`call.rs`、`class.rs`、`func.rs`、`iter.rs`、`pattern.rs`、`names.rs` | 语句、表达式、调用、类、函数体与生成器、迭代、解构、名字解析 |
+| `emit.rs` | 编码一个函数：寄存器、标签、常量池、处理表、位置 |
+| `completion.rs`、`layout.rs`、`flavor.rs`、`eval.rs` | 完成值、模块变量布局、函数种类、直接 eval 调用点 |
+| `wasm.rs`、`wasm/` | WebAssembly ⇒ 同一套指令，raw 档 |
+
+代码生成是**目标驱动**的：`expr(e, dst)` 把 `e` 的值留在 `dst`，`value(e)` 留在它自己选的寄存器，`effect(e)`
+不留值。
 
 ## 解析与早期错误
 
@@ -28,11 +33,12 @@ oxc 解析出 AST，再用 `oxc_semantic` 做语义检查。规范要求的**早
 
 | 变量 | 位置 | 字节码 |
 |---|---|---|
-| 函数自己的、没被捕获的变量 | 寄存器（参数是 `a0` …，`this` 是 receiver） | `Ldar` / `Star` |
-| 被内层函数捕获的变量 | 上下文槽：每个有捕获的作用域层一个上下文 | `LdaCurrentContextSlot` / `LdaContextSlot` |
-| 脚本顶层的 `var` / 函数 | 全局对象的属性（`DeclareGlobals` 声明） | `LdaGlobal` / `StaGlobal` |
-| 脚本顶层的 `let` / `const` / `class` | 脚本上下文（跨脚本共享，不挂在全局对象上） | `LdaCurrentContextSlot` … |
-| `with` 体内、或可能被宽松模式直接 eval 看到的名字 | 按名字查 | `LdaLookupSlot` |
+| 函数自己的、没被捕获的变量 | 寄存器（参数从 `r2` 起，`this` 是 `r1`） | 直接作任何指令的操作数，`mov` |
+| 被内层函数捕获的变量 | 上下文槽：每个有捕获的作用域层一个上下文，上下文放在寄存器里 | `ld.ctx` / `st.ctx` |
+| 脚本顶层的 `var` / 函数 | 全局对象的属性（`DeclareGlobals` 声明） | `ld.global` / `st.global` |
+| 脚本顶层的 `let` / `const` / `class` | 脚本上下文（跨脚本共享，不挂在全局对象上） | `ld.ctx` / `st.ctx` |
+| 模块变量与导入 | 模块上下文；导入读导出方的格子 | `ld.module` / `st.module` |
+| `with` 体内、或可能被宽松模式直接 eval 看到的名字 | 按名字查 | `ld.lookup` / `st.lookup` |
 
 预扫和代码生成用同一份 `Decls`，保证两边的名字解析一致。`for (let …)` 每一轮复制一份上下文，闭包各拿各的那一轮。
 
@@ -41,13 +47,12 @@ oxc 解析出 AST，再用 `oxc_semantic` 做语义检查。规范要求的**早
 
 ## 指令选择
 
-`builder.rs` 按 V8 的方式挑字节码：
-
-- `Star` 到 r0 … r15 用单字节的短 `Star`，0 用 `LdaZero`，小整数用 `LdaSmi`；
-- 调用按参数个数和 receiver 选 `CallUndefinedReceiver0/1/2`、`CallProperty0/1/2`、`CallAnyReceiver`……；
-- 内建的固有操作走 `InvokeIntrinsic`，运行时函数走 `CallRuntime`；
-- 前向跳转先占位、再回填；偏移装不进操作数时，用一个预留的常量池项撑着（`JumpConstant` 系列）；
-- 寄存器按栈的次序分配，反馈槽按出现顺序编号。
+- 三地址运算直接从寄存器取操作数；小整数用立即数（`li`、`addi`、`jlt.ri`……）；
+- 喂给跳转的比较合成一条比较跳转（`jlt`、`jeq.ri`……）；
+- 调用先搭窗口：被调函数、receiver、实参放在连续寄存器里（`call`、`call.named`、`call.spread`、`new`）；
+- 固有操作走 `call.intr`，运行时函数走 `call.rt`；
+- 临时寄存器按栈的次序分配，每个表达式结束就释放（`Emitter::mark` / `release_to`）；
+- 跳转偏移是 16 位；前向跳转装不下时，整个单元以长模式重编一遍。
 
 ## 异常与 finally
 
@@ -71,8 +76,8 @@ oxc 解析出 AST，再用 `oxc_semantic` 做语义检查。规范要求的**早
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CodeKind, Source};
 
-let module = j8bytecode::Module::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
-let (module, info) = j8bytecode::Module::compile_module(&source, DebugInfo::Omit)?;   // ES 模块，连同导入 / 导出信息
+let unit = j8bytecode::Unit::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
+let (unit, info) = j8bytecode::Unit::compile_module(&source, DebugInfo::Omit)?;   // ES 模块，连同导入 / 导出信息
 ```
 
-`DebugInfo::Record` 另外为[调试器](debugger.md)记下语句位置和局部变量名（`BytecodeArray::debug`）；执行器只在接了调试器时才要它。
+`DebugInfo::Record` 另外为[调试器](debugger.md)记下语句位置和局部变量名（`Code::debug`）；执行器只在接了调试器时才要它。

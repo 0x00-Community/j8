@@ -1,15 +1,13 @@
 # Debugging and benchmark tools
 
-## j8bcdbg: reading bytecode
+## Reading bytecode
 
-`samples/j8bcdbg` compiles JS and lists the bytecode per function in the format of V8's `--print-bytecode` (example in
-[Bytecode](bytecode.md#real-bytecode)).
+The `list` test of j8compiler prints the code of a script, function by function, in the text form of
+[Bytecode](bytecode.md#the-text-form):
 
 ```sh
-cd samples/j8bcdbg
-cargo run -- compile a.js                 # `-` reads stdin
-cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
-cargo run -- compile a.js -o a.txt        # write to a file
+J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 ```
 
 ## JIT switches

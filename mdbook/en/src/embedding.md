@@ -23,7 +23,7 @@ j8 = "0.4"                                          # default feature `runtime`:
 | `j8::executor::Executor` | the bytecode executor; `with_tier` adds the JIT |
 | `j8::Promise<T>` | a JS promise awaited from Rust |
 | `j8::Glue` | `Glue::spawn` / `Glue::settle`: hand-made promises |
-| `j8::NATIVE` | `"__j8_native"`, the name of the hidden registry object |
+| `j8::Glue::natives` / `Glue::seal` | the realm's hidden registry (no global leads to it) / freeze it once installed |
 
 ## The smallest host
 
@@ -35,7 +35,7 @@ use j8::executor::Executor;
 use j8::frame::{Scope, Error, ErrorKind};
 use j8::platform::DefaultPlatform;
 
-/// Machine access, kept in `__j8_native.env`
+/// Machine access, kept in the registry as `env`
 struct Env;
 
 #[j8::object("env")]
@@ -55,7 +55,7 @@ const PRELUDE: &str = r#"
 (function (native) {
   'use strict';
   globalThis.home = () => native.env.var('HOME');
-})(globalThis.__j8_native);
+})
 "#;
 
 j8::runtime! {
@@ -121,15 +121,16 @@ Both samples split the work the same way:
 | Section | Takes | Ends up at |
 |---|---|---|
 | `globals: [..]` | `#[j8::class]` / `#[j8::object]` types | the global object: `globalThis.Process` |
-| `modules: [..]` | `#[j8::module("node:x", "x")]` types | `import … from "node:x"` and `__j8_native["node:x"]` |
-| `natives: [..]` | `#[j8::class]` / `#[j8::object]` types | the hidden registry: `__j8_native.env`, `__j8_native.KvStore` |
-| `prelude: EXPR` | JavaScript (a `&'static str`) | run once, as a script, after everything is installed |
+| `modules: [..]` | `#[j8::module("node:x", "x")]` types | `import … from "node:x"` and `native["node:x"]` in the prelude |
+| `natives: [..]` | `#[j8::class]` / `#[j8::object]` types | the hidden registry the prelude receives: `native.env`, `native.KvStore` |
+| `prelude: EXPR` | JavaScript (a `&'static str`) | evaluated once after everything is installed: a function expression, called with the registry |
 
 The JS name is the macro argument (`#[j8::object("env")]` ⇒ `env`), else the Rust type name. Methods are renamed to
 camelCase (`exists_sync` ⇒ `existsSync`) unless `#[js(name = "…")]` says otherwise.
 
-`__j8_native` is a non-enumerable property of the global object. User code can still reach it: treat it as out of casual
-reach, not as a security boundary. The usual prelude is an IIFE taking it:
+The registry lives in the realm's host slot, not on the global object: no property, prototype or binding leads to it,
+so `eval`, `import()` and walks from `globalThis` cannot find it. A prelude is a function expression (not a call), and
+j8 calls it with the registry:
 
 ```js
 (function (native) {
@@ -137,8 +138,16 @@ reach, not as a security boundary. The usual prelude is an IIFE taking it:
   const { clock, Timer } = native;        // natives bound in Rust
   globalThis.setTimeout = (f, ms) => { /* … */ };
   native.runMain = (file) => { /* … */ }; // entry points the host calls
-})(globalThis.__j8_native);
+})
 ```
+
+What the prelude keeps from the registry is only as private as the prelude keeps it: do not store it where user code
+can read it, and do not call it through methods user code can replace (`Function.prototype.call`,
+`Array.prototype.map` …). When everything is installed, `Glue::seal(a, Glue::natives(a))` gives the registry and the
+plain objects in it a null prototype and freezes them. A host whose glue is an ES module boots it with
+`rt.boot_module(text, file)` (`ScriptKind::Entry`): evaluated synchronously, its default export is called with the
+registry, and a rejected result is the boot's error. An entry module has no static imports and a private record: no
+specifier resolves to it, and a module script loaded at the same path first is never used for it.
 
 A long prelude can be split into files joined with `concat!(include_str!("a.js"), include_str!("b.js"))`, as
 `dune/src/node/mod.rs` does.
@@ -158,12 +167,10 @@ the prelude knowing about Rust.
 
 ### Calling into the prelude
 
-Put a function on `__j8_native` and `eval` a call to it, quoting the arguments as JS string literals (see dune's
-`Session::quote`):
+Put a function on the registry and call it with `rt.call_native`; the argument is converted with `IntoJs`:
 
 ```rust,ignore
-let call = format!("__j8_native.runMain({})", quote(file));
-rt.eval(&call, file)?;
+rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 
@@ -199,7 +206,7 @@ Error: boom
 - `a.stack_trace(limit)` gives the running JS frames, innermost first, as `CallSite { function, script, line, column,
   constructor }` (1-based, columns in UTF-16 units; `Display` prints the frame as `stack` does). `a.stack_text(v)` is a
   thrown value's `stack`, or its ToString without one; `Runtime::exception_text` uses it.
-- Positions come from a table the compiler writes next to the bytecode (`BytecodeArray::positions`, bytecode offset
+- Positions come from a table the compiler writes next to the bytecode (`Code::positions`, instruction index
   ⇒ byte offset in the source), marked at statements, calls, `new` and property loads, as V8 does. Compiling works out
   no line or column: each loaded script keeps its source text next to its code (one `Arc<str>`, freed with the
   script's functions), and the first time a position in it is asked for, its line starts are indexed with a checkpoint

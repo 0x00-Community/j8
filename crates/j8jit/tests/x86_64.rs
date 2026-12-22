@@ -109,7 +109,6 @@ fn compiled() -> Vec<X86_64Code> {
 }
 
 #[test]
-#[expect(clippy::cast_precision_loss, reason = "small test values")]
 fn runs() {
     let codes = compiled();
     let symbols = [("twice", twice as *const () as usize), ("hypot", hypot as *const () as usize)];

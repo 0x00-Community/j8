@@ -63,7 +63,7 @@ cargo build --release
 git submodule update --init                       # fetch test262
 cargo test --release --test test262               # the regression baseline
 cd dune && cargo run --release -- examples/node.js
-cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 ```
 
 `dune/` and `samples/*` are packages of their own, outside the workspace, and depend on the published `j8` by version,

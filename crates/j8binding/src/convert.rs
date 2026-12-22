@@ -136,13 +136,13 @@ impl<'scope> IntoJs<'scope> for bool {
 
 impl<'scope> IntoJs<'scope> for String {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
-        Ok(a.string(&self).into())
+        Ok(a.try_string(&self)?.into())
     }
 }
 
 impl<'scope> IntoJs<'scope> for &str {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
-        Ok(a.string(self).into())
+        Ok(a.try_string(self)?.into())
     }
 }
 

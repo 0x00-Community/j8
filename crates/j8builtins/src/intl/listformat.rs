@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use icu_list::options::{ListFormatterOptions, ListLength};
 use icu_list::{ListFormatter, ListFormatterPreferences};
 use icu_locale_core::Locale;
-use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
+use j8framework::{Error, ErrorKind, JsObject, JsString, Scope, Value, ValueKind};
 
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 use super::service::{Hosted, Pieces, Service};
@@ -69,8 +69,8 @@ impl Lists {
         Ok(Self { formatter, locale: resolved.tag(), kind, style })
     }
 
-    pub(crate) fn pieces(&self, items: &[String]) -> Pieces {
-        Pieces::marked(&self.formatter.format(items.iter().map(String::as_str)), icu_list::parts::ELEMENT, ELEMENT)
+    pub(crate) fn pieces(&self, items: &[&str]) -> Pieces {
+        Pieces::marked(&self.formatter.format(items.iter().copied()), icu_list::parts::ELEMENT, ELEMENT)
     }
 }
 
@@ -94,18 +94,26 @@ impl ListFormats {
         .ok_or_else(|| Hosted::incompatible(a, method))
     }
 
-    fn strings<'scope>(a: &mut Scope<'scope, '_>, list: Value<'scope>) -> Result<Vec<String>, Error> {
+    /// The strings `list` yields, without copying them: refused with a RangeError, before anything is built from them, once their length together passes
+    /// the string limit (the same string may come many times, so their length is not bounded by the heap).
+    fn strings<'scope>(a: &mut Scope<'scope, '_>, list: Value<'scope>) -> Result<Vec<JsString<'scope>>, Error> {
         let mut out = Vec::new();
         if matches!(list.kind(), ValueKind::Undefined) {
             return Ok(out);
         }
         let it = a.get_iterator(list)?;
+        let mut units = 0usize;
         while let Some(v) = a.iterator_step(it)? {
-            if !matches!(v.kind(), ValueKind::String(_)) {
+            let ValueKind::String(s) = v.kind() else {
                 let e = a.throw(ErrorKind::Type, "Iterable yielded a value that is not a string");
                 return Err(a.iterator_close_abrupt(it.iterator, e));
+            };
+            units = units.saturating_add(s.utf16_len());
+            if units > j8framework::MAX_STRING_LENGTH {
+                let e = a.string_too_long();
+                return Err(a.iterator_close_abrupt(it.iterator, e));
             }
-            out.push(String::from(&**a.to_string(v)?));
+            out.push(s);
         }
         Ok(out)
     }
@@ -113,13 +121,14 @@ impl ListFormats {
     pub(crate) fn format<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::with(a, this, "Intl.ListFormat.prototype.format", |_| ())?;
         let items = Self::strings(a, args.at(0))?;
-        let text = Self::with(a, this, "format", |l| l.formatter.format_to_string(items.iter().map(String::as_str)))?;
-        Ok(a.string(&text).into())
+        let text = Self::with(a, this, "format", |l| l.formatter.format_to_string(items.iter().map(|s| -> &str { s })))?;
+        Ok(a.try_string(&text)?.into())
     }
 
     pub(crate) fn format_to_parts<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::with(a, this, "Intl.ListFormat.prototype.formatToParts", |_| ())?;
         let items = Self::strings(a, args.at(0))?;
+        let items: Vec<&str> = items.iter().map(|s| -> &str { s }).collect();
         let pieces = Self::with(a, this, "formatToParts", |l| l.pieces(&items))?;
         pieces.array(a)
     }
@@ -132,9 +141,5 @@ impl ListFormats {
             Tags::put(a, o, k, v)?;
         }
         Ok(o.into())
-    }
-
-    pub(crate) fn supported_locales_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Tags::supported(a, args.at(0), args.at(1))
     }
 }

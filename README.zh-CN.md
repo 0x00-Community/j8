@@ -8,7 +8,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![test262](https://img.shields.io/badge/test262-43%2C983%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#-test262)
-[![License](https://img.shields.io/badge/License-MIT-brightgreen?style=for-the-badge)](#-许可证)
+[![License](https://img.shields.io/badge/License-BSD--3--Clause-brightgreen?style=for-the-badge)](#-许可证)
 
 [🇺🇸 English](README.md) · **🇨🇳 简体中文**
 
@@ -20,7 +20,7 @@
 
 用 Rust 写的 JavaScript 引擎, 分层同 V8:
 
-- **字节码:** 所有 JS (含 `eval`、`Function`) 先编成 V8 Ignition 字节码, 逐字节一致; 没有 AST 解释层.
+- **字节码:** 所有 JS (含 `eval`、`Function`) 先编成定长三地址字节码, 与 WebAssembly 共用同一套指令; 没有 AST 解释层.
 - **JIT:** 热函数和热循环建成推测式 SSA 图, 出 x86-64 / AArch64 机器码.
 - **堆:** [paragc](https://crates.io/crates/paragc); 没有 `'static`, 没有全局状态.
 - **解析:** oxc.
@@ -35,6 +35,8 @@
 | 对 V8 (带 JIT) | 耗时 **1.1×**, 见 [benchmark.md](samples/benchv8/benchmark.md) |
 
 ## 📦 安装
+
+j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-2026-12-17` 构建。
 
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
@@ -60,14 +62,14 @@ isolate.enter(&cx, &executor, |scope| {
 });
 ```
 
-把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/macros/USAGE.md](crates/macros/USAGE.md).
+把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
 
 ## 🚀 快速开始
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
-cd samples/j8bcdbg && cargo run -- compile -e 'let s = 0; for (let i = 0; i < 10; i++) s += i; s'
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # 和 V8 对比的基准
 ```
 
@@ -77,7 +79,7 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 |---|---|
 | `j8` | 根包: 按 feature 重新导出下面各 crate, 以及绑定宏 |
 | `j8framework` | 核心类型与 trait: `Isolate`、`Scope`、`Context`、`Value`、`Platform`、`Intrinsics`, JS 运算语义 |
-| `j8bytecode` | Ignition 字节码, 编码 / 解码 (表格从 V8 头文件生成) |
+| `j8bytecode` | JS 与 WebAssembly 共用的指令集, 文本汇编 / 打印 |
 | `j8compiler` | JS ⇒ 字节码 |
 | `j8executor` | 字节码执行器、事件循环 |
 | `j8jit` | JIT 层 |
@@ -135,7 +137,7 @@ J8_WASMJSAPI_JIT=1     cargo test --release --test wasmjsapi   # 开 wasm JIT
 
 ## 📄 许可证
 
-MIT.
+BSD-3-Clause.
 
 <div align="center">
 

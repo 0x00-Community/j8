@@ -7,6 +7,10 @@ use j8framework::{Error, ErrorKind, JsObject, JsString, ObjectData, Property, Sc
 
 use crate::{Args, Installer};
 
+/// Output past this many bytes holds more than [`j8framework::MAX_STRING_LENGTH`] code units (a code unit takes at most three UTF-8 bytes), so
+/// stringify stops there instead of building text it cannot return.
+const OUT_MAX: usize = 3 * j8framework::MAX_STRING_LENGTH;
+
 const MAX_GAP: usize = 10;
 
 const SHAPES_CACHED: usize = 8;
@@ -34,6 +38,58 @@ const ESCAPE: [u8; 256] = {
     t[b'\\' as usize] = 1;
     t
 };
+
+/// The bytes an ASCII byte takes quoted: two for a short escape (`\n`), six for `\u00XX`.
+const fn escaped_len(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+/// The bytes `s` takes quoted, with its quotes.
+fn quoted_len(s: &str) -> usize {
+    s.bytes().fold(2, |n, b| n + if b.is_ascii() { escaped_len(b) } else { 1 })
+}
+
+/// As [`quoted_len`] for code units with lone surrogates, which are written as `\uXXXX`.
+fn quoted_units_len(units: &[u16]) -> usize {
+    char::decode_utf16(units.iter().copied()).fold(2, |n, c| {
+        n + match c {
+            Ok(c) => u8::try_from(c).ok().filter(u8::is_ascii).map_or_else(|| c.len_utf8(), escaped_len),
+            Err(_) => 6,
+        }
+    })
+}
+
+/// Whether `s` quoted after `len` bytes of output keeps the output within [`OUT_MAX`]. No code unit takes more than six bytes quoted, so a string that fits on
+/// that count is not measured: only one long enough to reach the limit is.
+fn quote_fits(len: usize, s: &j8framework::JsStr<'_>) -> bool {
+    let most = s.utf16_len().saturating_mul(6).saturating_add(2);
+    len.saturating_add(most) <= OUT_MAX
+        || len.saturating_add(match s.wide().filter(|_| s.lone_surrogates()) {
+            Some(units) => quoted_units_len(units),
+            None => quoted_len(s.as_str()),
+        }) <= OUT_MAX
+}
+
+/// As [`quote_fits`] for a property key (no byte of it takes more than six quoted).
+fn key_fits(len: usize, key: &str) -> bool {
+    len.saturating_add(key.len().saturating_mul(6).saturating_add(2)) <= OUT_MAX || len.saturating_add(quoted_len(key)) <= OUT_MAX
+}
+
+/// The fewest code units and the most bytes JSON text for a primitive takes (None for any other value): a string's own units and six bytes for each, one
+/// digit and 24 bytes for a number (`-1.2345678901234567e+308`), the literal for the rest.
+fn plain_bounds(v: Value<'_>) -> Option<(usize, usize)> {
+    Some(match v.kind() {
+        ValueKind::Number(x) if x.is_finite() => (1, 24),
+        ValueKind::String(s) => (s.utf16_len().saturating_add(2), s.utf16_len().saturating_mul(6).saturating_add(2)),
+        ValueKind::Bool(false) => (5, 5),
+        ValueKind::Bool(_) | ValueKind::Number(_) | ValueKind::Null | ValueKind::Undefined => (4, 4),
+        _ => return None,
+    })
+}
 
 #[inline]
 fn has_zero_byte(word: u64) -> bool {
@@ -373,6 +429,7 @@ struct Writer<'scope> {
     cached_shapes: Vec<CachedShape<'scope>>,
     cached_at: Vec<usize>,
     cached_len: Vec<usize>,
+    plain: Vec<Value<'scope>>,
 }
 
 impl<'scope> Writer<'scope> {
@@ -533,7 +590,7 @@ impl<'scope> Writer<'scope> {
             ValueKind::Number(x) if !x.is_finite() => out.push_str("null"),
             ValueKind::Bool(true) => out.push_str("true"),
             ValueKind::Bool(false) => out.push_str("false"),
-            ValueKind::String(s) => Self::quote_string(out, j8framework::ScopeLocal::get(s)),
+            ValueKind::String(s) => Self::write_string(a, out, j8framework::ScopeLocal::get(s))?,
             ValueKind::Number(x) => push_number(out, x),
             ValueKind::BigInt(_) => return Err(a.throw(ErrorKind::Type, "Do not know how to serialize a BigInt")),
             ValueKind::Object(o) if !o.is_callable() => {
@@ -551,6 +608,18 @@ impl<'scope> Writer<'scope> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Quote a string value, refusing it before writing when it would take the output past [`OUT_MAX`]. Strings are what makes the output long fast (an
+    /// escaped one is up to six times longer); the final string is checked exactly anyway. Kept out of [`Writer::write_value`], whose frame every level of
+    /// nesting takes.
+    #[inline(never)]
+    fn write_string(a: &Scope<'_, '_>, out: &mut String, s: &j8framework::JsStr<'_>) -> Result<(), Error> {
+        if !quote_fits(out.len(), s) {
+            return Err(a.string_too_long());
+        }
+        Self::quote_string(out, s);
+        Ok(())
     }
 
     fn newline(&self, out: &mut String) {
@@ -574,6 +643,9 @@ impl<'scope> Writer<'scope> {
             out.push(',');
         }
         self.newline(out);
+        if !key_fits(out.len(), key) {
+            return Err(a.string_too_long());
+        }
         Self::quote(out, key);
         out.push(':');
         if !self.gap.is_empty() {
@@ -624,6 +696,9 @@ impl<'scope> Writer<'scope> {
                 continue;
             }
             let start = self.quoted.len();
+            if !key_fits(start, shape.key(i)) {
+                return Err(a.string_too_long());
+            }
             Self::quote(&mut self.quoted, shape.key(i));
             self.cached_at.push(start);
             self.cached_len.push(self.quoted.len() - start);
@@ -643,6 +718,9 @@ impl<'scope> Writer<'scope> {
                 continue;
             }
             let len = self.cached_len[base + i];
+            if out.len().saturating_add(len) > OUT_MAX {
+                return Err(a.string_too_long());
+            }
             let mark = out.len();
             if !*first {
                 out.push(',');
@@ -710,54 +788,80 @@ impl<'scope> Writer<'scope> {
         o.elements().get(i as usize)
     }
 
-    fn plain_array(&mut self, a: &Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> bool {
+    /// Writes a dense array of primitives (false for any other array). Text that cannot be a string is refused before it is written: one pass counts the
+    /// fewest code units and the most bytes the elements take, and only output whose most may pass [`OUT_MAX`] is checked element by element.
+    fn plain_array(&mut self, a: &Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> Result<bool, Error> {
         if self.replacer.is_some() || !self.gap.is_empty() || !o.is_array() {
-            return false;
+            return Ok(false);
         }
         let Some(len) = Self::dense_len(o) else {
-            return false;
+            return Ok(false);
         };
         let n = len as usize;
         if n == 0 {
             out.push_str("[]");
-            return true;
+            return Ok(true);
         }
-        if o.elements().get(0).is_none_or(|v| !json_primitive(v)) {
-            return false;
+        if o.elements().get(0).and_then(plain_bounds).is_none() {
+            return Ok(false);
         }
-        if n >= PAR_ARRAY {
-            return Self::parallel_plain(a, o, out);
-        }
-        let before = out.len();
-        out.push('[');
-        for i in 0..n {
-            let Some(v) = o.elements().get(i) else {
-                out.truncate(before);
-                return false;
+        let mut items = core::mem::take(&mut self.plain);
+        o.elements().extend_into(&mut items);
+        let written = Self::plain_items(a, &items, out);
+        items.clear();
+        self.plain = items;
+        written
+    }
+
+    /// [`Writer::plain_array`] for the elements, copied once into the writer's reused buffer.
+    fn plain_items(a: &Scope<'scope, '_>, items: &[Value<'scope>], out: &mut String) -> Result<bool, Error> {
+        let n = items.len();
+        let (mut least, mut most) = (n + 1, n + 1);
+        for &v in items {
+            let Some((l, m)) = plain_bounds(v) else {
+                return Ok(false);
             };
-            if !json_primitive(v) {
-                out.truncate(before);
-                return false;
-            }
+            least = least.saturating_add(l);
+            most = most.saturating_add(m);
+        }
+        if least > j8framework::MAX_STRING_LENGTH {
+            return Err(a.string_too_long());
+        }
+        let fits = out.len().saturating_add(most) <= OUT_MAX;
+        if fits && n >= PAR_ARRAY {
+            Self::parallel_plain(a, items, out);
+            return Ok(true);
+        }
+        out.push('[');
+        for (i, &v) in items.iter().enumerate() {
             if i > 0 {
                 out.push(',');
+            }
+            if !fits && !Self::plain_fits(out.len(), v) {
+                return Err(a.string_too_long());
             }
             Self::push_plain(out, v);
         }
         out.push(']');
-        true
+        Ok(true)
     }
 
-    fn parallel_plain(a: &Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> bool {
+    /// Whether a primitive written after `len` bytes of output keeps it within [`OUT_MAX`].
+    fn plain_fits(len: usize, v: Value<'_>) -> bool {
+        match v.kind() {
+            ValueKind::String(s) => quote_fits(len, j8framework::ScopeLocal::get(s)),
+            _ => len.saturating_add(24) <= OUT_MAX,
+        }
+    }
+
+    /// Writes a long dense array of primitives in chunks on the pool's threads. Only for elements whose most bytes fit [`OUT_MAX`]: no chunk then builds
+    /// more than its share of that.
+    fn parallel_plain(a: &Scope<'scope, '_>, items: &[Value<'scope>], out: &mut String) {
         #[derive(Clone, Copy)]
         enum Part<'s> {
             Number(f64),
             Text(&'s str),
             Raw(&'static str),
-        }
-        let items = o.elements().to_vec();
-        if !items.iter().all(|v| json_primitive(*v)) {
-            return false;
         }
         let parts: Vec<Part<'_>> = items
             .iter()
@@ -793,11 +897,10 @@ impl<'scope> Writer<'scope> {
             out.push_str(p);
         }
         out.push(']');
-        true
     }
 
     fn array(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> Result<(), Error> {
-        if self.plain_array(a, o, out) {
+        if self.plain_array(a, o, out)? {
             return Ok(());
         }
         let outer = if self.gap.is_empty() { String::new() } else { self.indent.clone() };
@@ -823,6 +926,9 @@ impl<'scope> Writer<'scope> {
             let read = dense.and_then(|n| Self::element_at(o, i, n));
             if !self.property(a, o.into(), key, read, out)? {
                 out.push_str("null");
+            }
+            if out.len() > OUT_MAX {
+                return Err(a.string_too_long());
             }
             if i == 0 && len > 1 {
                 Self::reserve_rest(out, out.len().saturating_sub(before), (len - 1) as usize);
@@ -920,12 +1026,13 @@ impl Json {
             cached_shapes: Vec::new(),
             cached_at: Vec::new(),
             cached_len: Vec::new(),
+            plain: Vec::new(),
         };
         let wrapper = ObjectData { proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
         wrapper.borrow_mut(a.mc).set("", args.at(0));
         let key = SmallStr::from("");
         let mut out = String::new();
-        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.string(&out).into()) } else { Ok(Value::Undefined) }
+        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.try_string(&out)?.into()) } else { Ok(Value::Undefined) }
     }
 }
 
@@ -936,11 +1043,6 @@ impl Installer<'_, '_> {
         self.method(j, "stringify", Json::stringify, 3);
         self.set(self.context.global, "JSON", j.into());
     }
-}
-
-#[inline]
-fn json_primitive(v: Value<'_>) -> bool {
-    matches!(v.kind(), ValueKind::Number(_) | ValueKind::String(_) | ValueKind::Bool(_) | ValueKind::Null | ValueKind::Undefined)
 }
 
 impl Writer<'_> {

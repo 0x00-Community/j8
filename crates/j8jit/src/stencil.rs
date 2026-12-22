@@ -44,9 +44,6 @@ impl Stencil {
         out[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    #[expect(clippy::cast_possible_wrap, reason = "code offsets are far below 2^63")]
-    #[expect(clippy::cast_possible_truncation, reason = "a two's-complement branch offset, masked to its field")]
-    #[expect(clippy::cast_sign_loss, reason = "a two's-complement branch offset, masked to its field")]
     pub(crate) fn branch26(out: &mut [u8], at: usize, target: usize) {
         let words = (target as i64 - at as i64) / 4;
         let mut insn = u32::from_le_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
@@ -54,7 +51,6 @@ impl Stencil {
         out[at..at + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
-    #[expect(clippy::cast_possible_wrap, reason = "code offsets are far below 2^63")]
     pub(crate) fn rel32(out: &mut [u8], at: usize, target: usize) {
         let rel = target as i64 - (at as i64 + 4);
         Self::disp32(out, at, i32::try_from(rel).unwrap_or(i32::MAX));

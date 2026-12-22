@@ -249,14 +249,13 @@ pub struct WasmHandler {
 #[derive(Clone, Debug, Default)]
 pub struct WasmFunction {
     pub ty: u32,
+    /// The parameter and result values (a `v128` is one value in two registers).
     pub params: u32,
     pub results: u32,
-    pub registers: u32,
-    pub code: Box<[u8]>,
-    pub bits: Box<[u64]>,
-    pub tables: Box<[Box<[u32]>]>,
+    /// Raw-tier code: the parameters from `r0`, then the locals, then the operand stack; `handlers` and
+    /// `WasmCatch::target` count instructions.
+    pub code: crate::Code,
     pub handlers: Box<[WasmHandler]>,
-    pub vector: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

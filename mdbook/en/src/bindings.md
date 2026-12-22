@@ -1,6 +1,6 @@
 # Binding macros
 
-The macros are in `crates/macros` (j8macros), written `#[j8::class]` and so on through the facade crate; their runtime
+The macros are in `crates/j8macros` (j8macros), written `#[j8::class]` and so on through the facade crate; their runtime
 side is `crates/j8binding`, V8's `FunctionTemplate` / `ObjectTemplate`. Each macro has its own file (`class.rs` /
 `object.rs` / `function.rs`); reading `#[js(…)]`, analyzing signatures and generating the conversion wrapper is shared in
 `method.rs`.
@@ -79,7 +79,7 @@ greet::install(&mut scope, global);   // the function stays; a module of the sam
 
 Like `#[j8::object]`, but it answers one or more module specifiers (the first is canonical). In a runtime declared with
 `j8::runtime!` it is served to `import` (a default export plus a named export per member) and kept in the hidden
-registry `__j8_native["node:fs"]` for a prelude's `require`.
+registry as `native["node:fs"]` for a prelude's `require`; the import is bound from Rust, with no source text.
 
 ```rust,ignore
 #[j8::module("node:fs", "fs")]

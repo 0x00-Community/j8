@@ -1,21 +1,26 @@
 # Compiler: JS ⇒ bytecode
 
-`crates/j8compiler` compiles JavaScript to [V8 bytecode](bytecode.md) (`j8bytecode::Module`), parsing with
+`crates/j8compiler` compiles JavaScript to [j8 bytecode](bytecode.md) (`j8bytecode::Unit`), parsing with
 [oxc](https://oxc.rs). **Every piece of JS goes through it before running**: scripts, ES modules and dynamic code
 (`eval`, `Function`). j8 has no AST interpreter.
 
 ```text
-source ─ oxc parse + semantic checks ─▶ AST ─ scope resolution ─▶ codegen (BytecodeGenerator) ─ BytecodeArrayBuilder ─▶ Module
+source ─ oxc parse + semantic checks ─▶ AST ─ scope resolution ─▶ js/ (destination-driven codegen) ─ Emitter ─▶ Unit
 ```
 
 ## Files
 
-| File | Contents | After V8's |
-|---|---|---|
-| `scope.rs` | which names each scope level declares (`Decls`), which bindings inner functions capture (`Resolver`) | scope analysis |
-| `compiler.rs` | scopes, functions, statements | `BytecodeGenerator` |
-| `expr.rs` | expressions (results always in acc) | `BytecodeGenerator` |
-| `builder.rs` | emitting one function's bytecode | `BytecodeArrayBuilder` / `BytecodeArrayWriter` / `BytecodeRegisterAllocator` / `ConstantArrayBuilder` / `HandlerTableBuilder` / `FeedbackVectorSpec` |
+| File | Contents |
+|---|---|
+| `scope.rs` | which names each scope level declares (`Decls`), which bindings inner functions capture (`Resolver`) |
+| `js/mod.rs` | the compiler state, functions and scope levels; `Compile` for `Unit` |
+| `js/stmt.rs`, `expr.rs`, `call.rs`, `class.rs`, `func.rs`, `iter.rs`, `pattern.rs`, `names.rs` | statements, expressions, calls, classes, function bodies and generators, iteration, destructuring, name resolution |
+| `emit.rs` | encoding one function: registers, labels, the constant pool, handlers, positions |
+| `completion.rs`, `layout.rs`, `flavor.rs`, `eval.rs` | the completion value, module variable layout, function flavors, direct eval call sites |
+| `wasm.rs`, `wasm/` | WebAssembly ⇒ the same instruction set, raw tier |
+
+Code generation is **destination-driven**: `expr(e, dst)` leaves the value of `e` in `dst`, `value(e)` in a register of
+its choice, `effect(e)` nowhere.
 
 ## Parsing and early errors
 
@@ -29,11 +34,12 @@ As in V8, by who can see the variable:
 
 | Variable | Lives in | Bytecode |
 |---|---|---|
-| a function's own variables nobody captures | registers (parameters `a0` …, `this` the receiver) | `Ldar` / `Star` |
-| variables inner functions capture | context slots: one context per scope level that has any | `LdaCurrentContextSlot` / `LdaContextSlot` |
-| top-level script `var`s / functions | properties of the global object (declared by `DeclareGlobals`) | `LdaGlobal` / `StaGlobal` |
-| top-level script `let` / `const` / `class` | the script context (shared across scripts, not on the global object) | `LdaCurrentContextSlot` … |
-| names inside `with`, or reachable by a sloppy direct eval | looked up by name | `LdaLookupSlot` |
+| a function's own variables nobody captures | registers (parameters from `r2`, `this` is `r1`) | operands of any instruction, `mov` |
+| variables inner functions capture | context slots: one context per scope level that has any, the context in a register | `ld.ctx` / `st.ctx` |
+| top-level script `var`s / functions | properties of the global object (declared by `DeclareGlobals`) | `ld.global` / `st.global` |
+| top-level script `let` / `const` / `class` | the script context (shared across scripts, not on the global object) | `ld.ctx` / `st.ctx` |
+| module variables and imports | the module context; imports read the exporter's cell | `ld.module` / `st.module` |
+| names inside `with`, or reachable by a sloppy direct eval | looked up by name | `ld.lookup` / `st.lookup` |
 
 The pre-scan and code generation use the same `Decls`, so name resolution agrees. A `for (let …)` copies its context
 every iteration, so closures each get their own iteration.
@@ -43,14 +49,14 @@ The temporal dead zone: reading or writing a `let` / `const` / `class` before in
 
 ## Instruction selection
 
-`builder.rs` picks bytecodes the way V8 does:
-
-- `Star` to r0 … r15 is a one-byte short `Star`, 0 is `LdaZero`, small integers are `LdaSmi`;
-- calls pick `CallUndefinedReceiver0/1/2`, `CallProperty0/1/2`, `CallAnyReceiver` … by argument count and receiver;
-- intrinsics go through `InvokeIntrinsic`, runtime functions through `CallRuntime`;
-- forward jumps are patched; when an offset doesn't fit its operand, a reserved constant pool entry backs it (the
-  `JumpConstant` family);
-- registers are allocated in stack order, feedback slots numbered in order of appearance.
+- three-address operations take their operands from registers directly; small integers are immediates (`li`, `addi`,
+  `jlt.ri` …);
+- a comparison feeding a branch becomes one compare-and-branch (`jlt`, `jeq.ri` …);
+- calls build a window: callee, receiver, arguments in consecutive registers (`call`, `call.named`, `call.spread`, `new`);
+- intrinsics go through `call.intr`, runtime functions through `call.rt`;
+- temporaries are allocated in stack order and released at the end of each expression (`Emitter::mark` /
+  `release_to`);
+- branches are 16-bit offsets; when a forward branch does not fit, the unit is compiled again in long mode.
 
 ## Exceptions and finally
 
@@ -76,9 +82,9 @@ Hosts rarely call the compiler; the executor does:
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CodeKind, Source};
 
-let module = j8bytecode::Module::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
-let (module, info) = j8bytecode::Module::compile_module(&source, DebugInfo::Omit)?;   // an ES module, with its imports / exports
+let unit = j8bytecode::Unit::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;
+let (unit, info) = j8bytecode::Unit::compile_module(&source, DebugInfo::Omit)?;   // an ES module, with its imports / exports
 ```
 
 `DebugInfo::Record` also keeps statement positions and local variable names for a [debugger](debugger.md)
-(`BytecodeArray::debug`); the executor asks for it only when a debugger is attached.
+(`Code::debug`); the executor asks for it only when a debugger is attached.

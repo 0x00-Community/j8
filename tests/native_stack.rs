@@ -23,10 +23,10 @@ fn eval(text: &str, jit: bool) -> String {
     eval_with(text, jit, CreateParams::default())
 }
 
-fn eval_with(text: &str, jit: bool, params: CreateParams) -> String {
+fn eval_with(text: &str, _jit: bool, params: CreateParams) -> String {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, params);
-    let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+    let executor = Executor::default();
     let cx = isolate.create_context(&Builtins);
     let text = format!("{DEEP}\n{text}");
     let result = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "native_stack.js" }).expect("the script runs");

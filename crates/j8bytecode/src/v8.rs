@@ -1,154 +1,237 @@
-use alloc::vec::Vec;
+//! The V8 notions the compiler and the executor share: the runtime functions and intrinsics code may call, the
+//! native-context functions, and the kinds of functions, scopes and variables. Only what j8 uses is listed.
 
-use crate::{BytecodeError, Opcode, OperandScale, OperandSize};
-
-j8macros::bytecodes!("v8.json");
-
-impl OperandType {
-    pub const fn size(self, scale: OperandScale) -> OperandSize {
-        self.info().size(scale)
-    }
-
-    pub const fn is_unsigned(self) -> bool {
-        self.info().is_unsigned()
-    }
-
-    pub const fn is_register(self) -> bool {
-        matches!(self, Self::Reg | Self::RegList | Self::RegPair | Self::RegOut | Self::RegOutList | Self::RegOutPair | Self::RegOutTriple | Self::RegInOut)
-    }
-}
-
-impl Bytecode {
-    pub const FIRST_SHORT_STAR: Bytecode = Bytecode::Star15;
-    pub const LAST_SHORT_STAR: Bytecode = Bytecode::Star0;
-    pub const SHORT_STAR_COUNT: u8 = Bytecode::LAST_SHORT_STAR as u8 - Bytecode::FIRST_SHORT_STAR as u8 + 1;
-
-    pub const fn prefix_scale(self) -> Option<OperandScale> {
-        match self {
-            Self::Wide | Self::DebugBreakWide => Some(OperandScale::Double),
-            Self::ExtraWide | Self::DebugBreakExtraWide => Some(OperandScale::Quadruple),
-            _ => None,
-        }
-    }
-
-    pub const fn is_short_star(self) -> bool {
-        self as u8 >= Self::FIRST_SHORT_STAR as u8 && self as u8 <= Self::LAST_SHORT_STAR as u8
-    }
-
-    pub const fn is_jump(self) -> bool {
-        self as u8 >= Self::JumpLoop as u8 && self as u8 <= Self::JumpIfForInDone as u8
-    }
-
-    pub const fn is_jump_constant(self) -> bool {
-        self as u8 >= Self::JumpConstant as u8 && self as u8 <= Self::JumpIfToBooleanFalseConstant as u8
-    }
-
-    pub fn short_star(r: Register) -> Option<Self> {
-        match u8::try_from(r.0) {
-            Ok(i) if i < Self::SHORT_STAR_COUNT => Self::from_u8(Self::LAST_SHORT_STAR as u8 - i),
-            _ => None,
-        }
-    }
-
-    pub const fn short_star_register(self) -> Register {
-        Register((Self::LAST_SHORT_STAR as u8 - self as u8) as i32)
-    }
-
-    pub fn operand_offset(self, i: usize, scale: OperandScale) -> usize {
-        1 + self.operand_types()[..i].iter().map(|t| usize::from(t.size(scale))).sum::<usize>()
-    }
-
-    pub fn size(self, scale: OperandScale) -> usize {
-        self.operand_offset(self.operand_types().len(), scale)
-    }
-
-    pub const fn reads_accumulator(self) -> bool {
-        self.implicit_register_use().0 & ImplicitRegisterUse::ReadAccumulator.0 != 0
-    }
-
-    pub const fn writes_accumulator(self) -> bool {
-        self.implicit_register_use().0 & ImplicitRegisterUse::WriteAccumulator.0 != 0
-    }
-}
-
+/// A runtime function (`callrt`); the `Inline…` ones run the intrinsic of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Register(pub i32);
+#[repr(u16)]
+pub enum Runtime {
+    LoadLookupSlotForCall,
+    ThrowStaticPrototypeError,
+    ThrowUnsupportedSuperError,
+    DefineClass,
+    LoadFromSuper,
+    LoadKeyedFromSuper,
+    StoreKeyedToSuper,
+    StoreToSuper,
+    ResolvePossiblyDirectEval,
+    ThrowIteratorResultNotAnObject,
+    ThrowPatternAssignmentNonCoercible,
+    ThrowSymbolAsyncIteratorInvalid,
+    ThrowThrowMethodMissing,
+    ThrowTypeError,
+    DynamicImportCall,
+    CreatePrivateAccessors,
+    DefineAccessorPropertyUnchecked,
+    InternalSetPrototype,
+    LoadPrivateGetter,
+    LoadPrivateSetter,
+    ThrowConstAssignError,
+    DeclareEvalFunction,
+    DeclareEvalVar,
+    DeclareGlobals,
+    CreatePrivateNameSymbol,
+    CreatePrivateBrandSymbol,
+    InlineAsyncFunctionAwait,
+    InlineAsyncFunctionEnter,
+    InlineAsyncFunctionReject,
+    InlineAsyncFunctionResolve,
+    InlineAsyncGeneratorAwait,
+    InlineAsyncGeneratorReject,
+    InlineAsyncGeneratorResolve,
+    InlineAsyncGeneratorYieldWithAwait,
+    InlineCreateJSGeneratorObject,
+    InlineGeneratorClose,
+    InlineGeneratorGetResumeMode,
+    InlineCreateAsyncFromSyncIterator,
+    InlineGetImportMetaObject,
+    InlineCopyDataProperties,
+    InlineCopyDataPropertiesWithExcludedPropertiesOnStack,
+    InlineGeneratorYieldResult,
+}
 
-impl Register {
-    pub const REGISTER_FILE_FROM_FP: i32 = -7;
-    pub const FIRST_PARAM_FROM_FP: i32 = 2;
-    pub const CONTEXT_FROM_FP: i32 = -1;
-    pub const FUNCTION_FROM_FP: i32 = -2;
-    pub const ARGC_FROM_FP: i32 = -3;
-    pub const BYTECODE_ARRAY_FROM_FP: i32 = -4;
-    pub const BYTECODE_OFFSET_FROM_FP: i32 = -5;
-    pub const FEEDBACK_VECTOR_FROM_FP: i32 = -6;
-
-    pub const fn at_fp_slot(slot: i32) -> Self {
-        Self(Self::REGISTER_FILE_FROM_FP - slot)
-    }
-
-    pub const fn function_closure() -> Self {
-        Self::at_fp_slot(Self::FUNCTION_FROM_FP)
-    }
-
-    pub const fn current_context() -> Self {
-        Self::at_fp_slot(Self::CONTEXT_FROM_FP)
-    }
-
-    pub const fn parameter(i: i32) -> Self {
-        Self::at_fp_slot(Self::FIRST_PARAM_FROM_FP + i)
-    }
-
-    pub const fn receiver() -> Self {
-        Self::parameter(0)
-    }
-
-    pub const fn parameter_index(self) -> Option<i32> {
-        let i = self.fp_slot() - Self::FIRST_PARAM_FROM_FP;
-        if i >= 0 { Some(i) } else { None }
-    }
-
-    pub const fn fp_slot(self) -> i32 {
-        Self::REGISTER_FILE_FROM_FP - self.0
+impl Runtime {
+    /// The value numbered `v`.
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        Some(match v {
+            0 => Self::LoadLookupSlotForCall,
+            1 => Self::ThrowStaticPrototypeError,
+            2 => Self::ThrowUnsupportedSuperError,
+            3 => Self::DefineClass,
+            4 => Self::LoadFromSuper,
+            5 => Self::LoadKeyedFromSuper,
+            6 => Self::StoreKeyedToSuper,
+            7 => Self::StoreToSuper,
+            8 => Self::ResolvePossiblyDirectEval,
+            9 => Self::ThrowIteratorResultNotAnObject,
+            10 => Self::ThrowPatternAssignmentNonCoercible,
+            11 => Self::ThrowSymbolAsyncIteratorInvalid,
+            12 => Self::ThrowThrowMethodMissing,
+            13 => Self::ThrowTypeError,
+            14 => Self::DynamicImportCall,
+            15 => Self::CreatePrivateAccessors,
+            16 => Self::DefineAccessorPropertyUnchecked,
+            17 => Self::InternalSetPrototype,
+            18 => Self::LoadPrivateGetter,
+            19 => Self::LoadPrivateSetter,
+            20 => Self::ThrowConstAssignError,
+            21 => Self::DeclareEvalFunction,
+            22 => Self::DeclareEvalVar,
+            23 => Self::DeclareGlobals,
+            24 => Self::CreatePrivateNameSymbol,
+            25 => Self::CreatePrivateBrandSymbol,
+            26 => Self::InlineAsyncFunctionAwait,
+            27 => Self::InlineAsyncFunctionEnter,
+            28 => Self::InlineAsyncFunctionReject,
+            29 => Self::InlineAsyncFunctionResolve,
+            30 => Self::InlineAsyncGeneratorAwait,
+            31 => Self::InlineAsyncGeneratorReject,
+            32 => Self::InlineAsyncGeneratorResolve,
+            33 => Self::InlineAsyncGeneratorYieldWithAwait,
+            34 => Self::InlineCreateJSGeneratorObject,
+            35 => Self::InlineGeneratorClose,
+            36 => Self::InlineGeneratorGetResumeMode,
+            37 => Self::InlineCreateAsyncFromSyncIterator,
+            38 => Self::InlineGetImportMetaObject,
+            39 => Self::InlineCopyDataProperties,
+            40 => Self::InlineCopyDataPropertiesWithExcludedPropertiesOnStack,
+            41 => Self::InlineGeneratorYieldResult,
+            _ => return None,
+        })
     }
 }
 
-impl From<Register> for i32 {
-    fn from(r: Register) -> Self {
-        r.fp_slot()
+/// An intrinsic (`callin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Intrinsic {
+    AsyncFunctionAwait,
+    AsyncFunctionEnter,
+    AsyncFunctionReject,
+    AsyncFunctionResolve,
+    AsyncGeneratorAwait,
+    AsyncGeneratorReject,
+    AsyncGeneratorResolve,
+    AsyncGeneratorYieldWithAwait,
+    CreateJSGeneratorObject,
+    GeneratorGetResumeMode,
+    GeneratorClose,
+    GetImportMetaObject,
+    CopyDataProperties,
+    CopyDataPropertiesWithExcludedPropertiesOnStack,
+    GeneratorYieldResult,
+    CreateAsyncFromSyncIterator,
+}
+
+impl Intrinsic {
+    /// The value numbered `v`.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::AsyncFunctionAwait,
+            1 => Self::AsyncFunctionEnter,
+            2 => Self::AsyncFunctionReject,
+            3 => Self::AsyncFunctionResolve,
+            4 => Self::AsyncGeneratorAwait,
+            5 => Self::AsyncGeneratorReject,
+            6 => Self::AsyncGeneratorResolve,
+            7 => Self::AsyncGeneratorYieldWithAwait,
+            8 => Self::CreateJSGeneratorObject,
+            9 => Self::GeneratorGetResumeMode,
+            10 => Self::GeneratorClose,
+            11 => Self::GetImportMetaObject,
+            12 => Self::CopyDataProperties,
+            13 => Self::CopyDataPropertiesWithExcludedPropertiesOnStack,
+            14 => Self::GeneratorYieldResult,
+            15 => Self::CreateAsyncFromSyncIterator,
+            _ => return None,
+        })
     }
 }
 
-impl From<i32> for Register {
-    fn from(operand: i32) -> Self {
-        Self::at_fp_slot(operand)
+/// A function of the native context (`calljsrt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum NativeContextIndex {
+    ReflectApply,
+    ReflectConstruct,
+}
+
+impl NativeContextIndex {
+    /// The value numbered `v`.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::ReflectApply,
+            1 => Self::ReflectConstruct,
+            _ => return None,
+        })
     }
 }
 
-impl Opcode for Bytecode {
-    fn read(code: &[u8], at: usize) -> Result<(Self, usize), BytecodeError<Self>> {
-        let b = Self::from_u8(*code.get(at).ok_or(BytecodeError::Truncated(at))?).ok_or(BytecodeError::Bytecode(at))?;
-        Ok((b, at + 1))
-    }
+/// V8's `FunctionKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum FunctionKind {
+    NormalFunction,
+    Module,
+    ModuleWithTopLevelAwait,
+    BaseConstructor,
+    DefaultBaseConstructor,
+    DefaultDerivedConstructor,
+    DerivedConstructor,
+    GetterFunction,
+    StaticGetterFunction,
+    SetterFunction,
+    StaticSetterFunction,
+    ArrowFunction,
+    AsyncArrowFunction,
+    AsyncFunction,
+    AsyncConciseMethod,
+    StaticAsyncConciseMethod,
+    AsyncConciseGeneratorMethod,
+    StaticAsyncConciseGeneratorMethod,
+    AsyncGeneratorFunction,
+    GeneratorFunction,
+    ConciseGeneratorMethod,
+    StaticConciseGeneratorMethod,
+    ConciseMethod,
+    StaticConciseMethod,
+    ClassMembersInitializerFunction,
+    ClassMembersInitializerFunctionPrecededByStatic,
+    ClassStaticInitializerFunction,
+    ClassStaticInitializerFunctionPrecededByMember,
+    Invalid,
+}
 
-    fn write(self, code: &mut Vec<u8>) {
-        code.push(self as u8);
-    }
+/// V8's `ScopeType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ScopeType {
+    ScriptScope,
+    ReplModeScope,
+    EvalScope,
+    ModuleScope,
+    ClassScope,
+    FunctionScope,
+    CatchScope,
+    BlockScope,
+    WithScope,
+    ShadowRealmScope,
+}
 
-    fn operand_infos(self) -> impl ExactSizeIterator<Item = OperandTypeInfo> {
-        self.operand_types().iter().map(|t| t.info())
-    }
-
-    fn prefix_scale(self) -> Option<OperandScale> {
-        Bytecode::prefix_scale(self)
-    }
-
-    fn scale_prefix(scale: OperandScale) -> Option<Self> {
-        match scale {
-            OperandScale::Single => None,
-            OperandScale::Double => Some(Self::Wide),
-            OperandScale::Quadruple => Some(Self::ExtraWide),
-        }
-    }
+/// V8's `VariableMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum VariableMode {
+    Let,
+    Const,
+    Using,
+    AwaitUsing,
+    Var,
+    Temporary,
+    Dynamic,
+    DynamicGlobal,
+    DynamicLocal,
+    PrivateMethod,
+    PrivateSetterOnly,
+    PrivateGetterOnly,
+    PrivateGetterAndSetter,
 }

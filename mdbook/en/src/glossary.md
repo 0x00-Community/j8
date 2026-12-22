@@ -2,7 +2,6 @@
 
 | Term | Meaning |
 |---|---|
-| **acc (accumulator)** | the implicit result register of the bytecode; most instructions read or write it |
 | **Scope** | one entry into an isolate, with a `Context` and the executor; JS operation semantics hang off it (V8's `HandleScope` + `Context::Scope`; the spec's agent) |
 | **Context** | an execution context: the global object and built-in prototypes |
 | **context slot / Env** | the heap environment holding variables that closures capture |
@@ -16,7 +15,7 @@
 | **ScopeGlobal** | a root (paragc's), surviving `enter` calls; `B` names its type (`ValueBrand`, `ContextBrand`) |
 | **pending exception** | the slot a thrown value waits in, as in V8; `Error::Exception` only says something is there |
 | **IC (inline cache)** | per property-access site, results cached by shape |
-| **Ignition** | V8's interpreter; j8's bytecode matches it byte for byte |
+| **Ignition** | V8's interpreter and its accumulator bytecode, which j8 used up to 0.6 |
 | **Intrinsics** | the interface that installs built-ins into a `Context`, implemented by j8builtins |
 | **Isolate** | an independent JS world: one GC heap |
 | **NaN-boxing** | one 64-bit word per value, non-numbers packed into NaN bit patterns |
@@ -27,8 +26,8 @@
 | **Realm** | the spec's realm: a set of global object and built-ins; j8 calls it `Context`, as V8 does |
 | **rope** | a lazy string concatenation: two halves plus the total length |
 | **Shape (hidden class)** | the layout of an object's properties, shared by objects built the same way |
-| **short Star** | `Star0` … `Star15`: one-byte register stores without operands |
+| **tier (of an instruction)** | generic, guarded (`.g`) or raw (`.r`): which semantics an instruction runs with |
 | **Tier** | the executor's JIT hook |
 | **TDZ (temporal dead zone)** | the region before a `let` / `const` / `class` is initialized |
 | **trampoline** | one jump per function, to its machine code or the interpreter |
-| **`__j8_native`** | a runtime's hidden registry object |
+| **native registry** | a realm's hidden object of natives and native modules; held in the realm's host slot and handed to the prelude as an argument |

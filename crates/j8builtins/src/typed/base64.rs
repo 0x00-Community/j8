@@ -271,6 +271,9 @@ pub(super) fn to_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, 
     let padding = option(a, options, "omitPadding")?;
     let omit_padding = a.to_boolean(padding);
     let len = length(a, &view)?;
+    if len.div_ceil(3) * 4 > j8framework::MAX_STRING_LENGTH {
+        return Err(a.string_too_long());
+    }
     let encoded = {
         let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
             unreachable!("typed array backing");
@@ -282,5 +285,5 @@ pub(super) fn to_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, 
             encode(len, |i| backing[view.offset + i], alphabet, omit_padding)
         }
     };
-    Ok(a.string(&encoded).into())
+    Ok(a.try_string(&encoded)?.into())
 }
