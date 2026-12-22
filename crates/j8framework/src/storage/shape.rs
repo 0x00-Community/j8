@@ -654,9 +654,15 @@ impl<'scope> Props<'scope> {
             return self.reshape(mc, all.into_iter());
         }
         self.with_dict(mc, |d| {
-            d.keys.remove(i);
+            let (key, _) = d.keys.remove(i);
             d.slots.remove(i);
-            d.reindex();
+            match &mut d.index {
+                // Nothing moved: the others are where the index says
+                Some(m) if i == d.keys.len() && i > LINEAR => {
+                    m.remove(&key);
+                }
+                _ => d.reindex(),
+            }
         });
     }
 

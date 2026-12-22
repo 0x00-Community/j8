@@ -347,13 +347,12 @@ impl<'scope> Scope<'scope, '_> {
             nd.writable = Some(true);
         }
         let Some(p) = validate(true, &nd, Some(cur)) else { return Ok(false) };
-        let d = o.borrow_mut(self.mc);
         if new_len >= old_len {
             o.set_array_length(self.mc, new_len);
             o.set_length_readonly(self.mc, !p.writable);
             return Ok(true);
         }
-        let blocker = d.object().props().entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| index_of_str(&k)).filter(|&i| i >= new_len).max();
+        let blocker = o.last_fixed_index(new_len);
         let ok = blocker.is_none();
         o.set_array_length(self.mc, blocker.map_or(new_len, |i| i + 1));
         o.set_length_readonly(self.mc, !new_writable);

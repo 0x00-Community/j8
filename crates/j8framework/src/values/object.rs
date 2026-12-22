@@ -776,6 +776,21 @@ impl<'scope> Object<'scope> {
         self.raise_sparse_length(u32::try_from(n).unwrap_or(u32::MAX));
     }
 
+    /// The indices from `n` on that may be stored as properties, when they are few: each is looked up and removed by itself.
+    fn few_indices(&self, n: u32) -> Option<core::ops::Range<u32>> {
+        const FEW: usize = 8;
+        let lost = n..self.sparse_length();
+        (lost.len() <= FEW).then_some(lost)
+    }
+
+    /// The highest index from `n` on whose property cannot be deleted.
+    pub fn last_fixed_index(&self, n: u32) -> Option<u32> {
+        match self.few_indices(n) {
+            Some(mut lost) => lost.rfind(|i| self.position(&alloc::format!("{i}")).is_some_and(|at| !self.props.attrs(at).configurable())),
+            None => self.props.entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| crate::index_of_str(&k)).filter(|&i| i >= n).max(),
+        }
+    }
+
     pub fn set_array_length(&self, mc: &Mutation<'scope>, n: u32) {
         if !self.is_array() {
             return;
@@ -783,10 +798,17 @@ impl<'scope> Object<'scope> {
         let len = n as usize;
         self.elements.truncate(mc, len);
         let dense = self.elements.len();
-        if self.sparse_length() > 0 {
+        let prev = self.sparse_length();
+        // Growing leaves every element where it is: only what a shorter array loses is looked for
+        if let Some(lost) = self.few_indices(n) {
+            for i in lost.rev() {
+                if let Some(at) = self.position(&alloc::format!("{i}")) {
+                    self.props.remove(mc, at, self.is_wide());
+                }
+            }
+        } else {
             self.props.retain(mc, |k| crate::index_of_str(k).is_none_or(|i| i < n));
         }
-        let prev = self.sparse_length();
         let next = if len > dense { n } else { 0 };
         self.sparse_length.set(next);
         if (prev == 0) != (next == 0) {

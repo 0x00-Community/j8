@@ -406,3 +406,7 @@ path = "tests/weak.rs"
 [[test]]
 name = "collections"
 path = "tests/collections.rs"
+
+[[test]]
+name = "array_holes"
+path = "tests/array_holes.rs"
