@@ -1,9 +1,12 @@
 //! The nodes of a JavaScript function's graph: speculation, values and the runtime.
 //!
-//! A check that fails goes to an exit: a block at the end of the function that stores the values of its frame state in
-//! `Shared::buf` and calls the runtime, which rebuilds the interpreter's frames. No collection runs below machine
+//! A check that fails goes to an exit: a block at the end of the function that leaves its number in `Shared::exit`. The
+//! values of its frame state are then stored in `Shared::buf` and the runtime is called, which rebuilds the
+//! interpreter's frames. There are as many exits as checks and each has all that is live, so they share that code: the
+//! values are stored in one order, the newest first, and exits that agree on the older ones go on together (`Saves`). No collection runs below machine
 //! code, so nothing says where values are at a call.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,7 +21,7 @@ use crate::codegen::{Exit, Generated, RETURNED, Reason};
 /// What a JavaScript function's machine code is compiled against.
 pub struct Host<'a> {
     pub kind: Kind,
-    /// The runtime's functions, by address: `deopt(ctx, exit, frame)`, `poll(ctx)`, `helper(ctx, id, a, b, c, d)` and
+    /// The runtime's functions, by address: `deopt(ctx, frame)`, `poll(ctx)`, `helper(ctx, id, a, b, c, d)` and
     /// `enter(ctx, frame)`, called when the frame is below `Shared::stack_floor`: not 0 when it is too deep.
     pub deopt: u64,
     pub poll: u64,
@@ -59,6 +62,60 @@ impl Host<'_> {
     }
 }
 
+/// The values the exits store, as a tree: a path from the root is the values of some exit from its oldest on, each in the
+/// word of its depth.
+#[derive(Default)]
+struct Saves {
+    nodes: Vec<Save>,
+    find: BTreeMap<(Option<usize>, V), usize>,
+}
+
+struct Save {
+    value: V,
+    slot: usize,
+    older: Option<usize>,
+    /// How many ways lead here: the exits whose newest value this is and the next newer values.
+    ways: usize,
+}
+
+impl Saves {
+    /// Adds an exit that stores `values`, oldest first; its newest.
+    fn add(&mut self, values: &[V]) -> Option<usize> {
+        let mut at = None;
+        for (slot, &value) in values.iter().enumerate() {
+            let nodes = &mut self.nodes;
+            let node = *self.find.entry((at, value)).or_insert_with(|| {
+                if let Some(older) = at {
+                    let older: &mut Save = &mut nodes[older];
+                    older.ways += 1;
+                }
+                nodes.push(Save { value, slot, older: at, ways: 0 });
+                nodes.len() - 1
+            });
+            at = Some(node);
+        }
+        if let Some(newest) = at {
+            self.nodes[newest].ways += 1;
+            self.ends(newest);
+        }
+        at
+    }
+
+    /// An exit goes to `node` by name.
+    fn ends(&mut self, node: usize) {
+        self.nodes[node].ways = self.nodes[node].ways.max(2);
+    }
+
+    /// The blocks: the value each starts with, and that one and the older ones only it leads to.
+    fn blocks(&self) -> impl Iterator<Item = (usize, impl Iterator<Item = usize>)> {
+        let first = |n: &usize| self.nodes[*n].ways != 1;
+        (0..self.nodes.len()).filter(first).map(move |n| {
+            let older = core::iter::successors(self.nodes[n].older, |&m| self.nodes[m].older).take_while(move |m| !first(m));
+            (n, core::iter::once(n).chain(older))
+        })
+    }
+}
+
 impl<'g> Lower<'g> {
     /// The `llvm.func @name` of a JavaScript function's graph, and its exits and helper calls (with no code yet).
     pub fn js(name: &str, g: &'g Graph, host: &'g Host<'g>) -> Lowering<(String, Generated)> {
@@ -70,9 +127,7 @@ impl<'g> Lower<'g> {
             let _ = writeln!(me.out, "    %frame = llvm.ptrtoint {p} : !llvm.ptr to i64");
         }
         me.blocks()?;
-        for i in 0..me.gen_.exits.len() {
-            me.leave(i, host)?;
-        }
+        me.leave(host)?;
         me.out.push_str("  }\n");
         Ok((me.out, me.gen_))
     }
@@ -269,31 +324,49 @@ impl<'g> Lower<'g> {
         self.exit_if(&threw, fs, Reason::Throw);
     }
 
-    /// The block of exit `i`.
-    fn leave(&mut self, i: usize, host: &Host<'_>) -> Lowering<()> {
-        self.start(&format!("^x{i}"));
-        let mut values: Vec<(V, u32)> = Vec::new();
-        for v in self.state_values(self.gen_.exits[i].fs) {
-            let constant = matches!(self.g.op(v), Op::I32(_) | Op::F64(_) | Op::Word(_));
-            if constant || self.g.rep(v) == Rep::None || values.iter().any(|(x, _)| *x == v) {
-                continue;
-            }
-            let k = values.len();
-            if k >= BUF_WORDS {
+    /// The blocks of the exits, of what they store, and the one that leaves.
+    fn leave(&mut self, host: &Host<'_>) -> Lowering<()> {
+        if self.gen_.exits.is_empty() {
+            return Ok(());
+        }
+        let mut saves = Saves::default();
+        for i in 0..self.gen_.exits.len() {
+            let mut values = self.state_values(self.gen_.exits[i].fs);
+            values.retain(|&v| self.g.rep(v) != Rep::None && !matches!(self.g.op(v), Op::I32(_) | Op::F64(_) | Op::Word(_)));
+            values.sort_unstable();
+            values.dedup();
+            if values.len() > BUF_WORDS {
                 return Err("a frame state with too many values".into());
             }
-            let w = self.word(v);
-            self.set_shared(Shared::BUF + Self::words(k)?, &w);
-            values.push((v, u32::try_from(k).map_err(|_| "too many values")?));
+            let at = saves.add(&values);
+            self.gen_.values.push(values.into_iter().zip(0..).collect());
+            self.start(&format!("^x{i}"));
+            let id = self.int(Rep::I64, u64::from(host.deopt_base) + i as u64);
+            self.set_shared(Shared::EXIT, &id);
+            self.stmt(&format!("llvm.br {}", Self::save(at)));
         }
-        self.gen_.values.push(values);
-        let id = u64::from(host.deopt_base) + i as u64;
-        let id = self.int(Rep::I64, id);
+        for (first, run) in saves.blocks() {
+            self.start(&Self::save(Some(first)));
+            let mut next = None;
+            for n in run {
+                let node = &saves.nodes[n];
+                let w = self.word(node.value);
+                self.set_shared(Shared::BUF + Self::words(node.slot)?, &w);
+                next = node.older;
+            }
+            self.stmt(&format!("llvm.br {}", Self::save(next)));
+        }
+        self.start(&Self::save(None));
         let frame = if host.native() { String::from("%frame") } else { self.int(Rep::I64, 0) };
-        let call = self.call_text(host.deopt, &[Self::CONTEXT.into(), id, frame]);
+        let call = self.call_text(host.deopt, &[Self::CONTEXT.into(), frame]);
         let r = self.temp(&call);
         self.stmt(&format!("llvm.return {r} : i64"));
         Ok(())
+    }
+
+    /// The block that stores value `at` of `Saves` and the older ones, or that leaves when there are none.
+    fn save(at: Option<usize>) -> String {
+        at.map_or_else(|| "^leave".into(), |n| format!("^s{n}"))
     }
 
     fn words(n: usize) -> Lowering<i32> {
@@ -720,13 +793,10 @@ impl<'g> Lower<'g> {
         self.int(Rep::I64, id)
     }
 
-    /// The text of a call of helper `id` with the words `args`, at most `HELPER_ARGS`.
+    /// The text of a call of helper `id` with the words `args`, at most `HELPER_ARGS`: it looks at no more than it has.
     fn helper_text(&mut self, id: String, args: Vec<String>, host: &Host<'_>) -> String {
         let mut words = alloc::vec![Self::CONTEXT.into(), id];
         words.extend(args);
-        while words.len() < 2 + Host::HELPER_ARGS {
-            words.push(self.int(Rep::I64, 0));
-        }
         self.call_text(host.helper, &words)
     }
 

@@ -74,7 +74,7 @@ impl Ctx {
                 ret: 0,
                 ret_pc: 0,
                 acc: ValueBits::UNDEFINED,
-                depth: 0,
+                exit: 0,
                 limit: DEPTH_LIMIT,
                 epoch: jit.bump(),
                 miss: 0,
@@ -400,16 +400,16 @@ fn enter(ctx: *mut Ctx, frame: u64) -> u64 {
 
 sysv! {
     #[unsafe(no_mangle)]
-    pub fn j8_deopt(ctx: *mut Ctx, id: u64, frame: u64) -> u64 {
-        deopt(ctx, id, frame)
+    pub fn j8_deopt(ctx: *mut Ctx, frame: u64) -> u64 {
+        deopt(ctx, frame)
     }
 }
 
-fn deopt(ctx: *mut Ctx, id: u64, frame: u64) -> u64 {
+fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
-    let d = jit.deopt(id);
+    let d = jit.deopt(ctx.exit);
     jit.learn(&d, ctx.budget != BUDGET_CHUNK);
     let (exe, a) = unsafe { ctx.parts() };
     let frames = frames(a, ctx, &d);

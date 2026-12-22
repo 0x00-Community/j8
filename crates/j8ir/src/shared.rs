@@ -27,7 +27,8 @@ pub struct Shared {
     pub ret: u64,
     pub ret_pc: u64,
     pub acc: u64,
-    pub depth: u64,
+    /// The number of the exit machine code leaves by.
+    pub exit: u64,
     pub limit: u64,
     pub epoch: u64,
     pub miss: u64,
@@ -49,6 +50,7 @@ impl Shared {
     pub const OBJECT_PROTO: i32 = 32;
     pub const RET: i32 = 40;
     pub const RET_PC: i32 = 48;
+    pub const EXIT: i32 = 64;
     pub const EPOCH: i32 = 80;
     pub const MISS: i32 = 88;
     pub const STACK_FLOOR: i32 = 96;
@@ -60,6 +62,7 @@ impl Shared {
 }
 
 const _: () = assert!(core::mem::offset_of!(Shared, args) == 144);
+const _: () = assert!(core::mem::offset_of!(Shared, exit) == 64 && Shared::EXIT == 64);
 const _: () = assert!(core::mem::offset_of!(Shared, buf) == 272);
 const _: () = assert!(core::mem::offset_of!(Shared, array_proto) == 104);
 const _: () = assert!(core::mem::offset_of!(Shared, indexed_cache) == 112);
