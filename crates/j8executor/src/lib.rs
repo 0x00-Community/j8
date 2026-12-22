@@ -35,7 +35,7 @@ pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
@@ -118,7 +118,7 @@ impl ExecutionData {
                 Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
                 Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
                 Some(op) => match op.spec().feedback() {
-                    FeedbackKind::TypeHistory => next(&mut types),
+                    FeedbackKind::TypeHistory | FeedbackKind::Element => next(&mut types),
                     FeedbackKind::LoopCounter => next(&mut loops),
                     _ => NO_IC,
                 },
@@ -195,7 +195,7 @@ impl ExecutionData {
         &self.globals[self.feedback[pc] as usize]
     }
 
-    /// The type history of the arithmetic or compare instruction `pc`.
+    /// The type history of the arithmetic, compare or keyed instruction `pc`.
     #[inline]
     fn type_history(&self, pc: usize) -> &ic::TypeHistory {
         &self.types[self.feedback[pc] as usize]

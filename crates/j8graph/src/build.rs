@@ -5,14 +5,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc};
-use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
+use j8executor::{CallSeen, Elements, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
 use crate::unit::Unit;
 use crate::wasm::Wasm;
 use j8ir::{ARGS_WORDS, CONTEXT_TAG, Kind, OBJECT_TAG, STRING_TAG, Shared as Ctx};
-use j8ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
+use j8ir::{B, Cond, Element, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
 
@@ -366,6 +366,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         let generic = if seen & (TypeHistory::STRING | TypeHistory::BIGINT | TypeHistory::OTHER) != 0 { HINT_GENERIC } else { 0 };
         let float = if seen & (TypeHistory::F64 | TypeHistory::OVERFLOW) != 0 { HINT_FLOAT } else { 0 };
         learned | generic | float
+    }
+
+    /// The number of the keyed access at `pc`, and whether it was of an element of an array.
+    fn keyed(&self, act: &Act, pc: usize) -> (u32, Element) {
+        let seen = self.js().exe.jit_function(act.id).elements(pc);
+        let element = match seen {
+            // One that no loop repeats is not worth the code for arrays
+            0 if !act.cfg.enclosing(pc).is_empty() => Element::Unknown,
+            _ if seen & Elements::PRESENT != 0 => Element::Seen,
+            _ => Element::Never,
+        };
+        (u32::try_from(pc).unwrap_or(u32::MAX), element)
     }
 
     pub(super) fn emit(&mut self, op: Op, rep: Rep) -> V {
@@ -2637,12 +2649,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             Bc::GetKeyed => {
                 let (o, k) = (Self::reg(st, a)?, Self::reg(st, b)?);
-                let v = self.helper_call(act, st, Helper::GetKeyed, &[o, k], pc);
+                let (at, element) = self.keyed(act, pc);
+                let v = self.helper_call(act, st, Helper::GetKeyed(act.id, at, element), &[o, k], pc);
                 Self::set_reg(st, d, v)?;
             }
             Bc::SetKeyed | Bc::SetKeyedSloppy => {
                 let (o, k, v) = (Self::reg(st, a)?, Self::reg(st, b)?, Self::reg(st, d)?);
-                self.helper_call(act, st, Helper::SetKeyed(op == Bc::SetKeyed), &[o, k, v], pc);
+                let (at, element) = self.keyed(act, pc);
+                self.helper_call(act, st, Helper::SetKeyed(act.id, at, op == Bc::SetKeyed, element), &[o, k, v], pc);
             }
             Bc::Return => {
                 let v = Self::reg(st, a)?;

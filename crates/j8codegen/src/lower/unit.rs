@@ -233,6 +233,12 @@ impl<'c> Unit<'c> {
         self.value(&ICmpOp { lhs, rhs, predicate, res: Ty::I1, ..Default::default() })
     }
 
+    /// What is set when `c` is not, if `c` compares integers.
+    pub fn inverse(&mut self, c: ValueId) -> Option<ValueId> {
+        let ICmpOp { predicate, lhs, rhs, .. } = self.ssa.value(c).defining()?;
+        Some(self.icmp(predicate.inverse(), lhs, rhs))
+    }
+
     pub fn fcmp(&mut self, predicate: FCmpPredicate, lhs: ValueId, rhs: ValueId) -> ValueId {
         self.value(&FCmpOp { lhs, rhs, predicate, res: Ty::I1, ..Default::default() })
     }

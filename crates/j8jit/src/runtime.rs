@@ -8,7 +8,7 @@ use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
 use crate::js::{Deopt, Jit, Src};
 use j8codegen::{RESUMED, Reason, THREW};
-use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Shared};
+use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, Element, OBJECT_TAG, Shared};
 use j8ir::{Helper, Rep, Slot, Store};
 
 /// The bytecode instructions machine code runs before it asks the runtime again.
@@ -401,8 +401,16 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             v.bits()
         }
         Helper::Binary(op) => a.binary(op, v(0), v(1))?.bits(),
-        Helper::GetKeyed => a.get_keyed(v(0), v(1))?.bits(),
-        Helper::SetKeyed(strict) => {
+        Helper::GetKeyed(f, pc, element) => {
+            if element == Element::Unknown {
+                exe.jit_function(f).record_element(pc as usize, v(0), v(1));
+            }
+            a.get_keyed(v(0), v(1))?.bits()
+        }
+        Helper::SetKeyed(f, pc, strict, element) => {
+            if element == Element::Unknown {
+                exe.jit_function(f).record_element(pc as usize, v(0), v(1));
+            }
             a.put_keyed(v(0), v(1), v(2), strict)?;
             0
         }

@@ -37,6 +37,10 @@ impl Executor<'_> {
     ) -> Result<Flow<'scope>, Error> {
         let history = RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory) };
         let before = if history { Some(Self::record_operands::<OP>(st, prepared, w)) } else { None };
+        if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::Element) } {
+            let f = st.f();
+            prepared.type_history(f.insn).record(ic::Elements::of(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]));
+        }
         let flow = if let Some(flow) = self.step_value::<OP>(a, st, loaded, w)? {
             flow
         } else if let Some(flow) = self.step_branch::<OP>(a, st, loaded, prepared, w, budget)? {

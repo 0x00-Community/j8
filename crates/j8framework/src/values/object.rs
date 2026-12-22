@@ -561,6 +561,7 @@ impl<'scope> Object<'scope> {
     pub(crate) const PROPS_OFFSET: usize = core::mem::offset_of!(Object<'static>, props);
     pub(crate) const CLASS_OFFSET: usize = core::mem::offset_of!(Object<'static>, class);
     pub(crate) const PLAIN_BIT: u8 = Class::PLAIN;
+    pub(crate) const ARRAY_BIT: u8 = Class::ARRAY;
     pub const FAST_NATIVE_TAG: u8 = 1;
     pub const FAST_NATIVE_FN: usize = 8;
 

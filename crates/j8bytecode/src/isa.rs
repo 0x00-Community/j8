@@ -507,10 +507,10 @@ pub enum Op {
     #[op(code = 0x20d, fmt = I, ext = J, safepoint, asm = "get.super", args = [reg, reg, pool])]
     GetNamedSuper,
     /// `d = a[b]`.
-    #[op(code = 0x20e, fmt = R, ext = J, feedback = Property, safepoint, asm = "get.keyed")]
+    #[op(code = 0x20e, fmt = R, ext = J, feedback = Element, safepoint, asm = "get.keyed")]
     GetKeyed,
     /// `a[b] = d` in strict code.
-    #[op(code = 0x20f, fmt = R, ext = J, feedback = Property, safepoint, asm = "set.keyed")]
+    #[op(code = 0x20f, fmt = R, ext = J, feedback = Element, safepoint, asm = "set.keyed")]
     SetKeyed,
     /// Define own property `a[b] = d`.
     #[op(code = 0x210, fmt = R, ext = J, feedback = Property, safepoint, asm = "def.keyed")]
@@ -762,7 +762,7 @@ pub enum Op {
     #[op(code = 0x25f, fmt = I, ext = J, feedback = Property, safepoint, asm = "set.named.sloppy", args = [reg, reg, pool])]
     SetNamedSloppy,
     /// `a[b] = d` in sloppy code: a failed assignment is ignored.
-    #[op(code = 0x260, fmt = R, ext = J, feedback = Property, safepoint, asm = "set.keyed.sloppy")]
+    #[op(code = 0x260, fmt = R, ext = J, feedback = Element, safepoint, asm = "set.keyed.sloppy")]
     SetKeyedSloppy,
     /// Annex B.3.3: the function `d` is copied to the `var` named `#name` of the function or eval scope nearest to
     /// context `a`.

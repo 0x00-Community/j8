@@ -70,6 +70,15 @@ pub enum Store {
     Sloppy,
 }
 
+/// Whether a keyed access is of an element an array has, which machine code looks for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    /// It has not run yet: machine code looks, and records what else it meets.
+    Unknown,
+    Seen,
+    Never,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Helper {
     Call,
@@ -101,8 +110,10 @@ pub enum Helper {
     Alloc(u32),
     Direct(u32, j8framework::FastOut),
     InlinePush(u32),
-    GetKeyed,
-    SetKeyed(bool),
+    /// `a[b]` at an instruction.
+    GetKeyed(FuncId, u32, Element),
+    /// `a[b] = c` at an instruction; whether it is strict code.
+    SetKeyed(FuncId, u32, bool, Element),
     Unary(j8framework::UnaryOp),
     /// `ToNumeric(a) + n` in `a`'s numeric type (`++` / `--`, also on BigInt).
     Increment(i8),
@@ -120,8 +131,8 @@ impl Helper {
                 | Helper::Construct
                 | Helper::GetNamed(..)
                 | Helper::SetNamed(..)
-                | Helper::GetKeyed
-                | Helper::SetKeyed(_)
+                | Helper::GetKeyed(..)
+                | Helper::SetKeyed(..)
                 | Helper::Unary(_)
                 | Helper::Increment(_)
                 | Helper::ToNumeric
@@ -146,7 +157,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::DefineKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(..) | Helper::DefineKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }

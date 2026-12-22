@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{FuncId, JsObject, Mutation, Object, ObjectKind, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -539,6 +539,33 @@ impl TypeHistory {
 
     pub fn seen(&self) -> u8 {
         self.0.get()
+    }
+}
+
+/// What a keyed access was of, in a `TypeHistory`.
+pub struct Elements;
+
+impl Elements {
+    /// An element an array has.
+    pub const PRESENT: u8 = 1;
+    /// An array, but no element it has: one is appended, a name.
+    pub const ARRAY: u8 = 2;
+    pub const TYPED: u8 = 4;
+    pub const STRING: u8 = 8;
+    /// Anything else.
+    pub const OTHER: u8 = 16;
+
+    pub fn of(target: Value<'_>, key: Value<'_>) -> u8 {
+        match target.kind() {
+            ValueKind::Object(o) if o.is_array() => {
+                #[expect(clippy::cast_precision_loss, reason = "lengths are below 2^32")]
+                let present = key.as_number().is_some_and(|i| i >= 0.0 && i < o.elements().len() as f64);
+                if present { Self::PRESENT } else { Self::ARRAY }
+            }
+            ValueKind::Object(o) if !o.is_plain() && matches!(o.borrow().kind, ObjectKind::TypedArray(..)) => Self::TYPED,
+            ValueKind::String(_) => Self::STRING,
+            _ => Self::OTHER,
+        }
     }
 }
 

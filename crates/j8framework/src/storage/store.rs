@@ -145,6 +145,7 @@ impl<'scope> Store<'scope> {
     }
 
     pub(crate) const NODE_MARK: usize = NODE;
+    pub(crate) const FAN: usize = FAN;
     pub(crate) const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
     pub(crate) const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
 

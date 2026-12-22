@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use j8framework::{Layout, Value, ValueBits};
-use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, FloatOp, Fs, Graph, Helper, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
+use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, Element, FloatOp, Fs, Graph, Helper, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
 
 use mliruno::context::{BlockId, Ty, ValueId};
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
@@ -240,6 +240,14 @@ impl<'g, 'c> Lower<'g, 'c> {
         let r = f(self);
         self.unit.set_aside(was);
         r
+    }
+
+    /// Goes on to `stay` unless `c`, which is rare: the first way of a branch is the one that lies next to it.
+    fn unless(&mut self, c: ValueId, rare: BlockId, stay: BlockId) {
+        match self.unit.inverse(c) {
+            Some(c) => self.split(c, stay, rare),
+            None => self.split(c, rare, stay),
+        }
     }
 
     /// Goes to `yes` when `c` is set, else to `no`.
@@ -847,6 +855,12 @@ impl<'g, 'c> Lower<'g, 'c> {
         if let (Helper::ModF, &[x, y]) = (h, args) {
             return self.remainder(v, x, y, host);
         }
+        if let (Helper::GetKeyed(.., Element::Unknown | Element::Seen), &[o, k], Some(fs)) = (h, args, fs) {
+            return self.get_keyed(v, h, o, k, fs, host);
+        }
+        if let (Helper::SetKeyed(.., Element::Unknown | Element::Seen), &[o, k, x], Some(fs)) = (h, args, fs) {
+            return self.set_keyed(h, [o, k, x], fs, host);
+        }
         let mut words = args.iter().map(|&x| self.word(x)).collect::<Lowering<Vec<_>>>()?;
         if words.len() > Host::HELPER_ARGS {
             if words.len() > ARGS_WORDS {
@@ -867,11 +881,124 @@ impl<'g, 'c> Lower<'g, 'c> {
         Ok(())
     }
 
+    /// `o[k]`: an element of an array that is there is loaded, the runtime does the rest.
+    fn get_keyed(&mut self, v: V, h: Helper, o: V, k: V, fs: Fs, host: &Host<'_>) -> Lowering<()> {
+        let (slow, done) = (self.unit.block(), self.unit.block());
+        let cell = self.element(o, k, slow)?;
+        let w = self.load_at(cell, 0, Ty::I64);
+        self.unit.br(done, alloc::vec![w]);
+        self.aside(|me| {
+            me.unit.start(slow);
+            let words = [me.word(o)?, me.word(k)?];
+            let w = me.helper_call(h, 2, &words, host);
+            me.pending(fs);
+            me.unit.br(done, alloc::vec![w]);
+            Ok(())
+        })?;
+        let w = self.unit.argument(done, Ty::I64);
+        self.unit.start(done);
+        self.define_word(v, w);
+        Ok(())
+    }
+
+    /// `o[k] = x`: an element of an array that is there is replaced, the runtime does the rest.
+    fn set_keyed(&mut self, h: Helper, [o, k, x]: [V; 3], fs: Fs, host: &Host<'_>) -> Lowering<()> {
+        let (slow, done) = (self.unit.block(), self.unit.block());
+        let cell = self.element(o, k, slow)?;
+        let w = self.word(x)?;
+        self.store_word(cell, w, host)?;
+        self.unit.br(done, Vec::new());
+        self.aside(|me| {
+            me.unit.start(slow);
+            let words = [me.word(o)?, me.word(k)?, me.word(x)?];
+            me.helper_call(h, 3, &words, host);
+            me.pending(fs);
+            me.unit.br(done, Vec::new());
+            Ok(())
+        })?;
+        self.unit.start(done);
+        Ok(())
+    }
+
+    /// Goes on in a new block when `c`, which is rare, is not set; else to `rare`.
+    fn or_else(&mut self, c: ValueId, rare: BlockId) {
+        let on = self.unit.block();
+        self.unless(c, rare, on);
+        self.unit.start(on);
+    }
+
+    /// The address of the cell of element `k` of `o`; goes to `slow` when `o` is no array, has no such element or so many that they are in more than two levels.
+    fn element(&mut self, o: V, k: V, slow: BlockId) -> Lowering<ValueId> {
+        const FAN: u64 = Layout::STORE_FAN as u64;
+        let w = self.word(o)?;
+        let tag = self.tag(w);
+        let other = self.icmp64(ICmpPredicate::Ne, tag, OBJECT_TAG >> ValueBits::TAG_SHIFT);
+        self.or_else(other, slow);
+        let at = self.untag(w);
+        let class = self.byte(at, Layout::OBJECT_CLASS)?;
+        let bit = self.int(Rep::I32, u64::from(Layout::OBJECT_ARRAY_BIT));
+        let array = self.unit.binary(Binary::And, class, bit);
+        let other = self.icmp32(ICmpPredicate::Eq, array, 0);
+        self.or_else(other, slow);
+        let i = if matches!(self.g.rep(k), Rep::I32) {
+            // A negative one is past every length
+            let i = self.i32(k)?;
+            self.unit.convert(Convert::ZExt, i, Ty::I64)
+        } else {
+            let raw = self.word(k)?;
+            let other = self.icmp64(ICmpPredicate::Uge, raw, ValueBits::BOXED_MIN);
+            self.or_else(other, slow);
+            let (i, whole) = self.whole(k, raw)?;
+            let other = self.unit.inverse(whole).ok_or("a comparison without an inverse")?;
+            self.or_else(other, slow);
+            i
+        };
+        let len = self.load(at, Layout::ARRAY_LEN, Ty::I32)?;
+        let len = self.unit.convert(Convert::ZExt, len, Ty::I64);
+        let past = self.unit.icmp(ICmpPredicate::Uge, i, len);
+        self.or_else(past, slow);
+        let root = self.load(at, Layout::ARRAY_ROOT, Ty::I64)?;
+        let root = self.untag(root);
+        let head = self.load(root, 0, Ty::I64)?;
+        let (node, leaf) = (self.unit.block(), self.unit.block());
+        let many = self.icmp64(ICmpPredicate::Uge, head, Layout::STORE_NODE as u64);
+        self.unit.cond_br(many, (node, Vec::new()), (leaf, alloc::vec![root]));
+        self.unit.start(node);
+        let deeper = self.icmp64(ICmpPredicate::Ne, head, Layout::STORE_NODE as u64 + 1);
+        self.or_else(deeper, slow);
+        let bits = self.int(Rep::I64, u64::from(FAN.trailing_zeros()));
+        let kid = self.unit.binary(Binary::ShrU, i, bits);
+        let kid = self.cell(root, kid);
+        let kid = self.load_at(kid, 0, Ty::I64);
+        let none = self.icmp64(ICmpPredicate::Ult, kid, j8framework::paragc::WORD_POINTER_MIN);
+        self.or_else(none, slow);
+        let kid = self.untag(kid);
+        self.unit.br(leaf, alloc::vec![kid]);
+        let cells = self.unit.argument(leaf, Ty::I64);
+        self.unit.start(leaf);
+        let mask = self.int(Rep::I64, FAN - 1);
+        let i = self.unit.binary(Binary::And, i, mask);
+        Ok(self.cell(cells, i))
+    }
+
+    /// Where cell `i` of the leaf or node at `base` is.
+    fn cell(&mut self, base: ValueId, i: ValueId) -> ValueId {
+        let size = self.int(Rep::I64, u64::from(Layout::CELL.trailing_zeros()));
+        let off = self.unit.binary(Binary::Shl, i, size);
+        let at = self.unit.binary(Binary::Add, base, off);
+        self.plus(at, Layout::STORE_CELLS as u64)
+    }
+
     /// Stores a word in a heap cell: in place when neither the old one nor the new is a pointer, else through the
     /// collector's barrier.
     fn store_cell(&mut self, base: V, off: i32, w: V, host: &Host<'_>) -> Lowering<()> {
         let (base, w) = (self.word(base)?, self.word(w)?);
-        let p = self.pointer(base, off);
+        let cell = self.plus(base, i64::from(off).cast_unsigned());
+        self.store_word(cell, w, host)
+    }
+
+    fn store_word(&mut self, cell: ValueId, w: ValueId, host: &Host<'_>) -> Lowering<()> {
+        let p = self.pointer(cell, 0);
         let old = self.unit.load(p, Ty::I64, false);
         let any = self.unit.binary(Binary::Or, old, w);
         let barrier = self.icmp64(ICmpPredicate::Uge, any, j8framework::paragc::WORD_POINTER_MIN);
@@ -879,7 +1006,6 @@ impl<'g, 'c> Lower<'g, 'c> {
         self.split(barrier, slow, fast);
         self.aside(|me| {
             me.unit.start(slow);
-            let cell = me.plus(base, i64::from(off).cast_unsigned());
             me.helper_call(Helper::StoreCell, 2, &[cell, w], host);
             me.unit.br(done, Vec::new());
             Ok(())

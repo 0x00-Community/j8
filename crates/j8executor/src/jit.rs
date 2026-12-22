@@ -11,7 +11,7 @@ use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
 use crate::ic::Ic;
-pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
+pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
 use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
@@ -171,6 +171,22 @@ impl<'e> Function<'e> {
     pub fn global(self, pc: usize) -> Option<GlobalFeedback> {
         let i = self.feedback_of(pc, &Self::GLOBAL)?;
         self.0.prepared.get()?.globals.get(i)?.feedback()
+    }
+
+    const KEYED: [Op; 3] = [Op::GetKeyed, Op::SetKeyed, Op::SetKeyedSloppy];
+
+    /// What the keyed access at `pc` has seen (`Elements` bits).
+    pub fn elements(self, pc: usize) -> u8 {
+        self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)).map_or(0, TypeHistory::seen)
+    }
+
+    /// Records for the keyed access at `pc`, which machine code runs, what it is of.
+    #[cold]
+    #[inline(never)]
+    pub fn record_element(self, pc: usize, target: Value<'_>, key: Value<'_>) {
+        if let Some(t) = self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)) {
+            t.record(Elements::of(target, key));
+        }
     }
 
     /// The operand and result types the arithmetic or compare instruction at `pc` has seen (`TypeHistory` bits), 0
