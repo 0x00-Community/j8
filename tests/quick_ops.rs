@@ -1,8 +1,10 @@
 //! The interpreter's quick handlers: what they run themselves, and what they must leave to the full ones.
 
 use j8builtins::Builtins;
+use j8bytecode::{Asm, Unit};
+use j8compiler::{Compile, DebugInfo};
 use j8executor::Executor;
-use j8framework::{CreateParams, Isolate, Source};
+use j8framework::{CodeKind, CreateParams, Isolate, Source};
 use j8platform::DefaultPlatform;
 
 fn completion(text: &str, tier: bool) -> String {
@@ -99,4 +101,63 @@ fn loops_and_variables_of_outer_functions() {
         ("function f() { try { x; } catch (e) { return e.name + x2(); } let x = 1; function x2() { return 1; } } f()", "ReferenceError1"),
         ("function f(a) { for (;;) { try { if (a++ > 3) throw a; } catch (e) { return e; } } } f(0)", "5"),
     ]);
+}
+
+/// What code of four registers made of `text` gives: its value, the message of what it throws, or that it was stopped by a check of the engine's.
+fn assembled(text: &str, tier: bool) -> String {
+    let insns = Asm::parse(text).expect("assembly");
+    let run = || {
+        let platform = DefaultPlatform::default();
+        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let executor = if tier { Executor::default().with_tier(j8jit::Jit::from(u32::MAX)) } else { Executor::default() };
+        let cx = isolate.create_context(&Builtins);
+        let mut unit = Unit::compile(&Source { text: "1", file: "asm.js" }, CodeKind::Script, DebugInfo::default()).expect("a script");
+        let code = &mut unit.functions[0].code;
+        code.insns = insns.into();
+        code.registers = 4;
+        isolate.enter(&cx, &executor, |a| {
+            let main = executor.load(a.mc, unit, "".into());
+            let v = executor.run_script(a, main).unwrap_or_else(|_| {
+                let e = a.take_exception();
+                a.get_named(e, "message").expect("an error has a message")
+            });
+            a.to_string(v).map_or_default(|s| String::from(&**s))
+        })
+    };
+    std::panic::catch_unwind(run).unwrap_or_else(|_| "stopped".into())
+}
+
+/// The quick handlers look at no operand: code whose operands are out of bounds must not get them.
+#[test]
+fn operands_out_of_bounds_take_the_full_way() {
+    let past = "ran past the end of the code";
+    // The sum of a place and a branch to before the code overflows, which debug builds stop at
+    let before = if cfg!(debug_assertions) { "stopped" } else { past };
+    let cases = [
+        ("li r2, 40\nli r3, 2\nadd r2, r2, r3\nret r2", "42"),
+        ("li r2, 1\nj .+2\nli r2, 2\nret r2", "1"),
+        ("li r2, 0\naddi r2, r2, 1\njlt.ri r2, 9, .-1\nret r2", "9"),
+        // Registers above the window: written, and read as either operand
+        ("li r4, 1\nret r2", "stopped"),
+        ("li r2, 1\nmov r3, r4\nret r3", "stopped"),
+        ("li r2, 1\nmov r4, r2\nret r2", "stopped"),
+        ("li r2, 1\nadd r3, r4, r2\nret r3", "stopped"),
+        ("li r2, 1\nadd r3, r2, r250\nret r3", "stopped"),
+        ("li r2, 1\njlt.ri r4, 2, .+1\nret r2", "stopped"),
+        ("ret r4", "stopped"),
+        // Branches out of the code, to both sides, and to its very end
+        ("li r2, 1\nj .+9\nret r2", past),
+        ("li r2, 1\nj .-5\nret r2", before),
+        ("li r2, 1\njlt.ri r2, 2, .+9\nret r2", past),
+        ("li r2, 1\njlt.ri r2, 2, .-9\nret r2", before),
+        ("li r2, 1\nj .+2\nret r2", past),
+        // No return
+        ("li r2, 1", past),
+        ("li r2, 1\nmov r3, r2", past),
+    ];
+    for (text, want) in cases {
+        for tier in [false, true] {
+            assert_eq!(assembled(text, tier), want, "tier: {tier}\n{text}");
+        }
+    }
 }
