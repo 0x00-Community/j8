@@ -1,10 +1,11 @@
-use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use j8framework::ValueKind;
 
 use j8framework::{Error, ErrorKind, Hint, JsObject, ObjectKind, Property, Scope, Slot, Value};
 
+#[cfg(feature = "intl")]
+use crate::intl::Zone;
 use crate::{Args, Installer};
 
 struct Dates;
@@ -26,42 +27,23 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 const UTC_NAME: &str = "Coordinated Universal Time";
 
-struct LocalZone {
-    #[cfg(feature = "intl")]
-    zone: crate::intl::Zone,
-}
+/// Without `intl` there are no time zone data: the local time is UTC.
+#[cfg(not(feature = "intl"))]
+struct Zone;
 
-impl LocalZone {
-    #[cfg(feature = "intl")]
-    fn host(a: &Scope<'_, '_>) -> Self {
-        Self { zone: crate::intl::Zone::host(a.platform.time_zone()) }
+#[cfg(not(feature = "intl"))]
+#[expect(clippy::unused_self, reason = "the intl build reads the zone")]
+impl Zone {
+    fn local<'scope>(_: &Scope<'scope, '_>) -> &'scope Self {
+        &Self
     }
 
-    #[cfg(not(feature = "intl"))]
-    fn host(_: &Scope<'_, '_>) -> Self {
-        Self {}
+    fn offset_seconds(&self, _: f64) -> i32 {
+        0
     }
 
-    #[cfg(feature = "intl")]
-    fn offset(&self, t: f64) -> f64 {
-        f64::from(self.zone.offset_seconds(t)) * MS_PER_SECOND
-    }
-
-    #[cfg(not(feature = "intl"))]
-    #[expect(clippy::unused_self, reason = "the intl build reads the host zone through self")]
-    fn offset(&self, _: f64) -> f64 {
-        0.0
-    }
-
-    #[cfg(feature = "intl")]
-    fn name(&self, t: f64) -> Cow<'static, str> {
-        self.zone.abbreviation(t).map_or(Cow::Borrowed(UTC_NAME), Cow::Owned)
-    }
-
-    #[cfg(not(feature = "intl"))]
-    #[expect(clippy::unused_self, reason = "the intl build reads the host zone through self")]
-    fn name(&self, _: f64) -> Cow<'static, str> {
-        Cow::Borrowed(UTC_NAME)
+    fn abbreviation(&self, _: f64) -> Option<String> {
+        None
     }
 }
 
@@ -248,33 +230,34 @@ impl Dates {
         )
     }
 
+    fn offset_in(zone: &Zone, t: f64) -> f64 {
+        f64::from(zone.offset_seconds(t)) * MS_PER_SECOND
+    }
+
     fn zoned_time_part(a: &Scope<'_, '_>, t: f64) -> String {
-        let zone = LocalZone::host(a);
-        let offset = zone.offset(t);
-        Self::time_part(t + offset, offset, &zone.name(t))
+        let zone = Zone::local(a);
+        let offset = Self::offset_in(zone, t);
+        Self::time_part(t + offset, offset, zone.abbreviation(t).as_deref().unwrap_or(UTC_NAME))
     }
 
     fn to_date_string_of(a: &Scope<'_, '_>, t: f64) -> String {
         if t.is_nan() {
             return String::from("Invalid Date");
         }
-        let zone = LocalZone::host(a);
-        let offset = zone.offset(t);
-        let local = t + offset;
-        format!("{} {}", Self::date_part(local), Self::time_part(local, offset, &zone.name(t)))
+        format!("{} {}", Self::date_part(Self::local(a, t)), Self::zoned_time_part(a, t))
     }
 
     fn local(a: &Scope<'_, '_>, t: f64) -> f64 {
-        t + LocalZone::host(a).offset(t)
+        t + Self::offset_in(Zone::local(a), t)
     }
 
     fn utc(a: &Scope<'_, '_>, local: f64) -> f64 {
         if !local.is_finite() {
             return local;
         }
-        let zone = LocalZone::host(a);
-        let guess = local - zone.offset(local);
-        local - zone.offset(guess)
+        let zone = Zone::local(a);
+        let guess = local - Self::offset_in(zone, local);
+        local - Self::offset_in(zone, guess)
     }
 
     fn utc_string(t: f64) -> String {

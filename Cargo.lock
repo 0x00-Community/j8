@@ -809,6 +809,7 @@ dependencies = [
  "icu_time",
  "j8framework",
  "jiff",
+ "jiff-tzdb",
  "libm",
  "memchr",
  "num-bigint 0.4.8",
@@ -976,8 +977,6 @@ checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "jiff-core",
  "jiff-static",
- "jiff-tzdb",
- "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",

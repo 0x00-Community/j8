@@ -360,7 +360,8 @@ icu_experimental = { version = "~0.7", default-features = false, features = ["co
 icu_provider = { version = "~2.4", default-features = false, features = ["sync"] }
 fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
 writeable = { version = "~0.6", default-features = false }
-jiff = { version = "~1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "~1.0", default-features = false, features = ["alloc"] }
+jiff-tzdb = "~1.0"
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 
 [workspace.lints.clippy]

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use j8builtins::Builtins;
@@ -307,4 +308,117 @@ fn eval() {
     for t in text.split("\n---\n") {
         println!("{t}\n  => {}", outcome(&DefaultPlatform::default(), t));
     }
+}
+
+/// A platform that moves from one zone to another.
+struct Traveller {
+    inner: DefaultPlatform,
+    zones: &'static [Option<&'static str>],
+    at: AtomicUsize,
+}
+
+impl Traveller {
+    fn new(zones: &'static [Option<&'static str>]) -> Self {
+        Self { inner: DefaultPlatform::default(), zones, at: AtomicUsize::new(0) }
+    }
+}
+
+impl Pool for Traveller {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    fn run(&self, tasks: Vec<Task<'_>>) {
+        self.inner.run(tasks);
+    }
+}
+
+impl Platform for Traveller {
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn wall_clock(&self) -> Duration {
+        self.inner.wall_clock()
+    }
+
+    fn time_zone(&self) -> Option<String> {
+        self.zones[self.at.load(Ordering::Relaxed)].map(String::from)
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+}
+
+/// The clocks of New York go forward at 2010-03-14T07:00Z and back at 2010-11-07T06:00Z.
+const NEW_YORK: &[(&str, &str)] = &[
+    ("new Date(Date.UTC(2010, 2, 14, 6, 59, 59, 999)).getTimezoneOffset()", "300"),
+    ("new Date(Date.UTC(2010, 2, 14, 7)).getTimezoneOffset()", "240"),
+    ("new Date(Date.UTC(2010, 10, 7, 5, 59, 59, 999)).getTimezoneOffset()", "240"),
+    ("new Date(Date.UTC(2010, 10, 7, 6)).getTimezoneOffset()", "300"),
+    ("new Date(2010, 2, 14, 1, 59).toISOString()", "2010-03-14T06:59:00.000Z"),
+    ("new Date(2010, 2, 14, 3).toISOString()", "2010-03-14T07:00:00.000Z"),
+    ("new Date(Date.UTC(2010, 2, 14, 7)).toString()", "Sun Mar 14 2010 03:00:00 GMT-0400 (EDT)"),
+    ("new Date(Date.UTC(2010, 10, 7, 6)).toString()", "Sun Nov 07 2010 01:00:00 GMT-0500 (EST)"),
+    ("new Date(NaN).getTimezoneOffset()", "NaN"),
+];
+
+#[test]
+fn local_time_follows_the_clock_changes() {
+    check(&Host { inner: DefaultPlatform::default(), locale: "en-US", time_zone: "America/New_York" }, NEW_YORK);
+}
+
+/// Names no zone has: the local time is UTC, and `Intl` refuses one that is asked for by name.
+#[test]
+fn unknown_zones() {
+    for time_zone in ["Not/AZone", "../etc/passwd", "", "+25:00"] {
+        let platform = Host { inner: DefaultPlatform::default(), locale: "en-US", time_zone };
+        check(
+            &platform,
+            &[
+                ("new Date(0).getTimezoneOffset()", "0"),
+                ("new Date(0).toString()", "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)"),
+                ("new Intl.DateTimeFormat().resolvedOptions().timeZone", "UTC"),
+                ("new Intl.DateTimeFormat('en', { timeZone: 'Not/AZone' })", "Uncaught RangeError: Invalid time zone specified: Not/AZone"),
+                ("new Intl.DateTimeFormat('en', { timeZone: 'america/NEW_YORK' }).resolvedOptions().timeZone", "America/New_York"),
+                ("new Intl.DateTimeFormat('en', { timeZone: 'etc/unknown' }).resolvedOptions().timeZone", "etc/unknown"),
+                ("(z => [z.length > 400, z.includes('Asia/Kolkata'), z.includes('Factory'), z.includes('UTC')].join())(Intl.supportedValuesOf('timeZone'))", "true,true,false,true"),
+            ],
+        );
+    }
+}
+
+/// One context sees each zone the platform moves to, an unknown one and none among them, and those it comes back to.
+#[test]
+fn a_context_follows_the_platform_to_another_zone() {
+    let platform = Traveller::new(&[Some("Asia/Shanghai"), Some("America/New_York"), Some("Not/AZone"), Some("+05:30"), None]);
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let text = "[new Date(0).getTimezoneOffset(), new Date(0).getHours(), new Intl.DateTimeFormat().resolvedOptions().timeZone].join()";
+    let seen: Vec<String> = [0, 0, 1, 2, 3, 4, 1, 0]
+        .into_iter()
+        .map(|at| {
+            platform.at.store(at, Ordering::Relaxed);
+            let g = executor.eval(&mut isolate, &cx, &Source { text, file: "zone.js" }).expect("it runs");
+            isolate.enter(&cx, &executor, |a| {
+                let v = a.local(&g);
+                String::from(&**a.to_string(v).expect("a string"))
+            })
+        })
+        .collect();
+    assert_eq!(seen, ["-480,8,Asia/Shanghai", "-480,8,Asia/Shanghai", "300,19,America/New_York", "0,0,UTC", "-330,5,+05:30", "0,0,UTC", "300,19,America/New_York", "-480,8,Asia/Shanghai"]);
+}
+
+/// Contexts on many threads, each in a zone of its own, all read the clock at once.
+#[test]
+fn threads_have_zones_of_their_own() {
+    const ZONES: [(&str, &str); 4] = [("Asia/Shanghai", "-480"), ("America/New_York", "300"), ("Asia/Kolkata", "-330"), ("Not/AZone", "0")];
+    let text = "(() => { const seen = new Set(); for (let i = 0; i < 2000; i++) seen.add(new Date(i).getTimezoneOffset()); return [...seen].join(); })()";
+    std::thread::scope(|s| {
+        for (time_zone, want) in ZONES.into_iter().cycle().take(16) {
+            s.spawn(move || check(&Host { inner: DefaultPlatform::default(), locale: "en-US", time_zone }, &[(text, want)]));
+        }
+    });
 }

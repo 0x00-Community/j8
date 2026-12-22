@@ -321,10 +321,10 @@ impl DateTimeFormat {
         }
         let zone_value = options.value(a, "timeZone")?;
         let zone = match zone_value.kind() {
-            ValueKind::Undefined => Zone::host(a.platform.time_zone()),
+            ValueKind::Undefined => Zone::local(a).clone(),
             _ => {
                 let name = a.to_string(zone_value)?;
-                Zone::parse(name.as_str()).ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("Invalid time zone specified: {}", name.as_str())))?
+                Zone::parse(a, name.as_str()).ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("Invalid time zone specified: {}", name.as_str())))?
             }
         };
         let mut components = Components::read(a, options)?;

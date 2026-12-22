@@ -110,6 +110,8 @@ pub struct Context<'scope> {
     pub regexp_literals: [Slot<'scope, RegExpLiteralEntry<'scope>>; RegExpCompiled::BUCKETS],
     pub regexp_pristine: Cow<'scope, Option<RegExpPristine<'scope>>>,
     pub regexp_literal: Cow<'scope, crate::Static<Option<RegExpLiteral>>>,
+    /// The time zones the builtins have read.
+    pub zones: Cow<'scope, crate::Static<Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
@@ -320,6 +322,7 @@ impl<'scope> Context<'scope> {
             regexp_literals: core::array::from_fn(|_| Slot::default()),
             regexp_pristine: Cow::new(mc, None),
             regexp_literal: Cow::new(mc, crate::Static(None)),
+            zones: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             builtin_nexts: Cow::new(mc, [None, None]),
             host: Cow::new(mc, None),
