@@ -447,6 +447,13 @@ For a JS callback that should run more than once (an event handler), keep a `j8:
 a future pending, and stop by settling it. A cleared timer should settle its promise (dune's `Timer::cancel`), or the
 loop waits for it.
 
+To end a runtime the way Node's `process.exit` ends a process, whatever is still pending, call `exit()` on its
+`Termination`: `a.stop.exit()` from a binding (return `Err(Error::Terminated)` from it, so the script stops at once),
+or `handle.exit()` on an `IsolateHandle` from any thread. What runs unwinds with `Error::Terminated`, so does whatever
+JS would run on it later, and `run_until_idle` returns at once instead of waiting for host work still out (an async
+`fn` that never settles, Node-API async work whose thread never comes back, a ref'd timer). A host job that settles
+later runs no JS; its thread is the host's to stop or leave behind. An exit is for good: the runtime runs no more JS.
+
 ### 5.6 Unhandled rejections
 
 When the microtasks have drained, every promise that was rejected and still has no handler goes to

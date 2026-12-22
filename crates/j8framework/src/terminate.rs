@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::task::Waker;
 use std::sync::Mutex;
 
 use crate::backing::waiters::BlockedWait;
@@ -44,6 +45,7 @@ pub struct Termination {
     blocked: Mutex<Option<BlockedWait>>,
     reclaims: Mutex<Reclaims>,
     wakes: Mutex<Wakes>,
+    exited: Mutex<Option<Waker>>,
 }
 
 pub(crate) struct Blocked<'a>(&'a Termination);
@@ -60,6 +62,12 @@ const TERMINATE: u8 = REQUESTED | UNWINDING;
 const INTERRUPT: u8 = 4;
 const COLLECT: u8 = 8;
 const RECLAIM: u8 = 16;
+const EXIT: u8 = 32;
+
+/// The state once a termination is over: none is asked for, unless the agent has exited, which asks for the next one at once.
+fn rearmed(s: u8) -> u8 {
+    if s & EXIT == 0 { s & !TERMINATE } else { s & !TERMINATE | REQUESTED }
+}
 
 impl Termination {
     pub(crate) fn blocked_wait(&self, wait: BlockedWait) -> Blocked<'_> {
@@ -82,7 +90,30 @@ impl Termination {
     }
 
     pub fn cancel(&self) {
-        self.state.fetch_and(!TERMINATE, Ordering::SeqCst);
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
+    }
+
+    /// The agent exits, as `process.exit` does: what runs unwinds, whatever runs on it later unwinds too, and its event
+    /// loop stops waiting for work still out (timers, host jobs) and returns at once.
+    pub fn exit(&self) {
+        self.state.fetch_or(EXIT, Ordering::SeqCst);
+        self.request();
+        let waker = self.exited.lock().expect("exit waker is unpoisoned").clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.state.load(Ordering::Acquire) & EXIT != 0
+    }
+
+    /// Wake `waker` when the agent exits, at once when it already has.
+    pub fn on_exit(&self, waker: Waker) {
+        *self.exited.lock().expect("exit waker is unpoisoned") = Some(waker.clone());
+        if self.has_exited() {
+            waker.wake();
+        }
     }
 
     pub fn is_set(&self) -> bool {
@@ -102,7 +133,7 @@ impl Termination {
     }
 
     pub fn finish(&self) {
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(s & !TERMINATE));
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(rearmed(s)));
     }
 
     pub fn interrupt(&self) {
@@ -191,6 +222,15 @@ impl IsolateHandle {
 
     pub fn is_terminating(&self) -> bool {
         self.0.is_terminating()
+    }
+
+    /// End the agent for good (see [`Termination::exit`]).
+    pub fn exit(&self) {
+        self.0.exit();
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.0.has_exited()
     }
 
     /// Run `wait`, a wait of the host's on the isolate's own thread (in a heap callback), so that a termination asked for meanwhile calls `wake` to
