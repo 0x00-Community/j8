@@ -1,0 +1,105 @@
+//! Compiling in the background: the script goes on interpreted until the machine code is ready, and sees no difference.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use j8builtins::Builtins;
+use j8executor::{Entry, Executor, Tier, Tiered};
+use j8framework::{CreateParams, Isolate, Source};
+use j8jit::Jit;
+use j8platform::DefaultPlatform;
+
+/// A JIT that counts the frames it is asked to go on with and those it does.
+struct Counting {
+    jit: Jit,
+    asked: Arc<AtomicUsize>,
+    ran: Arc<AtomicUsize>,
+}
+
+impl Counting {
+    fn count(&self, r: Tiered) -> Tiered {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        if matches!(r, Tiered::Resumed) {
+            self.ran.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+impl Tier for Counting {
+    fn threshold(&self) -> u32 {
+        self.jit.threshold()
+    }
+
+    fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
+        self.count(self.jit.enter(e))
+    }
+
+    fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {
+        self.count(self.jit.osr(e, at))
+    }
+}
+
+/// What `text` gives, how often the JIT was asked and how often its code ran.
+fn run(jit: Jit, text: &str) -> (String, usize, usize) {
+    let platform = DefaultPlatform::default();
+    let (asked, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let executor = Executor::default().with_tier(Counting { jit, asked: Arc::clone(&asked), ran: Arc::clone(&ran) });
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let context = isolate.create_context(&Builtins);
+    let r = executor.eval(&mut isolate, &context, &Source { text, file: "background.js" }).expect("the script runs");
+    let got = isolate.enter(&context, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("a primitive"))
+    });
+    (got, asked.load(Ordering::Relaxed), ran.load(Ordering::Relaxed))
+}
+
+/// Runs until the clock says so, so that the code is ready in time on a slow machine too.
+const LONG: &str = "const end = Date.now() + 1500; let rounds = 0, wrong = 0; function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; } \
+    while (Date.now() < end) { rounds++; if (f(800) !== 2800) wrong++; } wrong + ',' + (rounds > 0)";
+
+#[test]
+fn a_function_goes_on_interpreted_until_its_code_is_ready() {
+    let (got, asked, ran) = run(Jit::from(64).in_background(), LONG);
+    assert_eq!(got, "0,true");
+    assert!(ran > 0, "the code came");
+    assert!(asked > ran, "{asked} times asked, and the script never went on without the code");
+}
+
+#[test]
+fn a_script_that_waits_has_its_code_at_once() {
+    let (got, asked, ran) = run(Jit::from(0), "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; } f(800)");
+    assert_eq!(got, "2800");
+    assert_eq!(asked, ran, "asked {asked} times, ran {ran}");
+}
+
+#[test]
+fn a_short_script_is_not_compiled() {
+    let (got, asked, _) = run(Jit::default(), "let s = 0; for (let i = 0; i < 1000; i++) s += i; s");
+    assert_eq!((got.as_str(), asked), ("499500", 0));
+}
+
+/// Many functions at once, over a heap that is collected while they are compiled: their graphs name shapes and functions.
+#[test]
+fn many_functions_are_compiled_while_the_heap_is_collected() {
+    let text = "let wrong = 0; const end = Date.now() + 1500; for (let k = 0; Date.now() < end; k++) { \
+        const f = new Function('o', 'n', 'let s = 0; for (let i = 0; i < n; i++) { const p = { x' + k + ': i, y: o }; s += p.x' + k + ' + p.y.v; } return s;'); \
+        for (let r = 0; r < 40; r++) if (f({ v: k }, 50) !== 1225 + 50 * k) wrong++; } wrong";
+    for _ in 0..2 {
+        assert_eq!(run(Jit::from(8).in_background(), text).0, "0");
+    }
+}
+
+/// Dropping an isolate does not wait for what is still being compiled for it: this function takes the compiler longer than
+/// all of the test may.
+#[test]
+fn leaving_does_not_wait_for_the_compiler() {
+    let body = "x = (x + 1) | 0; ".repeat(20000);
+    let text = format!("const f = new Function('x', '{body} return x;'); for (let i = 0; i < 6; i++) f(i); f(1)");
+    let start = Instant::now();
+    let (got, ..) = run(Jit::from(4).in_background(), &text);
+    assert_eq!(got, "20001");
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+}

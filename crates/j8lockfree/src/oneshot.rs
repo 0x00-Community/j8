@@ -48,6 +48,14 @@ impl<T> Sender<T> {
 
 pub struct Receiver<T>(Arc<Oneshot<T>>);
 
+impl<T> Receiver<T> {
+    /// The value, when it has been sent and not taken yet.
+    pub fn try_take(&mut self) -> Option<T> {
+        // Once `SENT` is seen the sender is done with the value, and `&mut self` is the only receiver.
+        if self.0.state.load(Ordering::Acquire) == SENT { unsafe { (*self.0.value.get()).take() } } else { None }
+    }
+}
+
 impl<T> Future for Receiver<T> {
     type Output = T;
 

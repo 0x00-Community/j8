@@ -26,7 +26,7 @@ use std::rc::Rc;
 let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::default()));
 ```
 
-`Jit::from(n)` 设调用阈值（缺省 `Jit::THRESHOLD` = 64；0 表示每个函数第一次调用就编）。
+`Jit::from(n)` 设调用阈值（缺省 `Jit::THRESHOLD` = 8000；0 表示每个函数第一次调用就编）。
 `dune --jit` 和 `J8_TEST262_JIT=1` 打开它。
 
 ## WebAssembly

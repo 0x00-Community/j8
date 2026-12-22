@@ -18,7 +18,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 ```
 
 - `dune --jit`、`J8_TEST262_JIT=1`（test262 开着 JIT 跑同一份基线）打开它；
-- `Jit::from(n)` 设热度阈值（缺省 `Jit::THRESHOLD` = 64），0 表示每个函数第一次调用就编；
+- `Jit::from(n)` 设热度阈值（缺省 `Jit::THRESHOLD` = 8000），0 表示每个函数第一次调用就编；
 - 调试环境变量：`J8_JIT_LOG`（编译与去优化日志）、`J8_JIT_IR`（打印图）、`J8_JIT_BIN=<目录>`（把机器码写成文件）。
 
 ## 三种入口
@@ -84,6 +84,14 @@ FrameState { func, pc, slots…, parent }  守卫处每个解释器寄存器存�
 
 守卫失败跳到函数末尾的出口块：把帧状态里的值存进 `Shared::buf`，调 `j8_deopt`。机器码下面不做垃圾回收，所以不需要记录调用处
 哪些寄存器里有指针。
+
+## 后台编译
+
+`Jit::default()` 在别的线程上编译（`background.rs`：最多用一半的处理器、不超过四个，线程来自 `moremath` 的 `ThreadMulti`）。
+脚本线程只建图（几十微秒），然后接着解释；之后每次进入函数或循环回跳时问一次代码好了没有，好了就装上。每个线程有自己的一份
+后端，编满 1000 个函数换新的，因为 mliruno 会留着见过的每个常量和类型。
+
+`Jit::from(n)` 编译时脚本等着，这样什么时候编了什么不随机器变；`Jit::from(n).in_background()` 则在后台编。
 
 ## 运行时
 

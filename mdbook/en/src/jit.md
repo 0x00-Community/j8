@@ -20,7 +20,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 ```
 
 - `dune --jit` and `J8_TEST262_JIT=1` (test262 runs its baseline with the JIT) turn it on;
-- `Jit::from(n)` sets the hotness threshold (default `Jit::THRESHOLD` = 64); 0 compiles every function on its first
+- `Jit::from(n)` sets the hotness threshold (default `Jit::THRESHOLD` = 8000); 0 compiles every function on its first
   call;
 - debugging: `J8_JIT_LOG` (compilations and deopts), `J8_JIT_IR` (prints the graph), `J8_JIT_BIN=<dir>` (writes the
   machine code to files).
@@ -94,6 +94,16 @@ Every guard carries a `FrameState`: which instruction, and which register conten
 
 Guards that fail go to an exit block at the end of the function that stores the frame state's values into `Shared::buf`
 and calls `j8_deopt`. No collection runs below machine code, so nothing records which registers hold pointers at a call.
+
+## In the background
+
+`Jit::default()` compiles on other threads (`background.rs`: at most half of the processor's and at most four, from
+`moremath`'s `ThreadMulti`). The script's thread builds the graph, some tens of microseconds, and goes on interpreting; each
+time the function is entered or goes round it asks whether the code is there, and installs it. Each thread has a back end
+of its own and makes it anew after 1000 functions, as mliruno keeps every constant and type it has seen.
+
+`Jit::from(n)` compiles while the script waits, so that what is compiled when does not depend on the machine;
+`Jit::from(n).in_background()` does not.
 
 ## The runtime
 

@@ -29,7 +29,7 @@ use std::rc::Rc;
 let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::default()));
 ```
 
-`Jit::from(n)` sets the call threshold (`Jit::THRESHOLD` = 64 by default; 0 compiles every function on its first call). `dune --jit` and `J8_TEST262_JIT=1` turn it on.
+`Jit::from(n)` sets the call threshold (`Jit::THRESHOLD` = 8000 by default; 0 compiles every function on its first call). `dune --jit` and `J8_TEST262_JIT=1` turn it on.
 
 ## WebAssembly
 

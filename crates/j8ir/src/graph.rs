@@ -453,7 +453,7 @@ pub struct FrameState {
     pub writes: Vec<(V, u32, Slot)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Graph {
     pub hoisted: Vec<(V, Fs)>,
     pub preheaders: Vec<(B, B, Fs)>,

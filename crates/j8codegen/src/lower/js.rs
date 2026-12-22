@@ -32,8 +32,7 @@ pub struct Host<'a> {
     /// Where to call each target of `Op::CallJit`.
     pub targets: &'a [u64],
     /// The number of the first exit and of the first helper call.
-    pub deopt_base: u32,
-    pub helper_base: u32,
+    pub first: u64,
 }
 
 impl Host<'_> {
@@ -341,7 +340,7 @@ impl<'g> Lower<'g> {
             let at = saves.add(&values);
             self.gen_.values.push(values.into_iter().zip(0..).collect());
             self.start(&format!("^x{i}"));
-            let id = self.int(Rep::I64, u64::from(host.deopt_base) + i as u64);
+            let id = self.int(Rep::I64, host.first + i as u64);
             self.set_shared(Shared::EXIT, &id);
             self.stmt(&format!("llvm.br {}", Self::save(at)));
         }
@@ -787,7 +786,7 @@ impl<'g> Lower<'g> {
     // ---- the runtime ----
 
     fn helper_id(&mut self, h: Helper, n: usize, host: &Host<'_>) -> String {
-        let id = u64::from(host.helper_base) + self.gen_.calls.len() as u64;
+        let id = host.first + self.gen_.calls.len() as u64;
         self.gen_.calls.push(h);
         self.gen_.arity.push(n);
         self.int(Rep::I64, id)

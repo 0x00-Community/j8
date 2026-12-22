@@ -76,8 +76,13 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn executors<'e>() -> [(&'static str, Executor<'e>); 3] {
-    [("interpreter", Executor::default()), ("threshold 0", Executor::default().with_tier(j8jit::Jit::from(0))), ("default threshold", Executor::default().with_tier(j8jit::Jit::default()))]
+fn executors<'e>() -> [(&'static str, Executor<'e>); 4] {
+    [
+        ("interpreter", Executor::default()),
+        ("threshold 0", Executor::default().with_tier(j8jit::Jit::from(0))),
+        ("threshold 64", Executor::default().with_tier(j8jit::Jit::from(64))),
+        ("in the background", Executor::default().with_tier(j8jit::Jit::from(0).in_background())),
+    ]
 }
 
 #[test]

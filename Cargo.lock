@@ -915,6 +915,7 @@ dependencies = [
 name = "j8jit"
 version = "0.7.0"
 dependencies = [
+ "functable",
  "j8bytecode",
  "j8codegen",
  "j8executor",
@@ -922,6 +923,7 @@ dependencies = [
  "j8graph",
  "j8ir",
  "j8lockfree",
+ "moremath",
 ]
 
 [[package]]

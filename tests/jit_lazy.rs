@@ -20,7 +20,7 @@ impl Tier {
         match self {
             Self::Interpreter => "interpreter",
             Self::Immediate => "threshold 0",
-            Self::Default => "default threshold",
+            Self::Default => "threshold 64",
         }
     }
 }
@@ -80,7 +80,7 @@ fn completion(text: &str, tier: Tier) -> String {
     let executor = match tier {
         Tier::Interpreter => Executor::default(),
         Tier::Immediate => Executor::default().with_tier(j8jit::Jit::from(0)),
-        Tier::Default => Executor::default().with_tier(j8jit::Jit::default()),
+        Tier::Default => Executor::default().with_tier(j8jit::Jit::from(64)),
     };
     let cx = isolate.create_context(&Builtins);
     let r = executor.eval(&mut isolate, &cx, &Source { text, file: "jit_lazy.js" }).unwrap_or_else(|e| panic!("script failed ({}): {e:?}\n{text}", tier.label()));
@@ -153,7 +153,7 @@ fn mixed_site_function_compiles_and_matches_interpreter() {
                 (Executor::default().with_tier(spy), Some(log))
             }
             Tier::Default => {
-                let (spy, log) = SpyTier::new(j8jit::Jit::default());
+                let (spy, log) = SpyTier::new(j8jit::Jit::from(64));
                 (Executor::default().with_tier(spy), Some(log))
             }
         };

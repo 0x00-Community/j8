@@ -12,8 +12,9 @@ use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
 use crate::WasmJit;
+use crate::background::{Answer, Background, Job, Made, Worker};
 use crate::runtime::{self, Ctx};
-use j8codegen::{Arena, Host, NativeBackend, RETURNED, Reason, THREW, Trampolines};
+use j8codegen::{Arena, RETURNED, Reason, THREW, Trampolines};
 use j8graph::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Realm};
 use j8ir::Kind;
 use j8ir::{self, FrameState, Helper, Op, Rep, V};
@@ -80,12 +81,42 @@ struct Site {
     cache: Box<[u64; 2]>,
 }
 
+/// What machine code refers to by number.
+#[derive(Default)]
+struct Code {
+    exits: Vec<Rc<Deopt>>,
+    calls: Vec<(Helper, usize)>,
+}
+
+/// Code whose graph is built.
+struct Draft {
+    code: u32,
+    shape_base: u32,
+    insts: usize,
+    start: std::time::Instant,
+    built: core::time::Duration,
+}
+
+struct Pending {
+    draft: Draft,
+    answer: Answer,
+}
+
+/// What there is of a piece of machine code.
+enum Compiled {
+    At(usize),
+    /// It is being compiled.
+    Later,
+    Never,
+}
+
 #[derive(Default)]
 struct State {
     sites: Vec<Site>,
     funcs: Vec<Func>,
-    deopts: Vec<Rc<Deopt>>,
-    calls: Vec<(Helper, usize)>,
+    codes: Vec<Code>,
+    /// The code that is being compiled in the background.
+    pending: BTreeMap<(u32, Kind), Pending>,
     shapes: Vec<Option<ShapeKey>>,
     code: Arena,
     tramps: Vec<Trampolines>,
@@ -101,16 +132,22 @@ pub struct Jit {
     epoch: core::cell::Cell<u64>,
     entries: core::cell::Cell<u64>,
     st: RefCell<State>,
-    backend: core::cell::OnceCell<NativeBackend>,
+    /// Compiles on this thread, while the script waits.
+    here: RefCell<Worker>,
+    /// Compiles on others, unless the script is to wait; `None` when they don't start.
+    background: Option<core::cell::OnceCell<Option<Background>>>,
     wasm: alloc::sync::Arc<WasmJit>,
 }
 
 impl Default for Jit {
+    /// Compiles in the background.
     fn default() -> Self {
-        Self::from(Jit::THRESHOLD)
+        Self::from(Jit::THRESHOLD).in_background()
     }
 }
 
+/// Compiles what was called or went round this often, while the script waits: what is compiled when does not depend on the
+/// machine.
 impl From<u32> for Jit {
     fn from(threshold: u32) -> Self {
         Self {
@@ -122,7 +159,8 @@ impl From<u32> for Jit {
             epoch: core::cell::Cell::new(1),
             entries: core::cell::Cell::new(0),
             st: RefCell::new(State::default()),
-            backend: core::cell::OnceCell::new(),
+            here: RefCell::default(),
+            background: None,
             wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))),
         }
     }
@@ -146,14 +184,30 @@ const MAX_DEOPTS: u32 = 24;
 type EntryFn = sysv!(unsafe fn(*mut Ctx, *mut Value<'static>, *mut Value<'static>) -> i64);
 
 impl Jit {
-    pub const THRESHOLD: u32 = 64;
+    /// Compiling costs milliseconds and a round of a small loop nanoseconds: what goes round a few thousand times is
+    /// done before its machine code would have paid.
+    pub const THRESHOLD: u32 = 8000;
 
     pub fn threshold(&self) -> u32 {
         self.threshold
     }
 
+    /// Compiles on threads of its own; functions stay interpreted until their code is ready.
+    #[must_use]
+    pub fn in_background(mut self) -> Self {
+        self.background = Some(core::cell::OnceCell::new());
+        self
+    }
+
+    /// Code `number >> 32` and the place in it.
+    fn numbered(number: u64) -> (usize, usize) {
+        let part = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        (part(number >> u32::BITS), part(number & u64::from(u32::MAX)))
+    }
+
     pub(crate) fn call(&self, id: u64) -> (Helper, usize) {
-        self.st.borrow().calls[usize::try_from(id).unwrap_or(0)]
+        let (code, i) = Self::numbered(id);
+        self.st.borrow().codes[code].calls[i]
     }
 
     pub(crate) fn spare_ctx(&self) -> Option<Box<Ctx>> {
@@ -211,7 +265,8 @@ impl Jit {
     }
 
     pub(crate) fn deopt(&self, id: u64) -> Rc<Deopt> {
-        self.st.borrow().deopts[usize::try_from(id).unwrap_or(0)].clone()
+        let (code, i) = Self::numbered(id);
+        self.st.borrow().codes[code].exits[i].clone()
     }
 
     fn func(st: &mut State, f: FuncId) -> &mut Func {
@@ -322,18 +377,53 @@ impl Jit {
             }
         }
         let formals = exe.jit_function(f).params().min(3);
-        match self.compile(exe, a, f, Kind::Native(formals)) {
-            Some(addr) => {
-                let mut st = self.st.borrow_mut();
+        self.native(exe, a, f, formals);
+    }
+
+    /// The native code of `f`, compiling it when there is none.
+    fn native(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, formals: usize) -> Compiled {
+        let r = self.obtain(exe, a, f, Kind::Native(formals));
+        let mut st = self.st.borrow_mut();
+        match r {
+            Compiled::At(addr) => {
                 Self::func(&mut st, f).native = Some(addr);
                 let stub = Self::stub(&mut st, f);
                 Self::point(&st, stub, addr);
             }
-            None => Self::func(&mut self.st.borrow_mut(), f).native_never = true,
+            Compiled::Never => Self::func(&mut st, f).native_never = true,
+            Compiled::Later => {}
         }
+        r
     }
 
-    fn compile(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Option<usize> {
+    /// The machine code of `f` entered at `kind`: compiled now, or in the background and then ready some later time.
+    fn obtain(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Compiled {
+        let key = (f.0, kind);
+        let pending = self.st.borrow_mut().pending.remove(&key);
+        if let Some(mut p) = pending {
+            let Some(made) = p.answer.try_take() else {
+                self.st.borrow_mut().pending.insert(key, p);
+                return Compiled::Later;
+            };
+            return self.install(f, kind, &p.draft, made).map_or(Compiled::Never, Compiled::At);
+        }
+        let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
+        let job = match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
+            Some(b) => {
+                if let Some(answer) = b.submit(job) {
+                    self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
+                    return Compiled::Later;
+                }
+                return Compiled::Never;
+            }
+            None => job,
+        };
+        let made = self.here.borrow_mut().compile(job);
+        self.install(f, kind, &draft, made).map_or(Compiled::Never, Compiled::At)
+    }
+
+    /// Builds the graph of `f`, with all that compiling and installing it needs of the realm.
+    fn draft(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId, kind: Kind) -> Option<(Draft, Job)> {
         if self.debug.log {
             std::eprintln!("j8jit: compile {f:?} {kind:?}");
         }
@@ -347,10 +437,6 @@ impl Jit {
         let built = Builder::build(exe, hints, f, kind, realm, self.debug.log).ok();
         drop(st);
         let built = built?;
-        let (deopt_base, helper_base) = {
-            let st = self.st.borrow();
-            (u32::try_from(st.deopts.len()).ok()?, u32::try_from(st.calls.len()).ok()?)
-        };
         let t_build = t0.elapsed();
         if self.debug.ir {
             std::eprintln!("== {f:?} {kind:?}\n{}", built.graph.dump());
@@ -376,23 +462,21 @@ impl Jit {
         };
         let mut all_addrs = alloc::vec![0u64; site_base as usize];
         all_addrs.extend(addrs);
-        let mut built = j8graph::Built { graph, ..built };
-        let targets: Vec<u64> = {
-            let mut st = self.st.borrow_mut();
-            built.targets.iter().map(|t| Self::stub(&mut st, *t) as u64).collect()
-        };
-        let host = Host {
-            kind,
-            deopt: runtime::j8_deopt as *const () as usize as u64,
-            poll: runtime::j8_poll as *const () as usize as u64,
-            helper: runtime::j8_helper as *const () as usize as u64,
-            enter: runtime::j8_enter as *const () as usize as u64,
-            globals: &all_addrs,
-            targets: &targets,
-            deopt_base,
-            helper_base,
-        };
-        let generated = match self.backend.get_or_init(NativeBackend::default).js(&built.graph, &host) {
+        let mut st = self.st.borrow_mut();
+        let targets = built.targets.iter().map(|t| Self::stub(&mut st, *t) as u64).collect();
+        let shape_base = u32::try_from(st.shapes.len()).ok()?;
+        st.shapes.extend(built.shapes.iter().copied());
+        exe.jit_keep(f, &built.keep.iter().chain(built.shapes.iter().flatten()).copied().collect::<Vec<ShapeKey>>(), &[&built.codes[..], &built.targets[..]].concat());
+        let code = u32::try_from(st.codes.len()).ok()?;
+        st.codes.push(Code::default());
+        let draft = Draft { code, shape_base, insts: graph.insts.len(), start: t0, built: t_build };
+        Some((draft, Job { graph, kind, code, globals: all_addrs, targets }))
+    }
+
+    /// Puts compiled code where it can run.
+    fn install(&self, f: FuncId, kind: Kind, draft: &Draft, made: Made) -> Option<usize> {
+        let mut graph = made.graph;
+        let lowered = match made.code {
             Ok(g) => g,
             Err(e) => {
                 if self.debug.log {
@@ -402,30 +486,22 @@ impl Jit {
             }
         };
         if self.debug.log {
-            std::eprintln!("j8jit: {f:?} {kind:?}: {} insts, {} bytes, build {t_build:?} total {:?}", built.graph.insts.len(), generated.bytes.len(), t0.elapsed());
+            std::eprintln!("j8jit: {f:?} {kind:?}: {} insts, {} bytes, build {:?} total {:?}", draft.insts, lowered.bytes.len(), draft.built, draft.start.elapsed());
         }
         if let Some(dir) = &self.debug.bin {
             let mut path = std::path::PathBuf::from(dir);
             path.push(alloc::format!("f{}-{kind:?}.bin", f.0));
-            let _ = std::fs::write(path, &generated.bytes);
+            let _ = std::fs::write(path, &lowered.bytes);
         }
         let mut st = self.st.borrow_mut();
-        let addr = st.code.place(&generated.bytes)?;
-        let lowered = generated;
-        let shape_base = u32::try_from(st.shapes.len()).ok()?;
-        st.shapes.extend(built.shapes.iter().copied());
-        exe.jit_keep(f, &built.keep.iter().chain(built.shapes.iter().flatten()).copied().collect::<Vec<ShapeKey>>(), &[&built.codes[..], &built.targets[..]].concat());
-        let arity = &lowered.arity;
-        for (i, h) in lowered.calls.iter().enumerate() {
-            let h = match h {
-                Helper::Alloc(k) => Helper::Alloc(k + shape_base),
-                h => *h,
-            };
-            st.calls.push((h, arity[i]));
-        }
+        let addr = st.code.place(&lowered.bytes)?;
+        let calls = lowered.calls.iter().zip(&lowered.arity).map(|(h, n)| match h {
+            Helper::Alloc(k) => (Helper::Alloc(k + draft.shape_base), *n),
+            h => (*h, *n),
+        });
+        let calls = calls.collect();
         let native = matches!(kind, Kind::Native(_));
-        let consts = built
-            .graph
+        let consts = graph
             .insts
             .iter()
             .map(|i| match &i.op {
@@ -436,8 +512,7 @@ impl Jit {
                 _ => None,
             })
             .collect();
-        let reps = built
-            .graph
+        let reps = graph
             .insts
             .iter()
             .map(|i| match i.op {
@@ -445,14 +520,14 @@ impl Jit {
                 _ => i.rep,
             })
             .collect();
-        let hints: Vec<Option<(FuncId, u32)>> = lowered.exits.iter().map(|e| e.hint.and_then(|h| built.graph.states[h as usize].frames.last().map(|fr| (fr.func, fr.pc)))).collect();
-        let meta = Rc::new(Meta { states: core::mem::take(&mut built.graph.states), reps, consts });
+        let hints: Vec<Option<(FuncId, u32)>> = lowered.exits.iter().map(|e| e.hint.and_then(|h| graph.states[h as usize].frames.last().map(|fr| (fr.func, fr.pc)))).collect();
+        let meta = Rc::new(Meta { states: core::mem::take(&mut graph.states), reps, consts });
         let values = lowered.values;
-        for ((exit, slots), hint_at) in lowered.exits.into_iter().zip(values).zip(hints) {
-            st.deopts.push(Rc::new(Deopt { meta: meta.clone(), fs: exit.fs, slots, reason: exit.reason, op: exit.op, hint_at, native, root: f, kind }));
-        }
+        let exits = lowered.exits.into_iter().zip(values).zip(hints);
+        let exits = exits.map(|((exit, slots), hint_at)| Rc::new(Deopt { meta: meta.clone(), fs: exit.fs, slots, reason: exit.reason, op: exit.op, hint_at, native, root: f, kind })).collect();
+        st.codes[draft.code as usize] = Code { exits, calls };
         if self.debug.log {
-            std::eprintln!("j8jit: installed {f:?} {kind:?} at {:?}", t0.elapsed());
+            std::eprintln!("j8jit: installed {f:?} {kind:?} at {:?}", draft.start.elapsed());
         }
         Some(addr)
     }
@@ -551,18 +626,10 @@ impl Tier for Jit {
             if let Some(native) = native {
                 let addr = match native {
                     Some(a) => Some(a),
-                    None => match self.compile(e.executor(), e.scope(), id, Kind::Native(formals)) {
-                        Some(a) => {
-                            let mut st = self.st.borrow_mut();
-                            Self::func(&mut st, id).native = Some(a);
-                            let stub = Self::stub(&mut st, id);
-                            Self::point(&st, stub, a);
-                            Some(a)
-                        }
-                        None => {
-                            Self::func(&mut self.st.borrow_mut(), id).native_never = true;
-                            None
-                        }
+                    None => match self.native(e.executor(), e.scope(), id, formals) {
+                        Compiled::At(a) => Some(a),
+                        Compiled::Later => return Tiered::Interpret,
+                        Compiled::Never => None,
                     },
                 };
                 if let Some(addr) = addr
@@ -582,12 +649,13 @@ impl Tier for Jit {
         };
         let addr = match code {
             Some(a) => a,
-            None => match self.compile(e.executor(), e.scope(), id, Kind::Enter) {
-                Some(a) => {
+            None => match self.obtain(e.executor(), e.scope(), id, Kind::Enter) {
+                Compiled::Later => return Tiered::Interpret,
+                Compiled::At(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).enter = Some(a);
                     a
                 }
-                None => {
+                Compiled::Never => {
                     Self::func(&mut self.st.borrow_mut(), id).never = true;
                     return Tiered::Interpret;
                 }
@@ -613,12 +681,13 @@ impl Tier for Jit {
         };
         let addr = match code {
             Some(a) => a,
-            None => match self.compile(e.executor(), e.scope(), id, Kind::Osr(at)) {
-                Some(a) => {
+            None => match self.obtain(e.executor(), e.scope(), id, Kind::Osr(at)) {
+                Compiled::Later => return Tiered::Interpret,
+                Compiled::At(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).osr.insert(at, a);
                     a
                 }
-                None => {
+                Compiled::Never => {
                     Self::func(&mut self.st.borrow_mut(), id).never = true;
                     return Tiered::Interpret;
                 }

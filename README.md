@@ -98,6 +98,7 @@ git submodule update --init
 cargo test --release --test test262                          # the baseline (tests/test262.passing), fails on any drop
 cargo test --release --test test262 -- built-ins/Math         # some directories
 J8_TEST262_JIT=1      cargo test --release --test test262     # with the JIT on every function
+J8_TEST262_JIT=bg64   cargo test --release --test test262     # compiled in the background from 64 calls or rounds on
 J8_TEST262_VERBOSE=1  cargo test --release --test test262 -- <path>   # why each test failed
 J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # write results back to the baseline
 ```

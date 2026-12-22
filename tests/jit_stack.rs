@@ -22,7 +22,7 @@ fn eval(text: &str, tier: Tier) -> String {
         Tier::Interpreter => Executor::default(),
         Tier::Immediate => Executor::default().with_tier(j8jit::Jit::from(0)),
         #[cfg(windows)]
-        Tier::Default => Executor::default().with_tier(j8jit::Jit::default()),
+        Tier::Default => Executor::default().with_tier(j8jit::Jit::from(64)),
     };
     let cx = isolate.create_context(&Builtins);
     let result = executor.eval(&mut isolate, &cx, &Source { text, file: "stack.js" }).expect("the script runs");

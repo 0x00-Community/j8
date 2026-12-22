@@ -287,7 +287,7 @@ fn a_native_that_collects_does_so_only_when_bytecode_calls_it() {
     for jit in [false, true] {
         let platform = DefaultPlatform::default();
         let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-        let executor = if jit { Executor::default().with_tier(j8jit::Jit::default()) } else { Executor::default() };
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(64)) } else { Executor::default() };
         let cx = isolate.create_context(&Builtins);
         isolate.enter(&cx, &executor, |a| {
             let global = a.context.global;

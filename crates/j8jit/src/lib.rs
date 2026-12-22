@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod background;
 mod js;
 mod runtime;
 mod wasm;

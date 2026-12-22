@@ -166,6 +166,11 @@ path = "tests/globals.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_background"
+path = "tests/jit_background.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_top_level"
 path = "tests/jit_top_level.rs"
 required-features = ["jit"]

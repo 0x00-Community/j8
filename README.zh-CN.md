@@ -98,6 +98,7 @@ git submodule update --init
 cargo test --release --test test262                          # 跑基线 (tests/test262.passing), 掉一条就失败
 cargo test --release --test test262 -- built-ins/Math         # 只跑某些目录
 J8_TEST262_JIT=1      cargo test --release --test test262     # 每个函数都走 JIT
+J8_TEST262_JIT=bg64   cargo test --release --test test262     # 调用或循环满 64 次后在后台编译
 J8_TEST262_VERBOSE=1  cargo test --release --test test262 -- <path>   # 列出失败原因
 J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # 结果写回基线
 ```

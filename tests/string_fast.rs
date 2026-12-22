@@ -17,7 +17,7 @@ impl Tier {
         match self {
             Self::Interpreter => "interpreter",
             Self::Immediate => "threshold 0",
-            Self::Default => "default threshold",
+            Self::Default => "threshold 64",
         }
     }
 }

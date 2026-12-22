@@ -17,7 +17,7 @@ impl Tier {
         match self {
             Self::Interpreter => "interpreter",
             Self::Immediate => "threshold 0",
-            Self::Default => "default threshold",
+            Self::Default => "threshold 64",
         }
     }
 }
@@ -218,7 +218,7 @@ fn completion(text: &str, tier: Tier) -> String {
     let executor = match tier {
         Tier::Interpreter => Executor::default(),
         Tier::Immediate => Executor::default().with_tier(j8jit::Jit::from(0)),
-        Tier::Default => Executor::default().with_tier(j8jit::Jit::default()),
+        Tier::Default => Executor::default().with_tier(j8jit::Jit::from(64)),
     };
     let cx = isolate.create_context(&Builtins);
     let r = executor.eval(&mut isolate, &cx, &Source { text, file: "jit_callbacks.js" });
