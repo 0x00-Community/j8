@@ -211,10 +211,8 @@ impl<'scope> Scope<'scope, '_> {
             let t = self.to_string(target)?;
             return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for {what} in {}", &**t)));
         };
-        match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.has_key(o, Key::Sym(k)),
-            PropertyKey::String(k) => self.has_key(o, Key::Str(&k)),
-        }
+        let k = self.to_property_key(key)?;
+        self.has_key(o, k.key())
     }
 
     pub fn has_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
@@ -245,10 +243,8 @@ impl<'scope> Scope<'scope, '_> {
             let k = self.to_string(key)?;
             return Err(self.nullish_error(target, "delete", &k));
         }
-        match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.delete_key(target, Key::Sym(k)),
-            PropertyKey::String(k) => self.delete_key(target, Key::Str(&k)),
-        }
+        let k = self.to_property_key(key)?;
+        self.delete_key(target, k.key())
     }
 
     pub(crate) fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
@@ -264,17 +260,18 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(k) = Self::private_key(key) {
             return self.private_define(o.into(), k, prop);
         }
-        match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.define_key(o, Key::Sym(k), prop),
-            PropertyKey::String(k) => self.define_key(o, Key::Str(&k), prop),
-        }
+        let k = self.to_property_key(key)?;
+        self.define_key(o, k.key(), prop)
     }
 
     pub fn define_accessor_keyed(&mut self, o: JsObject<'scope>, key: Value<'scope>, f: JsObject<'scope>, setter: bool, enumerable: bool) -> Result<(), Error> {
-        match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.define_accessor_key(o, Key::Sym(k), f, setter, enumerable),
-            PropertyKey::String(k) => self.define_accessor_key(o, Key::Str(&k), f, setter, enumerable),
-        }
+        let k = self.to_property_key(key)?;
+        let (mut get, mut set) = match o.borrow().own_slot(self.mc, k.key()).map(|p| p.slot) {
+            Some(Slot::Accessor { get, set }) => (get, set),
+            _ => (None, None),
+        };
+        *(if setter { &mut set } else { &mut get }) = Some(f);
+        o.borrow_mut(self.mc).store(k.key(), Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
         Ok(())
     }
 
@@ -311,10 +308,8 @@ impl<'scope> Scope<'scope, '_> {
         {
             return self.get_named(target, IndexText::new(i).as_str());
         }
-        match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.get_symbol(target, k, target),
-            PropertyKey::String(k) => self.get_named(target, &k),
-        }
+        let k = self.to_property_key(key)?;
+        self.get_key(target, k.key(), target)
     }
 
     pub(crate) fn try_set_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>) -> Result<bool, Error> {
@@ -403,19 +398,6 @@ impl<'scope> Scope<'scope, '_> {
             let k = self.key_text(key);
             Err(self.throw(ErrorKind::Type, &format!("Cannot define property {k}, object is not extensible")))
         }
-    }
-
-    fn define_accessor_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, f: JsObject<'scope>, setter: bool, enumerable: bool) {
-        let (mut get, mut set) = match o.borrow().own_slot(self.mc, key).map(|p| p.slot) {
-            Some(Slot::Accessor { get, set }) => (get, set),
-            _ => (None, None),
-        };
-        if setter {
-            set = Some(f);
-        } else {
-            get = Some(f);
-        }
-        o.borrow_mut(self.mc).store(key, Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
     }
 
     pub fn has_property(&mut self, target: Value<'scope>, key: &str) -> Result<bool, Error> {

@@ -284,6 +284,7 @@ impl<'scope> JsStr<'scope> {
         self.cap_or_start as usize
     }
 
+    #[inline]
     fn backing(this: ScopeLocal<'scope, Self>) -> (ScopeLocal<'scope, Self>, usize) {
         match this.buf {
             Some(b) => (b, this.view_start()),
@@ -338,10 +339,12 @@ impl<'scope> JsStr<'scope> {
         }
     }
 
+    #[inline]
     fn place(mc: &Mutation<'scope>, s: Self, tail: usize, fill: impl FnOnce(Tail<'_>)) -> ScopeLocal<'scope, Self> {
         Self::try_place(mc, s, tail, fill).unwrap_or_else(|e| panic!("a string's {tail} bytes: {e}"))
     }
 
+    #[inline]
     fn try_place(mc: &Mutation<'scope>, s: Self, tail: usize, fill: impl FnOnce(Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, paragc::AllocError> {
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         return mc.gc_scope().try_alloc_shared_tail(s, tail, fill);
@@ -472,110 +475,80 @@ impl<'scope> JsStr<'scope> {
     }
 
     /// `a + b`, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    #[inline]
     pub(crate) fn try_concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
-        if b.len == 0 {
-            return Ok(a);
+        match (a.len, b.len) {
+            (_, 0) => Ok(a),
+            (0, _) => Ok(b),
+            _ if a.unit_ascii() && b.unit_ascii() => Self::append(mc, a, b.as_bytes()),
+            _ => Self::join(mc, a.units(), b.units(), [a.as_bytes(), b.as_bytes()], a.lone_surrogates() || b.lone_surrogates()),
         }
-        if a.len == 0 {
-            return Ok(b);
-        }
-        let units = a.utf16_len() + b.utf16_len();
-        if units > MAX_STRING_LENGTH {
-            return Err(StringTooLong);
-        }
-        if a.lone_surrogates() || b.lone_surrogates() {
-            let units: alloc::vec::Vec<u16> = a.encode_utf16().chain(b.encode_utf16()).collect();
-            return Self::try_alloc_units(mc, &units);
-        }
-        let total = a.byte_len() + b.byte_len();
-        let ascii = a.unit_ascii() && b.unit_ascii();
-        if ascii
-            && total >= EXTEND_MIN
-            && let Some(s) = Self::extend(mc, a, b)
-        {
-            return Ok(s);
-        }
-        let fill = |bytes: Tail<'_>, wide: Tail<'_>| {
-            let at = Self::write(bytes, a.as_bytes());
-            Self::write(&mut bytes[at..], b.as_bytes());
-            let at = Self::write_units(wide, a.units().iter());
-            Self::write_units(&mut wide[at..], b.units().iter());
-        };
-        if ascii && total >= EXTEND_MIN { Self::own_with_room(mc, total, units, fill) } else { Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill) }
-    }
-
-    /// A string that `+` may extend in place later: with room past its text ([`EXTEND_SLACK_MAX`] at most), or without when the heap cannot hold the room.
-    fn own_with_room(mc: &Mutation<'scope>, total: usize, units: usize, fill: impl Fn(Tail<'_>, Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
-        let cap = total.saturating_add(total.min(EXTEND_SLACK_MAX)).min((Self::LONE - 1) as usize);
-        Self::try_own(mc, total, units, cap, false, MAX_STRING_LENGTH, &fill).or_else(|StringTooLong| Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill))
     }
 
     /// `s` with ASCII text before or after it, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    #[inline]
     pub(crate) fn try_concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         debug_assert!(extra.is_ascii(), "appended text is ASCII");
-        if extra.is_empty() {
-            return Ok(s);
+        match (extra.is_empty(), s.unit_ascii(), extra_first) {
+            (true, ..) => Ok(s),
+            (_, true, false) => Self::append(mc, s, extra),
+            (_, true, true) => Self::join_ascii(mc, extra, s.as_bytes(), false),
+            (_, false, false) => Self::join(mc, s.units(), Units::Ascii(extra), [s.as_bytes(), extra], s.lone_surrogates()),
+            (_, false, true) => Self::join(mc, Units::Ascii(extra), s.units(), [extra, s.as_bytes()], s.lone_surrogates()),
         }
-        if s.len == 0 {
-            return Self::try_alloc(mc, core::str::from_utf8(extra).map_err(|_| StringTooLong)?);
-        }
-        if s.utf16_len() + extra.len() > MAX_STRING_LENGTH {
-            return Err(StringTooLong);
-        }
-        if s.lone_surrogates() || !s.unit_ascii() {
-            return Self::concat_wide(mc, s, extra, extra_first);
-        }
-        let total = s.byte_len() + extra.len();
-        if !extra_first
-            && total >= EXTEND_MIN
-            && let Some(v) = Self::extend_bytes(mc, s, extra)
-        {
-            return Ok(v);
-        }
-        let fill = |bytes: Tail<'_>, _: Tail<'_>| {
-            let (first, second) = if extra_first { (extra, s.as_bytes()) } else { (s.as_bytes(), extra) };
-            let at = Self::write(bytes, first);
-            Self::write(&mut bytes[at..], second);
-        };
-        if !extra_first && total >= EXTEND_MIN { Self::own_with_room(mc, total, total, fill) } else { Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill) }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn concat_wide(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
-        if s.lone_surrogates() {
-            let mut units = alloc::vec::Vec::with_capacity(s.utf16_len() + extra.len());
-            if extra_first {
-                units.extend(extra.iter().copied().map(u16::from));
-                units.extend(s.encode_utf16());
-            } else {
-                units.extend(s.encode_utf16());
-                units.extend(extra.iter().copied().map(u16::from));
-            }
-            return Self::try_alloc_units(mc, &units);
+    /// Two ASCII texts: in the room of the first one's buffer, or else in a new buffer that has room for the next.
+    #[inline]
+    fn append(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8]) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let grows = s.byte_len() + extra.len() >= EXTEND_MIN;
+        match grows.then(|| Self::extend(mc, s, extra)).flatten() {
+            Some(longer) => Ok(longer),
+            None => Self::join_ascii(mc, s.as_bytes(), extra, grows),
         }
-        let total = s.byte_len() + extra.len();
-        let units = s.utf16_len() + extra.len();
-        Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, |bytes, wide| {
-            if extra_first {
-                let at = Self::write(bytes, extra);
-                Self::write(&mut bytes[at..], s.as_bytes());
-                let at = Self::write_units(wide, extra.iter().copied().map(u16::from));
-                Self::write_units(&mut wide[at..], s.units().iter());
-            } else {
-                let at = Self::write(bytes, s.as_bytes());
-                Self::write(&mut bytes[at..], extra);
-                let at = Self::write_units(wide, s.units().iter());
-                Self::write_units(&mut wide[at..], extra.iter().copied().map(u16::from));
-            }
+    }
+
+    #[inline]
+    fn join_ascii(mc: &Mutation<'scope>, a: &[u8], b: &[u8], room: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let total = a.len() + b.len();
+        let fill = |bytes: Tail<'_>, _: Tail<'_>| {
+            let at = Self::write(bytes, a);
+            Self::write(&mut bytes[at..], b);
+        };
+        if room { Self::own_with_room(mc, total, fill) } else { Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill) }
+    }
+
+    /// Two texts of which one is not ASCII.
+    #[inline(never)]
+    fn join(mc: &Mutation<'scope>, a: Units<'_>, b: Units<'_>, bytes: [&[u8]; 2], lone: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let units = a.len() + b.len();
+        if units > MAX_STRING_LENGTH {
+            return Err(StringTooLong);
+        }
+        if lone {
+            return Self::try_alloc_units(mc, &a.iter().chain(b.iter()).collect::<Vec<u16>>());
+        }
+        let total = bytes[0].len() + bytes[1].len();
+        Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, |to, wide| {
+            let at = Self::write(to, bytes[0]);
+            Self::write(&mut to[at..], bytes[1]);
+            let at = Self::write_units(wide, a.iter());
+            Self::write_units(&mut wide[at..], b.iter());
         })
     }
 
-    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Option<ScopeLocal<'scope, Self>> {
-        Self::extend_bytes(mc, a, b.as_str().as_bytes())
+    /// A string that `+` may extend in place later: with room past its text ([`EXTEND_SLACK_MAX`] at most), or without when the heap cannot hold the room.
+    fn own_with_room(mc: &Mutation<'scope>, total: usize, fill: impl Fn(Tail<'_>, Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let cap = total.saturating_add(total.min(EXTEND_SLACK_MAX)).min((Self::LONE - 1) as usize);
+        Self::try_own(mc, total, total, cap, false, MAX_STRING_LENGTH, &fill).or_else(|StringTooLong| Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill))
     }
 
-    fn extend_bytes(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8]) -> Option<ScopeLocal<'scope, Self>> {
+    /// `a` with the ASCII text `bytes` after it, written into the room of its own buffer when that has it. Both are ASCII.
+    #[inline]
+    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8]) -> Option<ScopeLocal<'scope, Self>> {
+        if a.byte_len() + bytes.len() > MAX_STRING_LENGTH {
+            return None;
+        }
         let (own, start) = Self::backing(a);
         let end = start + a.byte_len();
         if own.capacity().checked_sub(end)? < bytes.len() {
@@ -587,6 +560,7 @@ impl<'scope> JsStr<'scope> {
         Some(Self::view(mc, own, start, a.byte_len() + bytes.len()))
     }
 
+    #[inline]
     fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let view = Self {
