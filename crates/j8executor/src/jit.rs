@@ -546,7 +546,12 @@ impl Executor<'_> {
         drop(raw);
         budget.poll_soon();
         match r {
-            Tiered::Interpret => Ok(false),
+            Tiered::Interpret => {
+                // Asking costs as much as a round: once more only after as many as it took to ask first
+                let l: &Loaded = unsafe { st.f().loaded.get() };
+                l.prepared().loop_counter(at).set(0);
+                Ok(false)
+            }
             Tiered::Resumed => Ok(true),
             Tiered::Threw(e) => Err(e),
         }

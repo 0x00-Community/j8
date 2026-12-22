@@ -61,16 +61,32 @@ impl Deopt {
 #[derive(Default)]
 struct Func {
     enter: Option<usize>,
-    osr: BTreeMap<usize, usize>,
-    /// How often in a row the code of a loop left before going round once: it stops at something in the body that is
-    /// not compiled, and going in and out costs more than interpreting.
-    idle: BTreeMap<usize, u32>,
+    loops: BTreeMap<usize, Loop>,
     native: Option<usize>,
     stub: usize,
     native_calls: u32,
+    /// How often the code its calls enter guessed wrong.
+    deopts: u32,
+    native_never: bool,
+    /// Its code left at once for something that is not compiled: it is entered in its loops only.
+    enter_never: bool,
+}
+
+/// The code of a loop. What is wrong with it is so for no other loop of the function, nor for its calls.
+#[derive(Default)]
+struct Loop {
+    code: Option<usize>,
+    /// How often in a row it left before going round once: it stops at something in the body that is not compiled,
+    /// and going in and out costs more than interpreting.
+    idle: u32,
     deopts: u32,
     never: bool,
-    native_never: bool,
+}
+
+impl Loop {
+    fn is_given_up(&self) -> bool {
+        self.never || self.idle >= MAX_DEOPTS || self.deopts >= MAX_DEOPTS
+    }
 }
 
 struct Site {
@@ -343,7 +359,7 @@ impl Jit {
                 if let Kind::Osr(at) = d.kind {
                     // The loop's end is such an exit too.
                     let mut st = self.st.borrow_mut();
-                    let n = Self::func(&mut st, d.root).idle.entry(at).or_default();
+                    let n = &mut Self::func(&mut st, d.root).loops.entry(at).or_default().idle;
                     *n = if progress { 0 } else { *n + 1 };
                     return;
                 }
@@ -356,7 +372,7 @@ impl Jit {
                     None => {
                         let mut st = self.st.borrow_mut();
                         let f = Self::func(&mut st, d.root);
-                        f.never = true;
+                        f.enter_never = true;
                         f.native_never = true;
                         0
                     }
@@ -368,15 +384,19 @@ impl Jit {
         let native_stub;
         {
             let f = Self::func(&mut st, d.root);
-            f.deopts += 1;
-            if f.deopts >= MAX_DEOPTS {
-                f.never = true;
-                f.native_never = true;
+            if !matches!(d.kind, Kind::Osr(_)) {
+                f.deopts += 1;
+                if f.deopts >= MAX_DEOPTS {
+                    f.enter_never = true;
+                    f.native_never = true;
+                }
             }
             match d.kind {
                 Kind::Enter => f.enter = None,
                 Kind::Osr(at) => {
-                    f.osr.remove(&at);
+                    let l = f.loops.entry(at).or_default();
+                    l.code = None;
+                    l.deopts += 1;
                 }
                 Kind::Native(_) => {
                     f.native = None;
@@ -719,7 +739,7 @@ impl Tier for Jit {
         let code = {
             let mut st = self.st.borrow_mut();
             let fs = Self::func(&mut st, id);
-            if fs.never {
+            if fs.enter_never {
                 return Tiered::Interpret;
             }
             fs.enter
@@ -733,7 +753,7 @@ impl Tier for Jit {
                     a
                 }
                 Compiled::Never => {
-                    Self::func(&mut self.st.borrow_mut(), id).never = true;
+                    Self::func(&mut self.st.borrow_mut(), id).enter_never = true;
                     return Tiered::Interpret;
                 }
             },
@@ -750,22 +770,22 @@ impl Tier for Jit {
         }
         let code = {
             let mut st = self.st.borrow_mut();
-            let fs = Self::func(&mut st, id);
-            if fs.never || fs.idle.get(&at).is_some_and(|&n| n >= MAX_DEOPTS) {
+            let l = Self::func(&mut st, id).loops.get(&at);
+            if l.is_some_and(Loop::is_given_up) {
                 return Tiered::Interpret;
             }
-            fs.osr.get(&at).copied()
+            l.and_then(|l| l.code)
         };
         let addr = match code {
             Some(a) => a,
             None => match self.obtain(e.executor(), e.scope(), id, Kind::Osr(at)) {
                 Compiled::Later => return Tiered::Interpret,
                 Compiled::Ready(a) => {
-                    Self::func(&mut self.st.borrow_mut(), id).osr.insert(at, a);
+                    Self::func(&mut self.st.borrow_mut(), id).loops.entry(at).or_default().code = Some(a);
                     a
                 }
                 Compiled::Never => {
-                    Self::func(&mut self.st.borrow_mut(), id).never = true;
+                    Self::func(&mut self.st.borrow_mut(), id).loops.entry(at).or_default().never = true;
                     return Tiered::Interpret;
                 }
             },
