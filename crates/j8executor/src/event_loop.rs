@@ -616,11 +616,22 @@ struct Set<'p> {
     next: AtomicUsize,
     slice: AtomicUsize,
     check: AtomicUsize,
+    /// The stack scripts may use on the set's threads, when the host chose it.
+    stack: Option<NonZeroUsize>,
 }
 
 impl<'p> Set<'p> {
-    fn new(platform: &'p dyn Platform) -> Self {
-        Self { platform, doors: Arc::default(), ports: OnceVec::default(), ready: AtomicUsize::new(0), next: AtomicUsize::new(0), slice: AtomicUsize::new(SLICE), check: AtomicUsize::new(CHECK) }
+    fn new(platform: &'p dyn Platform, stack: Option<NonZeroUsize>) -> Self {
+        Self {
+            platform,
+            stack,
+            doors: Arc::default(),
+            ports: OnceVec::default(),
+            ready: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            slice: AtomicUsize::new(SLICE),
+            check: AtomicUsize::new(CHECK),
+        }
     }
 
     fn port(&self, i: usize) -> &Arc<Port<'p>> {
@@ -1079,8 +1090,21 @@ impl Drop for Close<'_> {
 }
 
 impl<'p> EventLoopSet<'_, 'p> {
+    /// What a thread's stack holds besides what scripts may use of it: the native code that runs past the last check.
+    const STACK_ROOM: usize = 1 << 20;
+
     pub fn scope<R>(platform: &'p dyn Platform, threads: NonZeroUsize, body: impl for<'a> FnOnce(&EventLoopSet<'a, 'p>) -> R) -> R {
-        let set = Arc::new(Set::new(platform));
+        Self::run_scope(platform, threads, None, body)
+    }
+
+    /// As [`EventLoopSet::scope`], where scripts may use `stack` bytes of native stack before "Maximum call stack size exceeded", in every loop of the
+    /// set: natives that call back (a `map` in a `map`, a getter that reads a getter) nest as deep as that allows. The threads are made with room for it.
+    pub fn scope_with_stack<R>(platform: &'p dyn Platform, threads: NonZeroUsize, stack: NonZeroUsize, body: impl for<'a> FnOnce(&EventLoopSet<'a, 'p>) -> R) -> R {
+        Self::run_scope(platform, threads, Some(stack), body)
+    }
+
+    fn run_scope<R>(platform: &'p dyn Platform, threads: NonZeroUsize, stack: Option<NonZeroUsize>, body: impl for<'a> FnOnce(&EventLoopSet<'a, 'p>) -> R) -> R {
+        let set = Arc::new(Set::new(platform, stack));
         std::thread::scope::<'p, _, _>(|scope| {
             let lp = EventLoopSet { set: Arc::clone(&set), scope };
             // Before the first thread: should one fail to start, those that did are told to end, and the scope does not wait for them forever.
@@ -1095,10 +1119,15 @@ impl<'p> EventLoopSet<'_, 'p> {
     fn launch(&self) -> usize {
         let me = self.set.grow();
         let set = Arc::clone(&self.set);
-        self.scope.spawn(move || {
+        let mut thread = std::thread::Builder::new();
+        if let Some(stack) = set.stack {
+            thread = thread.stack_size(stack.get().saturating_add(Self::STACK_ROOM));
+        }
+        let serve = move || {
             let mut state = LoopState::new(me, Arc::clone(&set));
             state.serve(|s| s.door().closing.load(Ordering::Acquire));
-        });
+        };
+        thread.spawn_scoped(self.scope, serve).expect("a thread for the event loops");
         me
     }
 
@@ -1126,7 +1155,11 @@ impl<'p> EventLoopSet<'_, 'p> {
         self.spawn_with_params(engine, intrinsics, CreateParams { collector_threads: Some(NonZeroUsize::MIN), ..CreateParams::default() })
     }
 
-    pub fn spawn_with_params(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync), params: CreateParams) -> EventLoop<'p> {
+    pub fn spawn_with_params(&self, engine: Executor<'p>, intrinsics: &(dyn Intrinsics + Sync), mut params: CreateParams) -> EventLoop<'p> {
+        if let Some(stack) = self.set.stack {
+            // More than the threads have room for would overflow them
+            params.stack_size = Some(params.stack_size.map_or(stack, |asked| asked.min(stack)));
+        }
         let home = self.set.least_loaded();
         let (tx, rx) = Oneshot::new();
         let reply = Reply(Some(tx));

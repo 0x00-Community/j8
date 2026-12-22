@@ -401,10 +401,10 @@ impl Executor<'_> {
         if let Some(v) = throw
             && !Self::unwind(&mut st, v)
         {
-            self.recycle(a, st);
+            self.recycle(a, &mut st);
             return Err(a.throw_value(v));
         }
-        self.run_frame(a, st, level)
+        self.run_frame(a, &mut st, level)
     }
 
     /// Runs `f` as a raw frame: machine code may hold values a collection would not see while a native it calls

@@ -277,6 +277,11 @@ name = "param_tdz"
 path = "tests/param_tdz.rs"
 
 [[test]]
+name = "quick_ops"
+path = "tests/quick_ops.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "references"
 path = "tests/references.rs"
 

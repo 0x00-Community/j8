@@ -442,6 +442,14 @@ impl TypeHistory {
         }
     }
 
+    /// Records an operation on `operands` (their types) that gave `result`.
+    #[inline]
+    pub fn record_result(&self, operands: u8, result: Value<'_>) {
+        let result = Self::of(result);
+        let overflow = operands == Self::INT32 && result == Self::F64;
+        self.record(operands | result | if overflow { Self::OVERFLOW } else { 0 });
+    }
+
     #[inline]
     pub fn record(&self, seen: u8) {
         let old = self.0.get();

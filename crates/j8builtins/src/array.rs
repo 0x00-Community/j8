@@ -999,6 +999,27 @@ impl Arrays {
         Ok(acc)
     }
 
+    /// The loop of [`Self::visit`] over an array whose callback takes its arguments as words. Apart from it, as callbacks recurse through `visit`.
+    #[expect(clippy::too_many_arguments, reason = "what a visiting loop works on")]
+    fn visit_fast<'scope>(
+        a: &mut Scope<'scope, '_>,
+        how: Visit,
+        o: JsObject<'scope>,
+        out: Option<JsObject<'scope>>,
+        fresh: bool,
+        n: u32,
+        cb: &Callback<'scope>,
+        arity: usize,
+    ) -> Result<Pass<'scope>, Error> {
+        match how {
+            Visit::ForEach => Self::each_fast(a, o, n, cb, arity),
+            Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, cb, arity),
+            Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, cb, arity),
+            Visit::Some => Self::pred_fast(a, o, n, cb, arity, true),
+            Visit::Every => Self::pred_fast(a, o, n, cb, arity, false),
+        }
+    }
+
     fn visit<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Visit) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
@@ -1022,14 +1043,7 @@ impl Arrays {
             && let Some(n) = Self::span(len)
             && let Some(arity) = cb.passed()
         {
-            let pass = match how {
-                Visit::ForEach => Self::each_fast(a, o, n, &cb, arity)?,
-                Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, &cb, arity)?,
-                Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, &cb, arity)?,
-                Visit::Some => Self::pred_fast(a, o, n, &cb, arity, true)?,
-                Visit::Every => Self::pred_fast(a, o, n, &cb, arity, false)?,
-            };
-            match pass {
+            match Self::visit_fast(a, how, o, out, fresh, n, &cb, arity)? {
                 Pass::Done(v) => return Ok(v),
                 Pass::From(i, kept) => (start, to) = (i, f64::from(kept)),
             }
