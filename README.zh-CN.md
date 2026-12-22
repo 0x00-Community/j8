@@ -40,7 +40,7 @@ j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-
 
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
-cargo add j8 --features jit                     # 加 JIT (x86-64 Unix / Windows、AArch64 Linux)
+cargo add j8 --features jit,arch-x86            # 加 JIT, 用到哪个架构就点名哪个: arch-x86、arch-arm、arch-riscv
 cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 数据, 约 7 MB)
 cargo add j8 --features crossheap               # Linux: 跨进程共享堆对象
 cargo add j8 --no-default-features --features compiler   # 只要 JS ⇒ 字节码

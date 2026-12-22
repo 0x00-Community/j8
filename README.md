@@ -40,7 +40,7 @@ j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nigh
 
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
-cargo add j8 --features jit                     # plus the JIT (x86-64 Unix / Windows, AArch64 Linux)
+cargo add j8 --features jit,arch-x86            # plus the JIT; name the architectures you run on: arch-x86, arch-arm, arch-riscv
 cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X data, about 7 MB)
 cargo add j8 --features crossheap               # Linux: share heap objects across processes
 cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only

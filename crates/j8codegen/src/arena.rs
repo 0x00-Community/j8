@@ -71,7 +71,7 @@ pub struct Trampolines {
 
 impl Trampolines {
     const PAGE: usize = 4096;
-    const STUB: usize = 8;
+    const STUB: usize = if cfg!(target_arch = "riscv64") { 16 } else { 8 };
     pub const PER_PAGE: usize = Self::PAGE / Self::STUB;
 
     pub fn new() -> Option<Self> {
@@ -150,7 +150,7 @@ impl Code {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 impl Code {
     fn jump_through(stub: usize, cell: usize) -> [u8; Trampolines::STUB] {
         let disp = i32::try_from(cell.wrapping_sub(stub + 6).cast_signed()).unwrap_or(0);
@@ -171,6 +171,26 @@ impl Code {
         let mut code = [0; Trampolines::STUB];
         code[..4].copy_from_slice(&(Self::LDR_X16 | words << 5).to_le_bytes());
         code[4..].copy_from_slice(&Self::BR_X16.to_le_bytes());
+        code
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl Code {
+    const AUIPC_T1: u32 = 0x0000_0317;
+    const LD_T1_T1: u32 = 0x0003_3303;
+    const JR_T1: u32 = 0x0003_0067;
+    const EBREAK: u32 = 0x0010_0073;
+
+    fn jump_through(stub: usize, cell: usize) -> [u8; Trampolines::STUB] {
+        let disp = u32::try_from(cell - stub).unwrap_or(0);
+        // The load sign-extends its twelve bits, so the upper part is rounded
+        let hi = disp.wrapping_add(0x800) & !0xfff;
+        let lo = disp.wrapping_sub(hi) << 20;
+        let mut code = [0; Trampolines::STUB];
+        for (to, word) in code.chunks_exact_mut(4).zip([Self::AUIPC_T1 | hi, Self::LD_T1_T1 | lo, Self::JR_T1, Self::EBREAK]) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
         code
     }
 }

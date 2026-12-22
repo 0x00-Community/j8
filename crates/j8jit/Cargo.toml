@@ -18,5 +18,11 @@ j8graph.workspace = true
 j8ir.workspace = true
 j8lockfree.workspace = true
 
+# The architectures it generates code for: without the host's nothing is compiled, and everything is interpreted
+[features]
+arch-x86 = ["j8codegen/arch-x86"]
+arch-arm = ["j8codegen/arch-arm"]
+arch-riscv = ["j8codegen/arch-riscv"]
+
 [lints]
 workspace = true

@@ -17,5 +17,11 @@ region.workspace = true
 clear-cache.workspace = true
 moremath.workspace = true
 
+# The architectures it generates code for; only the host's is ever used
+[features]
+arch-x86 = ["mliruno/dialect-x86"]
+arch-arm = ["mliruno/dialect-aarch64"]
+arch-riscv = ["mliruno/dialect-riscv"]
+
 [lints]
 workspace = true

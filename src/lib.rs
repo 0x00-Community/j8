@@ -1,5 +1,12 @@
 #![doc = include_str!("../EMBEDDING.md")]
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "arch-x86")))]
+compile_error!("the feature `jit` needs `arch-x86` to run on x86-64");
+#[cfg(all(feature = "jit", target_arch = "aarch64", not(feature = "arch-arm")))]
+compile_error!("the feature `jit` needs `arch-arm` to run on AArch64");
+#[cfg(all(feature = "jit", target_arch = "riscv64", not(feature = "arch-riscv")))]
+compile_error!("the feature `jit` needs `arch-riscv` to run on RV64");
+
 #[cfg(feature = "json")]
 pub use j8binding::Json;
 pub use j8binding::{ArrayBuffer, Backing, BufferRef, External, Shared, SharedMemory, Transfer};

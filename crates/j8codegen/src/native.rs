@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(feature = "arch-arm", target_arch = "aarch64"))]
 mod a64;
 
 use crate::codegen::Generated;
@@ -34,17 +34,25 @@ impl Default for NativeBackend {
     fn default() -> Self {
         let mut dialects = Dialects::new();
         let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(feature = "arch-arm", target_arch = "aarch64"))]
         let pipeline = {
             dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
             let mut lower = mliruno::pass::LlvmToAarch64::new();
             a64::register(lower.rules_mut());
             pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(feature = "arch-x86", target_arch = "x86_64"))]
         let pipeline = {
             dialects.add(<mliruno::format::dialects::x86::X86>::default());
             pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new())
+        };
+        // RV64GC, LP64D
+        #[cfg(all(feature = "arch-riscv", target_arch = "riscv64"))]
+        let pipeline = {
+            let mut isa = mliruno::format::dialects::riscv::Riscv::<mliruno::format::dialects::riscv::Rv64>::default();
+            isa.register_c();
+            dialects.add(isa);
+            pipeline.add(<mliruno::pass::LlvmToRiscv>::rv64()).add(<mliruno::pass::RiscvRegAlloc>::new())
         };
         let mut f = FuncDialect::default();
         f.register_op::<FuncOp>();
@@ -58,6 +66,9 @@ impl Default for NativeBackend {
 }
 
 impl NativeBackend {
+    /// Whether this was built with the host's architecture.
+    const HOST: bool = cfg!(any(all(feature = "arch-x86", target_arch = "x86_64"), all(feature = "arch-arm", target_arch = "aarch64"), all(feature = "arch-riscv", target_arch = "riscv64")));
+
     /// The machine code of each of a WebAssembly function's graphs.
     pub fn wasm(&self, graphs: &[Graph]) -> Result<Vec<Vec<u8>>, String> {
         let functions = graphs.iter().enumerate().map(|(i, g)| Lower::wasm(&format!("f{i}"), g)).collect::<Result<Vec<_>, _>>()?;
@@ -78,6 +89,9 @@ impl NativeBackend {
     }
 
     fn assemble(&self, module: &str) -> Result<Vec<Vec<u8>>, String> {
+        if !Self::HOST {
+            return Err(format!("built without the feature for {} (arch-x86, arch-arm or arch-riscv)", std::env::consts::ARCH));
+        }
         let exec = moremath::ThreadSingle;
         let mut ssa = self.dialects.parse(&self.ctx, module, &exec).map_err(|e| format!("parse: {e}"))?;
         self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}"))?;
@@ -121,7 +135,16 @@ mod tests {
     use super::NativeBackend;
 
     #[test]
+    fn code_needs_the_feature_of_the_host() {
+        let made = NativeBackend::default().assemble("module {\n}\n");
+        assert_eq!(made.is_ok(), NativeBackend::HOST, "{made:?}");
+    }
+
+    #[test]
     fn a_loop_runs() {
+        if !NativeBackend::HOST {
+            return;
+        }
         let b = NativeBackend::default();
         let m = r#"module {
   llvm.func @sum(%n: i64) -> i64 {
