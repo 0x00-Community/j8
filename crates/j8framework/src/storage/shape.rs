@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use core::hash::BuildHasherDefault;
+use core::num::NonZeroUsize;
 
 use crate::{Handle, HandleSlot, Weak};
 use j8lockfree::{AtomicRefCell, OnceBox};
@@ -59,19 +60,20 @@ impl<'scope> From<(Slot<'scope>, Attrs)> for Property<'scope> {
 pub type ShapeRef<'scope> = Handle<'scope, Shape<'scope>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ShapeKey(usize);
+pub struct ShapeKey(NonZeroUsize);
 
 impl ShapeKey {
+    #[inline]
     pub fn id(self) -> usize {
-        self.0
+        self.0.get()
     }
 
     pub unsafe fn shape<'a>(self) -> &'a Shape<'a> {
-        unsafe { Handle::<'a, Shape<'a>>::from_id(self.0) }.get().get()
+        unsafe { Handle::<'a, Shape<'a>>::from_id(self.id()) }.get().get()
     }
 
     pub unsafe fn handle<'scope>(self) -> ShapeRef<'scope> {
-        unsafe { Handle::from_id(self.0) }
+        unsafe { Handle::from_id(self.id()) }
     }
 }
 
@@ -87,7 +89,7 @@ unsafe impl crate::Trace for ShapeKey {
 
 impl From<ShapeRef<'_>> for ShapeKey {
     fn from(h: ShapeRef<'_>) -> Self {
-        Self(h.id())
+        Self(NonZeroUsize::new(h.id()).expect("a shape has an address"))
     }
 }
 

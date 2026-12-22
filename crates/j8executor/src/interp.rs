@@ -325,28 +325,13 @@ impl Executor<'_> {
             Op::SetNamed | Op::SetNamedSloppy => {
                 let (obj, v) = (st.regs[x], st.regs[d]);
                 let name = Self::name_at(loaded, k);
-                let ic = prepared.property_ic(f.insn);
-                match obj.kind() {
-                    ValueKind::Object(ob) => {
-                        if !ic.set(a.mc, ob, v, true) {
-                            let before = ic::Before::from(ob);
-                            a.put_named(obj, name, v, op == Op::SetNamed)?;
-                            ic.fill_set(a.mc, ob, name, before, true);
-                        }
-                    }
-                    _ => a.put_named(obj, name, v, op == Op::SetNamed)?,
-                }
+                Self::set_named(a, prepared.property_ic(f.insn), obj, name, v, op == Op::SetNamed)?;
             }
             Op::DefineNamed => {
                 let v = st.regs[d];
                 let name = Self::name_at(loaded, k);
                 if let Some(ob) = st.regs[x].as_object() {
-                    let ic = prepared.property_ic(f.insn);
-                    if !ic.set(a.mc, ob, v, false) {
-                        let before = ic::Before::from(ob);
-                        a.define(ob, name, Property::data(v))?;
-                        ic.fill_set(a.mc, ob, name, before, false);
-                    }
+                    Self::define_named(a, prepared.property_ic(f.insn), ob, name, v)?;
                 }
             }
             Op::GetNamedSuper => {
@@ -775,7 +760,26 @@ impl Executor<'_> {
         }
     }
 
-    fn get_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
+    pub(super) fn set_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        let Some(o) = obj.as_object() else { return a.put_named(obj, name, v, strict) };
+        if !ic.set(a.mc, o, v, true) {
+            let before = ic::Before::from(o);
+            a.put_named(obj, name, v, strict)?;
+            ic.fill_set(a.mc, o, name, before, true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn define_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, o: j8framework::JsObject<'scope>, name: &str, v: Value<'scope>) -> Result<(), Error> {
+        if !ic.set(a.mc, o, v, false) {
+            let before = ic::Before::from(o);
+            a.define(o, name, Property::data(v))?;
+            ic.fill_set(a.mc, o, name, before, false);
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
         Ok(match obj.kind() {
             ValueKind::Object(ob) => match ic.get(ob) {
                 Some(v) => v,

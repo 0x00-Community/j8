@@ -306,15 +306,12 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             let args: Vec<Value<'scope>> = (2..ops.len()).map(v).collect();
             a.construct(v(0), &args, v(1))?.bits()
         }
-        Helper::GetNamed(f, k) => {
-            let name = exe.jit_function(f).name(k as usize);
-            a.get_named(v(0), name)?.bits()
-        }
-        Helper::SetNamed(f, k, store) => {
-            let name = exe.jit_function(f).name(k as usize);
+        Helper::GetNamed(f, k, pc) => exe.jit_function(f).get_named(a, pc as usize, v(0), k as usize)?.bits(),
+        Helper::SetNamed(f, k, pc, store) => {
+            let f = exe.jit_function(f);
             match (store, v(0).as_object()) {
-                (Store::Define, Some(o)) => a.define(o, name, j8framework::Property::data(v(1)))?,
-                _ => a.put_named(v(0), name, v(1), store != Store::Sloppy)?,
+                (Store::Define, Some(o)) => f.define_named(a, pc as usize, o, k as usize, v(1))?,
+                _ => f.set_named(a, pc as usize, v(0), k as usize, v(1), store != Store::Sloppy)?,
             }
             0
         }

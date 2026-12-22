@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
+use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
+use crate::ic::Ic;
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
 use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
 
@@ -128,16 +129,42 @@ impl<'e> Function<'e> {
 
     const GLOBAL: [Op; 5] = [Op::LoadGlobal, Op::LoadGlobalTypeof, Op::StoreGlobal, Op::StoreGlobalSloppy, Op::CallGlobal];
 
+    fn property_ic(self, pc: usize) -> Option<&'e Ic> {
+        self.0.prepared.get()?.ics.get(self.feedback_of(pc, &Self::PROPERTY)?)
+    }
+
+    /// Loads the name constant `k` of `obj` as the instruction `pc` does, through its cache.
+    pub fn get_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize) -> Result<Value<'scope>, Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::get_named(a, ic, obj, self.name(k)),
+            None => a.get_named(obj, self.name(k)),
+        }
+    }
+
+    /// Assigns the name constant `k` of `obj` as the instruction `pc` does, through its cache.
+    pub fn set_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::set_named(a, ic, obj, self.name(k), v, strict),
+            None => a.put_named(obj, self.name(k), v, strict),
+        }
+    }
+
+    /// Defines the name constant `k` on `o` as the instruction `pc` does, through its cache.
+    pub fn define_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, o: JsObject<'scope>, k: usize, v: Value<'scope>) -> Result<(), Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::define_named(a, ic, o, self.name(k), v),
+            None => a.define(o, self.name(k), Property::data(v)),
+        }
+    }
+
     /// The property feedback of the named access at `pc`: a named load or store, or the method load of a named call.
     pub fn property(self, pc: usize) -> Option<PropertyFeedback> {
-        let i = self.feedback_of(pc, &Self::PROPERTY)?;
-        self.0.prepared.get()?.ics.get(i)?.feedback()
+        self.property_ic(pc)?.feedback()
     }
 
     /// The feedback of a named load at `pc` from a string.
     pub fn string_property(self, pc: usize) -> Option<StringFeedback> {
-        let i = self.feedback_of(pc, &Self::PROPERTY)?;
-        self.0.prepared.get()?.ics.get(i)?.string_feedback()
+        self.property_ic(pc)?.string_feedback()
     }
 
     /// The global feedback of the global access at `pc`.

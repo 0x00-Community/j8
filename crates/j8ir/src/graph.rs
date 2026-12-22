@@ -74,8 +74,9 @@ pub enum Store {
 pub enum Helper {
     Call,
     Construct,
-    GetNamed(FuncId, u32),
-    SetNamed(FuncId, u32, Store),
+    /// The name constant and the instruction, whose cache serves the load.
+    GetNamed(FuncId, u32, u32),
+    SetNamed(FuncId, u32, u32, Store),
     CreateClosure(FuncId, u32),
     CreateContext(j8framework::ShapeId, u32),
     ObjectLiteral(FuncId, u32),

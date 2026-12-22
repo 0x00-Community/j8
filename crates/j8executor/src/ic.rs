@@ -1,5 +1,6 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 
 use j8framework::{FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
@@ -9,12 +10,10 @@ fn kept_from<'scope>(_: &Mutation<'scope>, h: ShapeRef<'scope>) -> Kept {
     ShapeKey::from(h)
 }
 
-const EMPTY: usize = 1;
-
 const DEPTH: usize = 4;
 
 fn addr(d: &Object<'_>) -> usize {
-    d.props().shape_id().unwrap_or(EMPTY)
+    d.props().shape_id().unwrap_or(0)
 }
 
 fn plain(d: &Object<'_>) -> bool {
@@ -23,8 +22,7 @@ fn plain(d: &Object<'_>) -> bool {
 
 #[derive(Clone, Copy)]
 pub struct Before {
-    shape: usize,
-    from: Option<ShapeKey>,
+    shape: Option<ShapeKey>,
     len: usize,
     plain: bool,
 }
@@ -32,77 +30,51 @@ pub struct Before {
 impl From<JsObject<'_>> for Before {
     fn from(o: JsObject<'_>) -> Self {
         let d = o.get();
-        Self { shape: addr(d), from: d.props().shape().map(ShapeKey::from), len: d.props().len(), plain: plain(d) }
+        Before { shape: d.props().shape().map(ShapeKey::from), len: d.props().len(), plain: plain(d) }
     }
 }
 
+/// What an [`Entry`] knows of the objects of its shape.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Found {
+    #[default]
+    Nothing,
+    /// The property is in `slot` of the object.
+    Own,
+    /// The property is in `slot` of the prototype `depth` levels up.
+    Inherited,
+    /// Neither the object nor its `depth` prototypes, which are all it has, have the property.
+    Absent,
+    /// A store adds the property, which makes the object's shape `to`.
+    Adds,
+}
+
+/// What an access found for one shape. It holds only while the object and the prototypes looked at have the shapes they had.
 #[derive(Default)]
-pub struct Ic {
-    shape: Cell<usize>,
+struct Entry {
+    shape: Cell<Option<ShapeKey>>,
+    chain: [Cell<Option<ShapeKey>>; DEPTH],
+    to: Cell<Option<ShapeKey>>,
     slot: Cell<u32>,
     depth: Cell<u8>,
-    chain: [Cell<usize>; DEPTH],
-    to: RefCell<Option<Kept>>,
-    adds: Cell<bool>,
-    string_kind: Cell<u8>,
-    keep: RefCell<Vec<Kept>>,
+    found: Cell<Found>,
 }
 
-const STRING_LENGTH: u8 = 1;
+fn id(c: &Cell<Option<ShapeKey>>) -> usize {
+    c.get().map_or(0, ShapeKey::id)
+}
 
-const STRING_PROTO: u8 = 2;
-
-impl Ic {
-    fn name_ok(name: &str) -> bool {
-        name != "length" && name != "NaN" && name != "Infinity" && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+impl Entry {
+    fn levels(&self) -> &[Cell<Option<ShapeKey>>] {
+        &self.chain[..usize::from(self.depth.get())]
     }
 
-    fn reset(&self) {
-        self.shape.set(0);
-        self.string_kind.set(0);
-        self.keep.borrow_mut().clear();
-        *self.to.borrow_mut() = None;
-        self.adds.set(false);
-    }
-
-    #[inline]
-    pub fn note_length(&self) {
-        if self.string_kind.get() == STRING_LENGTH {
-            return;
-        }
-        self.reset();
-        self.string_kind.set(STRING_LENGTH);
-    }
-
-    pub fn fill_primitive<'scope>(&self, mc: &Mutation<'scope>, proto: JsObject<'scope>, name: &str) {
-        self.fill_get(mc, proto, name);
-        if self.shape.get() != 0 {
-            self.string_kind.set(STRING_PROTO);
-        }
-    }
-
-    pub fn string_value<'scope>(&self, proto: JsObject<'scope>) -> Option<Value<'scope>> {
-        (self.string_kind.get() == STRING_PROTO).then(|| self.probe(proto)).flatten()
-    }
-
-    #[inline(never)]
-    fn probe<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
-        self.get(o)
-    }
-
-    fn keep<'scope>(&self, mc: &Mutation<'scope>, d: &Object<'scope>) -> usize {
-        if let Some(s) = d.props().shape() {
-            self.keep.borrow_mut().push(kept_from(mc, s));
-        }
-        addr(d)
-    }
-
-    fn holder<'scope>(&self, mut proto: Option<JsObject<'scope>>, depth: usize) -> Option<JsObject<'scope>> {
+    fn holder<'scope>(&self, mut proto: Option<JsObject<'scope>>) -> Option<JsObject<'scope>> {
         let mut last = None;
-        for c in &self.chain[..depth] {
+        for c in self.levels() {
             let p = proto?;
             let d = p.get();
-            if addr(d) != c.get() || !plain(d) {
+            if addr(d) != id(c) || !plain(d) {
                 return None;
             }
             proto = d.proto();
@@ -111,11 +83,11 @@ impl Ic {
         last
     }
 
-    fn chain_intact(&self, mut proto: Option<JsObject<'_>>, depth: usize) -> bool {
-        for c in &self.chain[..depth] {
+    fn chain_intact(&self, mut proto: Option<JsObject<'_>>) -> bool {
+        for c in self.levels() {
             let Some(p) = proto else { return false };
             let d = p.get();
-            if addr(d) != c.get() || !plain(d) {
+            if addr(d) != id(c) || !plain(d) {
                 return false;
             }
             proto = d.proto();
@@ -123,92 +95,217 @@ impl Ic {
         proto.is_none()
     }
 
-    #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline; with the string caller added the compiler stopped inlining it")]
+    #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline")]
     #[inline(always)]
-    pub fn get<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
-        let want = self.shape.get();
-        let d = o.get();
-        if addr(d) != want || !d.is_plain() {
+    fn get<'scope>(&self, d: &Object<'scope>) -> Option<Value<'scope>> {
+        if addr(d) != id(&self.shape) || !d.is_plain() {
             return None;
         }
-        let slot = self.slot.get() as usize;
-        let holder = match self.depth.get() {
-            0 => return d.props().read_data(slot),
-            n => self.holder(d.proto(), usize::from(n))?,
-        };
-        holder.props().read_data(slot)
-    }
-
-    fn data(s: Slot<'_>) -> Option<Value<'_>> {
-        match s {
-            Slot::Data(v) if v.as_lazy().is_none() => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn fill_get<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
-        self.reset();
-        if !Self::name_ok(name) {
-            return;
-        }
-        let d = o.get();
-        if !plain(d) {
-            return;
-        }
-        let recv = self.keep(mc, d);
-        if let Some(i) = d.props().position(name) {
-            if matches!(d.props().slot(i), Slot::Data(_)) {
-                self.set_slot(recv, i, 0);
-            }
-            return;
-        }
-        let mut proto = d.proto();
-        for (level, c) in self.chain.iter().enumerate() {
-            let Some(p) = proto else { return };
-            let d = p.get();
-            if !plain(d) {
-                return;
-            }
-            c.set(self.keep(mc, d));
-            if let Some(i) = d.props().position(name) {
-                if matches!(d.props().slot(i), Slot::Data(_)) {
-                    self.set_slot(recv, i, level + 1);
-                }
-                return;
-            }
-            proto = d.proto();
-        }
-    }
-
-    fn set_slot(&self, shape: usize, slot: usize, depth: usize) {
-        if let (Ok(slot), Ok(depth)) = (u32::try_from(slot), u8::try_from(depth)) {
-            self.slot.set(slot);
-            self.depth.set(depth);
-            self.shape.set(shape);
+        match self.found.get() {
+            Found::Own => d.props().read_data(self.slot.get() as usize),
+            Found::Inherited => self.holder(d.proto())?.props().read_data(self.slot.get() as usize),
+            Found::Absent => (!d.props().is_dict() && self.chain_intact(d.proto())).then_some(Value::Undefined),
+            Found::Nothing | Found::Adds => None,
         }
     }
 
     #[inline]
-    pub fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
-        let want = self.shape.get();
+    fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
         let d = o.get();
-        if addr(d) != want || !d.is_plain() {
+        if addr(d) != id(&self.shape) || !d.is_plain() {
             return false;
         }
-        if !self.adds.get() {
-            return d.props().write_data(mc, self.slot.get() as usize, v);
+        match self.found.get() {
+            Found::Own => d.props().write_data(mc, self.slot.get() as usize, v),
+            Found::Adds => {
+                if d.props().is_dict() || d.non_extensible() || (assign && !self.chain_intact(d.proto())) {
+                    return false;
+                }
+                let Some(to) = self.to.get() else { return false };
+                o.push_to(mc, unsafe { to.handle() }, Slot::Data(v));
+                true
+            }
+            Found::Nothing | Found::Inherited | Found::Absent => false,
         }
-        if d.props().is_dict() || d.non_extensible() || (assign && !self.chain_intact(d.proto(), usize::from(self.depth.get()))) {
-            return false;
-        }
-        let to = self.to.borrow();
-        let Some(to) = *to else { return false };
-        o.push_to(mc, unsafe { to.handle() }, Slot::Data(v));
-        true
     }
 
-    pub fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
-        self.reset();
+    fn know(&self, shape: Option<ShapeKey>, found: Found, slot: usize, depth: usize) {
+        if let (Ok(slot), Ok(depth)) = (u32::try_from(slot), u8::try_from(depth)) {
+            self.shape.set(shape);
+            self.slot.set(slot);
+            self.depth.set(depth);
+            self.found.set(found);
+        }
+    }
+
+    fn feedback(&self) -> Option<PropertyFeedback> {
+        let to = match self.found.get() {
+            Found::Own | Found::Inherited => None,
+            Found::Adds => Some(self.to.get()?),
+            Found::Nothing | Found::Absent => return None,
+        };
+        let chain = self.levels().iter().map(Cell::get).collect::<Option<Vec<_>>>()?;
+        let slot = to.map_or(self.slot.get() as usize, |t| unsafe { t.shape() }.len() - 1);
+        Some(PropertyFeedback { shape: self.shape.get(), slot, depth: chain.len(), chain, to })
+    }
+
+    fn trace_keys(&self, t: &mut Tracer<'_>) {
+        [&self.shape, &self.to].into_iter().chain(&self.chain).filter_map(Cell::get).for_each(|k| k.trace(t));
+    }
+}
+
+/// The shapes an access remembers after its first.
+const MORE: usize = 3;
+
+/// The inline cache of one property access: what it found for the first few shapes it met. More than those are looked up each time.
+#[derive(Default)]
+pub struct Ic {
+    first: Entry,
+    more: OnceCell<Box<[Entry; MORE]>>,
+    /// The entry filled last, which is what a tier compiles for.
+    last: Cell<u8>,
+    seen: Cell<u8>,
+}
+
+impl Ic {
+    /// What the access was made on, in `seen`: an object, the length of an array or of a string, another property of a string.
+    const OBJECT: u8 = 1;
+    const ARRAY_LENGTH: u8 = 1 << 3;
+    const STRING_LENGTH: u8 = 1 << 1;
+    const STRING_PROTO: u8 = 1 << 2;
+
+    fn note(&self, receiver: u8) {
+        self.seen.set(self.seen.get() | receiver);
+    }
+
+    #[inline]
+    pub fn note_length(&self) {
+        self.note(Self::STRING_LENGTH);
+    }
+
+    pub fn fill_primitive<'scope>(&self, mc: &Mutation<'scope>, proto: JsObject<'scope>, name: &str) {
+        self.note(Self::STRING_PROTO);
+        self.fill(mc, proto, name);
+    }
+
+    pub fn string_value<'scope>(&self, proto: JsObject<'scope>) -> Option<Value<'scope>> {
+        (self.seen.get() & Self::STRING_PROTO != 0).then(|| self.probe(proto)).flatten()
+    }
+
+    #[inline(never)]
+    fn probe<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.get(o)
+    }
+
+    fn entry(&self, i: u8) -> Option<&Entry> {
+        match usize::from(i).checked_sub(1) {
+            None => Some(&self.first),
+            Some(i) => self.more.get()?.get(i),
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        core::iter::once(&self.first).chain(self.more.get().into_iter().flat_map(|m| m.iter()))
+    }
+
+    /// The entry to fill for `shape`: the one it had, whose facts no longer hold, or a free one.
+    fn room(&self, shape: Option<ShapeKey>) -> Option<&Entry> {
+        let at = |used: bool| self.entries().position(|e| if used { e.found.get() != Found::Nothing && e.shape.get() == shape } else { e.found.get() == Found::Nothing });
+        let i = match at(true).or_else(|| at(false)) {
+            Some(i) => i,
+            None if self.more.get().is_none() => {
+                self.more.get_or_init(Box::default);
+                1
+            }
+            None => return None,
+        };
+        let i = u8::try_from(i).ok()?;
+        self.last.set(i);
+        self.entry(i)
+    }
+
+    #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline; with the string caller added the compiler stopped inlining it")]
+    #[inline(always)]
+    pub fn get<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        let d = o.get();
+        self.first.get(d).or_else(|| self.get_more(d))
+    }
+
+    #[inline(never)]
+    fn get_more<'scope>(&self, d: &Object<'scope>) -> Option<Value<'scope>> {
+        if self.seen.get() & Self::ARRAY_LENGTH != 0
+            && let Some(n) = d.array_length()
+        {
+            return Some(f64::from(n).into());
+        }
+        self.more.get()?.iter().find_map(|e| e.get(d))
+    }
+
+    #[inline]
+    pub fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
+        self.first.set(mc, o, v, assign) || self.more.get().is_some_and(|m| m.iter().any(|e| e.set(mc, o, v, assign)))
+    }
+
+    /// `length` is a property like any other only where an object has it: arrays and strings make it up, and those may have the
+    /// shape of an object that has none. So it is remembered where it was found in the object itself, and nowhere else.
+    fn name_ok(name: &str) -> bool {
+        name != "NaN" && name != "Infinity" && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+    }
+
+    pub fn fill_get<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+        if name == "length" && o.get().is_array() {
+            return self.note(Self::ARRAY_LENGTH);
+        }
+        self.note(Self::OBJECT);
+        self.fill(mc, o, name);
+    }
+
+    fn fill<'scope>(&self, _: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+        let d = o.get();
+        if !Self::name_ok(name) || !plain(d) {
+            return;
+        }
+        let shape = d.props().shape().map(ShapeKey::from);
+        if let Some(i) = d.props().position(name) {
+            if matches!(d.props().slot(i), Slot::Data(_))
+                && let Some(e) = self.room(shape)
+            {
+                e.know(shape, Found::Own, i, 0);
+            }
+            return;
+        }
+        if name == "length" {
+            return;
+        }
+        let chain = [const { Cell::new(None) }; DEPTH];
+        let mut proto = d.proto();
+        let mut found = Found::Absent;
+        let (mut slot, mut depth) = (0, 0);
+        while let Some(p) = proto {
+            let Some(c) = chain.get(depth) else { return };
+            let d = p.get();
+            if !plain(d) {
+                return;
+            }
+            c.set(d.props().shape().map(ShapeKey::from));
+            depth += 1;
+            if let Some(i) = d.props().position(name) {
+                if !matches!(d.props().slot(i), Slot::Data(_)) {
+                    return;
+                }
+                (found, slot) = (Found::Inherited, i);
+                break;
+            }
+            proto = d.proto();
+        }
+        if let Some(e) = self.room(shape) {
+            e.chain.iter().zip(&chain).for_each(|(to, from)| to.set(from.get()));
+            e.know(shape, found, slot, depth);
+        }
+    }
+
+    pub fn fill_set<'scope>(&self, _: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
+        self.note(Self::OBJECT);
         if !Self::name_ok(name) || !before.plain {
             return;
         }
@@ -217,43 +314,65 @@ impl Ic {
         if !plain(d) || !matches!(d.props().slot(i), Slot::Data(_)) {
             return;
         }
-        let now = self.keep(mc, d);
+        let now = d.props().shape().map(ShapeKey::from);
         if now == before.shape {
-            if d.props().attrs(i).writable() {
-                self.set_slot(now, i, 0);
+            if d.props().attrs(i).writable()
+                && let Some(e) = self.room(now)
+            {
+                e.know(now, Found::Own, i, 0);
             }
             return;
         }
-        if d.props().len() != before.len + 1 || i != before.len {
+        if name == "length" || d.props().len() != before.len + 1 || i != before.len || now.is_none() {
             return;
         }
-        let Some(to) = d.props().shape() else { return };
-        if assign {
-            let mut proto = d.proto();
-            let mut depth = 0;
-            while let Some(p) = proto {
-                let Some(c) = self.chain.get(depth) else { return };
-                let pd = p.get();
-                if !plain(pd) || pd.props().position(name).is_some() {
-                    return;
-                }
-                c.set(self.keep(mc, pd));
-                proto = pd.proto();
-                depth += 1;
+        let chain = [const { Cell::new(None) }; DEPTH];
+        let mut depth = 0;
+        let mut proto = if assign { d.proto() } else { None };
+        while let Some(p) = proto {
+            let Some(c) = chain.get(depth) else { return };
+            let pd = p.get();
+            if !plain(pd) || pd.props().position(name).is_some() {
+                return;
             }
-            self.depth.set(u8::try_from(depth).unwrap_or(u8::MAX));
+            c.set(pd.props().shape().map(ShapeKey::from));
+            depth += 1;
+            proto = pd.proto();
         }
-        *self.to.borrow_mut() = Some(kept_from(mc, to));
-        self.adds.set(true);
-        self.keep.borrow_mut().extend(before.from.map(|k| kept_from(mc, unsafe { k.handle() })));
-        self.shape.set(before.shape);
+        if let Some(e) = self.room(before.shape) {
+            e.chain.iter().zip(&chain).for_each(|(to, from)| to.set(from.get()));
+            e.to.set(now);
+            e.know(before.shape, Found::Adds, 0, depth);
+        }
+    }
+
+    pub fn feedback(&self) -> Option<PropertyFeedback> {
+        (self.seen.get() == Self::OBJECT).then(|| self.recorded()).flatten()
+    }
+
+    pub fn string_feedback(&self) -> Option<StringFeedback> {
+        match self.seen.get() {
+            Self::STRING_LENGTH => Some(StringFeedback::Length),
+            Self::STRING_PROTO => self.recorded().map(StringFeedback::Proto),
+            _ => None,
+        }
+    }
+
+    fn recorded(&self) -> Option<PropertyFeedback> {
+        self.entry(self.last.get())?.feedback()
+    }
+
+    pub fn trace_keys(&self, t: &mut Tracer<'_>) {
+        self.entries().for_each(|e| e.trace_keys(t));
     }
 }
+
+const EMPTY: usize = 1;
 
 const DICT: usize = 2;
 
 fn fast(d: &Object<'_>) -> usize {
-    if d.props().is_dict() { DICT } else { addr(d) }
+    if d.props().is_dict() { DICT } else { d.props().shape_id().unwrap_or(EMPTY) }
 }
 
 #[derive(Default)]
@@ -283,7 +402,10 @@ impl GlobalIc {
     #[inline]
     pub fn get<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<Value<'scope>> {
         let (o, at) = self.locate(scope, global)?;
-        Ic::data(o.get().props().slot(at))
+        match o.get().props().slot(at) {
+            Slot::Data(v) if v.as_lazy().is_none() => Some(v),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -329,43 +451,6 @@ pub struct PropertyFeedback {
     pub to: Option<ShapeKey>,
 }
 
-impl Ic {
-    fn kept(&self, addr: usize) -> Option<ShapeKey> {
-        let to = self.to.borrow();
-        self.keep.borrow().iter().chain(to.as_ref()).copied().find(|k| k.id() == addr)
-    }
-
-    pub fn feedback(&self) -> Option<PropertyFeedback> {
-        if self.string_kind.get() != 0 {
-            return None;
-        }
-        self.recorded()
-    }
-
-    pub fn string_feedback(&self) -> Option<StringFeedback> {
-        match self.string_kind.get() {
-            STRING_LENGTH => Some(StringFeedback::Length),
-            STRING_PROTO => self.recorded().map(StringFeedback::Proto),
-            _ => None,
-        }
-    }
-
-    fn recorded(&self) -> Option<PropertyFeedback> {
-        let shape = match self.shape.get() {
-            0 => return None,
-            EMPTY => None,
-            a => Some(self.kept(a)?),
-        };
-        let depth = usize::from(self.depth.get());
-        let adds = self.adds.get();
-        let levels = depth.min(DEPTH);
-        let chain = self.chain[..levels].iter().map(|c| self.kept(c.get())).collect::<Option<Vec<_>>>()?;
-        let to = if adds { Some((*self.to.borrow())?) } else { None };
-        let slot = to.map_or(self.slot.get() as usize, |t| unsafe { t.shape() }.len() - 1);
-        Some(PropertyFeedback { shape, slot, depth, chain, to })
-    }
-}
-
 #[derive(Clone)]
 pub enum StringFeedback {
     Length,
@@ -397,12 +482,6 @@ impl GlobalIc {
             g => Some(self.kept(g)?),
         };
         Some(GlobalFeedback { scope, global, slot: self.slot.get() as usize, writable: self.writable.get() })
-    }
-}
-
-impl Ic {
-    pub fn trace_keys(&self, t: &mut Tracer<'_>) {
-        self.keep.borrow().iter().chain(self.to.borrow().as_ref()).for_each(|k| k.trace(t));
     }
 }
 

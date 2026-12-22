@@ -1939,7 +1939,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         self.flush(st);
         let fs = self.state(act, st, pc);
-        let v = self.emit(Op::Call(Helper::GetNamed(act.id, u32::try_from(name).unwrap_or(0)), vec![w], Some(fs)), Rep::Word);
+        let v = self.emit(Op::Call(Helper::GetNamed(act.id, u32::try_from(name).unwrap_or(0), u32::try_from(pc).unwrap_or(0)), vec![w], Some(fs)), Rep::Word);
         Self::forget(st);
         Ok(v)
     }
@@ -2030,7 +2030,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let w = self.real(st, v);
         self.flush(st);
         let fs = self.state(act, st, pc);
-        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), store), vec![o, w], Some(fs)), Rep::None);
+        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), u32::try_from(pc).unwrap_or(0), store), vec![o, w], Some(fs)), Rep::None);
         Self::forget(st);
         Ok(())
     }

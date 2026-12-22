@@ -430,3 +430,11 @@ path = "tests/collections.rs"
 [[test]]
 name = "array_holes"
 path = "tests/array_holes.rs"
+
+[[test]]
+name = "poly_cache"
+path = "tests/poly_cache.rs"
+
+[[test]]
+name = "named_length"
+path = "tests/named_length.rs"
