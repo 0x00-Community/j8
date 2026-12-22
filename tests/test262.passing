@@ -13558,13 +13558,16 @@ built-ins/RegExp/match-indices/indices-groups-object.js
 built-ins/RegExp/match-indices/indices-groups-properties.js
 built-ins/RegExp/match-indices/indices-property.js
 built-ins/RegExp/match-indices/no-indices-array.js
+built-ins/RegExp/named-groups/duplicate-names-exec.js
 built-ins/RegExp/named-groups/duplicate-names-group-property-enumeration-order.js
 built-ins/RegExp/named-groups/duplicate-names-match-indices.js
+built-ins/RegExp/named-groups/duplicate-names-match.js
 built-ins/RegExp/named-groups/duplicate-names-matchall.js
 built-ins/RegExp/named-groups/duplicate-names-replace.js
 built-ins/RegExp/named-groups/duplicate-names-replaceall.js
 built-ins/RegExp/named-groups/duplicate-names-search.js
 built-ins/RegExp/named-groups/duplicate-names-split.js
+built-ins/RegExp/named-groups/duplicate-names-test.js
 built-ins/RegExp/named-groups/functional-replace-global.js
 built-ins/RegExp/named-groups/functional-replace-non-global.js
 built-ins/RegExp/named-groups/groups-object-subclass-sans.js
@@ -14298,6 +14301,7 @@ built-ins/RegExp/prototype/Symbol.replace/arg-1-coerce-err.js
 built-ins/RegExp/prototype/Symbol.replace/arg-1-coerce.js
 built-ins/RegExp/prototype/Symbol.replace/arg-2-coerce-err.js
 built-ins/RegExp/prototype/Symbol.replace/arg-2-coerce.js
+built-ins/RegExp/prototype/Symbol.replace/coerce-global.js
 built-ins/RegExp/prototype/Symbol.replace/coerce-lastindex-err.js
 built-ins/RegExp/prototype/Symbol.replace/coerce-lastindex.js
 built-ins/RegExp/prototype/Symbol.replace/coerce-unicode.js
@@ -44337,6 +44341,7 @@ staging/sm/Date/dst-offset-caching-8-of-8.js
 staging/sm/Date/equality-to-boolean.js
 staging/sm/Date/fractions.js
 staging/sm/Date/makeday-year-month-is-infinity.js
+staging/sm/Date/non-iso.js
 staging/sm/Date/prototype-is-not-a-date.js
 staging/sm/Date/setTime-argument-shortcircuiting.js
 staging/sm/Date/time-components-negative-zero.js
@@ -44346,6 +44351,7 @@ staging/sm/Date/toISOString.js
 staging/sm/Date/toJSON-01.js
 staging/sm/Date/toPrimitive.js
 staging/sm/Date/toString-generic.js
+staging/sm/Date/two-digit-years.js
 staging/sm/Error/constructor-ordering.js
 staging/sm/Error/isError.js
 staging/sm/Exceptions/error-expando-reconfigure.js
@@ -44814,6 +44820,7 @@ staging/sm/String/regress-369778.js
 staging/sm/String/replace-GetMethod.js
 staging/sm/String/replace-bad-dollar-single-quote.js
 staging/sm/String/replace-flags.js
+staging/sm/String/replace-math.js
 staging/sm/String/replace-throws-nonwritable-lastIndex-global.js
 staging/sm/String/replace-updates-global-lastIndex.js
 staging/sm/String/replace.js

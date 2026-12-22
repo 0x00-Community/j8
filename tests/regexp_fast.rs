@@ -225,6 +225,44 @@ const CASES: &[(&str, &str)] = &[
         "const t = '\\ud83d\\ud83d\\ude00b\\ud83d\\ud83db'; [/(.)\\1/u, /(.)\\1.*b/u, /(?<n>.)\\k<n>.*?b/v, /(?<=\\1(.)).*b/u, /(.)(?:\\1)*.*/u, /(a)|[\\]\\-]\\1?/u].map((r) => { const m = r.exec(t); return m ? m.index + ':' + m[0].length : 'no'; }).join('|')",
         "4:2|4:3|4:3|6:1|0:7|no",
     ),
+    (
+        r####"const f = (r, s, at) => { r.lastIndex = at; const m = r.exec(s); return m ? m[0] + '@' + m.index + '#' + m.length : 'null'; }; [f(/x*/y, 'aab', 1), f(/a|ab/y, 'cab', 1), f(/(.)\1/y, 'abb', 1), f(/(.)\1/y, 'abb', 0), f(/(?<=a)b/y, 'ab', 1), f(/(?<=a)b/y, 'bb', 1), f(/$/y, 'ab', 2), f(/$/y, 'ab', 1), f(/^b/y, 'ab', 1), f(/^b/my, 'a\nb', 2)].join('|')"####,
+        "@1#1|a@1#1|bb@1#2|null|b@1#1|null|@2#1|null|null|b@2#1",
+    ),
+    (
+        r####"const r = /(?<n>\d)|(?<w>[a-z])/yd; r.lastIndex = 1; const m = r.exec('-7'); [m.groups.n, m.groups.w, Object.keys(m.groups).join(), m.indices.length, m.indices[1].join()].join('|')"####,
+        "7||n,w|3|1,2",
+    ),
+    (
+        r####"const s = 'aab aa'; const r = /a/y; r.lastIndex = 2; [r.test(s), r.lastIndex, s.search(/b/y), s.search(/a/y), s.match(/a/gy).join(), String(s.match(/b/gy)), [...s.matchAll(/a/gy)].length, s.replace(/a/y, 'X'), s.replace(/a/gy, 'X'), s.replace(/b/gy, 'X'), s.split(/a/y).length].join('|')"####,
+        "false|0|-1|0|a,a|null|2|Xab aa|XXb aa|aab aa|5",
+    ),
+    (
+        r####"const s = 'ééb éé'; const r = /é/y; r.lastIndex = 2; [r.test(s), r.lastIndex, s.search(/b/y), s.search(/é/y), s.match(/é/gy).join(), String(s.match(/b/gy)), [...s.matchAll(/é/gy)].length, s.replace(/é/y, 'X'), s.replace(/é/gy, '[$&]'), s.replace(/b/gy, 'X'), s.split(/é/y).length].join('|')"####,
+        "false|0|-1|0|é,é|null|2|Xéb éé|[é][é]b éé|ééb éé|5",
+    ),
+    (
+        r####"const s = '😀a'; const f = (r, at) => { r.lastIndex = at; const m = r.exec(s); return m ? m[0].length + '@' + m.index : 'null'; }; [f(/./y, 0), f(/./uy, 0), f(/a/uy, 2), f(/a/uy, 0), f(/\ud83d/y, 0), f(/\ud83d/uy, 0), f(/(?:)/uy, 2)].join('|')"####,
+        "1@0|2@0|1@2|null|1@0|null|0@2",
+    ),
+    (
+        r####"const s = '键=值;k=v'; const r = /([^=;]+)=([^;]*)/g; const out = []; let m; while ((m = r.exec(s))) out.push([m[1], m[2], m.index, m.input === s].join()); out.join('|')"####,
+        "键,值,0,true|k,v,4,true",
+    ),
+    (r####"const s = 'x'.repeat(200000) + 'é'; const r = /y\d+/y; let n = 0; for (let i = 0; i < 20000; i++) { r.lastIndex = i; if (r.exec(s) === null) n++; } n"####, "20000"),
+    (
+        r####"['aa','bb','ab','aabb','abab'].map((s) => { const m = /(?:(?<x>a)|(?<x>b))\k<x>/.exec(s); return m ? [m[0], m[1], m[2], m.groups.x].join() : 'null'; }).join('|')"####,
+        "aa,a,,a|bb,,b,b|null|aa,a,,a|null",
+    ),
+    (
+        r####"[/^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xz'), /^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xzx'), /(?:(?<\u{61}>x)|(?<a>y))\k<a>/u.test('yy'), /(?<b>q)(?:(?<a>x)|(?<a>y))\k<a>\k<b>/.test('qyyq'), /(?<a>x)\k<a>/.test('xx'), /(?<a>x)\k<a>/.test('xy')].join('|')"####,
+        "true|false|true|true|true|false",
+    ),
+    (r####"['\u00A0', ' ', '\u2003', '\uFEFF', '\t', '\u2028'].map((c) => RegExp.escape(c)).join('|')"####, r####"\xa0|\x20|\u2003|\ufeff|\t|\u2028"####),
+    (
+        r####"['a1b22c', 'é1b22é', '😀1😀'].map((s) => [s.split(/\d/y), s.split(/(\d)/y), s.split(/\d+/uy, 2), s.split(/(?:)/uy).length, s.split(/é/y).length, s.split(/b/y).length].join(';')).join('|')"####,
+        "a,b,,c;a,1,b,2,,2,c;a,b;6;1;2|é,b,,é;é,1,b,2,,2,é;é,b;6;3;2|😀,😀;😀,1,😀;😀,😀;3;1;1",
+    ),
 ];
 
 #[test]
