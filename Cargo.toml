@@ -321,7 +321,7 @@ j8binding = { version = "=0.7.1", path = "crates/j8binding" }
 j8napi = { version = "=0.7.1", path = "crates/j8napi" }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
-paragc = "0.8.2"
+paragc = "0.8.3"
 functable = { version = "=0.3.2", default-features = false }
 j8lockfree = { version = "=0.7.1", path = "crates/j8lockfree" }
 j8taskqueue = { version = "=0.7.1", path = "crates/j8taskqueue" }
