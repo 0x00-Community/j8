@@ -185,6 +185,15 @@ impl<'p> Runtime<'p> {
         self.js.interrupter()
     }
 
+    /// See [`EventLoop::set_meter`].
+    pub fn set_meter(&self, meter: Option<Box<dyn crate::Meter + Send + 'p>>) {
+        self.js.set_meter(meter);
+    }
+
+    pub fn purse(&self) -> crate::Purse {
+        self.js.purse()
+    }
+
     pub fn set_heap_limit(&self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>) {
         self.js.set_heap_limit(limit, callback);
     }

@@ -25,6 +25,7 @@ mod ic;
 mod interp;
 mod interrupt;
 mod jit;
+mod meter;
 mod module;
 mod source;
 mod wasm;
@@ -35,6 +36,7 @@ pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, P
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
     WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
@@ -600,6 +602,8 @@ struct Budget<'s> {
     granted: isize,
     /// What is left to grant.
     left: Option<usize>,
+    /// What the meter was told was used.
+    opened: usize,
     stop: &'s j8framework::Termination,
     terminated: bool,
     interrupted: bool,
@@ -607,7 +611,7 @@ struct Budget<'s> {
 
 impl<'s> Budget<'s> {
     fn new(stop: &'s j8framework::Termination, left: Option<usize>) -> Self {
-        Self { tick: 0, granted: 0, left, stop, terminated: false, interrupted: false }
+        Self { tick: 0, granted: 0, left, opened: 0, stop, terminated: false, interrupted: false }
     }
 
     fn remaining(&self) -> Option<usize> {
@@ -710,6 +714,7 @@ pub struct Executor<'p> {
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
+    meter: Option<meter::Metering<'p>>,
 }
 
 #[derive(Collect)]
@@ -1566,6 +1571,10 @@ impl Executor<'_> {
         let mut b = Budget::new(a.stop, *budget);
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
+        let open = self.meter.as_ref().map_or(0, |m| m.open().get());
+        if let Some(m) = &self.meter {
+            m.open().set(open.saturating_add(around));
+        }
         let r = loop {
             match self.run(a, &mut st, &mut b) {
                 Ok(None | Some(Outcome::Paused(_))) if b.terminated => break Err(Error::Terminated),
@@ -1592,6 +1601,9 @@ impl Executor<'_> {
                 r.map(|v| v.expect("an outcome"))
             }
         };
+        if let Some(m) = &self.meter {
+            m.open().set(open);
+        }
         self.owe(b.unpaid().saturating_add(around));
         *budget = b.remaining();
         r
@@ -1648,7 +1660,7 @@ impl Executor<'_> {
 
     #[inline]
     fn halts(&self, a: &mut Scope<'_, '_>, budget: &mut Budget<'_>) -> Halt {
-        budget.charge(self.owed.take());
+        self.charge_owed(a, budget);
         while budget.interrupted || budget.spent() {
             if !core::mem::take(&mut budget.interrupted) {
                 return Halt::Pause;
@@ -1661,6 +1673,34 @@ impl Executor<'_> {
             }
         }
         Halt::Go
+    }
+
+    /// Charges what is owed, and asks the meter when an execution without a slice is due to.
+    #[inline]
+    fn charge_owed(&self, a: &Scope<'_, '_>, budget: &mut Budget<'_>) {
+        budget.charge(self.owed.take());
+        if budget.tick <= 0 && budget.left.is_none() {
+            self.nested_check(a, budget);
+        }
+    }
+
+    /// An execution inside another has no slice that ends: its use is compared with the units left as it goes.
+    #[cold]
+    fn nested_check(&self, a: &Scope<'_, '_>, budget: &mut Budget<'_>) {
+        if let Some(m) = &self.meter {
+            let used = budget.unpaid();
+            m.open().set(m.open().get().saturating_add(used - budget.opened));
+            budget.opened = used;
+            m.check(a.stop, || a.heap_used(), 0, false);
+        }
+    }
+
+    /// Pays for `n` instructions of code that is on the native stack until it returns, and asks the meter when they were the last.
+    pub fn owe_nested(&self, a: &Scope<'_, '_>, n: usize) {
+        self.owe(n);
+        if let Some(m) = &self.meter {
+            m.check(a.stop, || a.heap_used(), self.owed.get(), false);
+        }
     }
 
     fn raw_frame<'e>(&'e self, stop: &'e j8framework::Termination) -> RawFrame<'e> {
@@ -2399,8 +2439,8 @@ enum Found<'scope> {
 struct ExecutorBrand;
 
 impl<'scope> Invoke<'scope> for Executor<'_> {
-    fn spend(&self, units: usize) {
-        self.owe(units);
+    fn spend(&self, a: &Scope<'scope, '_>, units: usize) {
+        self.owe_nested(a, units);
     }
 
     fn find(&self, brand: TypeId) -> Option<NonNull<()>> {
@@ -2686,8 +2726,12 @@ impl<'p> Executor<'p> {
     ) -> Result<Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>, Error> {
         let mut budget = Some(quota.left());
         let done = isolate.enter(cx, self, |a| self.advance(a, job, &mut budget));
-        quota.spend(quota.left() - budget.unwrap_or(0));
-        quota.charge(self.owed.take());
+        let (used, owed) = (quota.left() - budget.unwrap_or(0), self.owed.take());
+        if let Some(m) = &self.meter {
+            m.pay(used.saturating_add(owed));
+        }
+        quota.spend(used);
+        quota.charge(owed);
         if done? {
             return Ok(job.value.take());
         }

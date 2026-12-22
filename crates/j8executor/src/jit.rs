@@ -303,7 +303,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     /// Charges what is owed (`Executor::owe`); true when the execution has to stop for an interrupt, a collection or a
     /// pause.
     pub fn halts(&mut self) -> bool {
-        self.budget.charge(self.exe.owed.take());
+        self.exe.charge_owed(self.a, self.budget);
         if self.budget.stop.is_set() { self.budget.refill() } else { self.budget.spent() }
     }
 

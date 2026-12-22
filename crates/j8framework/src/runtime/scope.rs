@@ -82,7 +82,7 @@ pub trait Invoke<'scope> {
     }
 
     /// Pay for work of a native worth `units` bytecode instructions.
-    fn spend(&self, _units: usize) {}
+    fn spend(&self, _a: &Scope<'scope, '_>, _units: usize) {}
 
     /// What the implementation keeps under `brand`, for the natives that come with it: as `HostObject::find`.
     fn find(&self, _brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>> {
@@ -194,7 +194,7 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Pays for work of a native worth `units` bytecode instructions, before doing it: fails when the isolate is terminating.
     pub fn work(&self, units: usize) -> Result<(), Error> {
-        self.invoke.spend(units);
+        self.invoke.spend(self, units);
         if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
     }
 
@@ -204,6 +204,10 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     const BYTES_PER_UNIT: usize = 16;
+
+    pub fn heap_used(&self) -> usize {
+        self.mc.gc_scope().used()
+    }
 
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };

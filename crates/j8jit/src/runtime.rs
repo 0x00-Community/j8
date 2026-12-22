@@ -394,11 +394,11 @@ sysv! {
 fn poll(ctx: *mut Ctx) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let (exe, a) = unsafe { ctx.parts() };
-    let stop = a.stop.is_set();
     ctx.settle(exe);
     ctx.grant();
     if ctx.entry.is_null() {
-        return u64::from(stop);
+        exe.owe_nested(a, 0);
+        return u64::from(a.stop.is_set());
     }
     let e = unsafe { ctx.entry() };
     u64::from(e.halts())

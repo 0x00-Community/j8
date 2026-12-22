@@ -193,20 +193,19 @@ impl<'scope> Scope<'scope, '_> {
 
     fn shift(&self, a: &BigInt, by: &BigInt, left: bool) -> Result<BigInt, Error> {
         let far = by.magnitude().to_u64().filter(|&n| n <= MAX_BITS);
-        if left != by.is_negative() {
-            let n = match far {
-                _ if a.is_zero() => 0,
-                Some(n) if a.bits() + n <= MAX_BITS => n,
-                _ => return Err(self.bigint_too_big()),
-            };
-            Ok(a << n)
-        } else {
-            Ok(match far {
+        if left == by.is_negative() {
+            return Ok(match far {
                 Some(n) => a >> n,
                 None if a.is_negative() => -BigInt::one(),
                 None => BigInt::zero(),
-            })
+            });
         }
+        let n = match far {
+            _ if a.is_zero() => 0,
+            Some(n) if a.bits() + n <= MAX_BITS => n,
+            _ => return Err(self.bigint_too_big()),
+        };
+        Ok(a << n)
     }
 
     pub(crate) fn bigint_binary(&self, op: BinaryOp, a: &BigInt, b: &BigInt) -> Result<Value<'scope>, Error> {

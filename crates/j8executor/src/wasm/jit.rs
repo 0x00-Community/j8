@@ -10,7 +10,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-
 use crate::{Compiled, Tier};
 
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
@@ -84,7 +83,20 @@ impl WasmCtx<'_, '_> {
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { budget: Self::CHUNK, mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new(), granted: Self::CHUNK }
+        Self {
+            budget: Self::CHUNK,
+            mem_base: 0,
+            mem_len: 0,
+            status: 0,
+            trap: 0,
+            limit: 0,
+            osr: 0,
+            globals: 0,
+            store: core::ptr::null_mut(),
+            instance: core::ptr::null(),
+            cells: Vec::new(),
+            granted: Self::CHUNK,
+        }
     }
 
     /// Charges the instruction about to run.

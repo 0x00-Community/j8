@@ -22,6 +22,7 @@ use j8framework::{
 };
 
 use crate::interrupt::Interrupts;
+use crate::meter::{Meter, Metering, Purse, Units};
 use crate::{Executor, Interrupter, Job};
 
 pub const SLICE: usize = 100_000;
@@ -98,6 +99,7 @@ pub(crate) struct Bell {
     idle: Fifo<Thread>,
     weight: AtomicUsize,
     spent: AtomicU64,
+    units: Units,
     handle: IsolateHandle,
 }
 
@@ -106,7 +108,16 @@ impl Bell {
         self.doors.get(self.home.load(Ordering::Acquire))
     }
 
-    fn ring(self: &Arc<Self>) {
+    pub(crate) fn units(&self) -> &Units {
+        &self.units
+    }
+
+    /// Whether nothing runs until units are added; a termination runs, to unwind.
+    fn paused(&self) -> bool {
+        self.units.is_paused() && !(self.handle.0.is_terminating() && self.units.go_on())
+    }
+
+    pub(crate) fn ring(self: &Arc<Self>) {
         if !self.scheduled.swap(true, Ordering::AcqRel) {
             let door = self.door();
             door.wakes.push(Arc::clone(self));
@@ -334,7 +345,6 @@ impl<'p> JsState<'p> {
         }
     }
 
-
     fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
         self.isolate.enter(&self.cx, &self.engine, f)
     }
@@ -376,6 +386,10 @@ impl<'p> ITask<'p> for JsTask<'p> {
     fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, quota: &mut Quota) -> Flow {
         let js = Arc::clone(&self.js);
         let st = unsafe { js.state() };
+        if st.bell.paused() || st.engine.has_to_wait(&st.isolate) {
+            quota.spend(quota.left());
+            return Flow::Yield;
+        }
         match self.start.take() {
             Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
@@ -457,14 +471,26 @@ impl<'p> Lane<'p> {
             idle: Fifo::default(),
             weight: AtomicUsize::new(1),
             spent: AtomicU64::new(0),
+            units: Units::default(),
             handle: isolate.handle(),
         });
+        let paused = Arc::downgrade(&bell);
+        bell.handle.0.on_request(Arc::new(move || {
+            if let Some(bell) = paused.upgrade()
+                && bell.units.is_paused()
+            {
+                bell.ring();
+            }
+        }));
         bell.handle.0.on_exit(Waker::from(Arc::new(ExitWaker(Arc::downgrade(&bell)))));
         let state = JsState { bell: Arc::clone(&bell), isolate, engine, cx, pending: Vec::new(), holes: Vec::new(), last: None, platform, due: BTreeSet::new(), armed: BTreeMap::new() };
         Box::new(Self { tasks: Queue::default(), js: Arc::new(Js { state: UnsafeCell::new(state) }), bell, submitted: Arc::default() })
     }
 
     fn has_work(&self) -> bool {
+        if self.bell.paused() {
+            return false;
+        }
         !self.tasks.is_empty() || !self.submitted.is_empty() || !self.bell.woken.is_empty() || self.next_due().is_some_and(|at| at <= self.now())
     }
 
@@ -473,7 +499,7 @@ impl<'p> Lane<'p> {
     }
 
     fn next_due(&self) -> Option<Duration> {
-        self.state().next_due()
+        if self.bell.paused() { None } else { self.state().next_due() }
     }
 
     fn now(&self) -> Duration {
@@ -498,6 +524,9 @@ impl<'p> Lane<'p> {
             self.entered();
         }
         unsafe { self.js.state() }.isolate.serve_reclaim();
+        if self.bell.paused() {
+            return 0;
+        }
         self.take_in();
         self.tasks.set_slice(check);
         self.tasks.set_budget(budget);
@@ -518,6 +547,7 @@ impl<'p> Lane<'p> {
     /// has ended.
     fn entered(&mut self) {
         let st = unsafe { self.js.state() };
+        st.engine.pay_owed();
         let tasks = &mut self.tasks;
         st.adopt(&self.js, |t| drop(tasks.add(t)));
         if st.enter(|a| a.has_jobs()) {
@@ -976,6 +1006,24 @@ impl<'p> EventLoop<'p> {
             };
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
+    }
+
+    /// Counts what runs from now on in compute units, and has `meter` decide when they run out; without a meter nothing is counted. There are none until
+    /// the [`EventLoop::purse`] is given some, and nothing runs without the meter's word.
+    pub fn set_meter(&self, meter: Option<Box<dyn Meter + Send + 'p>>) {
+        let bell = Arc::clone(&self.bell);
+        self.set.call(&self.bell, move |l| {
+            let st = unsafe { l.js.state() };
+            st.engine.pay_owed();
+            st.engine.set_meter(meter.map(|m| Metering::new(&bell, m)));
+            if bell.units.go_on() {
+                bell.ring();
+            }
+        });
+    }
+
+    pub fn purse(&self) -> Purse {
+        Purse::new(Arc::clone(&self.bell))
     }
 
     /// See [`Isolate::set_heap_room`].

@@ -133,7 +133,7 @@ fn all(cases: &[(&str, Run<'_>)], wrong: impl Fn(&Ended) -> Option<&'static str>
             run.jit,
             e.late.as_millis(),
             e.peak >> 20,
-            e.outcome.as_deref().unwrap_or("-").chars().take(60).collect::<String>(),
+            e.outcome.as_deref().unwrap_or(&e.status).chars().take(60).collect::<String>(),
             verdict.unwrap_or("fine")
         );
         if let Some(why) = verdict {

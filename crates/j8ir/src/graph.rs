@@ -399,7 +399,9 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Charge(_) | Op::Budget | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Charge(_) | Op::Budget | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => {
+                true
+            }
             Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)

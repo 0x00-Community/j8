@@ -482,7 +482,7 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
 
     fn spent(&mut self, n: usize) {
         if let Some(e) = Executor::running(self.a.invoke) {
-            e.owe(n);
+            e.owe_nested(self.a, n);
         }
     }
 

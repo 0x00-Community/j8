@@ -1,0 +1,210 @@
+//! Compute units: the host is asked when they run low and when they run out, and decides what becomes of the code.
+
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use j8::{EventLoop, EventLoopSet, Meter, Usage, Verdict};
+use j8executor::{Executor, WebAssembly};
+use j8framework::{Error, ScriptKind, Source};
+use j8platform::DefaultPlatform;
+
+type Asked = Arc<Mutex<Vec<Usage>>>;
+
+struct Host<F> {
+    asked: Asked,
+    say: F,
+}
+
+impl<F: FnMut(&Usage) -> Verdict> Meter for Host<F> {
+    fn reached(&mut self, usage: &Usage) -> Verdict {
+        self.asked.lock().unwrap().push(*usage);
+        (self.say)(usage)
+    }
+}
+
+fn with_loop<R>(jit: bool, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let engine = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        f(&set.spawn(engine, &WebAssembly::from(j8builtins::Builtins)))
+    })
+}
+
+fn metered(cu: u32, say: impl FnMut(&Usage) -> Verdict + Send + 'static, f: impl FnOnce(&EventLoop<'_>, &Asked)) {
+    metered_in(true, cu, say, f);
+}
+
+fn metered_in(jit: bool, cu: u32, say: impl FnMut(&Usage) -> Verdict + Send + 'static, f: impl FnOnce(&EventLoop<'_>, &Asked)) {
+    with_loop(jit, |rt| {
+        let asked = Asked::default();
+        rt.set_meter(Some(Box::new(Host { asked: Arc::clone(&asked), say })));
+        rt.purse().add(cu);
+        f(rt, &asked);
+    });
+}
+
+fn eval(rt: &EventLoop<'_>, text: &str) -> Result<f64, Error> {
+    let v = rt.eval(&Source { text, file: "meter.js" }, ScriptKind::Classic)?;
+    Ok(rt.enter(|a| a.local(&v).as_number().unwrap_or(f64::NAN)))
+}
+
+const LOOP: &str = "{ let n = 0; for (let i = 0; i < 1000000; i++) n += i & 1; n }";
+const LONG: &str = "{ let n = 0; for (let i = 0; i < 4000000; i++) n += i & 1; n }";
+const FOREVER: [(&str, &str); 4] = [
+    ("a loop", "for (;;);"),
+    ("a loop in a callback of a builtin", "[1].forEach(() => { for (;;); })"),
+    ("a loop of builtins", "for (;;) 'x'.repeat(100000).toUpperCase();"),
+    ("a loop in WebAssembly", "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,3,64,12,0,11,11]))).exports.f()"),
+];
+
+#[test]
+fn enough_units_ask_nobody() {
+    metered(
+        1000,
+        |_| Verdict::Terminate,
+        |rt, asked| {
+            assert_eq!(eval(rt, LOOP).unwrap(), 500_000.0);
+            assert!(asked.lock().unwrap().is_empty());
+            let left = rt.purse().left();
+            assert!((900..999).contains(&left), "{left} left");
+        },
+    );
+}
+
+#[test]
+fn without_a_meter_nothing_is_counted() {
+    with_loop(true, |rt| {
+        assert_eq!(eval(rt, LOOP).unwrap(), 500_000.0);
+        assert_eq!(rt.purse().left(), 0);
+    });
+}
+
+#[test]
+fn whatever_runs_on_is_terminated_when_the_host_says_so() {
+    for ((what, text), jit) in FOREVER.iter().flat_map(|c| [(c, false), (c, true)]) {
+        metered_in(
+            jit,
+            5,
+            |_| Verdict::Terminate,
+            |rt, asked| {
+                let began = Instant::now();
+                assert!(matches!(eval(rt, text), Err(Error::Terminated)), "{what}");
+                assert!(began.elapsed() < Duration::from_secs(5), "{what}: {:?}", began.elapsed());
+                let first = asked.lock().unwrap()[0];
+                assert!((-1..=0).contains(&first.cu), "{what}: {first:?}");
+                assert!(first.su_current > 0, "{what}: {first:?}");
+                rt.purse().add(1000);
+                assert_eq!(eval(rt, "1 + 1").unwrap(), 2.0, "{what}: the isolate goes on");
+            },
+        );
+    }
+}
+
+#[test]
+fn code_waits_for_units_and_goes_on_where_it_was() {
+    metered(
+        1,
+        |_| Verdict::Pause,
+        |rt, asked| {
+            let purse = rt.purse();
+            std::thread::scope(|s| {
+                let done = s.spawn(|| eval(rt, LONG));
+                let mut waits = 0;
+                while !done.is_finished() {
+                    if purse.is_paused() {
+                        let used = purse.left();
+                        std::thread::sleep(Duration::from_millis(5));
+                        assert_eq!(purse.left(), used, "nothing runs while it waits");
+                        waits += 1;
+                        assert!(waits < 1000);
+                        purse.add(1);
+                    }
+                    std::thread::yield_now();
+                }
+                assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
+                assert!(waits >= 3, "waited {waits} times");
+            });
+            assert!(asked.lock().unwrap().iter().all(|u| u.pausable));
+        },
+    );
+}
+
+#[test]
+fn waiting_code_can_be_terminated() {
+    metered(
+        1,
+        |_| Verdict::Pause,
+        |rt, _| {
+            let purse = rt.purse();
+            std::thread::scope(|s| {
+                let done = s.spawn(|| eval(rt, "for (;;);"));
+                while !purse.is_paused() {
+                    std::thread::yield_now();
+                }
+                assert!(!done.is_finished());
+                rt.handle().terminate();
+                assert!(matches!(done.join().unwrap(), Err(Error::Terminated)));
+            });
+        },
+    );
+}
+
+#[test]
+fn a_call_from_native_code_cannot_pause_and_says_so() {
+    metered(
+        1,
+        |u| if u.pausable || u.cu > -4 { Verdict::Continue } else { Verdict::Terminate },
+        |rt, asked| {
+            assert!(matches!(eval(rt, "[1].forEach(() => { for (;;); })"), Err(Error::Terminated)));
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|u| !u.pausable), "{asked:?}");
+            let cu: Vec<i64> = asked.iter().map(|u| u.cu).collect();
+            assert_eq!(cu, [-1, -2, -3, -4], "asked again after every further unit");
+        },
+    );
+}
+
+#[test]
+fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
+    let purse = Arc::new(Mutex::new(None::<j8::Purse>));
+    let give = Arc::clone(&purse);
+    metered(
+        6,
+        move |u| {
+            if u.cu <= 0 {
+                give.lock().unwrap().as_ref().unwrap().add(50);
+            }
+            Verdict::Pause
+        },
+        |rt, asked| {
+            rt.purse().set_low(3);
+            *purse.lock().unwrap() = Some(rt.purse());
+            std::thread::scope(|s| {
+                let done = s.spawn(|| eval(rt, LONG));
+                while !rt.purse().is_paused() {
+                    std::thread::yield_now();
+                }
+                assert_eq!(asked.lock().unwrap().iter().map(|u| u.cu).collect::<Vec<_>>(), [2], "low, not out");
+                rt.purse().add(0);
+                assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
+            });
+            *purse.lock().unwrap() = None;
+        },
+    );
+}
+
+#[test]
+fn both_tiers_use_the_same_units_and_a_callback_is_paid_for_once() {
+    let used = |jit: bool, calls: usize| {
+        with_loop(jit, |rt| {
+            rt.set_meter(Some(Box::new(Host { asked: Asked::default(), say: |_: &Usage| Verdict::Terminate })));
+            rt.purse().add(1000);
+            eval(rt, &format!("for (let k = 0; k < {calls}; k++) [1].forEach(() => {LOOP});")).unwrap();
+            1000 - rt.purse().left()
+        })
+    };
+    let (one, three, compiled) = (used(false, 1), used(false, 3), used(true, 3));
+    assert!((3 * one - three).abs() <= 3, "{one} and {three}");
+    assert!((three - compiled).abs() <= 1, "{three} and {compiled}");
+}

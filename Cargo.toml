@@ -171,6 +171,11 @@ path = "tests/wasm_stop.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "meter"
+path = "tests/meter.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "extreme"
 path = "tests/extreme.rs"
 required-features = ["jit"]

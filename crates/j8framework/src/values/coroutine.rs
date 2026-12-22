@@ -90,11 +90,21 @@ pub enum Settled<'scope> {
 #[derive(Clone, Copy, Debug, Collect)]
 #[collect(no_drop)]
 pub enum Reaction<'scope> {
-    Then { on_fulfilled: Value<'scope>, on_rejected: Value<'scope>, capability: Option<Capability<'scope>> },
-    Await { coroutine: JsObject<'scope> },
-    Host { hook: HostHook<'scope> },
+    Then {
+        on_fulfilled: Value<'scope>,
+        on_rejected: Value<'scope>,
+        capability: Option<Capability<'scope>>,
+    },
+    Await {
+        coroutine: JsObject<'scope>,
+    },
+    Host {
+        hook: HostHook<'scope>,
+    },
     /// The body of module `module` is an async function: goes on with the modules that wait for it.
-    Module { module: u32 },
+    Module {
+        module: u32,
+    },
 }
 
 pub struct HostReaction(pub Box<HostReactionFn>);

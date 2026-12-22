@@ -94,6 +94,11 @@ impl Termination {
         }
     }
 
+    /// Has every termination asked for from now on call `wake`.
+    pub fn on_request(&self, wake: Wake) {
+        self.waits.push(Arc::new(Wait { wake, over: AtomicBool::new(false) }));
+    }
+
     pub fn cancel(&self) {
         let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
     }
