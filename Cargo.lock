@@ -958,6 +958,7 @@ dependencies = [
  "dunce",
  "functable",
  "j8framework",
+ "j8lockfree",
 ]
 
 [[package]]
