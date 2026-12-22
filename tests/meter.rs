@@ -23,20 +23,43 @@ impl<F: FnMut(&Usage) -> Verdict> Meter for Host<F> {
     }
 }
 
-fn with_loop<R>(jit: bool, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
+/// How a script runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Way {
+    #[default]
+    Interpreted,
+    /// Everything is compiled before it first runs.
+    Compiled,
+    /// As shipped: interpreted while the types it sees are recorded, and compiled in the background once it is hot.
+    Shipped,
+}
+
+impl Way {
+    const ALL: [Self; 3] = [Self::Interpreted, Self::Compiled, Self::Shipped];
+
+    fn executor<'p>(self) -> Executor<'p> {
+        match self {
+            Self::Interpreted => Executor::default(),
+            Self::Compiled => Executor::default().with_tier(j8jit::Jit::from(0)),
+            Self::Shipped => Executor::default().with_tier(j8jit::Jit::default()),
+        }
+    }
+}
+
+fn with_loop<R>(way: Way, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-        let engine = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let engine = way.executor();
         f(&set.spawn(engine, &WebAssembly::from(j8builtins::Builtins)))
     })
 }
 
 fn metered(cu: u32, say: impl FnMut(&Usage) -> Verdict + Send + 'static, f: impl FnOnce(&EventLoop<'_>, &Asked)) {
-    metered_in(true, cu, say, f);
+    metered_in(Way::Shipped, cu, say, f);
 }
 
-fn metered_in(jit: bool, cu: u32, say: impl FnMut(&Usage) -> Verdict + Send + 'static, f: impl FnOnce(&EventLoop<'_>, &Asked)) {
-    with_loop(jit, |rt| {
+fn metered_in(way: Way, cu: u32, say: impl FnMut(&Usage) -> Verdict + Send + 'static, f: impl FnOnce(&EventLoop<'_>, &Asked)) {
+    with_loop(way, |rt| {
         let asked = Asked::default();
         rt.set_meter(Some(Box::new(Host { asked: Arc::clone(&asked), say })));
         rt.purse().add(cu);
@@ -74,7 +97,7 @@ fn enough_units_ask_nobody() {
 
 #[test]
 fn without_a_meter_nothing_is_counted() {
-    with_loop(true, |rt| {
+    with_loop(Way::Shipped, |rt| {
         assert_eq!(eval(rt, LOOP).unwrap(), 500_000.0);
         assert_eq!(rt.purse().left(), 0);
     });
@@ -82,9 +105,9 @@ fn without_a_meter_nothing_is_counted() {
 
 #[test]
 fn whatever_runs_on_is_terminated_when_the_host_says_so() {
-    for ((what, text), jit) in FOREVER.iter().flat_map(|c| [(c, false), (c, true)]) {
+    for ((what, text), way) in FOREVER.iter().flat_map(|c| Way::ALL.map(|way| (c, way))) {
         metered_in(
-            jit,
+            way,
             5,
             |_| Verdict::Terminate,
             |rt, asked| {
@@ -132,22 +155,25 @@ fn code_waits_for_units_and_goes_on_where_it_was() {
 
 #[test]
 fn waiting_code_can_be_terminated() {
-    metered(
-        1,
-        |_| Verdict::Pause,
-        |rt, _| {
-            let purse = rt.purse();
-            std::thread::scope(|s| {
-                let done = s.spawn(|| eval(rt, "for (;;);"));
-                while !purse.is_paused() {
-                    std::thread::yield_now();
-                }
-                assert!(!done.is_finished());
-                rt.handle().terminate();
-                assert!(matches!(done.join().unwrap(), Err(Error::Terminated)));
-            });
-        },
-    );
+    // The loop goes to sleep while the termination is asked for: each round meets it at another point
+    for _ in 0..50 {
+        metered(
+            1,
+            |_| Verdict::Pause,
+            |rt, _| {
+                let purse = rt.purse();
+                std::thread::scope(|s| {
+                    let done = s.spawn(|| eval(rt, "for (;;);"));
+                    while !purse.is_paused() {
+                        std::thread::yield_now();
+                    }
+                    assert!(!done.is_finished());
+                    rt.handle().terminate();
+                    assert!(matches!(done.join().unwrap(), Err(Error::Terminated)));
+                });
+            },
+        );
+    }
 }
 
 #[test]
@@ -195,16 +221,19 @@ fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
 }
 
 #[test]
-fn both_tiers_use_the_same_units_and_a_callback_is_paid_for_once() {
-    let used = |jit: bool, calls: usize| {
-        with_loop(jit, |rt| {
+fn every_way_to_run_uses_the_same_units_and_a_callback_is_paid_for_once() {
+    let used = |way: Way, calls: usize| {
+        with_loop(way, |rt| {
             rt.set_meter(Some(Box::new(Host { asked: Asked::default(), say: |_: &Usage| Verdict::Terminate })));
             rt.purse().add(1000);
             eval(rt, &format!("for (let k = 0; k < {calls}; k++) [1].forEach(() => {LOOP});")).unwrap();
             1000 - rt.purse().left()
         })
     };
-    let (one, three, compiled) = (used(false, 1), used(false, 3), used(true, 3));
+    let [one, three] = [1, 3].map(|calls| used(Way::Interpreted, calls));
     assert!((3 * one - three).abs() <= 3, "{one} and {three}");
-    assert!((three - compiled).abs() <= 1, "{three} and {compiled}");
+    for way in Way::ALL {
+        let other = used(way, 3);
+        assert!((three - other).abs() <= 1, "{way:?}: {three} and {other}");
+    }
 }
