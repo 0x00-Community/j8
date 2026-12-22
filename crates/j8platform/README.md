@@ -5,7 +5,7 @@
 The standard-library implementation of `j8framework::Platform` for [j8](https://github.com/0x00-Community/j8):
 `DefaultPlatform`.
 
-- Thread pool: a [moremath](https://crates.io/crates/moremath) `ThreadMulti`, started once and reused; tasks may borrow
+- Thread pool: a [functable](https://crates.io/crates/functable) `MultiThreadExecutor`, started once and reused; tasks may borrow
   the caller's data. Background tasks and parallel built-ins run on it (the GC heap has its own collector threads)
 - Clocks: `Instant` for the monotonic clock, `SystemTime` for `Date`
 - Modules: relative specifiers resolve against the referrer's directory and are read from disk

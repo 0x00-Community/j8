@@ -1,9 +1,8 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use functable::Executor;
+use functable::{Executor, MultiThreadExecutor};
 use j8framework::{Error, Platform, Scope, Task};
-use moremath::ThreadMulti;
 
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
@@ -12,7 +11,7 @@ const ZONEINFO: &str = "zoneinfo/";
 const LOCALTIME: &str = "/etc/localtime";
 
 pub struct DefaultPlatform {
-    pool: ThreadMulti,
+    pool: MultiThreadExecutor,
     start: Instant,
     host: Host,
 }
@@ -44,13 +43,13 @@ impl Host {
 
 impl Default for DefaultPlatform {
     fn default() -> Self {
-        Self { pool: ThreadMulti::default(), start: Instant::now(), host: Host::detect() }
+        Self { pool: MultiThreadExecutor::default(), start: Instant::now(), host: Host::detect() }
     }
 }
 
 impl From<NonZeroUsize> for DefaultPlatform {
     fn from(n: NonZeroUsize) -> Self {
-        Self { pool: ThreadMulti::from(n), start: Instant::now(), host: Host::detect() }
+        Self { pool: MultiThreadExecutor::from(n), start: Instant::now(), host: Host::detect() }
     }
 }
 

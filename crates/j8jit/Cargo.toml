@@ -8,8 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-functable.workspace = true
-moremath = { workspace = true, features = ["std"] }
+functable = { workspace = true, features = ["std"] }
 j8bytecode.workspace = true
 j8codegen.workspace = true
 j8executor.workspace = true

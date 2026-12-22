@@ -87,7 +87,7 @@ FrameState { func, pc, slots…, parent }  守卫处每个解释器寄存器存�
 
 ## 后台编译
 
-`Jit::default()` 在别的线程上编译（`background.rs`：最多用一半的处理器、不超过四个，线程来自 `moremath` 的 `ThreadMulti`）。
+`Jit::default()` 在别的线程上编译（`background.rs`：最多用一半的处理器、不超过四个，线程来自 `functable` 的 `MultiThreadExecutor`）。
 脚本线程只建图（几十微秒），然后接着解释；之后每次进入函数或循环回跳时问一次代码好了没有，好了就装上。每个线程有自己的一份
 后端，编满 1000 个函数换新的，因为 mliruno 会留着见过的每个常量和类型。
 

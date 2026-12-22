@@ -4,7 +4,7 @@
 
 [j8](https://github.com/0x00-Community/j8) 的 `j8framework::Platform` 标准库实现：`DefaultPlatform`。
 
-- 线程池：[moremath](https://crates.io/crates/moremath) 的 `ThreadMulti`，起一次反复用，任务可借用调用方数据；后台任务与并行内建函数跑在上面
+- 线程池：[functable](https://crates.io/crates/functable) 的 `MultiThreadExecutor`，起一次反复用，任务可借用调用方数据；后台任务与并行内建函数跑在上面
   （GC 堆有自己的回收线程）
 - 时钟：单调时钟用 `Instant`，`Date` 用 `SystemTime`
 - 模块：相对路径按引用方所在目录解析，从磁盘读

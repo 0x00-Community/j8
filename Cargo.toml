@@ -311,7 +311,7 @@ j8jit = { version = "=0.7.1", path = "crates/j8jit" }
 j8ir = { version = "=0.7.1", path = "crates/j8ir" }
 j8graph = { version = "=0.7.1", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.1", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.22", default-features = false }
+mliruno = { version = "=0.3.23", default-features = false }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
@@ -319,11 +319,10 @@ dunce = "1"
 j8macros = { version = "=0.7.1", path = "crates/j8macros" }
 j8binding = { version = "=0.7.1", path = "crates/j8binding" }
 j8napi = { version = "=0.7.1", path = "crates/j8napi" }
-moremath = { version = "=0.2.14", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.8.2"
-functable = { version = "=0.3.1", default-features = false }
+functable = { version = "=0.3.2", default-features = false }
 j8lockfree = { version = "=0.7.1", path = "crates/j8lockfree" }
 j8taskqueue = { version = "=0.7.1", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }

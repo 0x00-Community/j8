@@ -98,7 +98,7 @@ and calls `j8_deopt`. No collection runs below machine code, so nothing records 
 ## In the background
 
 `Jit::default()` compiles on other threads (`background.rs`: at most half of the processor's and at most four, from
-`moremath`'s `ThreadMulti`). The script's thread builds the graph, some tens of microseconds, and goes on interpreting; each
+`functable`'s `MultiThreadExecutor`). The script's thread builds the graph, some tens of microseconds, and goes on interpreting; each
 time the function is entered or goes round it asks whether the code is there, and installs it. Each thread has a back end
 of its own and makes it anew after 1000 functions, as mliruno keeps every constant and type it has seen.
 

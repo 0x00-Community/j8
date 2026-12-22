@@ -95,7 +95,7 @@ impl NativeBackend {
         if !Self::HOST {
             return Err(format!("no code is generated for {}", std::env::consts::ARCH));
         }
-        let exec = moremath::ThreadSingle;
+        let exec = functable::SingleThreadExecutor;
         self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}\n{}", self.dialects.print(&self.ctx, &ssa, false, &exec)))?;
         let mut out = Vec::new();
         for (name, region) in Self::functions(&ssa) {
@@ -140,7 +140,7 @@ mod tests {
     use super::NativeBackend;
 
     fn assemble(b: &NativeBackend, module: &str) -> Result<Vec<Vec<u8>>, String> {
-        b.compile(b.dialects.parse(&b.ctx, module, &moremath::ThreadSingle).map_err(|e| e.to_string())?)
+        b.compile(b.dialects.parse(&b.ctx, module, &functable::SingleThreadExecutor).map_err(|e| e.to_string())?)
     }
 
     #[test]

@@ -11,10 +11,9 @@ use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
-use functable::Executor;
+use functable::{Executor, MultiThreadExecutor};
 use j8codegen::NativeBackend;
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
-use moremath::ThreadMulti;
 
 /// Compiles one thing after another.
 #[derive(Default)]
@@ -88,7 +87,7 @@ impl Background {
         let theirs = Arc::clone(&desk);
         let serve = move || {
             let desk = &*theirs;
-            ThreadMulti::from(n).execute((0..n.get()).map(|_| move || Worker::default().serve(desk)).collect());
+            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| move || Worker::default().serve(desk)).collect());
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
         Some(Self(desk))
