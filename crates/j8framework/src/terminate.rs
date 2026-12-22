@@ -1,11 +1,12 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::fmt;
+use core::ops::ControlFlow;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
 use core::task::Waker;
-use std::sync::Mutex;
 
-use crate::backing::waiters::BlockedWait;
+use j8lockfree::{Chain, PushList, Roster};
 
 /// Run once a full collection asked for from another thread has run (see [`Termination::request_reclaim`]); dropped unrun when the isolate goes away
 /// first.
@@ -14,45 +15,38 @@ pub type Answer = Box<dyn FnOnce() + Send>;
 /// Called when a termination is asked for while the isolate's thread waits on something of the host's (see [`IsolateHandle::waiting`]).
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Default)]
-struct Reclaims {
-    answers: Vec<Answer>,
-    closed: bool,
+/// A wait on the isolate's thread that a termination cuts short.
+struct Wait {
+    wake: Wake,
+    over: AtomicBool,
 }
 
 #[derive(Default)]
-struct Wakes {
-    next: u64,
-    wakes: Vec<(u64, Wake)>,
-}
-
-impl core::fmt::Debug for Reclaims {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Reclaims").field("answers", &self.answers.len()).field("closed", &self.closed).finish()
-    }
-}
-
-impl core::fmt::Debug for Wakes {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Wakes").field("next", &self.next).field("wakes", &self.wakes.len()).finish()
-    }
-}
-
-#[derive(Debug, Default)]
 pub struct Termination {
     state: AtomicU8,
     full: AtomicBool,
-    blocked: Mutex<Option<BlockedWait>>,
-    reclaims: Mutex<Reclaims>,
-    wakes: Mutex<Wakes>,
-    exited: Mutex<Option<Waker>>,
+    /// Sealed when the isolate goes away.
+    reclaims: PushList<Answer>,
+    waits: Roster<Wait>,
+    exited: Chain<Waker>,
 }
 
-pub(crate) struct Blocked<'a>(&'a Termination);
+impl fmt::Debug for Termination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Termination").field("state", &self.state).field("full", &self.full).field("waits", &self.waits).finish_non_exhaustive()
+    }
+}
+
+/// The time a [`Wait`] lasts.
+pub(crate) struct Blocked<'a> {
+    stop: &'a Termination,
+    wait: Arc<Wait>,
+}
 
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
-        self.0.blocked.lock().expect("blocked waiter is unpoisoned").take();
+        self.wait.over.store(true, Ordering::SeqCst);
+        self.stop.waits.prune(true, |w| w.over.load(Ordering::SeqCst));
     }
 }
 
@@ -70,19 +64,30 @@ fn rearmed(s: u8) -> u8 {
 }
 
 impl Termination {
-    pub(crate) fn blocked_wait(&self, wait: BlockedWait) -> Blocked<'_> {
-        let old = self.blocked.lock().expect("blocked waiter is unpoisoned").replace(wait);
-        debug_assert!(old.is_none(), "an agent can only block once");
-        Blocked(self)
+    /// The calling thread parks until the guard goes: a termination asked for from now on unparks it.
+    pub(crate) fn blocked_wait(&self) -> Blocked<'_> {
+        let thread = std::thread::current();
+        self.wait_for(Arc::new(move || thread.unpark()))
+    }
+
+    /// Either the caller, checking after this, sees a termination, or who asks for it sees the wait.
+    fn wait_for(&self, wake: Wake) -> Blocked<'_> {
+        let wait = Arc::new(Wait { wake, over: AtomicBool::new(false) });
+        self.waits.push(Arc::clone(&wait));
+        fence(Ordering::SeqCst);
+        Blocked { stop: self, wait }
     }
 
     pub fn request(&self) {
-        if self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
-            let blocked = self.blocked.lock().expect("blocked waiter is unpoisoned").clone();
-            if let Some(wait) = blocked {
-                wait.wake();
-            }
-            let wakes: Vec<Wake> = self.wakes.lock().expect("host waits are unpoisoned").wakes.iter().map(|(_, wake)| Arc::clone(wake)).collect();
+        if self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
+            fence(Ordering::SeqCst);
+            let mut wakes: Vec<Wake> = Vec::new();
+            self.waits.walk(|w| {
+                if !w.over.load(Ordering::SeqCst) {
+                    wakes.push(Arc::clone(&w.wake));
+                }
+                ControlFlow::Continue(())
+            });
             for wake in wakes {
                 wake();
             }
@@ -90,7 +95,7 @@ impl Termination {
     }
 
     pub fn cancel(&self) {
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(rearmed(s)));
     }
 
     /// The agent exits, as `process.exit` does: what runs unwinds, whatever runs on it later unwinds too, and its event
@@ -98,9 +103,9 @@ impl Termination {
     pub fn exit(&self) {
         self.state.fetch_or(EXIT, Ordering::SeqCst);
         self.request();
-        let waker = self.exited.lock().expect("exit waker is unpoisoned").clone();
-        if let Some(waker) = waker {
-            waker.wake();
+        fence(Ordering::SeqCst);
+        for waker in self.exited.iter() {
+            waker.wake_by_ref();
         }
     }
 
@@ -108,11 +113,12 @@ impl Termination {
         self.state.load(Ordering::Acquire) & EXIT != 0
     }
 
-    /// Wake `waker` when the agent exits, at once when it already has.
+    /// Wake `waker`, besides those given before, when the agent exits, at once when it already has.
     pub fn on_exit(&self, waker: Waker) {
-        *self.exited.lock().expect("exit waker is unpoisoned") = Some(waker.clone());
+        let waker = self.exited.push(waker);
+        fence(Ordering::SeqCst);
         if self.has_exited() {
-            waker.wake();
+            waker.wake_by_ref();
         }
     }
 
@@ -134,12 +140,12 @@ impl Termination {
         if !self.is_set() {
             return false;
         }
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == REQUESTED).then_some(s & !TERMINATE | UNWINDING));
         self.is_terminating()
     }
 
     pub fn finish(&self) {
-        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(rearmed(s)));
+        let _ = self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == UNWINDING).then_some(rearmed(s)));
     }
 
     pub fn interrupt(&self) {
@@ -175,13 +181,10 @@ impl Termination {
     /// with an event loop, also when that loop is idle (see `Reclaimer`). `answer` runs on the isolate's thread once the collection has run and
     /// the buffer room it left unused has been given back. Returns false, dropping `answer` at once, when the isolate is gone.
     pub fn request_reclaim(&self, answer: Answer) -> bool {
-        let mut reclaims = self.reclaims.lock().expect("reclaims are unpoisoned");
-        if reclaims.closed {
-            drop(reclaims);
-            drop(answer);
+        // Before the flag: who takes the flag finds the answer. Taken with an earlier flag, it is still before that collection
+        if self.reclaims.push(answer).is_err() {
             return false;
         }
-        reclaims.answers.push(answer);
         self.state.fetch_or(COLLECT | RECLAIM, Ordering::SeqCst);
         true
     }
@@ -192,20 +195,18 @@ impl Termination {
 
     /// The answers to the full collections asked for so far, when any was: the caller runs the collection and then the answers.
     pub fn take_reclaim(&self) -> Option<Vec<Answer>> {
-        let mut reclaims = self.reclaims.lock().expect("reclaims are unpoisoned");
         if self.state.fetch_and(!RECLAIM, Ordering::SeqCst) & RECLAIM == 0 {
             return None;
         }
-        Some(core::mem::take(&mut reclaims.answers))
+        let mut answers: Vec<Answer> = self.reclaims.take().collect();
+        answers.reverse();
+        Some(answers)
     }
 
     /// The isolate is going away: drop the answers waiting for a collection, and every one asked for from now on.
     pub fn close_reclaims(&self) {
-        let mut reclaims = self.reclaims.lock().expect("reclaims are unpoisoned");
-        reclaims.closed = true;
+        let answers = self.reclaims.seal();
         self.state.fetch_and(!RECLAIM, Ordering::SeqCst);
-        let answers = core::mem::take(&mut reclaims.answers);
-        drop(reclaims);
         drop(answers);
     }
 
@@ -242,15 +243,7 @@ impl IsolateHandle {
     /// Run `wait`, a wait of the host's on the isolate's own thread (in a heap callback), so that a termination asked for meanwhile calls `wake` to
     /// cut it short; `wait` checks [`IsolateHandle::is_terminating`] when woken.
     pub fn waiting<R>(&self, wake: Wake, wait: impl FnOnce() -> R) -> R {
-        let id = {
-            let mut wakes = self.0.wakes.lock().expect("host waits are unpoisoned");
-            let id = wakes.next;
-            wakes.next += 1;
-            wakes.wakes.push((id, wake));
-            id
-        };
-        let r = wait();
-        self.0.wakes.lock().expect("host waits are unpoisoned").wakes.retain(|(at, _)| *at != id);
-        r
+        let _blocked = self.0.wait_for(wake);
+        wait()
     }
 }

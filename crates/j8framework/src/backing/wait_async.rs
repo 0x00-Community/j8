@@ -1,16 +1,15 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::time::Duration;
-use std::sync::Mutex;
 
-use j8lockfree::{Oneshot, Receiver, Sender};
+use j8lockfree::{PushList, Receiver, Sender};
 
 use crate::{AsyncJob, ContextBrand, Error, ErrorKind, HostReaction, JsObject, ObjectKind, Property, Scope, ScopeGlobal, Settle, Value, ValueBrand};
 
-use super::waiters::{WaitQueues, WaitResult};
+use super::waiters::{Place, Ticket, WaitResult};
 use super::{Backing, SharedMemory};
 
 impl WaitResult {
@@ -23,8 +22,18 @@ impl WaitResult {
     }
 }
 
+/// The async waits of one agent that others completed, not settled yet.
 #[derive(Default)]
-pub(super) struct Inbox(Mutex<Vec<(u64, WaitResult)>>);
+pub(super) struct Inbox(PushList<(u64, WaitResult)>);
+
+impl Inbox {
+    /// In the order they were posted.
+    fn take(&self) -> Vec<(u64, WaitResult)> {
+        let mut completed: Vec<_> = self.0.take().collect();
+        completed.reverse();
+        completed
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct WaitKey {
@@ -33,18 +42,13 @@ pub(super) struct WaitKey {
 }
 
 impl WaitKey {
-    pub(super) fn same(&self, other: &Self) -> bool {
-        self.id == other.id && Arc::ptr_eq(&self.inbox, &other.inbox)
+    pub(super) fn is_of(&self, inbox: &Arc<Inbox>) -> bool {
+        Arc::ptr_eq(&self.inbox, inbox)
     }
 
     pub(super) fn post(&self, result: WaitResult) {
-        self.inbox.0.lock().expect("async waiter inbox is unpoisoned").push((self.id, result));
+        assert!(self.inbox.0.push((self.id, result)).is_ok(), "an inbox is never sealed");
     }
-}
-
-pub(super) struct AsyncEntry {
-    pub(super) key: WaitKey,
-    pub(super) ready: Sender<()>,
 }
 
 #[derive(Default)]
@@ -62,19 +66,6 @@ impl Notification {
     }
 }
 
-#[derive(Clone)]
-struct Ticket {
-    queues: Weak<WaitQueues>,
-    at: usize,
-    key: WaitKey,
-}
-
-impl Ticket {
-    fn take(&self) -> Option<AsyncEntry> {
-        self.queues.upgrade()?.remove_async(self.at, &self.key)
-    }
-}
-
 pub(super) struct AsyncRegistration {
     ticket: Ticket,
     ready: Receiver<()>,
@@ -82,10 +73,8 @@ pub(super) struct AsyncRegistration {
 }
 
 impl AsyncRegistration {
-    pub(super) fn new(queues: &Arc<WaitQueues>, at: usize, key: WaitKey) -> (AsyncEntry, Self) {
-        let (send, ready) = Oneshot::new();
-        let ticket = Ticket { queues: Arc::downgrade(queues), at, key: key.clone() };
-        (AsyncEntry { key, ready: send }, Self { ticket, ready, backing: None })
+    pub(super) fn new(ticket: Ticket, ready: Receiver<()>) -> Self {
+        Self { ticket, ready, backing: None }
     }
 
     async fn ready(mut self) {
@@ -128,7 +117,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn drain_waits(&mut self) -> Result<(), Error> {
-        let completed = core::mem::take(&mut *self.async_waits.inbox.0.lock().expect("async waiter inbox is unpoisoned"));
+        let completed = self.async_waits.inbox.take();
         for (id, result) in completed {
             self.settle_wait(id, result)?;
         }
@@ -142,8 +131,8 @@ impl<'scope> Scope<'scope, '_> {
         let mut notification = {
             let object = buffer.borrow();
             let ObjectKind::ArrayBuffer(buffer) = &object.kind else { return Ok(0) };
-            let Some(queues) = buffer.bytes().and_then(Backing::shared).and_then(|memory| memory.waiters.get()) else { return Ok(0) };
-            queues.notify(at, limit, Some(&self.async_waits.inbox))
+            let Some(memory) = buffer.bytes().and_then(Backing::shared) else { return Ok(0) };
+            memory.notify_from(at, limit, Some(&self.async_waits.inbox))
         };
         let result = notification.local.drain(..).try_for_each(|id| self.settle_wait(id, WaitResult::Ok));
         let count = notification.count;
@@ -155,7 +144,7 @@ impl<'scope> Scope<'scope, '_> {
         let id = self.async_waits.next.get();
         self.async_waits.next.set(id.checked_add(1).expect("async waiter IDs are not reused"));
         let key = WaitKey { inbox: Arc::clone(&self.async_waits.inbox), id };
-        let mut pending = match memory.waiters.get_or_init(Arc::default).register_async(at, || memory.update(at, size, |_| None) == expected, timeout, key) {
+        let mut pending = match memory.waiters.get_or_init(Arc::default).register_async(Place { at, size, expected }, |size| memory.read(at, size), timeout, key) {
             Ok(pending) => pending,
             Err(result) => return self.wait_object(false, self.string(result.text()).into()),
         };
@@ -170,9 +159,9 @@ impl<'scope> Scope<'scope, '_> {
             self.on_settled(
                 timer_promise.into(),
                 HostReaction::new(move |scope, _, _| {
-                    if let Some(entry) = ticket.take() {
-                        entry.ready.send(());
-                        scope.settle_wait(ticket.key.id, WaitResult::TimedOut)?;
+                    if let Some(ready) = ticket.take() {
+                        ready.send(());
+                        scope.settle_wait(id, WaitResult::TimedOut)?;
                     }
                     Ok(())
                 }),

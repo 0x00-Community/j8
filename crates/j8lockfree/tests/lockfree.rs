@@ -4,7 +4,7 @@ use std::thread;
 
 use std::sync::Arc;
 
-use j8lockfree::{Chain, Deque, Fifo, Prefix, PushList, SegVec};
+use j8lockfree::{Chain, Deque, Fifo, Prefix, PushList, Roster, SegVec};
 
 #[cfg(not(miri))]
 const N: usize = 20_000;
@@ -269,4 +269,113 @@ fn prefix_chain_grows() {
     }
     assert_eq!(cur.prefix(N), (0..N).collect::<Vec<_>>());
     assert!(blocks <= usize::BITS as usize, "{blocks} buffers for {N} items");
+}
+
+struct Guest {
+    tag: usize,
+    over: AtomicBool,
+}
+
+impl Guest {
+    fn new(tag: usize) -> Arc<Self> {
+        Arc::new(Self { tag, over: AtomicBool::new(false) })
+    }
+
+    fn leave(&self) -> bool {
+        !self.over.swap(true, Ordering::SeqCst)
+    }
+
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
+    }
+}
+
+fn present(r: &Roster<Guest>) -> Vec<usize> {
+    let mut tags = Vec::new();
+    r.walk(|g| {
+        if !g.is_over() {
+            tags.push(g.tag);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    tags
+}
+
+#[test]
+fn roster_keeps_the_order_and_prunes_only_what_is_over() {
+    let r = Roster::default();
+    let guests: Vec<_> = (0..6).map(Guest::new).collect();
+    for g in &guests {
+        r.push(Arc::clone(g));
+    }
+    r.prune(true, Guest::is_over);
+    assert_eq!((present(&r), r.len()), (vec![0, 1, 2, 3, 4, 5], 6), "nobody is over");
+    for i in [0, 3] {
+        guests[i].leave();
+    }
+    r.prune(false, Guest::is_over);
+    assert_eq!((present(&r), r.len()), (vec![1, 2, 4, 5], 5), "the front goes, the middle stays linked");
+    r.prune(true, Guest::is_over);
+    assert_eq!((present(&r), r.len()), (vec![1, 2, 4, 5], 4));
+    assert_eq!(Arc::strong_count(&guests[3]), 1, "what is out is freed once nobody is inside");
+    assert_eq!(Arc::strong_count(&guests[1]), 2, "what is in is not");
+    for g in &guests {
+        g.leave();
+    }
+    r.prune(true, Guest::is_over);
+    assert_eq!((present(&r), r.len()), (vec![], 1), "the last node stays, as pushes hang on it");
+    r.push(Guest::new(9));
+    r.prune(true, Guest::is_over);
+    assert_eq!((present(&r), r.len()), (vec![9], 1));
+}
+
+#[test]
+fn roster_guests_leave_exactly_once_under_pushes_walks_and_prunes() {
+    let r = Roster::default();
+    let seen = counters(N * THREADS);
+    let start = Barrier::new(THREADS * 2);
+    let pushing = AtomicUsize::new(THREADS);
+    thread::scope(|s| {
+        for p in 0..THREADS {
+            let (r, seen, start, pushing) = (&r, &seen, &start, &pushing);
+            s.spawn(move || {
+                start.wait();
+                for i in 0..N {
+                    let g = Guest::new(tag(p, i));
+                    r.push(Arc::clone(&g));
+                    if i % 3 == 0 {
+                        if g.leave() {
+                            seen[g.tag].fetch_add(1, Ordering::Relaxed);
+                        }
+                        r.prune(i % 2 == 0, Guest::is_over);
+                    }
+                }
+                pushing.fetch_sub(1, Ordering::SeqCst);
+            });
+            s.spawn(move || {
+                start.wait();
+                loop {
+                    let done = pushing.load(Ordering::SeqCst) == 0;
+                    let (mut last, mut found) = ([None; THREADS], 0);
+                    r.walk(|g| {
+                        let (by, i) = (g.tag / N, g.tag % N);
+                        assert!(last[by].is_none_or(|l| l < i), "one thread's pushes are walked in order");
+                        last[by] = Some(i);
+                        if g.leave() {
+                            seen[g.tag].fetch_add(1, Ordering::Relaxed);
+                            found += 1;
+                        }
+                        if found == 8 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+                    });
+                    r.prune(false, Guest::is_over);
+                    if done && found == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    exactly_once(&seen);
+    r.prune(true, Guest::is_over);
+    assert!(r.len() <= 1, "{} left", r.len());
 }
