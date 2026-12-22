@@ -14,6 +14,12 @@ on:
     branches: [main]
     paths-ignore: ['docs/**', '**/*.md']
   workflow_dispatch:
+    inputs:
+      arm:
+        description: Who runs the ARM job; the Mac may be offline, which only RUNNER_STATUS_TOKEN lets a run find out
+        type: choice
+        options: [mac, github]
+        default: mac
 
 permissions:
   contents: read
@@ -59,10 +65,15 @@ jobs:
           # a fine-grained token that can only read this repository's administration (runner status); GITHUB_TOKEN
           # cannot see self-hosted runners
           GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          ARM: ${{ inputs.arm }}
         run: |
-          # .248 runs the x86 jobs. The Mac runs the ARM job unless it is known to be offline; then GitHub's does
+          # .248 runs the x86 jobs. The Mac runs the ARM job unless it is known to be offline or the dispatch says so;
+          # then GitHub's does
           arm=$ARM_RUNNER
-          if [[ -z $GH_TOKEN ]]; then
+          if [[ $ARM == github ]]; then
+            echo "::notice::GitHub's macOS runner runs the ARM job, as this dispatch asks"
+            arm=$ARM_FALLBACK
+          elif [[ -z $GH_TOKEN ]]; then
             echo "::notice::no RUNNER_STATUS_TOKEN; the Mac runs the ARM job"
           elif ! online=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
               --jq '[.runners[] | select(.status == "online") | .name] | join(" ")'); then
