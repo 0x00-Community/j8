@@ -26,6 +26,9 @@ const INLINE_DEPTH: usize = 4;
 
 const INLINE_SIZE: usize = 80;
 
+/// The size of a graph past which no more is built into it: compiling takes longer than in proportion to the size, and is done again after every wrong guess.
+const INLINE_TOTAL: usize = 500;
+
 const LOAD_WORD: u8 = 0;
 const LOAD_PTR: u8 = 1;
 const LOAD_RAW: u8 = 2;
@@ -2175,7 +2178,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn inlinable(&self, act: &Act<'e>, tf: Function<'_>, pc: usize) -> bool {
-        if act.depth + 1 >= INLINE_DEPTH || tf.len() > INLINE_SIZE || self.hint(act.id, pc) & HINT_NO_INLINE != 0 {
+        if self.g.insts.len() > INLINE_TOTAL || act.depth + 1 >= INLINE_DEPTH || tf.len() > INLINE_SIZE || self.hint(act.id, pc) & HINT_NO_INLINE != 0 {
             return false;
         }
         let mut c = act.caller.clone();
