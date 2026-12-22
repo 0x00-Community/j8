@@ -1,7 +1,6 @@
 //! Whole functions to machine code through mliruno: an `llvm.func` module is optimized (mem2reg, canonicalize, CSE,
 //! LICM), its instructions are selected and its registers allocated for the host (`convert-llvm-to-aarch64`,
-//! `aarch64-regalloc`) and each function is encoded on its own (`print_mc`). What a function calls by name is left
-//! as a relocation for whoever places the bytes.
+//! `aarch64-regalloc`) and each function is encoded on its own (`print_mc`).
 
 use alloc::format;
 use alloc::string::String;
@@ -12,14 +11,18 @@ mod a64;
 
 use mliruno::context::Context;
 use mliruno::format::dialects::func::FuncOp;
-use mliruno::format::{Dialects, SsaCfg, Target};
+use mliruno::format::{Dialects, SsaCfg};
 use mliruno::pass::{PassCx, PassManager};
+
+/// Heads of innermost loops are aligned to a fetch block, unless that takes more padding than this.
+const LOOP_ALIGN: usize = 16;
+const LOOP_MAX_PAD: usize = 8;
 
 /// One function's machine code.
 pub struct Native {
     pub bytes: Vec<u8>,
-    /// `(offset of the instruction, fixup, symbol)`: what is still to be patched.
-    pub relocs: Vec<(usize, &'static str, String)>,
+    /// What it refers to outside itself, which nothing here patches.
+    pub symbols: Vec<String>,
 }
 
 /// The dialects, context and pipeline: built once, used for every function.
@@ -75,16 +78,9 @@ impl Backend {
         self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}"))?;
         let mut out = Vec::new();
         for (name, region) in Self::functions(&ssa) {
-            let (bytes, fixups) = self.dialects.print_mc(&self.ctx, &ssa, region).map_err(|e| format!("@{name}: {e}"))?.into_parts();
-            let mut relocs = Vec::new();
-            for x in fixups {
-                let Target::Symbol(sym) = &x.target else { return Err(format!("@{name}: a fixup to {:?} was left", x.target)) };
-                let op = x.op.ok_or_else(|| format!("@{name}: a fixup without its op"))?;
-                let ns = ssa.op_ref(op).data().dialect();
-                let fixup = self.dialects.fixups(ns).and_then(|f| f.name(x.kind)).ok_or_else(|| format!("@{name}: fixup kind {} of {ns}", x.kind.0))?;
-                relocs.push((x.insn, fixup, String::from(&**sym)));
-            }
-            out.push(Native { bytes, relocs });
+            let (bytes, fixups) = self.dialects.print_mc(&self.ctx, &ssa, region, LOOP_ALIGN, LOOP_MAX_PAD).map_err(|e| format!("@{name}: {e}"))?.into_parts();
+            let symbols = fixups.iter().map(|x| format!("{:?}", x.target)).collect();
+            out.push(Native { bytes, symbols });
         }
         Ok(out)
     }
@@ -94,16 +90,16 @@ impl Backend {
         let mut out = Vec::new();
         let mut blocks = alloc::vec![ssa.top()];
         while let Some(b) = blocks.pop() {
-            for op in ssa.block_ops(b) {
-                if let Some(f) = ssa.get::<FuncOp>(op) {
-                    if let Some(&r) = ssa.regions(op).first()
-                        && !ssa.blocks(r).is_empty()
+            for op in ssa.block(b).ops() {
+                if let Some(f) = ssa.op(op).get::<FuncOp>() {
+                    if let Some(&r) = ssa.op(op).regions().first()
+                        && !ssa.region(r).blocks().is_empty()
                     {
                         out.push((String::from(&*f.sym_name), r));
                     }
-                } else if ssa.name(op) == "builtin.module" {
-                    for &r in ssa.regions(op) {
-                        blocks.extend(ssa.blocks(r).iter().rev());
+                } else if ssa.op(op).name() == "builtin.module" {
+                    for &r in ssa.op(op).regions() {
+                        blocks.extend(ssa.region(r).blocks().iter().rev());
                     }
                 }
             }
@@ -147,7 +143,7 @@ mod tests {
 "#;
         let fs = b.compile(m).unwrap_or_else(|e| panic!("{e}"));
         let f = &fs[0];
-        assert_eq!(f.relocs, [] as [(usize, &str, std::string::String); 0]);
+        assert_eq!(f.symbols.len(), 0);
         let mut arena = crate::arena::Arena::default();
         let at = arena.place(&f.bytes, |_, _| {}).expect("placed");
         let run: extern "C" fn(i64) -> i64 = unsafe { core::mem::transmute(at) };

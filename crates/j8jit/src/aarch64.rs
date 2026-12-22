@@ -3,7 +3,7 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
+use mliruno::context::{BlockId, FloatKind, OpId, Type, ValueId};
 use mliruno::format::SsaCfg;
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
@@ -136,9 +136,9 @@ struct A64<'b, 'a> {
 impl<'b, 'a> A64<'b, 'a> {
     fn new(body: &'b SsaCfg<'a>, f: OpId) -> Result<Self, Error> {
         let slots = Template::slots(body, f).ok_or_else(|| Error("not a stencil".into()))?;
-        let region = body.regions(f)[0];
-        let blocks: Vec<BlockId> = body.blocks(region).to_vec();
-        let args = body.args(blocks[0]);
+        let region = body.op(f).regions()[0];
+        let blocks: Vec<BlockId> = body.region(region).blocks().to_vec();
+        let args = body.block(blocks[0]).args();
         if args.len() != 2 {
             return Err(Error("a stencil takes the context and the frame".into()));
         }
@@ -258,7 +258,7 @@ impl<'b, 'a> A64<'b, 'a> {
     }
 
     fn ty(&self, v: ValueId) -> Result<Ty, Error> {
-        match self.body.value_type(v) {
+        match self.body.value(v).ty() {
             Type::Integer { width, .. } if *width <= 64 => Ok(Ty::Int(*width)),
             Type::Float(FloatKind::F64) => Ok(Ty::F64),
             Type::Index => Ok(Ty::Int(64)),
@@ -339,20 +339,20 @@ impl<'b, 'a> A64<'b, 'a> {
     }
 
     fn operand(&self, op: OpId, i: usize) -> Result<ValueId, Error> {
-        self.body.operands(op).get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body.name(op))))
+        self.body.op(op).operands().get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body.op(op).name())))
     }
 
     fn result(&self, op: OpId) -> Result<ValueId, Error> {
-        self.body.results(op).first().copied().ok_or_else(|| Error(format!("{} has no result", self.body.name(op))))
+        self.body.op(op).results().first().copied().ok_or_else(|| Error(format!("{} has no result", self.body.op(op).name())))
     }
 
     fn function(&mut self, f: OpId) -> Result<(), Error> {
         let body = self.body;
-        let region = body.regions(f)[0];
-        let blocks: Vec<BlockId> = body.blocks(region).to_vec();
+        let region = body.op(f).regions()[0];
+        let blocks: Vec<BlockId> = body.region(region).blocks().to_vec();
         for &b in &blocks {
             self.blocks.insert(b, self.here());
-            for op in body.block_ops(b) {
+            for op in body.block(b).ops() {
                 self.op(op)?;
             }
         }
@@ -384,12 +384,12 @@ impl<'b, 'a> A64<'b, 'a> {
 
     fn op(&mut self, op: OpId) -> Result<(), Error> {
         let body = self.body;
-        if let Some(&r) = body.results(op).first()
+        if let Some(&r) = body.op(op).results().first()
             && self.slots.contains_key(&r)
         {
             return Ok(());
         }
-        let name: &str = body.name(op);
+        let name: &str = body.op(op).name();
         match name {
             "llvm.mlir.constant" => self.constant(op),
             "llvm.mlir.zero" | "llvm.mlir.undef" | "llvm.mlir.poison" => {
@@ -460,18 +460,18 @@ impl<'b, 'a> A64<'b, 'a> {
             "llvm.store" => self.store(op),
             "llvm.call" => self.call(op),
             "llvm.br" => {
-                if !body.operands(op).is_empty() {
+                if !body.op(op).operands().is_empty() {
                     return Err(Error("a stencil passes no block arguments".into()));
                 }
-                let to = *body.successors(op).first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
+                let to = *body.op(op).successors().first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
                 self.branch(to, Fix::Branch, 0x1400_0000);
                 Ok(())
             }
             "llvm.cond_br" => {
-                if body.operands(op).len() != 1 {
+                if body.op(op).operands().len() != 1 {
                     return Err(Error("a stencil passes no block arguments".into()));
                 }
-                let succ: Vec<BlockId> = body.successors(op).to_vec();
+                let succ: Vec<BlockId> = body.op(op).successors().to_vec();
                 let [t, f] = succ[..] else { return Err(Error("llvm.cond_br needs two successors".into())) };
                 let c = self.get(self.operand(op, 0)?, X::T0)?;
                 self.branch(t, Fix::Cond, 0xB500_0000 | c);
@@ -479,7 +479,7 @@ impl<'b, 'a> A64<'b, 'a> {
                 Ok(())
             }
             "llvm.return" => {
-                if !body.operands(op).is_empty() {
+                if !body.op(op).operands().is_empty() {
                     return Err(Error("a stencil returns nothing".into()));
                 }
                 self.ends.push(self.here());
@@ -506,18 +506,7 @@ impl<'b, 'a> A64<'b, 'a> {
         let r = self.result(op)?;
         let value = Attrs::get(self.body, op, "value").ok_or_else(|| Error("llvm.mlir.constant without a value".into()))?;
         let ty = self.ty(r)?;
-        let bits: u64 = match (&value, ty) {
-            (Attribute::Bool(b), _) => u64::from(*b),
-            (Attribute::Float { lit, .. }, Ty::F64) => match lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
-                Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad float {lit}")))?,
-                None => lit.parse::<f64>().map_err(|_| Error(format!("bad float {lit}")))?.to_bits(),
-            },
-            (Attribute::Int { lit, .. }, _) => match lit.strip_prefix("0x") {
-                Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad integer {lit}")))?,
-                None => Attrs::as_int(&value)?.cast_unsigned(),
-            },
-            (a, _) => return Err(Error(format!("constant {a:?} is not supported"))),
-        };
+        let bits = Attrs::bits(&value)?;
         match ty {
             Ty::Int(w) => {
                 let bits = if w < 64 { bits & ((1u64 << w) - 1) } else { bits };
@@ -735,7 +724,7 @@ impl<'b, 'a> A64<'b, 'a> {
             self.literal64(d, &callee);
             return self.set(r, d);
         }
-        let args: Vec<ValueId> = self.body.operands(op).to_vec();
+        let args: Vec<ValueId> = self.body.op(op).operands().to_vec();
         if args.len() > X::ARGS.len() {
             return Err(Error("a call with more than eight arguments".into()));
         }
@@ -748,7 +737,7 @@ impl<'b, 'a> A64<'b, 'a> {
         }
         self.literal64(X::T0, &callee);
         self.put(0xD63F_0000 | X::T0 << 5);
-        if let Some(&r) = self.body.results(op).first() {
+        if let Some(&r) = self.body.op(op).results().first() {
             self.set(r, X::ARGS[0])?;
         }
         Ok(())

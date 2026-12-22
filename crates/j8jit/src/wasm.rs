@@ -1833,9 +1833,9 @@ impl WasmTier for WasmJit {
         };
         let mut entries = Vec::new();
         for n in &natives {
-            if !n.relocs.is_empty() {
+            if !n.symbols.is_empty() {
                 if self.log {
-                    std::eprintln!("j8jit: wasm function refers to symbols {:?}", n.relocs);
+                    std::eprintln!("j8jit: wasm function refers to symbols {:?}", n.symbols);
                 }
                 return None;
             }

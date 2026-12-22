@@ -4,7 +4,7 @@ use std::vec::Vec;
 
 use std::format;
 
-use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
+use mliruno::context::{Attribute, BlockId, FloatKind, IntBits, OpId, Type, ValueId};
 use mliruno::format::SsaCfg;
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
@@ -23,7 +23,7 @@ impl Interval {
     const PSEUDO: [&str; 3] = [Template::HOLE, Template::SLOT, Template::JUMP];
 
     fn clobbers(ssa: &SsaCfg<'_>, op: OpId) -> bool {
-        ssa.name(op) == "llvm.call" && !Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
+        ssa.op(op).name() == "llvm.call" && !Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok()).is_some_and(|c| Self::PSEUDO.iter().any(|p| c.starts_with(p)))
     }
 
     pub fn of(ssa: &SsaCfg<'_>, blocks: &[BlockId]) -> Result<Vec<Interval>, Error> {
@@ -48,20 +48,20 @@ impl Interval {
         };
         for (bi, &b) in blocks.iter().enumerate() {
             start[bi] = pos;
-            for &a in ssa.args(b) {
+            for &a in ssa.block(b).args() {
                 let k = define(a, pos, &mut index, &mut values, &mut def, &mut used);
                 defs[bi].push(k);
             }
-            for op in ssa.block_ops(b) {
+            for op in ssa.block(b).ops() {
                 pos += 1;
-                for &r in ssa.results(op) {
+                for &r in ssa.op(op).results() {
                     let k = define(r, pos, &mut index, &mut values, &mut def, &mut used);
                     defs[bi].push(k);
                 }
                 if Self::clobbers(ssa, op) {
                     calls.push(pos);
                 }
-                succs[bi] = ssa.successors(op).iter().filter_map(|s| block_at.get(s).copied()).collect();
+                succs[bi] = ssa.op(op).successors().iter().filter_map(|s| block_at.get(s).copied()).collect();
             }
             end[bi] = pos;
             pos += 1;
@@ -72,9 +72,9 @@ impl Interval {
             for &k in &defs[bi] {
                 seen[k as usize] = u32::try_from(bi).unwrap_or(u32::MAX);
             }
-            for op in ssa.block_ops(b) {
+            for op in ssa.block(b).ops() {
                 at += 1;
-                for &v in ssa.operands(op) {
+                for &v in ssa.op(op).operands() {
                     let k = *index.get(&v).ok_or_else(|| Error("a value defined outside the function".into()))?;
                     used[k as usize] = used[k as usize].max(at);
                     let local = seen[k as usize] == u32::try_from(bi).unwrap_or(u32::MAX) && def[k as usize] < at;
@@ -137,7 +137,7 @@ impl Interval {
         }
         let mut out = Vec::with_capacity(n);
         for (k, &value) in values.iter().enumerate() {
-            let float = matches!(ssa.value_type(value), Type::Float(FloatKind::F64));
+            let float = matches!(ssa.value(value).ty(), Type::Float(FloatKind::F64));
             let first = calls.partition_point(|&c| c <= lo[k]);
             let across_call = calls.get(first).is_some_and(|&c| c < hi[k]);
             out.push(Interval { value, lo: lo[k], hi: hi[k], float, across_call });
@@ -158,26 +158,26 @@ impl Template {
     pub const JUMP: &str = "jump.";
 
     pub fn callee(ssa: &SsaCfg<'_>, op: OpId) -> Option<String> {
-        (ssa.name(op) == "llvm.call").then(|| Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok().map(String::from))).flatten()
+        (ssa.op(op).name() == "llvm.call").then(|| Attrs::get(ssa, op, "callee").as_ref().and_then(|a| Attrs::as_symbol(a).ok().map(String::from))).flatten()
     }
 
     pub fn slots(ssa: &SsaCfg<'_>, f: OpId) -> Option<BTreeMap<ValueId, String>> {
-        ssa.op(f).attr(Self::ATTR)?;
-        let region = ssa.regions(f)[0];
-        let frame = ssa.blocks(region).first().and_then(|b| ssa.args(*b).get(1).copied());
+        Attrs::get(ssa, f, Self::ATTR)?;
+        let region = ssa.op(f).regions()[0];
+        let frame = ssa.region(region).blocks().first().and_then(|b| ssa.block(*b).args().get(1).copied());
         let mut slots: BTreeMap<ValueId, String> = BTreeMap::new();
-        for &b in ssa.blocks(region) {
-            for op in ssa.block_ops(b) {
+        for &b in ssa.region(region).blocks() {
+            for op in ssa.block(b).ops() {
                 let virt = match Self::callee(ssa, op) {
                     Some(c) if c.starts_with(Self::SLOT) => Some(c),
-                    _ => match (ssa.name(op), ssa.operands(op).first(), ssa.operands(op).get(1)) {
+                    _ => match (ssa.op(op).name(), ssa.op(op).operands().first(), ssa.op(op).operands().get(1)) {
                         ("llvm.add", Some(&a), Some(o)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.add", Some(o), Some(&a)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.inttoptr", Some(a), _) => slots.get(a).cloned(),
                         _ => None,
                     },
                 };
-                if let (Some(name), Some(&r)) = (virt, ssa.results(op).first()) {
+                if let (Some(name), Some(&r)) = (virt, ssa.op(op).results().first()) {
                     slots.insert(r, name);
                 }
             }
@@ -188,7 +188,7 @@ impl Template {
     pub fn stencils(ssa: &SsaCfg<'_>) -> Vec<(String, OpId)> {
         let mut out = Vec::new();
         for f in Self::functions(ssa) {
-            if ssa.op(f).attr(Self::ATTR).is_some()
+            if Attrs::get(ssa, f, Self::ATTR).is_some()
                 && let Some(name) = Attrs::name(ssa, f)
             {
                 out.push((name, f));
@@ -202,12 +202,12 @@ impl Template {
         let mut out = Vec::new();
         let mut blocks = std::vec![ssa.top()];
         while let Some(block) = blocks.pop() {
-            for op in ssa.block_ops(block) {
-                match ssa.name(op) {
+            for op in ssa.block(block).ops() {
+                match ssa.op(op).name() {
                     "llvm.func" => out.push(op),
                     "builtin.module" => {
-                        for &r in ssa.regions(op) {
-                            blocks.extend(ssa.blocks(r).iter().rev());
+                        for &r in ssa.op(op).regions() {
+                            blocks.extend(ssa.region(r).blocks().iter().rev());
                         }
                     }
                     _ => {}
@@ -255,7 +255,7 @@ pub trait Predicate: Sized + Copy + 'static {
     fn at(ssa: &SsaCfg<'_>, op: OpId) -> Result<Self, Error> {
         match Attrs::get(ssa, op, "predicate") {
             Some(a @ Attribute::Int { .. }) => Self::of(Attrs::as_int(&a)?),
-            _ => Err(Error(format!("{} without a predicate", ssa.name(op)))),
+            _ => Err(Error(format!("{} without a predicate", ssa.op(op).name()))),
         }
     }
 
@@ -308,7 +308,7 @@ pub struct Attrs;
 impl Attrs {
     /// A property or a discardable attribute by name.
     pub fn get<'a>(ssa: &SsaCfg<'a>, op: OpId, name: &str) -> Option<Attribute<'a>> {
-        ssa.op(op).prop_or_attr(name)
+        ssa.op(op).data().prop_or_attr(ssa.interners(), name).cloned()
     }
 
     /// An `llvm.func`'s `sym_name`.
@@ -321,9 +321,18 @@ impl Attrs {
 
     pub fn as_int(a: &Attribute<'_>) -> Result<i64, Error> {
         match a {
-            Attribute::Int { lit, .. } => lit.parse::<i64>().map_err(|_| Error(format!("bad integer {lit}"))),
+            Attribute::Int { value, .. } => value.value().and_then(|v| i64::try_from(v).ok()).ok_or_else(|| Error(format!("{value:?} does not fit 64 bits"))),
             Attribute::Bool(b) => Ok(i64::from(*b)),
             a => Err(Error(format!("{a:?} is not an integer"))),
+        }
+    }
+
+    /// The bits of an `llvm.mlir.constant`: an integer of up to 64 bits, or a float as its 64-bit pattern.
+    pub fn bits(a: &Attribute<'_>) -> Result<u64, Error> {
+        match a {
+            Attribute::Float { value, .. } => value.to_f64().map(f64::to_bits).ok_or_else(|| Error(format!("bad float {value:?}"))),
+            Attribute::Int { value: IntBits::Big(v), .. } if v.width <= 64 => v.as_u64().ok_or_else(|| Error(format!("bad integer {v:?}"))),
+            a => Self::as_int(a).map(i64::cast_unsigned),
         }
     }
 

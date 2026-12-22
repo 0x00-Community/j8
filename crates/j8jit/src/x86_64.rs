@@ -32,8 +32,8 @@ impl X86_64Emit {
     pub fn emit(&self, ssa: &SsaCfg<'_>) -> Result<Vec<X86_64Code>, Error> {
         let mut out = Vec::new();
         for f in Template::functions(ssa) {
-            if let Some(&region) = ssa.regions(f).first()
-                && !ssa.blocks(region).is_empty()
+            if let Some(&region) = ssa.op(f).regions().first()
+                && !ssa.region(region).blocks().is_empty()
             {
                 out.push(X86_64Code::of(ssa, f)?);
             }
@@ -291,21 +291,21 @@ impl X86_64Code {
 impl<'b, 'a> Lower<'b, 'a> {
     fn new(body: &'b SsaCfg<'a>, f: OpId) -> Result<Self, Error> {
         let stencil = Stenciled::of(body, f);
-        let region = body.regions(f)[0];
-        let blocks: Vec<BlockId> = body.blocks(region).to_vec();
+        let region = body.op(f).regions()[0];
+        let blocks: Vec<BlockId> = body.region(region).blocks().to_vec();
         let mut widest_copy = 0usize;
         for &block in &blocks {
-            for op in body.block_ops(block) {
-                if !body.regions(op).is_empty() {
-                    return Err(Error(format!("{} has regions", body.name(op))));
+            for op in body.block(block).ops() {
+                if !body.op(op).regions().is_empty() {
+                    return Err(Error(format!("{} has regions", body.op(op).name())));
                 }
-                widest_copy = widest_copy.max(body.operands(op).len());
+                widest_copy = widest_copy.max(body.op(op).operands().len());
             }
         }
         let mut intervals = crate::live::Interval::of(body, &blocks)?;
         let mut fixed = BTreeMap::new();
         if let Some(st) = &stencil {
-            let args = body.args(blocks[0]);
+            let args = body.block(blocks[0]).args();
             if args.len() != 2 {
                 return Err(Error("a stencil takes the context and the frame".into()));
             }
@@ -411,13 +411,13 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn kind(&self, v: ValueId) -> Result<Kind, Error> {
-        Kind::of(self.body.value_type(v))
+        Kind::of(self.body.value(v).ty())
     }
 
     fn function(&mut self, f: OpId) -> Result<(), Error> {
         let body = self.body;
-        let region = body.regions(f)[0];
-        let blocks: Vec<BlockId> = body.blocks(region).to_vec();
+        let region = body.op(f).regions()[0];
+        let blocks: Vec<BlockId> = body.region(region).blocks().to_vec();
         if self.stencil.is_some() {
             return self.stencil_body(&blocks);
         }
@@ -438,7 +438,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             self.asm.store64(Gpr::Rbp, at, r);
         }
         let (mut ints, mut floats) = (0usize, 0u8);
-        for &arg in body.args(blocks[0]) {
+        for &arg in body.block(blocks[0]).args() {
             let at = self.slot(arg)?;
             match self.kind(arg)? {
                 Kind::Int(_) => {
@@ -455,7 +455,7 @@ impl<'b, 'a> Lower<'b, 'a> {
         }
         for &block in &blocks {
             self.blocks.insert(block, self.asm.here());
-            for op in body.block_ops(block) {
+            for op in body.block(block).ops() {
                 self.op(op)?;
             }
         }
@@ -470,7 +470,7 @@ impl<'b, 'a> Lower<'b, 'a> {
         let body = self.body;
         for &block in blocks {
             self.blocks.insert(block, self.asm.here());
-            for op in body.block_ops(block) {
+            for op in body.block(block).ops() {
                 self.op(op)?;
             }
         }
@@ -503,11 +503,11 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn operand(&self, op: OpId, i: usize) -> Result<ValueId, Error> {
-        self.body.operands(op).get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body.name(op))))
+        self.body.op(op).operands().get(i).copied().ok_or_else(|| Error(format!("{} needs operand {i}", self.body.op(op).name())))
     }
 
     fn result(&self, op: OpId) -> Result<(ValueId, Loc), Error> {
-        let r = *self.body.results(op).first().ok_or_else(|| Error(format!("{} has no result", self.body.name(op))))?;
+        let r = *self.body.op(op).results().first().ok_or_else(|| Error(format!("{} has no result", self.body.op(op).name())))?;
         Ok((r, self.slot(r)?))
     }
 
@@ -538,12 +538,12 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn op(&mut self, op: OpId) -> Result<(), Error> {
         let body = self.body;
-        if let Some(&r) = body.results(op).first()
+        if let Some(&r) = body.op(op).results().first()
             && self.frame_slot(r).is_some()
         {
             return Ok(());
         }
-        let name: &str = body.name(op);
+        let name: &str = body.op(op).name();
         match name {
             "llvm.mlir.constant" => self.constant(op),
             "llvm.mlir.zero" | "llvm.mlir.undef" | "llvm.mlir.poison" => {
@@ -589,18 +589,7 @@ impl<'b, 'a> Lower<'b, 'a> {
     fn constant(&mut self, op: OpId) -> Result<(), Error> {
         let (r, at) = self.result(op)?;
         let value = Attrs::get(self.body, op, "value").ok_or_else(|| Error("llvm.mlir.constant without a value".into()))?;
-        let bits: u64 = match (&value, self.kind(r)?) {
-            (Attribute::Bool(b), _) => u64::from(*b),
-            (Attribute::Float { lit, .. }, Kind::F64) => match lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
-                Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad float {lit}")))?,
-                None => lit.parse::<f64>().map_err(|_| Error(format!("bad float {lit}")))?.to_bits(),
-            },
-            (Attribute::Int { lit, .. }, _) => match lit.strip_prefix("0x") {
-                Some(h) => u64::from_str_radix(h, 16).map_err(|_| Error(format!("bad integer {lit}")))?,
-                None => Attrs::as_int(&value)?.cast_unsigned(),
-            },
-            (a, _) => return Err(Error(format!("constant {a:?} is not supported"))),
-        };
+        let bits = Attrs::bits(&value)?;
         let bits = match self.kind(r)? {
             Kind::Int(w) if w < 64 => bits & ((1u64 << w) - 1),
             _ => bits,
@@ -789,7 +778,7 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn int_to_float(&mut self, op: OpId) -> Result<(), Error> {
         let (_, at) = self.result(op)?;
-        let signed = self.body.name(op) == "llvm.sitofp";
+        let signed = self.body.op(op).name() == "llvm.sitofp";
         self.int(Gpr::Rax, self.operand(op, 0)?, signed)?;
         self.asm.rr(Some(0xf2), true, &[0x0f, 0x2a], 0, Gpr::Rax as u8);
         self.putsd(at, 0);
@@ -831,7 +820,7 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn store(&mut self, op: OpId) -> Result<(), Error> {
         let (v, p) = (self.operand(op, 0)?, self.operand(op, 1)?);
-        let bytes = Kind::size(self.body.value_type(v))?;
+        let bytes = Kind::size(self.body.value(v).ty())?;
         let sv = self.slot(v)?;
         self.get64(Gpr::Rax, sv);
         match self.frame_slot(p) {
@@ -856,7 +845,7 @@ impl<'b, 'a> Lower<'b, 'a> {
         };
         let size = i64::from(Kind::size(&elem).map_err(|_| Error(format!("getelementptr over {elem:?} is not supported")))?);
         let raw: Vec<i64> = match Attrs::get(self.body, op, "rawConstantIndices") {
-            Some(Attribute::DenseArray { values, .. }) => values.iter().map(|v| v.parse::<i64>().map_err(|_| Error(format!("bad index {v}")))).collect::<Result<_, _>>()?,
+            Some(Attribute::DenseArray { values, .. }) => values.to_vec(),
             _ => return Err(Error("getelementptr without indices".into())),
         };
         let [index] = raw[..] else { return Err(Error("getelementptr with more than one index is not supported".into())) };
@@ -898,7 +887,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             }
         }
         let (mut ints, mut floats) = (0usize, 0u8);
-        let args: Vec<ValueId> = self.body.operands(op).to_vec();
+        let args: Vec<ValueId> = self.body.op(op).operands().to_vec();
         for v in args {
             let at = self.slot(v)?;
             match self.kind(v)? {
@@ -921,7 +910,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             self.relocs.push(X86_64Reloc { offset, symbol: callee });
         }
         self.asm.bytes(&[0xff, 0xd0]);
-        if let Some(&r) = self.body.results(op).first() {
+        if let Some(&r) = self.body.op(op).results().first() {
             let at = self.slot(r)?;
             match self.kind(r)? {
                 Kind::Int(bits) => self.put_int(at, bits),
@@ -932,7 +921,7 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn pass(&mut self, values: &[ValueId], to: BlockId) -> Result<(), Error> {
-        let args: Vec<ValueId> = self.body.args(to).to_vec();
+        let args: Vec<ValueId> = self.body.block(to).args().to_vec();
         if self.stencil.is_some() && !values.is_empty() {
             return Err(Error("a stencil passes no block arguments".into()));
         }
@@ -958,18 +947,18 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 
     fn branch(&mut self, op: OpId) -> Result<(), Error> {
-        let to = *self.body.successors(op).first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
-        let values: Vec<ValueId> = self.body.operands(op).to_vec();
+        let to = *self.body.op(op).successors().first().ok_or_else(|| Error("llvm.br without a successor".into()))?;
+        let values: Vec<ValueId> = self.body.op(op).operands().to_vec();
         self.pass(&values, to)?;
         self.jump_to(None, to);
         Ok(())
     }
 
     fn cond_branch(&mut self, op: OpId) -> Result<(), Error> {
-        let succ: Vec<BlockId> = self.body.successors(op).to_vec();
+        let succ: Vec<BlockId> = self.body.op(op).successors().to_vec();
         let [t, f] = succ[..] else { return Err(Error("llvm.cond_br needs two successors".into())) };
-        let sizes: Vec<usize> = self.body.group_sizes(op, Part::Operands).iter().map(|&n| n as usize).collect();
-        let ops: Vec<ValueId> = self.body.operands(op).to_vec();
+        let sizes: Vec<usize> = self.body.op(op).group_sizes(Part::Operands).iter().map(|&n| n as usize).collect();
+        let ops: Vec<ValueId> = self.body.op(op).operands().to_vec();
         let (nt, nf) = (sizes.get(1).copied().unwrap_or(0), sizes.get(2).copied().unwrap_or(0));
         let cond = self.slot(ops[0])?;
         self.get64(Gpr::Rax, cond);
@@ -986,13 +975,13 @@ impl<'b, 'a> Lower<'b, 'a> {
 
     fn ret(&mut self, op: OpId) -> Result<(), Error> {
         if let Some(st) = self.stencil.as_mut() {
-            if !self.body.operands(op).is_empty() {
+            if !self.body.op(op).operands().is_empty() {
                 return Err(Error("a stencil returns nothing".into()));
             }
             st.ends.push(self.asm.jump(None));
             return Ok(());
         }
-        if let Some(&v) = self.body.operands(op).first() {
+        if let Some(&v) = self.body.op(op).operands().first() {
             let at = self.slot(v)?;
             match self.kind(v)? {
                 Kind::Int(_) => self.get64(Gpr::Rax, at),
