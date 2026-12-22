@@ -492,8 +492,8 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         self.a.try_charge_external(bytes)
     }
 
-    fn hold(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
-        self.a.try_charge_held(bytes)
+    fn has_room(&self, bytes: usize) -> bool {
+        self.a.has_heap_room(bytes)
     }
 }
 

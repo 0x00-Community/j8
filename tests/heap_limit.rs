@@ -441,3 +441,79 @@ fn wasm_arrays_count() {
         });
     }
 }
+
+/// Structures of 4000 bytes, one after another without a loop or a call where a guest would be stopped: they exceed twice the limit by 1 MiB at most, and may come as near to it.
+#[test]
+fn small_wasm_objects_exceed_the_limit_by_a_known_amount() {
+    const MIB: usize = 1 << 20;
+    const EACH: usize = 4000;
+    let made = |bytes: usize| {
+        let module = wasm(&format!(r#"(module (type $s (struct {})) (func (export "f") {}))"#, "(field i64)".repeat(EACH / 8), "(drop (struct.new_default $s))".repeat(bytes / EACH)));
+        format!("new WebAssembly.Instance(new WebAssembly.Module({module})).exports.f()")
+    };
+    // Beside the fields there are the header of each and what the realm holds. Interpreted only: compiled code makes them with the same function, and compiling as many in a row takes minutes
+    let (within, beyond) = (made(2 * LIMIT - 4 * MIB), made(2 * LIMIT + MIB));
+    limited(false, None, |js| {
+        let r = run(js, &within, ScriptKind::Classic);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(matches!(run(js, &beyond, ScriptKind::Classic), Err(Error::Terminated)));
+        assert!(run(js, "0", ScriptKind::Classic).is_ok(), "the loop stays usable");
+        assert!(js.heap_used() < LIMIT, "{}", js.heap_used());
+    });
+}
+
+/// Whether there is a limit or not, an array longer than there can be is a trap.
+#[test]
+fn a_wasm_array_too_long_is_a_trap_without_a_limit() {
+    let module = wasm(
+        r#"(module (type $a (array (mut i8))) (type $r (array (mut anyref))) (type $v (array (mut v128)))
+            (func (export "bytes") (param i32) (drop (array.new_default $a (local.get 0))))
+            (func (export "refs") (param i32) (drop (array.new $r (ref.null any) (local.get 0))))
+            (func (export "vectors") (param i32) (drop (array.new_default $v (local.get 0)))))"#,
+    );
+    let text = format!(
+        "{{ const e = new WebAssembly.Instance(new WebAssembly.Module({module})).exports;
+            for (const f of [e.bytes, e.refs, e.vectors]) for (const n of [2 ** 32 - 1, 2 ** 31, 2 ** 28, 2 ** 27 + 1]) {{
+                let said = ''; try {{ f(n) }} catch (e) {{ said = e.name + ': ' + e.message }}
+                if (said !== 'RuntimeError: no memory for an object') throw n + said;
+            }}
+            e.bytes(1000); e.refs(1000); e.vectors(1000) }}"
+    );
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            js.set_heap_limit(None, None);
+            let r = run(js, &text, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+        });
+    }
+}
+
+/// Fields follow their object as words: those of 16 bytes among others keep their value, wherever they come and whatever is made and collected meanwhile.
+#[test]
+fn vectors_in_wasm_objects_stay_what_they_are() {
+    let module = wasm(
+        r#"(module (type $s (struct (field $a i32) (field $v (mut v128)) (field $r (mut anyref)) (field $b i64) (field $w (mut v128)) (field $c i8)))
+                (type $l (array (mut v128))) (global $s (mut (ref null $s)) (ref.null $s)) (global $l (mut (ref null $l)) (ref.null $l))
+            (func (export "make") (param $n i64)
+                (global.set $l (array.new $l (i64x2.splat (local.get $n)) (i32.const 5)))
+                (global.set $s (struct.new $s (i32.const 7) (i64x2.splat (local.get $n)) (global.get $l) (i64.const -9) (i64x2.replace_lane 1 (i64x2.splat (local.get $n)) (i64.const 11)) (i32.const 200)))
+                (array.set $l (global.get $l) (i32.const 3) (struct.get $s $w (global.get $s))))
+            (func (export "read") (param $n i64) (result i32)
+                (i32.and (i32.and (i32.and
+                    (i64x2.all_true (i64x2.eq (struct.get $s $v (global.get $s)) (i64x2.splat (local.get $n))))
+                    (i64x2.all_true (i64x2.eq (array.get $l (ref.cast (ref $l) (struct.get $s $r (global.get $s))) (i32.const 3)) (struct.get $s $w (global.get $s)))))
+                    (i32.and (i64.eq (i64x2.extract_lane 1 (struct.get $s $w (global.get $s))) (i64.const 11)) (i64.eq (struct.get $s $b (global.get $s)) (i64.const -9))))
+                    (i32.and (i32.eq (struct.get $s $a (global.get $s)) (i32.const 7)) (i32.eq (struct.get_u $s $c (global.get $s)) (i32.const 200))))))"#,
+    );
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            assert!(run(js, &format!("globalThis.e = new WebAssembly.Instance(new WebAssembly.Module({module})).exports"), ScriptKind::Classic).is_ok());
+            for n in 1..20 {
+                assert!(run(js, &format!("e.make({n}n)"), ScriptKind::Classic).is_ok());
+                js.reclaimer().collect(|| ());
+                let r = run(js, &format!("{{ let k = []; for (let i = 0; i < 2000; i++) k.push({{ i }}); if (e.read({n}n) !== 1) throw {n} }}"), ScriptKind::Classic);
+                assert!(r.is_ok(), "jit {jit}: {n}: {:?}", r.err());
+            }
+        });
+    }
+}

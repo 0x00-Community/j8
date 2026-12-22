@@ -1,10 +1,11 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use j8bytecode::{Constant, Insn, Op, WasmRefType, WasmStorageType, WasmValType};
 use j8framework::paragc::WORD_POINTER_MIN;
-use j8framework::{Collect, ExternalCharge, IsoCell, Mutation, ScopeLocal, WordSlot};
+use j8framework::{Collect, ExternalCharge, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 
 use super::entity::{Ptr, WasmInstance, WasmTag};
 use super::types::{Field, Hierarchy, Layout};
@@ -20,6 +21,17 @@ const SHORT_MASK: u64 = 0xffff;
 const EXCEPTION: u32 = u32::MAX;
 pub const BOX: u32 = u32::MAX - 1;
 
+/// The fields that are references, outside the heap; counted from [`WasmObject::CHARGED_FROM`] bytes on, and fewer take no more room for that.
+#[derive(Collect)]
+#[collect(no_drop)]
+enum Refs<'scope> {
+    Few(Box<[WordSlot<'scope>]>),
+    Many(Box<(Box<[WordSlot<'scope>]>, Static<ExternalCharge>)>),
+}
+
+const _: () = assert!(size_of::<Refs<'_>>() == size_of::<Box<[WordSlot<'_>]>>());
+
+/// A structure, an array, an exception or a boxed number. Its fields that are no references follow it, as words the collector need not look at.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct WasmObject<'scope> {
@@ -27,11 +39,9 @@ pub struct WasmObject<'scope> {
     len: u32,
     aux: WordSlot<'scope>,
     js: WordSlot<'scope>,
-    refs: Box<[WordSlot<'scope>]>,
-    data: Box<[IsoCell<u64>]>,
-    /// For the bytes of the two, when they are many
-    #[collect(require_static)]
-    charge: Option<ExternalCharge>,
+    refs: Refs<'scope>,
+    /// How many follow
+    words: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,39 +107,54 @@ impl<'scope> WasmObject<'scope> {
     }
 
     pub fn boxed(&self) -> u64 {
-        self.data.first().map_or(0, IsoCell::get)
+        self.data().first().map_or(0, IsoCell::get)
     }
 
     pub fn boxed_value(mc: &Mutation<'scope>, bits: u64) -> u64 {
-        Ptr::of(mc.alloc(Self { head: BOX, len: 0, aux: WordSlot::new(0), js: WordSlot::new(0), refs: Box::new([]), data: Box::new([IsoCell::new(bits)]), charge: None }))
+        let boxed = Self { head: BOX, len: 0, aux: WordSlot::new(0), js: WordSlot::new(0), refs: Refs::Few(Box::new([])), words: 1 };
+        Ptr::of(mc.gc_scope().alloc_tail(boxed, size_of::<u64>(), |tail| _ = tail.write_copy_of_slice(&bits.to_ne_bytes())))
     }
 
-    /// Below this many bytes an object's fields are not charged: a charge costs more than making it, and the heap counts the rest of the object, which is as large.
+    /// Below this many bytes references are not charged: a charge costs more than making the object, and the heap counts the rest of that, which is about as large.
     const CHARGED_FROM: usize = 128;
+    /// From here on an object is made only when there is room for it. Smaller ones are looked at together (see [`WasmStore::makes`]).
+    const ASKED_FROM: usize = 4096;
+    /// The most bytes the fields of an object may take, whatever the limit is.
+    const MOST: usize = 1 << 30;
 
-    /// The bytes that `n` elements of `layout` take.
-    fn bytes(n: u32, layout: &Layout) -> usize {
-        let each = layout.refs as usize * size_of::<WordSlot<'scope>>() + layout.words as usize * size_of::<u64>();
-        (n.max(1) as usize).saturating_mul(each)
+    /// How many references and words `n` elements of `layout` have.
+    fn size(n: u32, layout: &Layout) -> Option<(usize, usize)> {
+        let n = n.max(1) as usize;
+        Some((n.checked_mul(layout.refs as usize)?, n.checked_mul(layout.words as usize)?))
     }
 
-    fn cells<T>(n: usize, make: impl Fn() -> T) -> Option<Box<[T]>> {
-        let mut cells = Vec::new();
-        cells.try_reserve_exact(n).ok()?;
-        cells.extend(core::iter::repeat_with(make).take(n));
-        Some(cells.into_boxed_slice())
-    }
-
-    /// None when the system has no memory for its fields.
-    fn make(mc: &Mutation<'scope>, head: u32, aux: u64, len: u32, layout: &Layout, charge: Option<ExternalCharge>) -> Option<u64> {
-        let n = len.max(1) as usize;
-        let refs = Self::cells((layout.refs as usize).checked_mul(n)?, || WordSlot::new(0))?;
-        let data = Self::cells((layout.words as usize).checked_mul(n)?, || IsoCell::new(0))?;
-        Some(Ptr::of(mc.alloc(Self { head, len, aux: WordSlot::new(aux), js: WordSlot::new(0), refs, data, charge })))
+    /// None when there is no memory for its fields. `charge` is for the references.
+    fn make(mc: &Mutation<'scope>, head: u32, aux: u64, len: u32, (refs, words): (usize, usize), charge: Option<ExternalCharge>) -> Option<u64> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(refs).ok()?;
+        slots.extend(core::iter::repeat_with(|| WordSlot::new(0)).take(refs));
+        let slots = slots.into_boxed_slice();
+        let refs = match charge {
+            None => Refs::Few(slots),
+            Some(charge) => Refs::Many(Box::new((slots, Static(charge)))),
+        };
+        let object = Self { head, len, aux: WordSlot::new(aux), js: WordSlot::new(0), refs, words };
+        mc.gc_scope().try_alloc_tail(object, words.checked_mul(size_of::<u64>())?, |tail| tail.fill(MaybeUninit::new(0))).ok().map(|o| Ptr::of(o))
     }
 
     pub fn exception(mc: &Mutation<'scope>, tag: ScopeLocal<'scope, WasmTag<'scope>>, layout: &Layout) -> u64 {
-        Self::make(mc, EXCEPTION, Ptr::of(tag), 1, layout, None).expect("memory for a few words")
+        Self::size(1, layout).and_then(|size| Self::make(mc, EXCEPTION, Ptr::of(tag), 1, size, None)).expect("memory for a few words")
+    }
+
+    fn refs(&self) -> &[WordSlot<'scope>] {
+        match &self.refs {
+            Refs::Few(refs) => refs,
+            Refs::Many(charged) => &charged.0,
+        }
+    }
+
+    fn data(&self) -> &[IsoCell<u64>] {
+        unsafe { core::slice::from_raw_parts((&raw const *self).wrapping_add(1).cast(), self.words) }
     }
 
     fn at(f: Field, i: u32, layout: &Layout) -> usize {
@@ -139,27 +164,27 @@ impl<'scope> WasmObject<'scope> {
     pub fn read(&self, f: Field, i: u32, layout: &Layout) -> (u64, u128) {
         let at = Self::at(f, i, layout);
         if f.is_ref {
-            (self.refs[at].get(), 0)
+            (self.refs()[at].get(), 0)
         } else if f.is_vector() {
-            let (lo, hi) = (self.data[at].get(), self.data[at + 1].get());
+            let (lo, hi) = (self.data()[at].get(), self.data()[at + 1].get());
             (lo, u128::from(lo) | (u128::from(hi) << u64::BITS))
         } else {
-            (self.data[at].get(), 0)
+            (self.data()[at].get(), 0)
         }
     }
 
     pub fn write(&self, mc: &Mutation<'scope>, f: Field, i: u32, layout: &Layout, (s, v): (u64, u128)) {
         let at = Self::at(f, i, layout);
         match f.storage {
-            _ if f.is_ref => self.refs[at].set(mc.gc_scope(), s),
-            WasmStorageType::I8 => self.data[at].set(s & BYTE_MASK),
-            WasmStorageType::I16 => self.data[at].set(s & SHORT_MASK),
-            WasmStorageType::Val(WasmValType::I32 | WasmValType::F32) => self.data[at].set(s & u64::from(u32::MAX)),
+            _ if f.is_ref => self.refs()[at].set(mc.gc_scope(), s),
+            WasmStorageType::I8 => self.data()[at].set(s & BYTE_MASK),
+            WasmStorageType::I16 => self.data()[at].set(s & SHORT_MASK),
+            WasmStorageType::Val(WasmValType::I32 | WasmValType::F32) => self.data()[at].set(s & u64::from(u32::MAX)),
             WasmStorageType::Val(WasmValType::V128) => {
-                self.data[at].set(u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0));
-                self.data[at + 1].set(u64::try_from(v >> u64::BITS).unwrap_or(0));
+                self.data()[at].set(u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0));
+                self.data()[at + 1].set(u64::try_from(v >> u64::BITS).unwrap_or(0));
             }
-            WasmStorageType::Val(_) => self.data[at].set(s),
+            WasmStorageType::Val(_) => self.data()[at].set(s),
         }
     }
 }
@@ -220,9 +245,16 @@ impl Objects<'_, '_, '_> {
 
     /// A new object of `n` elements, all zero or null; a trap when the heap's limit has no room for it, or the system.
     fn alloc(&mut self, id: u32, n: u32, layout: &Layout) -> Result<u64, WasmTrap> {
-        let (mc, bytes) = (self.store.mc, WasmObject::bytes(n, layout));
-        let charge = if bytes < WasmObject::CHARGED_FROM { None } else { Some(self.store.host.hold(mc, bytes).ok_or(WasmTrap::OutOfMemory)?) };
-        WasmObject::make(mc, id, 0, n, layout, charge).ok_or(WasmTrap::OutOfMemory)
+        let mc = self.store.mc;
+        let size @ (refs, words) = WasmObject::size(n, layout).ok_or(WasmTrap::OutOfMemory)?;
+        let held = refs.saturating_mul(size_of::<WordSlot<'_>>());
+        let bytes = held.saturating_add(words.saturating_mul(size_of::<u64>()));
+        if bytes >= WasmObject::ASKED_FROM && (bytes > WasmObject::MOST || !self.store.host.has_room(bytes)) {
+            return Err(WasmTrap::OutOfMemory);
+        }
+        self.store.makes(bytes + size_of::<WasmObject<'_>>())?;
+        let charge = (held >= WasmObject::CHARGED_FROM).then(|| mc.gc_scope().charge_held(held));
+        WasmObject::make(mc, id, 0, n, size, charge).ok_or(WasmTrap::OutOfMemory)
     }
 
     fn array(&self, k: u16) -> (u32, Field) {

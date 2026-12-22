@@ -223,9 +223,9 @@ pub trait WasmHost<'scope> {
         Some(mc.gc_scope().charge_external(bytes))
     }
 
-    /// As `charge`, for bytes an object of the guest's is about to take.
-    fn hold(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
-        Some(mc.gc_scope().charge_held(bytes))
+    /// Whether the host's heap limit has room for an object of `bytes`.
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
     }
 }
 
@@ -257,11 +257,13 @@ pub struct WasmStore<'a, 'scope> {
     /// What other threads stop running code by.
     stop: Option<&'a Termination>,
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
+    /// Bytes of objects made since the host last looked at the heap
+    made: usize,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx(), made: 0 }
     }
 
     /// Has code look at `stop` every `WasmCtx::CHUNK` instructions, at a call or a back edge (see `WasmHost::halted`).
@@ -281,6 +283,19 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn settle(&mut self) {
         let n = self.ctx.take_used();
         self.host.spent(n);
+    }
+
+    /// How many bytes of objects are made until the host looks at the heap, however few instructions they take: a guest exceeds the limit by no more.
+    const LOOKED_AT: usize = 1 << 20;
+
+    /// An object of `bytes` is about to be made.
+    fn makes(&mut self, bytes: usize) -> Result<(), WasmTrap> {
+        self.made = self.made.saturating_add(bytes);
+        if self.made < Self::LOOKED_AT {
+            return Ok(());
+        }
+        self.made = 0;
+        self.spent()
     }
 
     #[cold]
