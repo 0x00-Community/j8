@@ -285,3 +285,36 @@ fn regexp_literals_in_two_realms() {
         assert_eq!(b.text(&vb), "3|ab|g|i|true");
     });
 }
+
+/// A pattern nested as deeply as the engine takes is not wrapped (see `Program` in regexp.rs), and a sticky one of it matches only where it stands all the same.
+#[test]
+fn a_sticky_regex_as_deep_as_the_engine_takes_stays_where_it_stands() {
+    let script = r"
+        const nested = (n) => '(?:'.repeat(n) + '(b)' + ')'.repeat(n);
+        const takes = (n) => { try { new RegExp(nested(n)); return true; } catch { return false; } };
+        let n = 1;
+        while (n < 100000 && takes(n * 2)) n *= 2;
+        for (let step = n; step >= 1; step = step >> 1) if (takes(n + step)) n += step;
+        const seen = new Set();
+        for (let depth = n - 3; depth <= n; depth++) {
+            for (const s of ['abab', 'éböb']) {
+                const at = (flags, i) => { const r = new RegExp(nested(depth), flags); r.lastIndex = i; return r; };
+                const show = (r, v) => JSON.stringify(v) + '@' + r.lastIndex;
+                const all = [];
+                for (const i of [0, 1, 5]) for (const flags of ['y', 'gy', 'uy']) {
+                    for (const f of [(r) => r.test(s), (r) => r.exec(s)?.index ?? null, (r) => s.replace(r, 'x').length, (r) => s.replace(r, '<$1>').length, (r) => s.match(r)?.length ?? null, (r) => s.search(r), (r) => s.split(r).length]) {
+                        const r = at(flags, i);
+                        all.push(show(r, f(r)));
+                    }
+                }
+                seen.add(all.join());
+            }
+        }
+        [n > 10, takes(n + 1), seen.size, [...seen][0]].join(' ')";
+    let want = "true false 1 ";
+    let got = eval(script);
+    assert!(got.starts_with(want), "{got}");
+    let near =
+        eval(&script.replace("depth = n - 3", "depth = 1").replace("depth <= n", "depth <= 1").replace("[n > 10, takes(n + 1), seen.size, [...seen][0]].join(' ')", "'true false 1 ' + [...seen][0]"));
+    assert_eq!(got, near, "as one that is not deep");
+}
