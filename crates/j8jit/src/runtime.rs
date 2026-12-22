@@ -180,6 +180,7 @@ sysv! {
 fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
+    jit.reach(ctx.epoch);
     let (h, n) = jit.call(id);
     let mut buf = [0u64; ARGS_WORDS];
     if n > 4 {
@@ -313,6 +314,10 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             0
         }
         Helper::LoadGlobal(f, pc, inside_typeof) => exe.jit_global_load(a, f, pc as usize, inside_typeof)?.bits(),
+        Helper::StoreGlobal(f, pc) => {
+            exe.jit_global_store(a, f, pc as usize, v(0))?;
+            0
+        }
         Helper::GlobalProbe(k) => {
             let (f, _, pc, expect) = jit.site(k);
             let v = exe.jit_global_load(a, f, pc as usize, false)?;
@@ -403,8 +408,9 @@ sysv! {
 fn deopt(ctx: *mut Ctx, id: u64, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
+    jit.reach(ctx.epoch);
     let d = jit.deopt(id);
-    jit.learn(&d);
+    jit.learn(&d, ctx.budget != BUDGET_CHUNK);
     let (exe, a) = unsafe { ctx.parts() };
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
@@ -499,6 +505,7 @@ sysv! {
 fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
+    jit.reach(ctx.epoch);
     let (exe, a) = unsafe { ctx.parts() };
     let (f, t, args) = unsafe { (val(callee), val(this), [val(a0), val(a1), val(a2)]) };
     if let Some(c) = f.as_object().and_then(|o| o.closure()) {

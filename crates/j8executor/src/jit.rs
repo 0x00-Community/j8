@@ -314,10 +314,12 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     }
 
     /// The running frame returned `v` at its `return` instruction `pc`: the interpreter runs that instruction with
-    /// `v` in its register.
+    /// `v` in its register. The other registers still hold what they did when machine code took over; nothing reads
+    /// them again, so they are cleared: a collection before that instruction would keep what they refer to.
     pub fn returned(&mut self, pc: usize, v: Value<'scope>) {
         let f = *self.st.f();
         let w = unsafe { f.loaded.get() }.func.code.insns[pc];
+        self.st.regs[f.base..f.top].fill(Value::Undefined);
         self.st.regs[f.base + usize::from(w.a())] = v;
         let top = self.st.f_mut();
         top.pc = pc;
@@ -453,6 +455,14 @@ impl Executor<'_> {
         let name = Self::name_at(l, k);
         self.global_load(a, l.prepared().global_ic(pc), name, inside_typeof)
     }
+
+    /// Stores `v` in the global that the store at `pc` of `f` names.
+    pub fn jit_global_store<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, v: Value<'scope>) -> Result<(), Error> {
+        let l = self.function(f);
+        let w = l.func.code.insns[pc];
+        let name = Self::name_at(l, w.imm32() as usize);
+        self.global_store(a, l.prepared().global_ic(pc), name, v, w.op() == Some(Op::StoreGlobal))
+    }
 }
 
 impl Executor<'_> {
@@ -489,10 +499,6 @@ impl Executor<'_> {
     pub(crate) fn tier_osr<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>, count: u32, at: usize) -> Result<bool, Error> {
         let Some(t) = &self.tier else { return Ok(false) };
         if count < t.threshold() {
-            return Ok(false);
-        }
-        let l: &Loaded = unsafe { st.f().loaded.get() };
-        if l.id.0 == l.base + j8bytecode::Unit::MAIN {
             return Ok(false);
         }
         let raw = self.raw_frame(a.stop);

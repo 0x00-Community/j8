@@ -1,5 +1,6 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -200,6 +201,16 @@ impl<'e> Act<'e> {
     }
 }
 
+/// What the builder reads of the realm a function runs in.
+#[derive(Clone, Copy)]
+pub struct Realm<'e> {
+    /// Where slot `i` of the global object, or of the script scope, lies in its store.
+    pub paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>,
+    pub directs: &'e [Direct],
+    /// The shape of the global object.
+    pub global: Option<ShapeKey>,
+}
+
 pub(super) struct Restart;
 
 /// What a graph is built from.
@@ -215,8 +226,7 @@ struct Js<'e, 'p> {
     exe: &'e Executor<'p>,
     hints: &'e Hints,
     root: FuncId,
-    paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>,
-    directs: &'e [Direct],
+    realm: Realm<'e>,
 }
 
 pub struct Builder<'e, 'p> {
@@ -227,6 +237,8 @@ pub struct Builder<'e, 'p> {
     keep: Vec<ShapeKey>,
     codes: Vec<FuncId>,
     cfgs: BTreeMap<u32, Rc<Cfg>>,
+    /// The globals each function stores.
+    stores: BTreeMap<u32, Rc<BTreeSet<String>>>,
     widen: Widen,
     instances: u32,
     pub(super) cur: Option<B>,
@@ -253,8 +265,8 @@ pub(super) type R<T> = Result<T, Reject>;
 
 impl<'e, 'p> Builder<'e, 'p> {
     /// The graph of a JavaScript function.
-    pub fn build(exe: &'e Executor<'p>, hints: &'e Hints, root: FuncId, kind: Kind, paths: &'e dyn Fn(bool, usize) -> Option<j8framework::StorePath>, directs: &'e [Direct], log: bool) -> R<Built> {
-        Self::rounds(Source::Js(Js { exe, hints, root, paths, directs }), kind, log)
+    pub fn build(exe: &'e Executor<'p>, hints: &'e Hints, root: FuncId, kind: Kind, realm: Realm<'e>, log: bool) -> R<Built> {
+        Self::rounds(Source::Js(Js { exe, hints, root, realm }), kind, log)
     }
 
     fn rounds(source: Source<'e, 'p>, kind: Kind, log: bool) -> R<Built> {
@@ -271,6 +283,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 keep: Vec::new(),
                 codes: Vec::new(),
                 cfgs: BTreeMap::new(),
+                stores: BTreeMap::new(),
                 widen,
                 instances: 0,
                 cur: None,
@@ -1875,6 +1888,9 @@ impl<'e, 'p> Builder<'e, 'p> {
             let c = self.prop_cell(p, fb.slot);
             self.emit(Op::StoreCell(c, Self::prop_off(fb.slot), w), Rep::None);
             Self::stored(st);
+            if fb.shape == self.js().realm.global {
+                self.global_stored(st);
+            }
             return Ok(());
         }
         self.generic_set(act, st, obj, name, v, store, pc)
@@ -1967,7 +1983,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let CallSeen::Native(native) = act.js().call(pc) else { return None };
         let native = u64::try_from(native).ok()?;
         let arity = u8::try_from(arity).ok()?;
-        self.js().directs.iter().copied().find(|d| d.native == native && d.arity == arity)
+        self.js().realm.directs.iter().copied().find(|d| d.native == native && d.arity == arity)
     }
 
     #[expect(clippy::too_many_arguments, reason = "a call's parts")]
@@ -2612,6 +2628,10 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let v = self.global(act, st, w.imm32() as usize, pc, op == Bc::LoadGlobalTypeof)?;
                 Self::set_reg(st, d, v)?;
             }
+            Bc::StoreGlobal | Bc::StoreGlobalSloppy => {
+                let v = Self::reg(st, d)?;
+                self.store_global(act, st, w.imm32() as usize, v, pc);
+            }
             Bc::GetNamed => {
                 let obj = Self::reg(st, a)?;
                 let v = self.get_named(act, st, obj, usize::from(b), pc)?;
@@ -2668,6 +2688,75 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     /// Global `#name`, read by the instruction at `pc` through its global feedback.
+    /// Whether the function stores the global `name`.
+    fn stores(&mut self, act: &Act<'e>, name: usize) -> bool {
+        let f = act.js();
+        let all = self.stores.entry(act.id.0).or_insert_with(|| {
+            let stores = (0..f.len()).map(|pc| f.insn(pc)).filter(|w| matches!(w.op(), Some(Bc::StoreGlobal | Bc::StoreGlobalSloppy)));
+            Rc::new(stores.map(|w| String::from(f.name(w.imm32() as usize))).collect())
+        });
+        all.contains(f.name(name))
+    }
+
+    /// Where the global that the instruction at `pc` names lies, by its feedback: an address and an offset, and whether it
+    /// can be written. The shapes of the objects that hold globals are checked.
+    fn global_cell(&mut self, act: &Act<'e>, st: &St, name: usize, pc: usize) -> Option<(V, i32, bool)> {
+        if self.hint(act.id, pc) & HINT_GENERIC != 0 {
+            return None;
+        }
+        let fb = act.js().global(pc)?;
+        let path = if fb.slot < Layout::INLINE_PROPS { None } else { Some((self.js().realm.paths)(fb.global.is_some(), fb.slot)?) };
+        if self.log {
+            std::eprintln!("global {} slot {} in global {} path {:?}", act.js().name(name), fb.slot, fb.global.is_some(), path);
+        }
+        let mut holder = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
+        self.keep(fb.scope);
+        let fs = self.state(act, st, pc);
+        self.emit(Op::CheckShape(holder, fb.scope, fs), Rep::None);
+        if fb.global.is_some() {
+            holder = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
+            self.keep(fb.global);
+            self.emit(Op::CheckShape(holder, fb.global, fs), Rep::None);
+        }
+        let Some(path) = path else { return Some((holder, Self::prop_off(fb.slot), fb.writable)) };
+        let mut p = self.emit(Op::LoadPtr(holder, Self::off(Layout::OBJECT_STORE)), Rep::Ptr);
+        let head = self.emit(Op::LoadRaw(p, 0), Rep::Word);
+        let want = self.word(path.head as u64);
+        let same = self.emit(Op::CmpWord(Cond::Eq, head, want), Rep::Bool);
+        self.emit(Op::Check(same, true, fs), Rep::None);
+        for k in &path.kids {
+            p = self.emit(Op::LoadPtr(p, Self::off(*k)), Rep::Ptr);
+        }
+        Some((p, Self::off(path.cell), fb.writable))
+    }
+
+    fn global_stored(&mut self, st: &mut St) {
+        self.emit(Op::GlobalStored, Rep::None);
+        st.heap.known.retain(|f| !matches!(f, Fact::Global(..)));
+    }
+
+    fn store_global(&mut self, act: &Act<'e>, st: &mut St, name: usize, v: V, pc: usize) {
+        let v = self.materialize(st, v, None);
+        match self.global_cell(act, st, name, pc) {
+            Some((base, off, true)) => {
+                let w = self.word_of(v);
+                self.emit(Op::StoreCell(base, off, w), Rep::None);
+                Self::stored(st);
+                self.global_stored(st);
+            }
+            _ => {
+                self.flush(st);
+                let w = self.word_of(v);
+                let fs = self.state(act, st, pc);
+                self.emit(Op::Call(Helper::StoreGlobal(act.id, u32::try_from(pc).unwrap_or(0)), vec![w], Some(fs)), Rep::None);
+                Self::forget(st);
+                // A setter may have run, or the store been to a binding that keeps something else.
+                return;
+            }
+        }
+        st.heap.known.push(Fact::Global(act.id.0, u32::try_from(name).unwrap_or(0), v));
+    }
+
     fn global(&mut self, act: &Act<'e>, st: &mut St, name: usize, pc: usize, typeof_: bool) -> R<V> {
         if self.hint(act.id, pc) & HINT_GENERIC == 0 {
             let nk = u32::try_from(name).unwrap_or(0);
@@ -2677,7 +2766,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             }) {
                 return Ok(v);
             }
-            if !typeof_ {
+            // A cached value is good until some global is stored: in a function that stores this one, never for long.
+            if !typeof_ && !self.stores(act, name) {
                 let k = u32::try_from(self.g.globals.len()).unwrap_or(0);
                 self.g.globals.push((act.id, nk, u32::try_from(pc).unwrap_or(0)));
                 let fs = self.state(act, st, pc);
@@ -2686,49 +2776,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return Ok(v);
             }
         }
-        let fb = act.js().global(pc);
-        if !typeof_
-            && let Some(fb) = fb
-            && self.hint(act.id, pc) & HINT_GENERIC == 0
-        {
-            let path = if fb.slot < Layout::INLINE_PROPS { None } else { (self.js().paths)(fb.global.is_some(), fb.slot) };
-            if self.log {
-                std::eprintln!("global {} slot {} in global {} path {:?}", act.js().name(name), fb.slot, fb.global.is_some(), path);
-            }
-            if fb.slot < Layout::INLINE_PROPS || path.is_some() {
-                let scope = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
-                let fs = self.state(act, st, pc);
-                let s = fb.scope;
-                self.keep(s);
-                self.emit(Op::CheckShape(scope, s, fs), Rep::None);
-                let holder = match &fb.global {
-                    Some(g) => {
-                        let global = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
-                        let fs = self.state(act, st, pc);
-                        let s = Some(*g);
-                        self.keep(s);
-                        self.emit(Op::CheckShape(global, s, fs), Rep::None);
-                        global
-                    }
-                    None => scope,
-                };
-                let key = act.js().name(name);
-                let Some(path) = path else {
-                    let v = self.emit(Op::LoadWord(holder, Self::prop_off(fb.slot)), Rep::Word);
-                    return Ok(self.guard_lazy(act, st, v, key, pc));
-                };
-                let mut p = self.emit(Op::LoadPtr(holder, Self::off(Layout::OBJECT_STORE)), Rep::Ptr);
-                let head = self.emit(Op::LoadRaw(p, 0), Rep::Word);
-                let want = self.word(path.head as u64);
-                let same = self.emit(Op::CmpWord(Cond::Eq, head, want), Rep::Bool);
-                let fs = self.state(act, st, pc);
-                self.emit(Op::Check(same, true, fs), Rep::None);
-                for k in &path.kids {
-                    p = self.emit(Op::LoadPtr(p, Self::off(*k)), Rep::Ptr);
-                }
-                let v = self.emit(Op::LoadWord(p, Self::off(path.cell)), Rep::Word);
-                return Ok(self.guard_lazy(act, st, v, key, pc));
-            }
+        if !typeof_ && let Some((base, off, _)) = self.global_cell(act, st, name, pc) {
+            let v = self.emit(Op::LoadWord(base, off), Rep::Word);
+            return Ok(self.guard_lazy(act, st, v, act.js().name(name), pc));
         }
         if self.log {
             std::eprintln!("global {} slow (feedback {})", act.js().name(name), act.js().global(pc).is_some());

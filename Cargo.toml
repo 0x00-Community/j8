@@ -161,6 +161,16 @@ path = "tests/jit_typeof.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "globals"
+path = "tests/globals.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_top_level"
+path = "tests/jit_top_level.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_lazy"
 path = "tests/jit_lazy.rs"
 required-features = ["jit"]
@@ -258,7 +268,7 @@ j8jit = { version = "=0.7.0", path = "crates/j8jit" }
 j8ir = { version = "=0.7.0", path = "crates/j8ir" }
 j8graph = { version = "=0.7.0", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.0", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.18", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
+mliruno = { version = "=0.3.19", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"

@@ -526,6 +526,13 @@ impl<'g> Lower<'g> {
                 self.define(v, &format!("llvm.select {out}, {boxed}, {inline} : i1, i64"));
             }
             Op::Poll(fs) => self.poll(*fs, host)?,
+            // The runtime takes the epoch over whenever it is called, and gives out later ones.
+            Op::GlobalStored => {
+                let epoch = self.shared(Shared::EPOCH);
+                let one = self.int(Rep::I64, 1);
+                let next = self.temp(&format!("llvm.add {epoch}, {one} : i64"));
+                self.set_shared(Shared::EPOCH, &next);
+            }
             Op::Enter(fs) => self.enter(*fs, host)?,
             Op::Global(k, _, fs) => self.global(v, *k, *fs, host)?,
             Op::Call(h, args, fs) => self.helper(v, *h, args, *fs, host)?,

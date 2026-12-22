@@ -86,6 +86,8 @@ pub enum Helper {
     StoreCell,
     /// Global load by the instruction at a pc of a function, inside `typeof` or not.
     LoadGlobal(FuncId, u32, bool),
+    /// Global store by the instruction at a pc of a function.
+    StoreGlobal(FuncId, u32),
     GlobalProbe(u32),
     Binary(j8framework::BinaryOp),
     Concat,
@@ -121,6 +123,7 @@ impl Helper {
                 | Helper::LooseEquals
                 | Helper::InstanceOf
                 | Helper::LoadGlobal(..)
+                | Helper::StoreGlobal(..)
                 | Helper::GlobalProbe(_)
                 | Helper::Binary(_)
                 | Helper::Concat
@@ -136,7 +139,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }
@@ -185,6 +188,8 @@ pub enum Op {
     Enter(Fs),
     Global(u32, Option<FuncId>, Fs),
     Poll(Fs),
+    /// A global was stored in place: what is cached of globals (`Shared::epoch`) no longer holds.
+    GlobalStored,
     Jump(B),
     Branch(V, B, B),
     Return(V, u32),
@@ -223,6 +228,7 @@ impl Op {
             | Op::Callee
             | Op::CtxField(_)
             | Op::Poll(_)
+            | Op::GlobalStored
             | Op::Enter(_)
             | Op::Global(..)
             | Op::Jump(_)
@@ -286,6 +292,7 @@ impl Op {
             | Op::Callee
             | Op::CtxField(_)
             | Op::Poll(_)
+            | Op::GlobalStored
             | Op::Enter(_)
             | Op::Global(..)
             | Op::Jump(_)
@@ -383,7 +390,7 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
             Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
@@ -581,6 +588,7 @@ impl Graph {
                     Op::StoreCellAddr(..) => "StoreCellAddr",
                     Op::Untag(_) => "Untag",
                     Op::Poll(_) => "Poll",
+                    Op::GlobalStored => "GlobalStored",
                     Op::Enter(_) => "Enter",
                     Op::Return(..) => "Return",
                     Op::Deopt(_) => "Deopt",
