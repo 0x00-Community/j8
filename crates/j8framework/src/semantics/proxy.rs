@@ -1,7 +1,7 @@
 use crate::ValueKind;
 use alloc::vec::Vec;
 
-use crate::property::validate;
+use super::property::validate;
 use crate::{Descriptor, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

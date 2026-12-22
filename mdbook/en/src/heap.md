@@ -1,7 +1,7 @@
 # Heap and GC: built on paragc
 
 j8's heap is [paragc](https://crates.io/crates/paragc), and j8 **uses only its public interface** (`ScopeLocal` /
-`Slot` / `Handle` / `Scope` / `ScopeGlobal` / `Weak`), never its internals. `j8framework/src/gc.rs` adds what a JS
+`Slot` / `Handle` / `Scope` / `ScopeGlobal` / `Weak`), never its internals. `j8framework/src/storage/gc.rs` adds what a JS
 engine needs on top.
 
 ## paragc

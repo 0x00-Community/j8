@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::ScopeLocal;
 
-use crate::ops::index_of_str;
+use crate::index_of_str;
 use crate::{Error, ErrorKind, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug)]

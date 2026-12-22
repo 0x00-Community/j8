@@ -1,4 +1,4 @@
-use crate::gc::{Collect, ScopeLocal, Trace, Tracer, gc_from_raw};
+use crate::{Collect, ScopeLocal, Trace, Tracer, gc_from_raw};
 
 use crate::{JsBigInt, JsObject, JsString, JsSymbol};
 

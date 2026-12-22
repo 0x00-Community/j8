@@ -1,696 +1,22 @@
+//! Objects.
+
+use super::buffer::{ArgumentsMap, BufferData, ElementKind, ViewData};
+use super::collection::{Collection, Shift};
+use super::coroutine::{Coroutine, Reaction, Settled};
+use super::function::{Bound, Closure, Native, NativeClosure};
+use super::host::HostData;
+use super::iterator::{IterKind, IteratorHelper, IteratorState};
+use super::primitive::{JsString, JsSymbol, RegExpData};
+use super::property::{Property, Slot};
 use crate::ValueKind;
+use crate::{CellMut, CellRef, Collect, GcCell, GcSlot, Mutation, ScopeLocal};
+use crate::{Key, Value};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
-
 use core::ops::{Deref, DerefMut};
 
-use crate::{CellMut, CellRef, Collect, GcCell, GcSlot, Mutation, ScopeLocal, ValueCell};
-
-use crate::{Backing, Error, FuncId, Key, Scope, Value};
-
-pub type JsString<'scope> = ScopeLocal<'scope, crate::text::JsStr<'scope>>;
-
-#[derive(Debug, Collect)]
-#[collect(require_static)]
-pub struct SymbolData {
-    pub description: Option<Box<str>>,
-    pub private: bool,
-}
-
-pub type JsSymbol<'scope> = ScopeLocal<'scope, SymbolData>;
-
-#[derive(Debug, Collect)]
-#[collect(require_static)]
-pub struct BigIntData(pub num_bigint::BigInt);
-
-pub type JsBigInt<'scope> = ScopeLocal<'scope, BigIntData>;
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct RegExpData<'scope> {
-    pub source: JsString<'scope>,
-    pub flags: JsString<'scope>,
-    pub compiled: ScopeLocal<'scope, crate::Static<Box<dyn core::any::Any + Send + Sync>>>,
-    pub legacy: bool,
-}
-
-#[derive(Clone, Copy, Collect)]
-#[collect(no_drop)]
-pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
-
 pub type JsObject<'scope> = ScopeLocal<'scope, Object<'scope>>;
-
-pub type JsEnv<'scope> = ScopeLocal<'scope, Env<'scope>>;
-
-pub type NativeFn = for<'scope, 'x> fn(&mut Scope<'scope, 'x>, Value<'scope>, &[Value<'scope>]) -> Result<Value<'scope>, Error>;
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub struct Env<'scope> {
-    slots: EnvSlots<'scope>,
-    pub parent: Option<JsEnv<'scope>>,
-    #[collect(require_static)]
-    pub shape: Option<ShapeId>,
-    pub extension: Option<JsObject<'scope>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShapeId(pub u32);
-
-const INLINE_SLOTS: usize = 4;
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-#[repr(C, u8)]
-enum EnvSlots<'scope> {
-    Inline { len: u8, cells: [ValueCell<'scope>; INLINE_SLOTS] },
-    Boxed(Box<[ValueCell<'scope>]>),
-}
-
-impl<'scope> EnvSlots<'scope> {
-    fn new(n: usize, mut init: impl FnMut(usize) -> Value<'scope>) -> Self {
-        match u8::try_from(n) {
-            Ok(len) if n <= INLINE_SLOTS => Self::Inline { len, cells: core::array::from_fn(|i| ValueCell::new(if i < n { init(i) } else { Value::Undefined })) },
-            _ => Self::Boxed((0..n).map(|i| ValueCell::new(init(i))).collect()),
-        }
-    }
-
-    #[inline]
-    fn cells(&self) -> &[ValueCell<'scope>] {
-        match self {
-            Self::Inline { len, cells } => &cells[..usize::from(*len)],
-            Self::Boxed(b) => b,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct ContextShape {
-    pub kind: ContextKind,
-    pub names: Box<[ContextName]>,
-}
-
-#[derive(Debug)]
-pub struct ContextName {
-    pub name: SmallStr,
-    pub constant: bool,
-    pub lexical: bool,
-    pub parameter: Option<u16>,
-    pub function_name: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ContextKind {
-    #[default]
-    Function,
-    Block,
-    Catch,
-    With,
-    Script,
-    Eval,
-    Module,
-}
-
-impl ContextShape {
-    pub fn slot(&self, name: &str) -> Option<(usize, &ContextName)> {
-        self.names.iter().enumerate().find(|(_, n)| *n.name == *name)
-    }
-}
-
-impl<'scope> Env<'scope> {
-    pub(crate) const SLOTS_OFFSET: usize = core::mem::offset_of!(Env<'static>, slots);
-    pub(crate) const PARENT_OFFSET: usize = core::mem::offset_of!(Env<'static>, parent);
-
-    pub fn new(slots: Vec<Value<'scope>>, parent: Option<JsEnv<'scope>>) -> Self {
-        let n = slots.len();
-        let mut values = slots.into_iter();
-        Self { slots: EnvSlots::new(n, |_| values.next().unwrap_or_default()), parent, shape: None, extension: None }
-    }
-
-    pub fn context(n: usize, init: Value<'scope>, parent: Option<JsEnv<'scope>>, shape: Option<ShapeId>, extension: Option<JsObject<'scope>>) -> Self {
-        Self { slots: EnvSlots::new(n, |_| init), parent, shape, extension }
-    }
-
-    pub fn len(&self) -> usize {
-        self.slots.cells().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.cells().is_empty()
-    }
-
-    pub fn alloc(self, mc: &Mutation<'scope>) -> JsEnv<'scope> {
-        mc.alloc(self)
-    }
-
-    #[inline]
-    pub fn load(&self, i: usize) -> Value<'scope> {
-        self.slots.cells()[i].get()
-    }
-
-    pub fn values(&self) -> Vec<Value<'scope>> {
-        self.slots.cells().iter().map(ValueCell::get).collect()
-    }
-
-    #[inline]
-    pub fn set(env: JsEnv<'scope>, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) {
-        env.get().slots.cells()[i].set(mc, v);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct Closure<'scope> {
-    pub func: FuncId,
-    pub env: Option<JsEnv<'scope>>,
-    pub code: Option<Code>,
-}
-
-impl<'scope> Closure<'scope> {
-    pub fn new(func: FuncId, env: Option<JsEnv<'scope>>) -> Self {
-        Self { func, env, code: None }
-    }
-}
-
-#[derive(Debug)]
-pub struct FunctionInfo {
-    pub name: SmallStr,
-    pub length: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Code(usize);
-
-impl Code {
-    pub fn new(handle: crate::Handle<'_, impl crate::Trace>) -> Self {
-        Self(handle.id())
-    }
-
-    pub fn id(self) -> usize {
-        self.0
-    }
-
-    pub unsafe fn from_id(id: usize) -> Self {
-        Self(id)
-    }
-
-    fn erased<'scope>(self) -> crate::Handle<'scope, crate::Erased> {
-        unsafe { paragc::Handle::from_id(self.0) }
-    }
-
-    #[inline]
-    pub unsafe fn info<'e>(self) -> &'e FunctionInfo {
-        unsafe { self.get() }
-    }
-
-    #[inline]
-    pub unsafe fn get<'e, T>(self) -> &'e T {
-        unsafe { &*self.erased().get().as_ptr().cast::<T>() }
-    }
-}
-
-unsafe impl crate::Trace for Code {
-    fn trace(&self, t: &mut crate::Tracer<'_>) {
-        self.erased().trace(t);
-    }
-
-    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
-        self.trace(t);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Slot<'scope> {
-    Data(Value<'scope>),
-    Accessor { get: Option<JsObject<'scope>>, set: Option<JsObject<'scope>> },
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-pub struct Accessor<'scope> {
-    pub get: Option<JsObject<'scope>>,
-    pub set: Option<JsObject<'scope>>,
-}
-
-impl<'scope> Slot<'scope> {
-    pub fn encode(self, mc: &Mutation<'scope>) -> Value<'scope> {
-        match self {
-            Slot::Data(v) => v,
-            Slot::Accessor { get, set } => Value::accessor(mc.alloc(Accessor { get, set })),
-        }
-    }
-
-    pub fn decode(v: Value<'scope>) -> Self {
-        match v.as_accessor() {
-            Some(a) => Slot::Accessor { get: a.get().get, set: a.get().set },
-            None => Slot::Data(v),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct Property<'scope> {
-    pub slot: Slot<'scope>,
-    pub enumerable: bool,
-    pub writable: bool,
-    pub configurable: bool,
-}
-
-impl<'scope> Property<'scope> {
-    pub fn data(v: Value<'scope>) -> Self {
-        Self { slot: Slot::Data(v), enumerable: true, writable: true, configurable: true }
-    }
-
-    pub fn hidden(v: Value<'scope>) -> Self {
-        Self { enumerable: false, ..Self::data(v) }
-    }
-
-    pub fn value(&self) -> Option<Value<'scope>> {
-        match self.slot {
-            Slot::Data(v) => Some(v),
-            Slot::Accessor { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Collect)]
-#[collect(require_static)]
-pub struct Native {
-    pub f: NativeFn,
-    pub constructor: bool,
-    pub forward: Forward,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Forward {
-    #[default]
-    No,
-    Call,
-    Apply,
-}
-
-impl Native {
-    pub fn function(f: NativeFn) -> Self {
-        Self { f, constructor: false, forward: Forward::No }
-    }
-
-    pub fn constructor(f: NativeFn) -> Self {
-        Self { f, constructor: true, forward: Forward::No }
-    }
-}
-
-impl fmt::Debug for Native {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Native")
-    }
-}
-
-const _: () = assert!(core::mem::offset_of!(Native, f) == 0);
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub struct Bound<'scope> {
-    pub target: Value<'scope>,
-    pub this: Value<'scope>,
-    pub args: Vec<Value<'scope>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
-#[collect(require_static)]
-pub enum IterKind {
-    Values,
-    Keys,
-    Entries,
-}
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub enum IteratorState<'scope> {
-    Array { target: Option<Value<'scope>>, index: usize, kind: IterKind },
-    String { s: JsString<'scope>, pos: usize },
-}
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub struct Suspended<'scope> {
-    pub closure: Value<'scope>,
-    pub params: Vec<Value<'scope>>,
-    pub regs: Vec<Value<'scope>>,
-    pub context: Option<JsEnv<'scope>>,
-    pub continuation: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
-#[collect(require_static)]
-pub enum CoroutineState {
-    Suspended,
-    Running,
-    Completed,
-}
-
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub struct Coroutine<'scope> {
-    pub state: CoroutineState,
-    pub frame: Suspended<'scope>,
-    pub mode: crate::Resume,
-    pub input: Value<'scope>,
-    pub waiting: Waiting<'scope>,
-    pub settlement: Settlement<'scope>,
-    pub promise: Option<JsObject<'scope>>,
-    pub requests: Option<alloc::collections::VecDeque<Request<'scope>>>,
-}
-
-impl<'scope> Coroutine<'scope> {
-    pub fn new(closure: Value<'scope>, promise: Option<JsObject<'scope>>, async_generator: bool) -> Self {
-        Self {
-            state: CoroutineState::Running,
-            frame: Suspended { closure, params: Vec::new(), regs: Vec::new(), context: None, continuation: 0 },
-            mode: crate::Resume::Next,
-            input: Value::Undefined,
-            waiting: Waiting::Nothing,
-            settlement: Settlement::Nothing,
-            promise,
-            requests: async_generator.then(alloc::collections::VecDeque::new),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Waiting<'scope> {
-    Nothing,
-    Await(Value<'scope>),
-    Yield(Value<'scope>),
-    Return,
-    Rethrow,
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Settlement<'scope> {
-    Nothing,
-    Resolved(Value<'scope>),
-    Rejected(Value<'scope>),
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct Request<'scope> {
-    pub mode: crate::Resume,
-    pub value: Value<'scope>,
-    pub promise: JsObject<'scope>,
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Settled<'scope> {
-    Pending,
-    Fulfilled(Value<'scope>),
-    Rejected(Value<'scope>),
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Reaction<'scope> {
-    Then { on_fulfilled: Value<'scope>, on_rejected: Value<'scope>, capability: Option<Capability<'scope>> },
-    Await { coroutine: JsObject<'scope> },
-    Host { hook: HostHook<'scope> },
-}
-
-pub struct HostReaction(pub Box<HostReactionFn>);
-
-pub type HostReactionFn = dyn for<'g, 'x> FnOnce(&mut crate::Scope<'g, 'x>, Value<'g>, bool) -> Result<(), crate::Error> + Send + Sync;
-
-impl HostReaction {
-    pub fn new(f: impl for<'g, 'x> FnOnce(&mut crate::Scope<'g, 'x>, Value<'g>, bool) -> Result<(), crate::Error> + Send + Sync + 'static) -> Self {
-        Self(Box::new(f))
-    }
-}
-
-impl core::fmt::Debug for HostReaction {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("HostReaction")
-    }
-}
-
-pub type HostHook<'scope> = ScopeLocal<'scope, crate::Static<j8lockfree::AtomicRefCell<Option<HostReaction>>>>;
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct Capability<'scope> {
-    pub promise: Value<'scope>,
-    pub resolve: Value<'scope>,
-    pub reject: Value<'scope>,
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub enum Job<'scope> {
-    Reaction {
-        reaction: Reaction<'scope>,
-        value: Value<'scope>,
-        rejected: bool,
-    },
-    Thenable {
-        promise: JsObject<'scope>,
-        thenable: Value<'scope>,
-        then: Value<'scope>,
-    },
-    Import {
-        #[collect(require_static)]
-        module: u32,
-        promise: JsObject<'scope>,
-    },
-    Cleanup {
-        registry: JsObject<'scope>,
-        held: Value<'scope>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MapKey {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(u64),
-    String(SmallStr),
-    BigInt(Box<str>),
-    Ref(usize),
-}
-
-impl From<Value<'_>> for MapKey {
-    fn from(v: Value<'_>) -> Self {
-        match v.kind() {
-            ValueKind::Undefined | ValueKind::Uninit => MapKey::Undefined,
-            ValueKind::Null => MapKey::Null,
-            ValueKind::Bool(b) => MapKey::Bool(b),
-            ValueKind::Number(x) if x.is_nan() => MapKey::Number(f64::NAN.to_bits()),
-            ValueKind::Number(x) => MapKey::Number((x + 0.0).to_bits()),
-            ValueKind::String(s) => MapKey::String(crate::SmallStr::from(s.as_str())),
-            ValueKind::BigInt(b) => MapKey::BigInt(alloc::format!("{}", b.0).into()),
-            ValueKind::Symbol(s) => MapKey::Ref(ScopeLocal::as_ptr(s) as usize),
-            ValueKind::Object(o) => MapKey::Ref(ScopeLocal::as_ptr(o).cast::<u8>() as usize),
-        }
-    }
-}
-
-/// Entries are kept in insertion order with deleted ones left as holes, so positions stay put for iterators; once holes are
-/// at least half of them (and more than [`COMPACT_MIN`]) they are compacted. Iterators keep up through eras: an iterator
-/// (or a running forEach) holds the era current when it last looked, and a compaction or clear closes the current era with
-/// the [`Shift`] it made and links it to the next one. An iterator then walks the chain on its next step, shifting its position.
-/// Eras nobody holds any more are garbage: only iterators point at old ones.
-#[derive(Debug)]
-pub struct Collection<'scope> {
-    entries: Vec<Option<(Value<'scope>, Value<'scope>)>>,
-    index: crate::Static<hashbrown::HashMap<MapKey, usize, core::hash::BuildHasherDefault<rustc_hash::FxHasher>>>,
-    pub size: usize,
-    pub weak: bool,
-    table: Option<Box<crate::WeakTable<'scope>>>,
-    era: Option<JsObject<'scope>>,
-}
-
-/// Fewer holes than this are never compacted (small collections churn without moving anything).
-const COMPACT_MIN: usize = 16;
-
-/// What closing an era did to entry positions.
-#[derive(Debug, Default)]
-pub enum Shift {
-    /// The era is still current
-    #[default]
-    Open,
-    /// Every entry was removed
-    Cleared,
-    /// The holes at these positions (ascending) were compacted away
-    Removed(Box<[u32]>),
-}
-
-impl Shift {
-    /// Where position `i` (the next one to look at) is after this shift.
-    fn apply(&self, i: usize) -> usize {
-        match self {
-            Shift::Open => i,
-            Shift::Cleared => 0,
-            Shift::Removed(gone) => i - gone.partition_point(|&g| (g as usize) < i),
-        }
-    }
-}
-
-unsafe impl crate::Trace for Collection<'_> {
-    fn trace(&self, t: &mut crate::Tracer<'_>) {
-        self.entries.trace(t);
-        self.era.trace(t);
-        if let Some(w) = &self.table {
-            w.trace(t);
-        }
-    }
-
-    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
-        crate::Trace::relocate(&mut self.era, t);
-        if let Some(w) = &mut self.table {
-            w.relocate(t);
-        }
-        for (i, entry) in self.entries.iter_mut().enumerate() {
-            let Some((k, v)) = entry else { continue };
-            let old = matches!(k.kind(), ValueKind::Object(_) | ValueKind::Symbol(_)).then(|| MapKey::from(*k));
-            crate::Trace::relocate(k, t);
-            crate::Trace::relocate(v, t);
-            if let Some(old) = old {
-                let new = MapKey::from(*k);
-                if new != old {
-                    self.index.0.remove(&old);
-                    self.index.0.insert(new, i);
-                }
-            }
-        }
-    }
-}
-
-impl<'scope> Collection<'scope> {
-    pub fn new(weak: bool) -> Self {
-        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default), era: None }
-    }
-
-    pub fn weak_table(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
-        self.table.as_deref_mut()
-    }
-
-    pub fn entries(&self) -> &[Option<(Value<'scope>, Value<'scope>)>] {
-        &self.entries
-    }
-
-    pub fn get(&self, key: Value<'scope>) -> Option<Value<'scope>> {
-        let i = *self.index.0.get(&MapKey::from(key))?;
-        self.entries[i].map(|(_, v)| v)
-    }
-
-    pub fn has(&self, key: Value<'scope>) -> bool {
-        self.index.0.contains_key(&MapKey::from(key))
-    }
-
-    pub fn set(&mut self, key: Value<'scope>, value: Value<'scope>) {
-        let key = match key.kind() {
-            ValueKind::Number(x) => Value::Number(x + 0.0),
-            k => k.into(),
-        };
-        match self.index.0.entry(MapKey::from(key)) {
-            hashbrown::hash_map::Entry::Occupied(e) => {
-                let i = *e.get();
-                self.entries[i] = Some((key, value));
-            }
-            hashbrown::hash_map::Entry::Vacant(e) => {
-                e.insert(self.entries.len());
-                self.entries.push(Some((key, value)));
-                self.size += 1;
-            }
-        }
-    }
-
-    pub fn delete(&mut self, mc: &Mutation<'scope>, key: Value<'scope>) -> bool {
-        let Some(i) = self.index.0.remove(&MapKey::from(key)) else { return false };
-        self.entries[i] = None;
-        self.size -= 1;
-        let holes = self.entries.len() - self.size;
-        if holes > COMPACT_MIN && holes * 2 >= self.entries.len() {
-            self.compact(mc);
-        }
-        true
-    }
-
-    pub fn clear(&mut self, mc: &Mutation<'scope>) {
-        self.close_era(mc, Shift::Cleared);
-        self.entries = Vec::new();
-        self.index.0.clear();
-        self.size = 0;
-    }
-
-    fn compact(&mut self, mc: &Mutation<'scope>) {
-        if self.era.is_some() {
-            let gone = self.entries.iter().enumerate().filter(|(_, e)| e.is_none()).map(|(i, _)| u32::try_from(i).unwrap_or(u32::MAX)).collect();
-            self.close_era(mc, Shift::Removed(gone));
-        }
-        self.entries.retain(Option::is_some);
-        if self.entries.capacity() > 4 * self.entries.len().max(COMPACT_MIN) {
-            self.entries.shrink_to(2 * self.entries.len());
-        }
-        for (i, (k, _)) in self.entries.iter().flatten().enumerate() {
-            if let Some(at) = self.index.0.get_mut(&MapKey::from(*k)) {
-                *at = i;
-            }
-        }
-    }
-
-    /// Close the current era (if an iterator ever took one) with `shift` and open the next.
-    fn close_era(&mut self, mc: &Mutation<'scope>, shift: Shift) {
-        let Some(era) = self.era else { return };
-        let next = Self::new_era(mc);
-        era.borrow_mut(mc).kind = ObjectKind::CollectionEra { shift, next: Some(next) };
-        self.era = Some(next);
-    }
-
-    fn new_era(mc: &Mutation<'scope>) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::CollectionEra { shift: Shift::Open, next: None }, ..ObjectData::default() }.alloc(mc)
-    }
-
-    /// The current era, for an iterator or forEach starting now.
-    pub fn era(&mut self, mc: &Mutation<'scope>) -> JsObject<'scope> {
-        *self.era.get_or_insert_with(|| Self::new_era(mc))
-    }
-
-    /// Follow `era` to the current one, shifting position `i` (the next one to look at) through every compaction or clear since.
-    pub fn catch_up(mut era: JsObject<'scope>, mut i: usize) -> (JsObject<'scope>, usize) {
-        loop {
-            let next = match &era.borrow().kind {
-                ObjectKind::CollectionEra { shift, next: Some(next) } => {
-                    i = shift.apply(i);
-                    *next
-                }
-                _ => return (era, i),
-            };
-            era = next;
-        }
-    }
-}
-
-pub type ClosureFn = for<'scope, 'x> fn(&mut Scope<'scope, 'x>, JsObject<'scope>, Value<'scope>, &[Value<'scope>]) -> Result<Value<'scope>, Error>;
-
-#[derive(Collect)]
-#[collect(no_drop)]
-pub struct NativeClosure<'scope> {
-    #[collect(require_static)]
-    pub f: ClosureFn,
-    pub slots: Vec<Value<'scope>>,
-    #[collect(require_static)]
-    pub constructor: bool,
-}
-
-impl fmt::Debug for NativeClosure<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeClosure").field("slots", &self.slots.len()).finish()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Collect)]
 #[collect(no_drop)]
@@ -700,263 +26,6 @@ pub struct ProxyData<'scope> {
     pub callable: bool,
     pub constructor: bool,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
-#[collect(require_static)]
-pub enum HelperKind {
-    Map,
-    Filter,
-    Take,
-    Drop,
-    FlatMap,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
-#[collect(require_static)]
-pub enum HelperState {
-    Start,
-    Suspended,
-    Running,
-    Done,
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct IteratorHelper<'scope> {
-    pub kind: HelperKind,
-    pub state: HelperState,
-    pub underlying: crate::IterRecord<'scope>,
-    pub f: Value<'scope>,
-    pub remaining: f64,
-    pub counter: f64,
-    pub inner: Option<crate::IterRecord<'scope>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
-#[collect(require_static)]
-pub enum ElementKind {
-    Int8,
-    Uint8,
-    Uint8Clamped,
-    Int16,
-    Uint16,
-    Int32,
-    Uint32,
-    Float16,
-    Float32,
-    Float64,
-    BigInt64,
-    BigUint64,
-}
-
-impl ElementKind {
-    pub const ALL: [ElementKind; 12] = [
-        ElementKind::Int8,
-        ElementKind::Uint8,
-        ElementKind::Uint8Clamped,
-        ElementKind::Int16,
-        ElementKind::Uint16,
-        ElementKind::Int32,
-        ElementKind::Uint32,
-        ElementKind::Float16,
-        ElementKind::Float32,
-        ElementKind::Float64,
-        ElementKind::BigInt64,
-        ElementKind::BigUint64,
-    ];
-
-    pub fn size(self) -> usize {
-        match self {
-            ElementKind::Int8 | ElementKind::Uint8 | ElementKind::Uint8Clamped => 1,
-            ElementKind::Int16 | ElementKind::Uint16 | ElementKind::Float16 => 2,
-            ElementKind::Int32 | ElementKind::Uint32 | ElementKind::Float32 => 4,
-            ElementKind::Float64 | ElementKind::BigInt64 | ElementKind::BigUint64 => 8,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            ElementKind::Int8 => "Int8Array",
-            ElementKind::Uint8 => "Uint8Array",
-            ElementKind::Uint8Clamped => "Uint8ClampedArray",
-            ElementKind::Int16 => "Int16Array",
-            ElementKind::Uint16 => "Uint16Array",
-            ElementKind::Int32 => "Int32Array",
-            ElementKind::Uint32 => "Uint32Array",
-            ElementKind::Float16 => "Float16Array",
-            ElementKind::Float32 => "Float32Array",
-            ElementKind::Float64 => "Float64Array",
-            ElementKind::BigInt64 => "BigInt64Array",
-            ElementKind::BigUint64 => "BigUint64Array",
-        }
-    }
-
-    pub fn view_name(self) -> &'static str {
-        match self {
-            ElementKind::Int8 => "Int8",
-            ElementKind::Uint8 | ElementKind::Uint8Clamped => "Uint8",
-            ElementKind::Int16 => "Int16",
-            ElementKind::Uint16 => "Uint16",
-            ElementKind::Int32 => "Int32",
-            ElementKind::Uint32 => "Uint32",
-            ElementKind::Float16 => "Float16",
-            ElementKind::Float32 => "Float32",
-            ElementKind::Float64 => "Float64",
-            ElementKind::BigInt64 => "BigInt64",
-            ElementKind::BigUint64 => "BigUint64",
-        }
-    }
-
-    pub fn is_bigint(self) -> bool {
-        matches!(self, ElementKind::BigInt64 | ElementKind::BigUint64)
-    }
-}
-
-#[derive(Debug, Collect)]
-#[collect(require_static)]
-pub struct BufferData {
-    bytes: Option<Backing>,
-    pub max: Option<usize>,
-    pub shared: bool,
-    immutable: bool,
-    wasm_memory: bool,
-    charge: Option<crate::ExternalCharge>,
-}
-
-impl BufferData {
-    /// A buffer owning `bytes`, counted in its heap's use by `charge` (from [`crate::Scope::charge_external`] for the length of `bytes`) until the buffer is
-    /// collected or detached.
-    pub fn new(bytes: Backing, max: Option<usize>, shared: bool, charge: crate::ExternalCharge) -> Self {
-        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false, charge: Some(charge) }
-    }
-
-    pub fn new_immutable(bytes: Vec<u8>, charge: crate::ExternalCharge) -> Self {
-        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false, charge: Some(charge) }
-    }
-
-    /// A view of a WebAssembly memory, which counts its bytes itself.
-    pub fn for_wasm_memory(bytes: Backing) -> Self {
-        Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, charge: None }
-    }
-
-    pub fn is_detachable(&self) -> bool {
-        !self.shared && !self.immutable && !self.wasm_memory
-    }
-
-    pub fn is_immutable(&self) -> bool {
-        self.immutable
-    }
-
-    pub fn bytes(&self) -> Option<&Backing> {
-        self.bytes.as_ref()
-    }
-
-    pub fn bytes_mut(&mut self) -> Option<&mut Backing> {
-        if self.immutable { None } else { self.bytes.as_mut() }
-    }
-
-    /// Take the bytes out of a detachable buffer, giving back their charge: whoever adopts them charges them again.
-    pub fn detach(&mut self) -> Option<Backing> {
-        if !self.is_detachable() {
-            return None;
-        }
-        self.charge = None;
-        self.bytes.take()
-    }
-
-    /// As [`BufferData::detach`], keeping the charge with the bytes for a new buffer that adopts them in the same heap.
-    pub fn detach_charged(&mut self) -> Option<(Backing, crate::ExternalCharge)> {
-        if !self.is_detachable() || self.bytes.is_none() || self.charge.is_none() {
-            return None;
-        }
-        Some((self.bytes.take()?, self.charge.take()?))
-    }
-
-    /// Make room to resize the bytes to `len` (see [`Backing::reserve`]).
-    pub fn reserve(&mut self, len: usize) -> bool {
-        !self.immutable && self.bytes.as_mut().is_some_and(|b| b.reserve(len))
-    }
-
-    pub fn detach_wasm_memory(&mut self) {
-        if self.wasm_memory {
-            self.bytes = None;
-        }
-    }
-
-    /// Resize the bytes to `len`. `more` is the charge for the bytes it grows by (from [`crate::Scope::charge_external`], none to shrink); shrinking gives
-    /// bytes back. False, and nothing changed, when the bytes cannot take that length (external bytes, a shared memory past its maximum, or no memory for
-    /// more bytes).
-    pub fn resize(&mut self, len: usize, more: crate::ExternalCharge) -> bool {
-        let Some(bytes) = self.bytes.as_mut().filter(|_| !self.immutable) else { return false };
-        if !bytes.resize(len) {
-            return false;
-        }
-        if let Some(charge) = &mut self.charge {
-            charge.merge(more);
-            charge.release(charge.bytes().saturating_sub(len));
-        }
-        true
-    }
-}
-
-#[derive(Clone, Copy, Debug, Collect)]
-#[collect(no_drop)]
-pub struct ViewData<'scope> {
-    pub buffer: JsObject<'scope>,
-    pub offset: usize,
-    pub length: Option<usize>,
-}
-
-#[derive(Clone, Debug, Collect)]
-#[collect(no_drop)]
-pub struct ArgumentsMap<'scope> {
-    pub env: JsEnv<'scope>,
-    pub slots: Vec<Option<u16>>,
-}
-
-pub unsafe trait HostObject<'scope>: Send + Sync + 'scope {
-    fn trace(&self, t: &mut crate::Tracer<'_>);
-
-    fn relocate(&mut self, t: &mut crate::Tracer<'_>);
-
-    fn find(&self, brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>>;
-
-    fn find_mut(&mut self, brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>>;
-}
-
-pub struct Host<'scope>(Box<dyn HostObject<'scope> + 'scope>);
-
-unsafe impl crate::Trace for Host<'_> {
-    fn trace(&self, t: &mut crate::Tracer<'_>) {
-        self.0.trace(t);
-    }
-
-    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
-        self.0.relocate(t);
-    }
-}
-
-impl fmt::Debug for Host<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Host")
-    }
-}
-
-impl<'scope> Host<'scope> {
-    pub fn new(v: impl HostObject<'scope>) -> Self {
-        Self(Box::new(v))
-    }
-
-    pub fn find(&self, brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>> {
-        self.0.find(brand)
-    }
-
-    pub fn find_mut(&mut self, brand: core::any::TypeId) -> Option<core::ptr::NonNull<()>> {
-        self.0.find_mut(brand)
-    }
-}
-
-pub type HostData<'scope> = ScopeLocal<'scope, crate::GcCell<'scope, Host<'scope>>>;
 
 #[derive(Debug, Default, Collect)]
 #[collect(no_drop)]
@@ -1040,8 +109,6 @@ impl ObjectKind<'_> {
         )
     }
 }
-
-pub use crate::text::{HiddenSurrogates, JsStr, MAX_STRING_LENGTH, Pieces, SmallStr, StringTooLong, TextBuilder, Units};
 
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -1199,6 +266,10 @@ impl fmt::Debug for ObjectState<'_> {
     }
 }
 
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
+
 #[derive(Collect)]
 #[repr(C, u8)]
 enum Fast<'scope> {
@@ -1326,14 +397,23 @@ unsafe impl paragc::Shared for Object<'_> {
 }
 
 const _: () = assert!(!core::mem::needs_drop::<Object<'static>>(), "objects need no destructor: sweeping skips them");
+
 const _: () = assert!(core::mem::size_of::<Object<'static>>() == 200);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, proto) == 0);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, elements) == 136);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, sparse_length) == 192);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, class) == 196);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, non_extensible) == 197);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, length_readonly) == 198);
+
 const _: () = assert!(core::mem::offset_of!(Object<'static>, flags) == 199);
+
 const _: () = assert!(Class::ARRAY == 1, "compiled code tests the array bit as bit 32 of the word at the sparse length");
 
 impl fmt::Debug for Object<'_> {
@@ -1586,7 +666,7 @@ impl<'scope> Object<'scope> {
 
     fn bump_if_watched(&self) {
         if self.watched() {
-            crate::store::bump_indexed();
+            crate::bump_indexed();
         }
     }
 
@@ -1704,7 +784,7 @@ impl<'scope> Object<'scope> {
         self.elements.truncate(mc, len);
         let dense = self.elements.len();
         if self.sparse_length() > 0 {
-            self.props.retain(mc, |k| crate::ops::index_of_str(k).is_none_or(|i| i < n));
+            self.props.retain(mc, |k| crate::index_of_str(k).is_none_or(|i| i < n));
         }
         let prev = self.sparse_length();
         let next = if len > dense { n } else { 0 };
@@ -1716,7 +796,7 @@ impl<'scope> Object<'scope> {
 
     pub(crate) fn own_str(&self, mc: &Mutation<'scope>, k: &str) -> Option<Property<'scope>> {
         if self.is_array()
-            && let Some(i) = crate::ops::index_of_str(k)
+            && let Some(i) = crate::index_of_str(k)
             && let Some(v) = self.elements.get(i as usize)
         {
             return Some(Property::data(v));
@@ -1752,7 +832,7 @@ impl<'scope> Object<'scope> {
 
     pub(crate) fn store_str(&self, mc: &Mutation<'scope>, k: &str, prop: Property<'scope>) {
         let plain = prop.enumerable && prop.writable && prop.configurable;
-        let index = if self.is_array() { crate::ops::index_of_str(k) } else { None };
+        let index = if self.is_array() { crate::index_of_str(k) } else { None };
         if let Some(i) = index {
             let (at, n) = (i as usize, self.elements.len());
             let stored = self.get_own(mc, k).is_some();
@@ -1771,7 +851,7 @@ impl<'scope> Object<'scope> {
 
     pub(crate) fn unstore_str(&self, mc: &Mutation<'scope>, k: &str) {
         if self.is_array()
-            && let Some(i) = crate::ops::index_of_str(k)
+            && let Some(i) = crate::index_of_str(k)
             && (i as usize) < self.elements.len()
         {
             self.spill(mc, i as usize);

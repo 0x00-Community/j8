@@ -38,7 +38,7 @@ pub trait Platform: Pool {
 }
 ```
 
-（示意，完整签名见 `j8framework/src/platform.rs`。）
+（示意，完整签名见 `j8framework/src/runtime/platform.rs`。）
 
 ## 叠平台
 

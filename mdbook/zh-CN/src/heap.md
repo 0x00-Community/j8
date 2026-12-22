@@ -1,7 +1,7 @@
 # 堆与 GC：建在 paragc 上
 
 j8 的堆是 [paragc](https://crates.io/crates/paragc)，j8 **只用它的公开接口**（`ScopeLocal` / `Slot` / `Handle` / `Scope` /
-`ScopeGlobal` / `Weak`），不碰它的内部。`j8framework/src/gc.rs` 在上面补 JS 引擎需要的东西。
+`ScopeGlobal` / `Weak`），不碰它的内部。`j8framework/src/storage/gc.rs` 在上面补 JS 引擎需要的东西。
 
 ## paragc 是什么
 

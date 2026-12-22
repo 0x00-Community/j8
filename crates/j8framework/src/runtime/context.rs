@@ -141,7 +141,7 @@ pub struct RegExpLiteralEntry<'scope> {
     #[collect(require_static)]
     pub flags: u16,
     pub compiled: RegExpCompiled<'scope>,
-    pub shared: crate::object::RegExpShared<'scope>,
+    pub shared: crate::RegExpShared<'scope>,
 }
 
 pub type Fast0 = for<'scope, 'x> fn(&mut crate::Scope<'scope, 'x>, Value<'scope>) -> Option<Value<'scope>>;
@@ -412,7 +412,7 @@ impl<'scope> Context<'scope> {
     }
 
     pub fn indexed_fast(&self) -> bool {
-        let stamp = crate::store::indexed_stamp();
+        let stamp = crate::indexed_stamp();
         let cached = self.indexed_cache.load(Ordering::Relaxed);
         if stamp != 0 && stamp < 1 << 63 && cached & ((1 << 63) - 1) == stamp {
             return cached >> 63 != 0;
@@ -424,7 +424,7 @@ impl<'scope> Context<'scope> {
     #[inline(never)]
     fn indexed_refill(&self, stamp: u64) -> bool {
         let clean = self.array_proto.get().anchors_plain_arrays(self.object_proto);
-        if stamp != 0 && stamp < 1 << 63 && crate::store::indexed_stamp() == stamp {
+        if stamp != 0 && stamp < 1 << 63 && crate::indexed_stamp() == stamp {
             self.indexed_cache.store(stamp | (u64::from(clean) << 63), Ordering::Relaxed);
         }
         clean
