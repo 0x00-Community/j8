@@ -463,7 +463,6 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `d = yield* operand`.
-    #[expect(clippy::too_many_lines, reason = "follows V8's VisitYieldStar step by step")]
     pub(super) fn yield_star(&mut self, operand: &'a Expression<'a>, d: Reg) -> Result<(), Error> {
         let asynchronous = self.frame().async_generator;
         let g = self.frame().generator.expect("a generator register");

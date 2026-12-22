@@ -268,7 +268,9 @@ impl Op {
             Op::CallJit(_, c, t, args, _) => {
                 *c = f(*c);
                 *t = f(*t);
-                args.iter_mut().for_each(|x| *x = f(*x));
+                for x in args.iter_mut() {
+                    *x = f(*x);
+                }
             }
         }
     }

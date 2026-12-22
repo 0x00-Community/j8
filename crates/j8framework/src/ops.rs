@@ -279,7 +279,6 @@ impl IndexText {
         let mut start = digits.len();
         loop {
             start -= 1;
-            #[expect(clippy::cast_possible_truncation, reason = "a decimal digit")]
             let d = (i % 10) as u8;
             digits[start] = b'0' + d;
             i /= 10;
@@ -1134,9 +1133,9 @@ impl<'scope> Scope<'scope, '_> {
             _ => (None, None),
         };
         if setter {
-            set = Some(f)
+            set = Some(f);
         } else {
-            get = Some(f)
+            get = Some(f);
         }
         o.borrow_mut(self.mc).store(key, Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
     }

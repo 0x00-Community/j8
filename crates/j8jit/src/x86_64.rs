@@ -438,7 +438,7 @@ impl<'b, 'a> Lower<'b, 'a> {
             self.asm.store64(Gpr::Rbp, at, r);
         }
         let (mut ints, mut floats) = (0usize, 0u8);
-        for &arg in body.args(blocks[0]).iter() {
+        for &arg in body.args(blocks[0]) {
             let at = self.slot(arg)?;
             match self.kind(arg)? {
                 Kind::Int(_) => {
@@ -1016,7 +1016,7 @@ impl StencilEmit for X86_64Emit {
         for (name, f) in Template::stencils(body) {
             let mut lower = Lower::new(body, f).map_err(|e| Error(format!("x86-64: stencil @{name}: {}", e.0)))?;
             lower.function(f).map_err(|e| Error(format!("x86-64: stencil @{name}: {}", e.0)))?;
-            let holes = lower.stencil.map(|st| st.holes).unwrap_or_default();
+            let holes = lower.stencil.map_or_default(|st| st.holes);
             out.push(Stencil { name, code: lower.asm.bytes, holes });
         }
         Ok(out)

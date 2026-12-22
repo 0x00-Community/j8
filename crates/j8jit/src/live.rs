@@ -48,13 +48,13 @@ impl Interval {
         };
         for (bi, &b) in blocks.iter().enumerate() {
             start[bi] = pos;
-            for &a in ssa.args(b).iter() {
+            for &a in ssa.args(b) {
                 let k = define(a, pos, &mut index, &mut values, &mut def, &mut used);
                 defs[bi].push(k);
             }
             for op in ssa.block_ops(b) {
                 pos += 1;
-                for &r in ssa.results(op).iter() {
+                for &r in ssa.results(op) {
                     let k = define(r, pos, &mut index, &mut values, &mut def, &mut used);
                     defs[bi].push(k);
                 }
@@ -74,7 +74,7 @@ impl Interval {
             }
             for op in ssa.block_ops(b) {
                 at += 1;
-                for &v in ssa.operands(op).iter() {
+                for &v in ssa.operands(op) {
                     let k = *index.get(&v).ok_or_else(|| Error("a value defined outside the function".into()))?;
                     used[k as usize] = used[k as usize].max(at);
                     let local = seen[k as usize] == u32::try_from(bi).unwrap_or(u32::MAX) && def[k as usize] < at;
@@ -162,16 +162,14 @@ impl Template {
     }
 
     pub fn slots(ssa: &SsaCfg<'_>, f: OpId) -> Option<BTreeMap<ValueId, String>> {
-        if ssa.op(f).attr(Self::ATTR).is_none() {
-            return None;
-        }
+        ssa.op(f).attr(Self::ATTR)?;
         let region = ssa.regions(f)[0];
         let frame = ssa.blocks(region).first().and_then(|b| ssa.args(*b).get(1).copied());
         let mut slots: BTreeMap<ValueId, String> = BTreeMap::new();
-        for &b in ssa.blocks(region).iter() {
+        for &b in ssa.blocks(region) {
             for op in ssa.block_ops(b) {
                 let virt = match Self::callee(ssa, op) {
-                    Some(c) if c.starts_with(Self::SLOT) => Some(String::from(c)),
+                    Some(c) if c.starts_with(Self::SLOT) => Some(c),
                     _ => match (ssa.name(op), ssa.operands(op).first(), ssa.operands(op).get(1)) {
                         ("llvm.add", Some(&a), Some(o)) if Some(a) == frame => slots.get(o).cloned(),
                         ("llvm.add", Some(o), Some(&a)) if Some(a) == frame => slots.get(o).cloned(),

@@ -75,7 +75,7 @@ var result = total + ':' + sink[49].props.key;
 
 const SCRIPT_EXPECTED: &str = "200000:3999:49";
 
-fn run(jit: bool) -> (String, u64) {
+fn run(_jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
     let executor = Executor::default();
@@ -100,7 +100,7 @@ fn a_module_body_is_collected_while_it_runs() {
     }
 }
 
-fn run_script(jit: bool) -> (String, u64) {
+fn run_script(_jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
     let executor = Executor::default();

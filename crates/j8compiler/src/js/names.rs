@@ -15,7 +15,7 @@ impl<'a> Compiler<'a, '_> {
         let mut slots = 0u32;
         let mut names = Vec::with_capacity(decls.0.len());
         let mut variables = Vec::new();
-        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !(matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) && !self.used.contains(&d.key))).collect();
+        let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.used.contains(&d.key)).collect();
         for &d in &decls {
             let binding = if self.captured.contains(&d.key) {
                 slots += 1;

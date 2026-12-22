@@ -252,15 +252,15 @@ impl<'a> Compiler<'a, '_> {
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => return self.test(&u.argument, !when, label),
             Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
                 let and = l.operator == LogicalOperator::And;
-                if and != when {
-                    // `a && b` false / `a || b` true: either operand decides.
-                    self.test(&l.left, when, label)?;
-                    self.test(&l.right, when, label)?;
-                } else {
+                if and == when {
                     let mut skip = Label::default();
                     self.test(&l.left, !when, &mut skip)?;
                     self.test(&l.right, when, label)?;
                     self.bind(&mut skip);
+                } else {
+                    // `a && b` false / `a || b` true: either operand decides.
+                    self.test(&l.left, when, label)?;
+                    self.test(&l.right, when, label)?;
                 }
                 return Ok(());
             }

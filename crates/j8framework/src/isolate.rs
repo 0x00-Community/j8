@@ -279,11 +279,11 @@ impl<'p> Isolate<'p> {
     }
 
     pub fn take_timers(&self) -> Vec<crate::TimerRequest<'p>> {
-        self.timers.as_ref().map(crate::Timers::take).unwrap_or_default()
+        self.timers.as_ref().map_or_default(crate::Timers::take)
     }
 
     pub fn take_spawned(&self) -> Vec<AsyncJob<'p>> {
-        self.spawned.as_ref().map(|q| core::iter::from_fn(|| q.pop()).collect()).unwrap_or_default()
+        self.spawned.as_ref().map_or_default(|q| core::iter::from_fn(|| q.pop()).collect())
     }
 
     pub fn create_context(&mut self, intrinsics: &dyn crate::Intrinsics) -> ScopeGlobal<'p, crate::ContextBrand> {

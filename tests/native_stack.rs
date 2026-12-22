@@ -23,7 +23,7 @@ fn eval(text: &str, jit: bool) -> String {
     eval_with(text, jit, CreateParams::default())
 }
 
-fn eval_with(text: &str, jit: bool, params: CreateParams) -> String {
+fn eval_with(text: &str, _jit: bool, params: CreateParams) -> String {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, params);
     let executor = Executor::default();

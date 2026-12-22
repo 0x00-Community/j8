@@ -17,8 +17,8 @@ const CASES: &[Case] = &[
     Case { script: "JSON.stringify('a'.repeat(80))", expect: "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"" },
     Case { script: r#"(() => { const value = 'prefix with é and 🙂 before escapes\n\t"\\ trailing'; return JSON.parse(JSON.stringify(value)) === value; })()"#, expect: "true" },
     Case { script: "JSON.stringify({'': 1})", expect: "{\"\":1}" },
-    Case { script: r#"JSON.stringify('\u0000\u0008\u000c\n\r\t\u001f\u007f')"#, expect: "\"\\u0000\\b\\f\\n\\r\\t\\u001f\u{7f}\"" },
-    Case { script: r#"JSON.stringify('\u2028\u2029é')"#, expect: "\"\u{2028}\u{2029}é\"" },
+    Case { script: r"JSON.stringify('\u0000\u0008\u000c\n\r\t\u001f\u007f')", expect: "\"\\u0000\\b\\f\\n\\r\\t\\u001f\u{7f}\"" },
+    Case { script: r"JSON.stringify('\u2028\u2029é')", expect: "\"\u{2028}\u{2029}é\"" },
     Case {
         script: r#"JSON.stringify({'"': '"', '\\': '\\', '\u0008': '\u0008', '\n': '\n', '\u0001': '\u0001', '\u007f': '\u007f', '\u2028': '\u2028'})"#,
         expect: "{\"\\\"\":\"\\\"\",\"\\\\\":\"\\\\\",\"\\b\":\"\\b\",\"\\n\":\"\\n\",\"\\u0001\":\"\\u0001\",\"\u{7f}\":\"\u{7f}\",\"\u{2028}\":\"\u{2028}\"}",

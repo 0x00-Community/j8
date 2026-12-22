@@ -187,7 +187,7 @@ fn a_native_module_is_bound_from_rust_and_its_source_reads_nothing() {
     });
 }
 
-const WALK: &str = r#"
+const WALK: &str = r"
     const seen = new Set();
     const found = [];
     const walk = (o, depth, path) => {
@@ -203,7 +203,7 @@ const WALK: &str = r#"
     };
     walk(globalThis, 0, 'globalThis');
     [found.length, eval('typeof __j8_native'), typeof (0, eval)('this.__j8_native'), new Function('return typeof __j8_native')()].join('|')
-"#;
+";
 
 #[test]
 fn script_finds_no_registry_on_the_global_its_prototypes_or_through_eval() {
@@ -336,7 +336,7 @@ fn sealed_tables_have_no_prototype_and_cannot_change() {
         });
         let r = rt
             .boot_module(
-                r#"
+                r"
             export default function (native) {
                 Object.defineProperty(Object.prototype, 'planted', { get() { return 'leak' }, configurable: true });
                 let replaced;
@@ -345,7 +345,7 @@ fn sealed_tables_have_no_prototype_and_cannot_change() {
                     Object.getPrototypeOf(native.table.inner) === null, native.planted === undefined, native.table.planted === undefined,
                     replaced, typeof native.greeter.hello].join('|')
             }
-        "#,
+        ",
                 "seal.mjs",
             )
             .unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
@@ -360,7 +360,7 @@ fn the_registry_survives_collections_between_install_and_use() {
     let mut isolate = j8::frame::Isolate::new(&platform, j8::frame::CreateParams { collect_threshold: Some(threshold), ..j8::frame::CreateParams::default() });
     let executor = Executor::default();
     let cx = isolate.create_context(&j8::builtins::Builtins);
-    isolate.enter(&cx, &executor, |a| <Child as j8::Host>::install(a));
+    isolate.enter(&cx, &executor, <Child as j8::Host>::install);
     let before = isolate.gc_cycles();
     executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "for (let i = 0; i < 20000; i++) globalThis.junk = [{ i }, 'x'.repeat(64)];", file: "junk.js" }).expect("garbage");
     assert!(isolate.gc_cycles() > before, "a collection ran");
@@ -1404,7 +1404,7 @@ mod atomics_wait {
                     assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
                     waiting.send(()).unwrap();
                     assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
-                })
+                });
             });
             start.recv_timeout(Duration::from_secs(2)).unwrap();
             with_agent(other, false, |eval| assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0"));
@@ -1433,37 +1433,37 @@ mod atomics_wait {
         with_agent(shared, false, |eval| {
             assert_eq!(
                 eval(
-                    r#"{
+                    r"{
                 const ta = new Int32Array(shared);
                 const order = [];
                 const item = (name, value) => ({valueOf() {order.push(name); return value;}});
                 try { Atomics.wait(ta, item('index', 0), item('value', 1), item('timeout', 0)); }
                 catch (e) { [e.name, ...order].join(','); }
-            }"#
+            }"
                 ),
                 "TypeError,index,value,timeout"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.wait(new Int32Array(1), {valueOf() { throw new Error('index'); }}, 0, 0);
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "TypeError"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.notify(new Int32Array(1), 1, {valueOf() { throw new Error('count'); }});
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "RangeError"
             );
             assert_eq!(
                 eval(
-                    r#"try {
+                    r"try {
                 Atomics.notify(new Int32Array(1), 0, {valueOf() { throw new SyntaxError('count'); }});
-            } catch (e) { e.name; }"#
+            } catch (e) { e.name; }"
                 ),
                 "SyntaxError"
             );

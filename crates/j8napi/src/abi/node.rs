@@ -480,7 +480,7 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(func: *const Tsfn) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_release_threadsafe_function(func: *const Tsfn, mode: i32) -> Status {
     let (Ok(t), Ok(mode)) = (Tsfn::of(func), ReleaseMode::try_from(mode)) else { return Status::InvalidArg };
-    let left = t.threads.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    let left = t.threads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     let Ok(before) = left else { return Status::InvalidArg };
     if mode == ReleaseMode::Abort {
         t.aborted.store(true, Ordering::Release);

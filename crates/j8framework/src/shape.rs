@@ -271,46 +271,6 @@ impl<'scope> Shape<'scope> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Attrs, Shape, ShapeBrand};
-    use crate::{Heap, Mutation};
-    use core::num::NonZeroUsize;
-
-    #[test]
-    fn transitions_reuse_live_shapes_and_reclaim_dead_branches() {
-        Heap::new(NonZeroUsize::MIN, |mut heap| {
-            let (parent, held, capacity) = heap.scope(|m| {
-                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
-                let parent = Shape::empty(&mc);
-                let shape = parent.get().get();
-                let held = shape.child(&mc, "key", Attrs(0));
-                assert_ne!(held.id(), shape.child(&mc, "key", Attrs(1)).id());
-                for i in 0..32 {
-                    shape.child(&mc, &alloc::format!("branch{i}"), Attrs(0));
-                }
-                let capacity = shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity();
-                (mc.stash::<ShapeBrand>(parent.get()), mc.stash::<ShapeBrand>(held.get()), capacity)
-            });
-            for generation in 1..=4 {
-                heap.collect();
-                heap.scope(|m| {
-                    let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), generation) };
-                    let shape = mc.fetch(&parent).get();
-                    assert_eq!(shape.child(&mc, "key", Attrs(0)).id(), mc.fetch(&held).get().id());
-                    let replaced = shape.child(&mc, "key", Attrs(1));
-                    assert_eq!(shape.child(&mc, "key", Attrs(1)).id(), replaced.id());
-                    assert_eq!(replaced.get().get().attrs(0), Attrs(1));
-                    for i in 0..32 {
-                        shape.child(&mc, &alloc::format!("branch{generation}-{i}"), Attrs(0));
-                    }
-                    assert!(shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity() <= capacity);
-                });
-            }
-        });
-    }
-}
-
 #[derive(Collect)]
 pub struct Dict<'scope> {
     #[collect(require_static)]
@@ -687,6 +647,46 @@ impl<'scope> Props<'scope> {
                 d.slots.remove(i);
             }
             d.reindex();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attrs, Shape, ShapeBrand};
+    use crate::{Heap, Mutation};
+    use core::num::NonZeroUsize;
+
+    #[test]
+    fn transitions_reuse_live_shapes_and_reclaim_dead_branches() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            let (parent, held, capacity) = heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let parent = Shape::empty(&mc);
+                let shape = parent.get().get();
+                let held = shape.child(&mc, "key", Attrs(0));
+                assert_ne!(held.id(), shape.child(&mc, "key", Attrs(1)).id());
+                for i in 0..32 {
+                    shape.child(&mc, &alloc::format!("branch{i}"), Attrs(0));
+                }
+                let capacity = shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity();
+                (mc.stash::<ShapeBrand>(parent.get()), mc.stash::<ShapeBrand>(held.get()), capacity)
+            });
+            for generation in 1..=4 {
+                heap.collect();
+                heap.scope(|m| {
+                    let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), generation) };
+                    let shape = mc.fetch(&parent).get();
+                    assert_eq!(shape.child(&mc, "key", Attrs(0)).id(), mc.fetch(&held).get().id());
+                    let replaced = shape.child(&mc, "key", Attrs(1));
+                    assert_eq!(shape.child(&mc, "key", Attrs(1)).id(), replaced.id());
+                    assert_eq!(replaced.get().get().attrs(0), Attrs(1));
+                    for i in 0..32 {
+                        shape.child(&mc, &alloc::format!("branch{generation}-{i}"), Attrs(0));
+                    }
+                    assert!(shape.side().expect("a shape with transitions has a side").transitions.borrow().capacity() <= capacity);
+                });
+            }
         });
     }
 }

@@ -245,7 +245,7 @@ impl Tpl {
     fn integral(&mut self, f: &str, raw: &str, jump: u8) -> String {
         let i = self.line(&format!("llvm.fptosi {f} : f64 to i32"));
         let back = self.line(&format!("llvm.sitofp {i} : i32 to f64"));
-        let inexact = self.line(&Template::fcmp("une", &f, &back));
+        let inexact = self.line(&Template::fcmp("une", f, &back));
         self.exit_if(&inexact, jump);
         let zero = self.c32(0);
         let z = self.icmp("eq", &i, &zero, "i32");

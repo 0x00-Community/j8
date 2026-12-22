@@ -52,7 +52,7 @@ pub fn expand(attr: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStream>
     if let Some(p) = item.generics.type_params().next() {
         return Err(syn::Error::new_spanned(p, "a #[j8::class] type takes lifetimes only (its brand is one type)"));
     }
-    let b = Bound::of_impl(name.map(|n| quote!(#n)).unwrap_or_default(), &mut item)?;
+    let b = Bound::of_impl(name.map_or_default(|n| quote!(#n)), &mut item)?;
     let ty = Relabel::ty("'scope", &item.self_ty);
     let anon = Relabel::ty("'_", &item.self_ty);
     let brand = format_ident!("__J8Brand{}", b.name.value().replace(|c: char| !c.is_alphanumeric(), "_"));

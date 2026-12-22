@@ -599,9 +599,9 @@ impl<'scope> Writer<'scope> {
                     return Err(a.throw(ErrorKind::Type, "Converting circular structure to JSON"));
                 }
                 if a.is_array(o.into())? {
-                    self.array(a, o, out)?
+                    self.array(a, o, out)?;
                 } else {
-                    self.object(a, o, out)?
+                    self.object(a, o, out)?;
                 }
                 self.stack.leave();
             }

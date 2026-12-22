@@ -156,12 +156,7 @@ impl<'a> Compiler<'a, '_> {
         let mut f = Frame::new(index, "", Flavor { strict: true, asynchronous, ..Flavor::default() }, 0, true, self.long);
         f.scope = Some(scope);
         self.frames.push(f);
-        if !asynchronous {
-            self.module_statements(program)?;
-            let v = self.temp();
-            self.undefined(v);
-            self.op(Op::Return, Reg(0), v, Reg(0));
-        } else {
+        if asynchronous {
             let g = self.temp();
             self.e().wide(Op::LoadNewTarget, g, 0);
             self.frame().generator = Some(g);
@@ -184,6 +179,11 @@ impl<'a> Compiler<'a, '_> {
                     Ok(())
                 },
             )?;
+        } else {
+            self.module_statements(program)?;
+            let v = self.temp();
+            self.undefined(v);
+            self.op(Op::Return, Reg(0), v, Reg(0));
         }
         self.levels.clear();
         self.close_function(None)?;
@@ -625,9 +625,9 @@ impl<'a> Compiler<'a, '_> {
                 f.e.jump(&mut l);
                 let Control::Jump(j) = &mut f.controls[i] else { unreachable!("a jump target") };
                 if cont {
-                    j.continues = l
+                    j.continues = l;
                 } else {
-                    j.breaks = l
+                    j.breaks = l;
                 }
                 Ok(())
             }

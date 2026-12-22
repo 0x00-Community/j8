@@ -141,7 +141,7 @@ impl<'a, 'm> Body<'a, 'm> {
     }
 
     fn height(&self) -> u32 {
-        u32::try_from(self.v.operand_stack_height()).unwrap_or(u32::MAX)
+        self.v.operand_stack_height()
     }
 
     fn frame_height(&self) -> u32 {
@@ -341,7 +341,7 @@ impl<'a, 'm> Body<'a, 'm> {
     }
 
     fn index(at: usize, v: u32, what: &str) -> Result<u32, WasmError> {
-        if v <= u32::from(u16::MAX) { Ok(v) } else { Err(WasmError::unsupported(at, format!("{what} {v} does not fit 16 bits"))) }
+        if u16::try_from(v).is_ok() { Ok(v) } else { Err(WasmError::unsupported(at, format!("{what} {v} does not fit 16 bits"))) }
     }
 
     // ---- operators ----

@@ -19,6 +19,7 @@ impl Executor<'_> {
     /// Monomorphised per operation (see [`HANDLERS`]): the `match` below folds to the one arm, and the operation's
     /// spec is a constant. `RECORD`: the instruction records its type history (any tier but raw).
     #[expect(clippy::too_many_lines, reason = "one arm per operation")]
+    #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
     #[inline(always)]
     fn step_op<'scope, const OP: u16, const RECORD: bool>(
         &self,
@@ -735,14 +736,14 @@ pub(crate) type Handler = for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'
 /// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
 /// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-fn handler<'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool>(
-    exe: &Executor<'p>,
-    a: &mut Scope<'scope, 'x>,
+fn handler<'scope, const OP: u16, const RECORD: bool>(
+    exe: &Executor<'_>,
+    a: &mut Scope<'scope, '_>,
     st: &mut State<'scope>,
     loaded: &Loaded,
     prepared: &ExecutionData,
     w: Insn,
-    budget: &mut Budget<'b>,
+    budget: &mut Budget<'_>,
     generation: u64,
 ) -> Result<Flow<'scope>, Error> {
     let flow = exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?;
@@ -773,7 +774,7 @@ fn unsupported<'scope>(_: &Executor<'_>, a: &mut Scope<'scope, '_>, _: &mut Stat
 const CODES: usize = 1 << 12;
 
 /// The handlers by operation code: generic and guarded instructions record their type history.
-const RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
+static RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
     .with(Op::Mov.code() as usize, handler::<{ Op::Mov.code() }, true>)
     .with(Op::LoadInt.code() as usize, handler::<{ Op::LoadInt.code() }, true>)
     .with(Op::LoadConst.code() as usize, handler::<{ Op::LoadConst.code() }, true>)
@@ -939,7 +940,7 @@ const RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Ha
     .with(Op::SwapPendingMessage.code() as usize, handler::<{ Op::SwapPendingMessage.code() }, true>);
 
 /// The handlers of raw instructions: no feedback.
-const RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
+static RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler)
     .with(Op::Mov.code() as usize, handler::<{ Op::Mov.code() }, false>)
     .with(Op::LoadInt.code() as usize, handler::<{ Op::LoadInt.code() }, false>)
     .with(Op::LoadConst.code() as usize, handler::<{ Op::LoadConst.code() }, false>)

@@ -246,7 +246,7 @@ impl SharedMemory {
     }
 
     fn notify_from(&self, at: usize, limit: usize, local: Option<&Arc<wait_async::Inbox>>) -> wait_async::Notification {
-        self.waiters.get().map(|queues| queues.notify(at, limit, local, |size| self.read(at, size))).unwrap_or_default()
+        self.waiters.get().map_or_default(|queues| queues.notify(at, limit, local, |size| self.read(at, size)))
     }
 
     fn read(&self, at: usize, size: usize) -> u64 {

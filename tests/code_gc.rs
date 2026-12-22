@@ -16,7 +16,7 @@ fn number<'p>(isolate: &mut Isolate<'p>, executor: &Executor<'p>, cx: &ScopeGlob
     isolate.enter(cx, executor, |a| a.local(&g).as_number().expect("a number"))
 }
 
-fn moves_and_frees_code(tiered: bool) {
+fn moves_and_frees_code(_tiered: bool) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams::default());
     let executor = Executor::default();

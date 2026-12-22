@@ -104,7 +104,7 @@ impl Executor<'_> {
         Ok(index)
     }
 
-    fn request_module<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: &str) -> Result<ModuleLoad, Error> {
+    fn request_module(&self, a: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<ModuleLoad, Error> {
         let mc = a.mc;
         let request_context = mc.stash::<j8framework::ContextBrand>(a.context);
         let last_match: core::cell::Cell<Option<(u32, j8framework::FuncId)>> = core::cell::Cell::new(None);
@@ -132,9 +132,8 @@ impl Executor<'_> {
         }
         match result? {
             ModuleLoad::Cached(index) => {
-                let valid = last_match
-                    .get()
-                    .is_some_and(|(matched_id, matched_main)| matched_id == index && usize::try_from(index).ok().is_some_and(|i| a.modules().get(i).is_some_and(|r| r.main == matched_main)));
+                let valid =
+                    last_match.get().is_some_and(|(matched_id, matched_main)| matched_id == index && usize::try_from(index).is_ok_and(|i| a.modules().get(i).is_some_and(|r| r.main == matched_main)));
                 if !valid {
                     return Err(a.module_not_found(referrer, specifier));
                 }

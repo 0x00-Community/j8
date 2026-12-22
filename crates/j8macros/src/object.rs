@@ -35,7 +35,7 @@ impl syn::parse::Parse for Attr {
 
 pub fn expand(attr: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStream> {
     let Attr { name, enumerable } = syn::parse2(attr)?;
-    let b = Bound::of_impl(name.map(|n| quote!(#n)).unwrap_or_default(), &mut item)?;
+    let b = Bound::of_impl(name.map_or_default(|n| quote!(#n)), &mut item)?;
     if let Some(m) = b.methods.iter().find(|m| m.receiver != Receiver::None || m.role == Role::Constructor) {
         return Err(syn::Error::new(m.rust.span(), "#[j8::object] takes associated functions only (no self, no constructor)"));
     }

@@ -116,6 +116,7 @@ impl Trampolines {
         self.set(i, target);
     }
 
+    #[expect(clippy::cast_ptr_alignment, reason = "the table starts on a page and holds words")]
     fn set(&self, i: usize, target: usize) {
         Code::writable(|| unsafe { core::ptr::write_volatile(self.base().add(Self::PAGE + i * 8).cast::<usize>(), target) });
     }

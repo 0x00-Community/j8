@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -162,9 +162,9 @@ enum Key {
 #[derive(Default, Clone)]
 struct Widen {
     word: BTreeMap<(u32, usize, usize, Key), Rep>,
-    real: BTreeMap<(u32, usize, usize, Key), ()>,
-    flush: BTreeMap<(u32, usize, usize), ()>,
-    unknown: BTreeMap<(u32, usize, usize), ()>,
+    real: BTreeSet<(u32, usize, usize, Key)>,
+    flush: BTreeSet<(u32, usize, usize)>,
+    unknown: BTreeSet<(u32, usize, usize)>,
     bad: Vec<((u32, usize, usize), Fact)>,
 }
 
@@ -491,7 +491,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             let r = self.materialize(st, *f, p);
             let w = match p {
                 Some(p) => self.convert_at(p, r, Rep::Word),
-                None => self.to_word(r),
+                None => self.word_of(r),
             };
             fields.push(w);
         }
@@ -562,7 +562,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let virt: Vec<bool> = edges.iter().zip(&vals).map(|((_, s), v)| Self::is_virtual(s, *v)).collect();
                 let all_same = vals.iter().all(|v| *v == vals[0]);
                 let any_virt = virt.iter().any(|x| *x);
-                let force = header && self.widen.real.contains_key(&hkey(k));
+                let force = header && self.widen.real.contains(&hkey(k));
                 if any_virt && (!all_same || force || (edges.len() > 1 && !virt.iter().all(|x| *x))) {
                     for (j, (p, s)) in edges.iter_mut().enumerate() {
                         if virt[j] {
@@ -581,9 +581,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let mut phis = Vec::new();
         for &k in &slots {
             let vals: Vec<V> = edges.iter().map(|(_, s)| slot_val(s, k)).collect();
-            let merged = if !header && vals.iter().all(|v| *v == vals[0]) {
-                vals[0]
-            } else if header && Self::is_virtual(&edges[0].1, vals[0]) && edges.len() == 1 {
+            let merged = if (!header && vals.iter().all(|v| *v == vals[0])) || (header && Self::is_virtual(&edges[0].1, vals[0]) && edges.len() == 1) {
                 vals[0]
             } else {
                 let mut rep = vals.iter().map(|v| self.g.rep(*v)).reduce(Self::join).unwrap_or(Rep::Word);
@@ -630,17 +628,17 @@ impl<'e, 'p> Builder<'e, 'p> {
                 o.proto = proto;
             }
         }
-        let flush = header && self.widen.flush.contains_key(&(act.inst, ri, bb as usize));
+        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
-        let remap: Vec<(V, V)> = phis.iter().filter_map(|(k, phi)| matches!(k, Key::Reg(_)).then(|| (slot_val(&edges[0].1, *k), *phi))).collect();
+        let remap: Vec<(V, V)> = phis.iter().filter(|&(k, _phi)| matches!(k, Key::Reg(_))).map(|(k, phi)| (slot_val(&edges[0].1, *k), *phi)).collect();
         let rekey = |c: V| remap.iter().find(|(from, _)| *from == c).map_or(c, |(_, to)| *to);
         if !flush {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
                 let vals: Option<Vec<(V, bool)>> = edges.iter().map(|(_, s)| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| (x.val, x.dirty))).collect();
                 let Some(vals) = vals else { continue };
                 let dirty = vals.iter().any(|(_, d)| *d);
-                let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains_key(&hkey(Key::Mem(mi)));
+                let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains(&hkey(Key::Mem(mi)));
                 let val = if keep_virtual || (!header && vals.iter().all(|(v, _)| *v == vals[0].0)) {
                     vals[0].0
                 } else {
@@ -689,7 +687,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         out.heap.mem = mem;
         let mut known: Vec<Fact> = edges[0].1.heap.known.clone();
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
-        if header && self.widen.unknown.contains_key(&(act.inst, ri, bb as usize)) {
+        if header && self.widen.unknown.contains(&(act.inst, ri, bb as usize)) {
             known.clear();
         }
         if header {
@@ -745,7 +743,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 (self.emit_before_end(p, Op::ContextCell(m.ctx, m.idx), Rep::Ptr), w)
             }
             None => {
-                let w = self.to_word(val);
+                let w = self.word_of(val);
                 (self.emit(Op::ContextCell(m.ctx, m.idx), Rep::Ptr), w)
             }
         };
@@ -781,7 +779,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if st.heap.known.contains(&Fact::Shape(p, addr)) {
             return;
         }
-        self.keep(&shape);
+        self.keep(shape);
         let fs = self.state(act, st, pc);
         self.emit(Op::CheckShape(p, shape, fs), Rep::None);
         st.heap.known.push(Fact::Shape(p, addr));
@@ -801,7 +799,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         v
     }
 
-    fn to_word(&mut self, v: V) -> V {
+    fn word_of(&mut self, v: V) -> V {
         match self.g.rep(v) {
             Rep::Word => v,
             Rep::I32 => self.emit(Op::BoxInt(v), Rep::Word),
@@ -815,7 +813,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn real(&mut self, st: &mut St, v: V) -> V {
         let v = self.materialize(st, v, None);
-        self.to_word(v)
+        self.word_of(v)
     }
 
     fn state(&mut self, act: &Act<'e>, st: &St, pc: usize) -> Fs {
@@ -852,6 +850,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         Frame { func, pc, regs, argc, construct }
     }
 
+    #[expect(clippy::self_only_used_in_recursion, reason = "a step of the builder as its callers are")]
     fn slot(&mut self, st: &St, objects: &mut Vec<VirtualObject>, ids: &mut Vec<V>, v: V) -> Slot {
         let Some(o) = Self::vobj(st, v).cloned() else { return Slot::Value(v) };
         if let Some(i) = ids.iter().position(|x| *x == v) {
@@ -948,7 +947,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let tb = act.cfg.block_of.get(t).copied().unwrap_or(u32::MAX);
         let target = if back && reg.peel == Some(t) {
             ri + 1
-        } else if t >= reg.start && t <= reg.end && !(back && reg.peel.is_some() && reg.peel != Some(t) && t < reg.start) {
+        } else if t >= reg.start && t <= reg.end {
             ri
         } else {
             match (ri + 1..act.regions.len()).find(|&r| act.regions[r].start <= t && t <= act.regions[r].end) {
@@ -1011,16 +1010,16 @@ impl<'e, 'p> Builder<'e, 'p> {
             let hvirt = Self::vobj(&hst, hv).cloned();
             match hvirt {
                 Some(ho) => match Self::vobj(&st, bv) {
-                    Some(bo) if Self::same_shape(&ho.shape, &bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
+                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
                         Some((_, y)) if *y != bv => {
-                            self.widen.real.insert(key(k), ());
+                            self.widen.real.insert(key(k));
                             fail = true;
                         }
                         Some(_) => {}
                         None => map.push((hv, bv)),
                     },
                     _ => {
-                        self.widen.real.insert(key(k), ());
+                        self.widen.real.insert(key(k));
                         fail = true;
                     }
                 },
@@ -1042,16 +1041,16 @@ impl<'e, 'p> Builder<'e, 'p> {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
             let bv = st.heap.mem.iter().find(|m| m.ctx == cb(hm.ctx) && m.idx == hm.idx).map(|m| m.val);
             match bv.and_then(|bv| Self::vobj(&st, bv).map(|bo| (bv, bo.clone()))) {
-                Some((bv, bo)) if Self::same_shape(&ho.shape, &bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
+                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
                     Some((_, y)) if *y != bv => {
-                        self.widen.real.insert(key(Key::Mem(mi)), ());
+                        self.widen.real.insert(key(Key::Mem(mi)));
                         fail = true;
                     }
                     Some(_) => {}
                     None => map.push((hm.val, bv)),
                 },
                 _ => {
-                    self.widen.real.insert(key(Key::Mem(mi)), ());
+                    self.widen.real.insert(key(Key::Mem(mi)));
                     fail = true;
                 }
             }
@@ -1117,7 +1116,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let h = act.headers.get(&(ri, tb)).expect("checked above");
         for (ctx, idx, _) in &h.mem {
             if !st.heap.mem.iter().any(|m| m.ctx == cb(*ctx) && m.idx == *idx) {
-                self.widen.flush.insert((act.inst, ri, tb as usize), ());
+                self.widen.flush.insert((act.inst, ri, tb as usize));
                 fail = true;
             }
         }
@@ -1200,7 +1199,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
                 for (k, hv) in keys.iter().map(|k| (*k, get(&hst, *k))) {
                     if Self::is_virtual(&hst, hv) {
-                        self.widen.real.insert(key(k), ());
+                        self.widen.real.insert(key(k));
                     }
                 }
                 if self.log {
@@ -1221,12 +1220,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn same_shape(a: &Option<ShapeKey>, b: &Option<ShapeKey>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        }
+    fn same_shape(a: Option<ShapeKey>, b: Option<ShapeKey>) -> bool {
+        a == b
     }
 
     fn reg(st: &St, r: u16) -> R<V> {
@@ -1452,21 +1447,21 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn strict_equals(&mut self, act: &Act<'e>, st: &mut St, l: V, r: V, pc: usize) -> R<V> {
         let (lr, rr) = (self.g.rep(l), self.g.rep(r));
-        if matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64) {
-            if let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)? {
-                return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
-            }
+        if (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
+            && let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)?
+        {
+            return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
         }
         if Self::is_virtual(st, l) || Self::is_virtual(st, r) {
             return Ok(self.emit(Op::I32(i32::from(l == r)), Rep::Bool));
         }
         if self.plain_word(l) || self.plain_word(r) {
-            let a = self.to_word(l);
-            let b = self.to_word(r);
+            let a = self.word_of(l);
+            let b = self.word_of(r);
             return Ok(self.emit(Op::CmpWord(Cond::Eq, a, b), Rep::Bool));
         }
-        let a = self.to_word(l);
-        let b = self.to_word(r);
+        let a = self.word_of(l);
+        let b = self.word_of(r);
         Ok(self.emit(Op::Call(Helper::StrictEquals, vec![a, b], None), Rep::Bool))
     }
 
@@ -1588,10 +1583,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         if slot < Layout::INLINE_PROPS { Self::off(Layout::OBJECT_INLINE + slot * Layout::CELL) } else { 0 }
     }
 
-    fn keep(&mut self, s: &Option<ShapeKey>) {
-        if let Some(s) = s {
-            self.keep.push(*s);
-        }
+    fn keep(&mut self, s: Option<ShapeKey>) {
+        self.keep.extend(s);
     }
 
     fn object(&mut self, act: &Act<'e>, st: &mut St, v: V, pc: usize) -> V {
@@ -1640,7 +1633,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             if let Some(fb) = &fb
                 && fb.depth >= 1
-                && Self::same_shape(&o.shape, &fb.shape)
+                && Self::same_shape(o.shape, fb.shape)
                 && self.hint(act.id, pc) & HINT_GENERIC == 0
             {
                 return Ok(self.proto_load(act, st, o.proto, fb, key, pc));
@@ -1742,7 +1735,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(o) = Self::vobj(st, obj).cloned()
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
-            && Self::same_shape(&o.shape, &fb.shape)
+            && Self::same_shape(o.shape, fb.shape)
         {
             match &fb.to {
                 Some(to) if fb.slot == o.fields.len() => {
@@ -1763,7 +1756,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                             return self.generic_set(act, st, obj, name, v, store, pc);
                         }
                     }
-                    self.keep(&Some(*to));
+                    self.keep(Some(*to));
                     if let Some((_, x)) = st.heap.objs.iter_mut().find(|(id, _)| *id == obj) {
                         x.shape = Some(*to);
                         x.fields.push(v);
@@ -1845,7 +1838,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     return self.inline(act, st, p, tf, this, args, None, pc, dest);
                 }
                 if args.len() <= 3 {
-                    let cw = if self.g.rep(callee) == Rep::Word { callee } else { self.to_word(p) };
+                    let cw = if self.g.rep(callee) == Rep::Word { callee } else { self.word_of(p) };
                     let tw = self.real(st, this);
                     let aw: Vec<V> = args.iter().map(|a| self.real(st, *a)).collect();
                     self.flush(st);
@@ -2072,7 +2065,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         let mut objs = Vec::new();
         for (id, o) in &edges[0].1.heap.objs {
-            if edges.iter().all(|(_, s)| Self::vobj(s, *id).is_some_and(|x| x.fields == o.fields && x.proto == o.proto && Self::same_shape(&x.shape, &o.shape))) {
+            if edges.iter().all(|(_, s)| Self::vobj(s, *id).is_some_and(|x| x.fields == o.fields && x.proto == o.proto && Self::same_shape(x.shape, o.shape))) {
                 objs.push((*id, o.clone()));
             }
         }
@@ -2133,7 +2126,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let proto = self.object(act, st, pw, pc);
                 let id = self.emit(Op::Word(0), Rep::Ptr);
                 st.heap.objs.push((id, VObj { proto, shape: None, fields: Vec::new() }));
-                let ntw = self.to_word(p);
+                let ntw = self.word_of(p);
                 return self.inline(act, st, p, tf, id, args, Some((ntw, id)), pc, dest);
             }
         }
@@ -2223,7 +2216,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     /// `v === w` for a constant word `w`.
     fn is_word(&mut self, v: V, w: u64) -> V {
-        let a = self.to_word(v);
+        let a = self.word_of(v);
         let k = self.word(w);
         self.emit(Op::CmpWord(Cond::Eq, a, k), Rep::Bool)
     }
@@ -2510,7 +2503,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     None => return Err(Reject::Unsupported),
                 };
                 let parent = Self::reg(st, a)?;
-                let parent = self.to_word(parent);
+                let parent = self.word_of(parent);
                 let v = self.emit(Op::Call(Helper::CreateContext(shape, n), vec![parent], None), Rep::Word);
                 Self::set_reg(st, d, v)?;
             }
@@ -2518,7 +2511,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let r = Self::reg(st, a)?;
                 let c = self.ctx_ptr(r);
                 Self::replace(st, r, c);
-                let parent = self.to_word(c);
+                let parent = self.word_of(c);
                 let f = self.emit(Op::Call(Helper::CreateClosure(act.id, u32::from(b)), vec![parent], None), Rep::Word);
                 st.heap.known.push(Fact::Env(f, c));
                 Self::set_reg(st, d, f)?;
@@ -2633,14 +2626,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let scope = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
                 let fs = self.state(act, st, pc);
                 let s = fb.scope;
-                self.keep(&s);
+                self.keep(s);
                 self.emit(Op::CheckShape(scope, s, fs), Rep::None);
                 let holder = match &fb.global {
                     Some(g) => {
                         let global = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
                         let fs = self.state(act, st, pc);
                         let s = Some(*g);
-                        self.keep(&s);
+                        self.keep(s);
                         self.emit(Op::CheckShape(global, s, fs), Rep::None);
                         global
                     }
@@ -2692,7 +2685,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(consts) = consts
             && (b.properties.is_empty() || shape.is_some())
         {
-            self.keep(&shape);
+            self.keep(shape);
             let proto = self.emit(Op::CtxField(Ctx::OBJECT_PROTO), Rep::Ptr);
             let fields = consts.into_iter().map(|w| self.word(w)).collect();
             let id = self.emit(Op::Word(0), Rep::Ptr);

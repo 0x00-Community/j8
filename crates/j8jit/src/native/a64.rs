@@ -91,7 +91,7 @@ fn count(rw: &mut Rewriter<'_, '_>, op: OpId, x: ValueId, res: &Type<'_>, traili
     let rd = if c == Class::I32 { W } else { X };
     let rn = if trailing { at.v(&Rbit { rn, rd, ..Default::default() }) } else { rn };
     let n = at.v(&Clz { rn, rd, ..Default::default() });
-    let n = if c == Class::I32 { at.v(&Ubfm { rn: n, rd: X, immr: 0, imms: 31, ..Default::default() }) } else { n };
+    let n = if c == Class::I32 { at.v(&Ubfm { rn: n, rd: X, immr: 0, imms: 31 }) } else { n };
     at.done(n)
 }
 

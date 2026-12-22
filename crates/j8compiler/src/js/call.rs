@@ -71,7 +71,6 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `d = c`.
-    #[expect(clippy::too_many_lines, reason = "one case per kind of callee")]
     pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg) -> Result<(), Error> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c, d);

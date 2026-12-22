@@ -1389,7 +1389,7 @@ impl Executor<'_> {
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
+            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
             }
             _ => Ok(()),
@@ -1475,7 +1475,7 @@ impl Executor<'_> {
         if shape.kind != ContextKind::Script {
             return Ok(None);
         }
-        for n in shape.names.iter() {
+        for n in &shape.names {
             let name = &*n.name;
             let restricted = a.context.global.borrow().get_own(a.mc, name).is_some_and(|p| !p.configurable);
             if self.script_slot(a, name).is_some() || restricted {
@@ -1488,7 +1488,7 @@ impl Executor<'_> {
             v.push(env);
             v
         });
-        for n in shape.names.iter() {
+        for n in &shape.names {
             a.context.script_scope.borrow_mut(a.mc).define(&n.name, Property::data(Value::Undefined));
         }
         Ok(Some(env))
@@ -1684,7 +1684,7 @@ impl Executor<'_> {
             unsafe { a.mc.collect_here() }
         };
         let cells = self.root_cells(a);
-        let mut back = cells.0.iter().map(|c| c.get());
+        let mut back = cells.0.iter().map(j8framework::ValueCell::get);
         for st in &mut states {
             let st = unsafe { st.as_mut() };
             for (r, v) in st.regs.iter_mut().chain(st.side.iter_mut()).zip(&mut back) {
@@ -1736,7 +1736,6 @@ impl Executor<'_> {
     }
 
     /// Calls `callee` with the window at `base`; the result goes to `ret`.
-    #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     /// After a call that returned without opening a frame (a native, or a tier): when the stop flags are set, the
     /// call may have made a collection due that the next allocation needs, so leave the step loop and poll now.
     #[inline]
@@ -2017,6 +2016,7 @@ impl Executor<'_> {
                 }
                 Ok(Value::Undefined)
             }
+            #[expect(clippy::match_wildcard_for_single_variants, reason = "whatever is not above is not supported")]
             other => Err(a.throw(ErrorKind::Syntax, &alloc::format!("intrinsic {other:?} is not supported yet"))),
         }
     }

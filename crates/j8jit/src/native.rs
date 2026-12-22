@@ -147,7 +147,7 @@ mod tests {
 "#;
         let fs = b.compile(m).unwrap_or_else(|e| panic!("{e}"));
         let f = &fs[0];
-        assert!(f.relocs.is_empty());
+        assert_eq!(f.relocs, [] as [(usize, &str, std::string::String); 0]);
         let mut arena = crate::arena::Arena::default();
         let at = arena.place(&f.bytes, |_, _| {}).expect("placed");
         let run: extern "C" fn(i64) -> i64 = unsafe { core::mem::transmute(at) };

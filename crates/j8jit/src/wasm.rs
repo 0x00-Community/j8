@@ -1136,13 +1136,13 @@ impl<'f> Lower<'f> {
         let lo = match from {
             Ty::F32 => {
                 let m = min as f32;
-                if m - 1.0 != m { f64::from(m - 1.0) } else { f64::from(m.next_down()) }
+                if m - 1.0 == m { f64::from(m.next_down()) } else { f64::from(m - 1.0) }
             }
             _ => {
-                if min - 1.0 != min {
-                    min - 1.0
-                } else {
+                if min - 1.0 == min {
                     min.next_down()
+                } else {
+                    min - 1.0
                 }
             }
         };

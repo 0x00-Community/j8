@@ -16,7 +16,7 @@ pub(crate) struct Rewriter {
 impl Rewriter {
     pub(crate) fn process<'a>(&mut self, stmts: impl DoubleEndedIterator<Item = &'a Statement<'a>>) {
         for s in stmts.rev() {
-            if !(self.breakable || !self.is_set) {
+            if !self.breakable && self.is_set {
                 break;
             }
             self.visit(s);

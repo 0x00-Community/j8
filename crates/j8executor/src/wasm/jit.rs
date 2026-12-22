@@ -101,7 +101,7 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         }
         let instance = unsafe { self.instance() };
         self.cells.clear();
-        self.cells.extend(instance.globals.iter().map(|g| match g.get().map(|g| g.get()) {
+        self.cells.extend(instance.globals.iter().map(|g| match g.get().map(j8framework::paragc::ScopeLocal::get) {
             Some(g) if !matches!(g.ty.content, j8bytecode::WasmValType::Ref(_) | j8bytecode::WasmValType::V128) => g.value.as_ptr() as usize as u64,
             _ => 0,
         }));
