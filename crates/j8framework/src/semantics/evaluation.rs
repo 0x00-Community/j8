@@ -1,6 +1,32 @@
 use alloc::vec::Vec;
 
-use crate::{Error, HostReaction, JsObject, ModuleStatus, NativeClosure, ObjectData, ObjectKind, Reaction, Scope, Value};
+use crate::{Error, JsObject, ModuleStatus, NativeClosure, ObjectData, ObjectKind, Reaction, Scope, Value};
+
+/// Modules being evaluated: which bodies ran and which come next. Whoever drives it calls the bodies, so an evaluation can stop inside any of them
+/// and go on later.
+#[derive(Debug, Default)]
+pub struct Evaluating {
+    root: u32,
+    /// Going over the graph below `root`; otherwise over `waiting`.
+    graph: bool,
+    /// Entered and not in a finished cycle yet.
+    stack: Vec<u32>,
+    visits: Vec<Visit>,
+    index: u32,
+    entering: Option<u32>,
+    /// Closed, but the module that imports it has not looked at it.
+    closed: Option<u32>,
+    running: Option<u32>,
+    /// Modules whose last dependency settled, the next one last.
+    waiting: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct Visit {
+    module: u32,
+    /// The next of the modules it imports.
+    next: usize,
+}
 
 struct Import;
 
@@ -32,42 +58,107 @@ impl Import {
 }
 
 impl<'scope> Scope<'scope, '_> {
+    /// Evaluates `m` and what it imports before returning, or up to their first `await`: the promise of the evaluation.
     pub fn evaluate_module(&mut self, m: u32) -> Result<JsObject<'scope>, Error> {
-        let module = {
-            let modules = self.modules();
-            let record = &modules[m as usize];
-            match record.status {
-                ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => record.evaluation.cycle_root.unwrap_or(m),
-                _ => m,
-            }
-        };
-        if let Some(promise) = self.modules()[module as usize].capability {
-            return Ok(promise);
+        let mut evaluation = self.start_evaluation(m);
+        self.run_evaluation(&mut evaluation)?;
+        Ok(self.evaluation_promise(m))
+    }
+
+    /// Runs every body `evaluation` has left, one inside the other's caller.
+    pub(crate) fn run_evaluation(&mut self, evaluation: &mut Evaluating) -> Result<(), Error> {
+        while let Some(body) = self.next_module(evaluation)? {
+            let r = self.call_safe(body.into(), Value::Undefined, &[]);
+            self.module_ran(evaluation, r)?;
         }
-        let promise = self.new_promise();
-        self.update_module(module, |r| r.capability = Some(promise));
-        let mut stack = Vec::new();
-        let evaluated = self.inner_module_evaluation(module, &mut stack, 0);
-        let Some(promise) = self.modules()[module as usize].capability else { unreachable!("the capability set above") };
-        match evaluated {
-            Ok(_) => {
-                if self.modules()[module as usize].evaluation.order.is_none() {
-                    self.resolve_promise(promise, Value::Undefined)?;
-                }
+        Ok(())
+    }
+
+    /// The module whose promise tells of `m`'s evaluation: the root of the cycle it was evaluated in.
+    fn evaluation_root(&self, m: u32) -> u32 {
+        let record = &self.modules()[m as usize];
+        match record.status {
+            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => record.evaluation.cycle_root.unwrap_or(m),
+            _ => m,
+        }
+    }
+
+    /// The promise of the evaluation [`Scope::start_evaluation`] started.
+    pub fn evaluation_promise(&self, m: u32) -> JsObject<'scope> {
+        let Some(promise) = self.modules()[self.evaluation_root(m) as usize].capability else { unreachable!("the evaluation started") };
+        promise
+    }
+
+    /// Starts evaluating `m`; an evaluation that already started has nothing left to run. The caller runs the bodies one at a time: each that
+    /// [`Scope::next_module`] gives, then [`Scope::module_ran`] with what came of it.
+    pub fn start_evaluation(&mut self, m: u32) -> Evaluating {
+        let root = self.evaluation_root(m);
+        let mut evaluation = Evaluating { root, ..Evaluating::default() };
+        if self.modules()[root as usize].capability.is_none() {
+            let promise = self.new_promise();
+            self.update_module(root, |r| r.capability = Some(promise));
+            evaluation.graph = true;
+            evaluation.entering = Some(root);
+        }
+        evaluation
+    }
+
+    /// The next body to call, as a function without arguments, or None when all have run.
+    pub fn next_module(&mut self, e: &mut Evaluating) -> Result<Option<JsObject<'scope>>, Error> {
+        let next = if e.graph { self.next_in_graph(e) } else { Ok(self.next_waiting(e)) };
+        let next = match next {
+            Err(Error::Exception) => {
+                self.evaluation_failed(e);
+                None
+            }
+            next => next?,
+        };
+        e.running = next;
+        Ok(next.map(|m| self.modules()[m as usize].function))
+    }
+
+    /// Takes what came of the body [`Scope::next_module`] gave last.
+    pub fn module_ran(&mut self, e: &mut Evaluating, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
+        let Some(m) = e.running.take() else { unreachable!("a body ran") };
+        let asynchronous = self.modules()[m as usize].info.top_level_await;
+        let r = match r {
+            Ok(done) if asynchronous => self.promise_resolve(done).map(|p| self.perform_then(p, Reaction::Module { module: m })),
+            Ok(_) if e.graph => Ok(()),
+            Ok(_) => self.module_evaluated(m),
+            Err(error) => Err(error),
+        };
+        match r {
+            Ok(()) if e.graph => {
+                self.module_closed(e, m);
+                Ok(())
+            }
+            Err(Error::Exception) if e.graph => {
+                self.evaluation_failed(e);
+                Ok(())
             }
             Err(Error::Exception) => {
                 let error = self.take_exception();
-                for s in stack {
-                    self.update_module(s, |r| {
-                        r.status = ModuleStatus::Evaluated;
-                        r.error = Some(error);
-                    });
-                }
-                self.reject_promise(promise, error);
+                self.async_module_rejected(m, error);
+                Ok(())
             }
-            Err(e) => return Err(e),
+            r => r,
         }
-        Ok(promise)
+    }
+
+    fn evaluation_failed(&mut self, e: &mut Evaluating) {
+        let error = self.take_exception();
+        for s in core::mem::take(&mut e.stack) {
+            self.update_module(s, |r| {
+                r.status = ModuleStatus::Evaluated;
+                r.error = Some(error);
+            });
+        }
+        e.visits.clear();
+        e.graph = false;
+        let promise = self.modules()[e.root as usize].capability;
+        if let Some(promise) = promise {
+            self.reject_promise(promise, error);
+        }
     }
 
     fn check_sync_graph(&self, m: u32, seen: &mut Vec<u32>) -> Result<(), Error> {
@@ -94,8 +185,19 @@ impl<'scope> Scope<'scope, '_> {
     /// Evaluate module `m` synchronously and return its namespace object, for `require(esm)`.
     /// Rejects graphs with top-level `await` or currently evaluating modules before executing any code.
     pub fn evaluate_module_sync(&mut self, m: u32) -> Result<JsObject<'scope>, Error> {
-        self.check_sync_graph(m, &mut Vec::new())?;
-        let promise = self.evaluate_module(m)?;
+        self.check_evaluates_at_once(m)?;
+        self.evaluate_module(m)?;
+        self.evaluated_namespace(m)
+    }
+
+    /// Fails when `m` or a module it imports awaits at its top level.
+    pub fn check_evaluates_at_once(&self, m: u32) -> Result<(), Error> {
+        self.check_sync_graph(m, &mut Vec::new())
+    }
+
+    /// The namespace of `m`, whose evaluation has run, or what it threw.
+    pub fn evaluated_namespace(&mut self, m: u32) -> Result<JsObject<'scope>, Error> {
+        let promise = self.evaluation_promise(m);
         self.set_promise_handled(promise, true);
         match Scope::promise_state(promise.into()) {
             Some(crate::Settled::Fulfilled(_)) => Ok(self.module_namespace(m)),
@@ -104,7 +206,14 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub(crate) fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
+    /// As [`Scope::start_evaluation`] for `import(…)`, whose `promise` gets the namespace.
+    pub fn start_import(&mut self, m: u32, promise: JsObject<'scope>) -> Evaluating {
+        let evaluation = self.start_evaluation(m);
+        self.import_evaluated(self.evaluation_promise(m), m, promise);
+        evaluation
+    }
+
+    fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
         let slots = alloc::vec![self.module_namespace(m).into(), promise.into()];
         let on_fulfilled = self.import_reaction(Import::fulfilled, slots.clone());
         let on_rejected = self.import_reaction(Import::rejected, slots);
@@ -115,67 +224,107 @@ impl<'scope> Scope<'scope, '_> {
         ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false }), proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc)
     }
 
-    fn inner_module_evaluation(&mut self, m: u32, stack: &mut Vec<u32>, index: u32) -> Result<u32, Error> {
-        let requested = {
-            let modules = self.modules();
-            let record = &modules[m as usize];
-            match record.status {
-                ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
-                    let error = record.error;
-                    drop(modules);
-                    return error.map_or(Ok(index), |e| Err(self.throw_value(e)));
-                }
-                ModuleStatus::Evaluating => return Ok(index),
-                ModuleStatus::Linked => record.requested.clone(),
+    /// The spec's InnerModuleEvaluation with its recursion in `e`: goes on to the next body that is due.
+    fn next_in_graph(&mut self, e: &mut Evaluating) -> Result<Option<u32>, Error> {
+        loop {
+            if let Some(m) = e.closed.take() {
+                self.dependency_seen(e, m)?;
             }
+            if let Some(m) = e.entering.take()
+                && !self.module_entered(e, m)?
+            {
+                self.dependency_seen(e, m)?;
+            }
+            let Some(visit) = e.visits.last_mut() else {
+                e.graph = false;
+                let (order, promise) = {
+                    let record = &self.modules()[e.root as usize];
+                    (record.evaluation.order, record.capability)
+                };
+                if order.is_none()
+                    && let Some(promise) = promise
+                {
+                    self.resolve_promise(promise, Value::Undefined)?;
+                }
+                return Ok(None);
+            };
+            let m = visit.module;
+            let required = self.modules()[m as usize].requested.get(visit.next).copied();
+            if required.is_some() {
+                visit.next += 1;
+                e.entering = required;
+                continue;
+            }
+            let (pending, top_level_await) = {
+                let record = &self.modules()[m as usize];
+                (record.evaluation.pending, record.info.top_level_await)
+            };
+            if pending > 0 || top_level_await {
+                let order = self.context.async_evaluation_order.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.update_module(m, |r| r.evaluation.order = Some(order));
+            }
+            if pending == 0 {
+                return Ok(Some(m));
+            }
+            self.module_closed(e, m);
+        }
+    }
+
+    /// Starts on `m`; false when its evaluation is under way or over.
+    fn module_entered(&mut self, e: &mut Evaluating, m: u32) -> Result<bool, Error> {
+        let (status, error) = {
+            let record = &self.modules()[m as usize];
+            (record.status, record.error)
         };
+        match status {
+            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => return error.map_or(Ok(false), |e| Err(self.throw_value(e))),
+            ModuleStatus::Evaluating => return Ok(false),
+            ModuleStatus::Linked => {}
+        }
+        let index = e.index;
         self.update_module(m, |r| {
             r.status = ModuleStatus::Evaluating;
             r.evaluation.dfs_index = index;
             r.evaluation.dfs_ancestor = index;
             r.evaluation.pending = 0;
         });
-        let mut index = index + 1;
-        stack.push(m);
-        for required in requested {
-            index = self.inner_module_evaluation(required, stack, index)?;
-            let (status, evaluation) = {
-                let r = &self.modules()[required as usize];
-                (r.status, r.evaluation)
-            };
-            let dependency = if status == ModuleStatus::Evaluating {
-                let ancestor = evaluation.dfs_ancestor;
-                self.update_module(m, |r| r.evaluation.dfs_ancestor = r.evaluation.dfs_ancestor.min(ancestor));
-                required
-            } else {
-                let root = evaluation.cycle_root.unwrap_or(required);
-                let error = self.modules()[root as usize].error;
-                if let Some(e) = error {
-                    return Err(self.throw_value(e));
-                }
-                root
-            };
-            if self.modules()[dependency as usize].evaluation.order.is_some() {
-                self.update_module(m, |r| r.evaluation.pending += 1);
-                self.update_module(dependency, |r| r.async_parents.push(m));
-            }
-        }
-        let (pending, top_level_await) = {
-            let record = &self.modules()[m as usize];
-            (record.evaluation.pending, record.info.top_level_await)
+        e.index += 1;
+        e.stack.push(m);
+        e.visits.push(Visit { module: m, next: 0 });
+        Ok(true)
+    }
+
+    /// The module on top of `e` is done with `required`, one of those it imports.
+    fn dependency_seen(&mut self, e: &Evaluating, required: u32) -> Result<(), Error> {
+        let Some(&Visit { module: m, .. }) = e.visits.last() else { return Ok(()) };
+        let (status, evaluation) = {
+            let r = &self.modules()[required as usize];
+            (r.status, r.evaluation)
         };
-        if pending > 0 || top_level_await {
-            let order = self.context.async_evaluation_order.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            self.update_module(m, |r| r.evaluation.order = Some(order));
-            if pending == 0 {
-                self.execute_async_module(m)?;
-            }
+        let dependency = if status == ModuleStatus::Evaluating {
+            let ancestor = evaluation.dfs_ancestor;
+            self.update_module(m, |r| r.evaluation.dfs_ancestor = r.evaluation.dfs_ancestor.min(ancestor));
+            required
         } else {
-            self.execute_module(m)?;
+            let root = evaluation.cycle_root.unwrap_or(required);
+            let error = self.modules()[root as usize].error;
+            if let Some(e) = error {
+                return Err(self.throw_value(e));
+            }
+            root
+        };
+        if self.modules()[dependency as usize].evaluation.order.is_some() {
+            self.update_module(m, |r| r.evaluation.pending += 1);
+            self.update_module(dependency, |r| r.async_parents.push(m));
         }
+        Ok(())
+    }
+
+    /// Nothing is left to do for `m`, on top of `e`: with it ends the cycle it is the root of.
+    fn module_closed(&mut self, e: &mut Evaluating, m: u32) {
         let evaluation = self.modules()[m as usize].evaluation;
         if evaluation.dfs_ancestor == evaluation.dfs_index {
-            while let Some(s) = stack.pop() {
+            while let Some(s) = e.stack.pop() {
                 let status = if self.modules()[s as usize].evaluation.order.is_some() { ModuleStatus::EvaluatingAsync } else { ModuleStatus::Evaluated };
                 self.update_module(s, |r| {
                     r.status = status;
@@ -186,27 +335,8 @@ impl<'scope> Scope<'scope, '_> {
                 }
             }
         }
-        Ok(index)
-    }
-
-    fn execute_module(&mut self, m: u32) -> Result<(), Error> {
-        let function = self.modules()[m as usize].function;
-        self.call_safe(function.into(), Value::Undefined, &[]).map(drop)
-    }
-
-    fn execute_async_module(&mut self, m: u32) -> Result<(), Error> {
-        let function = self.modules()[m as usize].function;
-        let done = self.call_safe(function.into(), Value::Undefined, &[])?;
-        self.on_settled(
-            done,
-            HostReaction::new(move |a, value, rejected| {
-                if rejected {
-                    a.async_module_rejected(m, value);
-                    return Ok(());
-                }
-                a.async_module_fulfilled(m)
-            }),
-        )
+        e.visits.pop();
+        e.closed = Some(m);
     }
 
     fn gather_available_ancestors(&mut self, m: u32, list: &mut Vec<u32>) {
@@ -230,33 +360,28 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    fn async_module_fulfilled(&mut self, m: u32) -> Result<(), Error> {
-        if self.modules()[m as usize].status == ModuleStatus::Evaluated {
-            return Ok(());
+    /// The body of `m`, which awaited, has settled: what is left to evaluate is the modules that waited for it.
+    pub fn module_settled(&mut self, m: u32, value: Value<'scope>, rejected: bool) -> Result<Evaluating, Error> {
+        let mut evaluation = Evaluating { root: m, ..Evaluating::default() };
+        if rejected {
+            self.async_module_rejected(m, value);
+        } else if self.modules()[m as usize].status != ModuleStatus::Evaluated {
+            self.module_evaluated(m)?;
+            let mut list = Vec::new();
+            self.gather_available_ancestors(m, &mut list);
+            list.sort_by_key(|&x| core::cmp::Reverse(self.modules()[x as usize].evaluation.order));
+            evaluation.waiting = list;
         }
-        self.module_evaluated(m)?;
-        let mut list = Vec::new();
-        self.gather_available_ancestors(m, &mut list);
-        list.sort_by_key(|&x| self.modules()[x as usize].evaluation.order);
-        for x in list {
-            let (status, top_level_await) = {
-                let record = &self.modules()[x as usize];
-                (record.status, record.info.top_level_await)
-            };
-            if status == ModuleStatus::Evaluated {
-                continue;
-            }
-            let executed = if top_level_await { self.execute_async_module(x) } else { self.execute_module(x).and_then(|()| self.module_evaluated(x)) };
-            match executed {
-                Ok(()) => {}
-                Err(Error::Exception) => {
-                    let error = self.take_exception();
-                    self.async_module_rejected(x, error);
-                }
-                Err(e) => return Err(e),
+        Ok(evaluation)
+    }
+
+    fn next_waiting(&self, e: &mut Evaluating) -> Option<u32> {
+        while let Some(m) = e.waiting.pop() {
+            if self.modules()[m as usize].status != ModuleStatus::Evaluated {
+                return Some(m);
             }
         }
-        Ok(())
+        None
     }
 
     fn module_evaluated(&mut self, m: u32) -> Result<(), Error> {

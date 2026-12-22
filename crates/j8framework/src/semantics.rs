@@ -20,6 +20,7 @@ mod typed;
 pub use bigint::Numeric;
 pub use convert::Hint;
 pub use errors::ErrorKind;
+pub use evaluation::Evaluating;
 pub use iterate::IterRecord;
 pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
 pub use numbers::number_text;

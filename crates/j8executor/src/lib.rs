@@ -2468,16 +2468,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 #[derive(Collect)]
 #[collect(no_drop)]
 enum After<'scope> {
-    Script,
+    /// The value is the job's.
+    Value,
     Entry,
+    /// A body of `Job::evaluation`.
+    Module,
     Reaction(Option<j8framework::Capability<'scope>>),
     Await(JsObject<'scope>),
 }
 
 #[derive(Clone, Copy)]
 enum Held {
-    Script,
+    Value,
     Entry,
+    Module,
     Reaction(bool),
     Await,
 }
@@ -2485,7 +2489,8 @@ enum Held {
 impl<'scope> After<'scope> {
     fn hold(self, a: &mut Scope<'scope, '_>) -> Held {
         match self {
-            After::Script => Held::Script,
+            After::Value => Held::Value,
+            After::Module => Held::Module,
             After::Entry => Held::Entry,
             After::Reaction(None) => Held::Reaction(false),
             After::Reaction(Some(c)) => {
@@ -2507,7 +2512,8 @@ impl Held {
             (Held::Reaction(true), &[promise, resolve, reject]) => After::Reaction(Some(j8framework::Capability { promise, resolve, reject })),
             (Held::Await, &[co]) => After::Await(co.as_object().expect("a held coroutine")),
             (Held::Reaction(false), &[]) => After::Reaction(None),
-            (Held::Script, &[]) => After::Script,
+            (Held::Value, &[]) => After::Value,
+            (Held::Module, &[]) => After::Module,
             (Held::Entry, &[]) => After::Entry,
             _ => unreachable!("the held values match what was held"),
         }
@@ -2527,10 +2533,36 @@ j8framework::paragc::brand!(
 
 type Parked<'p> = j8framework::ScopeGlobal<'p, ParkedBrand>;
 
-enum Work {
-    Script { module: CodeUnit, file: alloc::string::String, text: Arc<str> },
-    Module { text: alloc::string::String, file: alloc::string::String },
-    Entry { text: alloc::string::String, file: alloc::string::String },
+type Root<'p> = j8framework::ScopeGlobal<'p, j8framework::ValueBrand>;
+
+enum Work<'p> {
+    Script {
+        module: CodeUnit,
+        file: alloc::string::String,
+        text: Arc<str>,
+    },
+    Module {
+        text: alloc::string::String,
+        file: alloc::string::String,
+    },
+    Entry {
+        text: alloc::string::String,
+        file: alloc::string::String,
+    },
+    /// Calls the default export of an entry module once it is evaluated.
+    Default {
+        module: u32,
+        file: alloc::string::String,
+    },
+    Call {
+        callee: Root<'p>,
+        args: Vec<Root<'p>>,
+    },
+    Settle {
+        settle: j8framework::Settle,
+        resolve: Root<'p>,
+        reject: Option<Root<'p>>,
+    },
     Drain,
     Spent,
 }
@@ -2541,16 +2573,31 @@ enum Next<'scope> {
     Done,
 }
 
+/// One entry into JavaScript: a script, a module, a call or the settling of a promise. However it starts, it runs the same way: in slices, until its
+/// code and every microtask have run.
 pub struct Job<'p> {
-    work: Work,
+    work: Work<'p>,
     parked: Option<Parked<'p>>,
-    value: Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>,
-    entry: Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>,
+    evaluation: Option<j8framework::Evaluating>,
+    value: Option<Root<'p>>,
+    entry: Option<Root<'p>>,
+    /// What the code threw: the job fails with it once its microtasks have run.
+    thrown: Option<Root<'p>>,
 }
 
-impl From<Work> for Job<'_> {
-    fn from(work: Work) -> Self {
-        Self { work, parked: None, value: None, entry: None }
+impl<'p> From<Work<'p>> for Job<'p> {
+    fn from(work: Work<'p>) -> Self {
+        Self { work, parked: None, evaluation: None, value: None, entry: None, thrown: None }
+    }
+}
+
+impl<'p> Job<'p> {
+    pub(crate) fn call(callee: Root<'p>, args: Vec<Root<'p>>) -> Self {
+        Self::from(Work::Call { callee, args })
+    }
+
+    pub(crate) fn settle(settle: j8framework::Settle, resolve: Root<'p>, reject: Option<Root<'p>>) -> Self {
+        Self::from(Work::Settle { settle, resolve, reject })
     }
 }
 
@@ -2596,84 +2643,145 @@ impl<'p> Executor<'p> {
 
     fn advance<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, budget: &mut Option<usize>) -> Result<bool, Error> {
         loop {
-            let running = match job.parked.take() {
-                Some(root) => j8framework::CellExt::borrow_mut(a.mc.fetch(&root), a.mc).take().expect("a parked execution"),
-                None => match self.next_running(a, job, budget)? {
-                    Next::Run(r) => r,
-                    Next::Paused => return Ok(false),
-                    Next::Done => {
-                        if let Some(entry) = job.entry.take() {
-                            let promise = a.local(&entry);
-                            match Scope::promise_state(promise) {
-                                Some(j8framework::Settled::Rejected(reason)) => return Err(a.throw_value(reason)),
-                                Some(j8framework::Settled::Pending) => {
-                                    if let Some(p) = promise.as_object() {
-                                        a.set_promise_handled(p, false);
-                                    }
-                                }
-                                _ => {}
-                            }
-                            job.value = Some(entry);
-                        }
-                        if job.value.is_none() {
-                            job.value = Some(a.global(Value::Undefined));
-                        }
-                        return Ok(true);
+            match self.step(a, job, budget) {
+                Ok(None) => {}
+                Ok(Some(done)) => return Ok(done),
+                // Its microtasks run all the same
+                Err(Error::Exception) if !matches!(job.work, Work::Spent) => {
+                    let thrown = a.take_exception();
+                    if job.thrown.is_none() {
+                        job.thrown = Some(a.global(thrown));
                     }
-                },
-            };
-            let Execution { state, after } = running;
-            let mark = a.handles.len();
-            let held = after.hold(a);
-            let r = self.execute(a, state, budget);
-            let after = held.restore(a, mark);
-            match r {
-                Ok(Outcome::Paused(state)) => {
-                    job.parked = Some(a.mc.stash::<ParkedBrand>(a.mc.alloc(j8framework::GcCell::new(a.mc, Some(Execution { state: *state, after })))));
-                    return Ok(false);
                 }
-                Ok(Outcome::Return(v)) => self.finished(a, job, after, Ok(v))?,
-                Err(e) => self.finished(a, job, after, Err(e))?,
+                Err(e) => return Err(e),
             }
         }
     }
 
+    /// Runs one piece of `job`: Some(false) when the budget is spent, Some(true) when the job is over.
+    fn step<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, budget: &mut Option<usize>) -> Result<Option<bool>, Error> {
+        let running = match job.parked.take() {
+            Some(root) => j8framework::CellExt::borrow_mut(a.mc.fetch(&root), a.mc).take().expect("a parked execution"),
+            None => match self.next_running(a, job, budget)? {
+                Next::Run(r) => r,
+                Next::Paused => return Ok(Some(false)),
+                Next::Done => return Self::conclude(a, job).map(|()| Some(true)),
+            },
+        };
+        let Execution { state, after } = running;
+        let mark = a.handles.len();
+        let held = after.hold(a);
+        let r = self.execute(a, state, budget);
+        let after = held.restore(a, mark);
+        let r = match r {
+            Ok(Outcome::Paused(state)) => {
+                job.parked = Some(a.mc.stash::<ParkedBrand>(a.mc.alloc(j8framework::GcCell::new(a.mc, Some(Execution { state: *state, after })))));
+                return Ok(Some(false));
+            }
+            Ok(Outcome::Return(v)) => Ok(v),
+            Err(e) => Err(e),
+        };
+        self.finished(a, job, after, r).map(|()| None)
+    }
+
+    /// The result of `job`, whose code and microtasks have all run.
+    fn conclude(a: &mut Scope<'_, '_>, job: &mut Job<'p>) -> Result<(), Error> {
+        if let Some(thrown) = job.thrown.take() {
+            let thrown = a.local(&thrown);
+            return Err(a.rethrow(thrown));
+        }
+        if let Some(entry) = job.entry.take() {
+            let promise = a.local(&entry);
+            match Scope::promise_state(promise) {
+                Some(j8framework::Settled::Rejected(reason)) => return Err(a.throw_value(reason)),
+                Some(j8framework::Settled::Pending) => {
+                    if let Some(p) = promise.as_object() {
+                        a.set_promise_handled(p, false);
+                    }
+                }
+                _ => {}
+            }
+            job.value = Some(entry);
+        }
+        if job.value.is_none() {
+            job.value = Some(a.global(Value::Undefined));
+        }
+        Ok(())
+    }
+
+    /// Calls `callee` as a piece of `job`: as an execution of its own when it is a function of the program's, at once when it is a native.
+    fn calling<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, callee: Value<'scope>, args: &[Value<'scope>], after: After<'scope>) -> Result<Option<Next<'scope>>, Error> {
+        if let Some(state) = self.opened(a, callee, args) {
+            return Ok(Some(Next::Run(Execution { state, after })));
+        }
+        let r = a.holding(&mut [], |a| a.call(callee, Value::Undefined, args)).0;
+        self.finished(a, job, after, r).map(|()| None)
+    }
+
+    fn opened<'scope>(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>]) -> Option<State<'scope>> {
+        let closure = callee.as_object()?.closure()?;
+        let loaded = self.code(&closure);
+        (!loaded.class_constructor).then(|| self.state_for(a, loaded, closure, callee, Value::Undefined, Args::Values(args), Opening::Call))
+    }
+
     fn next_running<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, budget: &mut Option<usize>) -> Result<Next<'scope>, Error> {
         loop {
+            if let Some(evaluation) = &mut job.evaluation {
+                let Some(body) = a.next_module(evaluation)? else {
+                    job.evaluation = None;
+                    continue;
+                };
+                if let Some(next) = self.calling(a, job, body.into(), &[], After::Module)? {
+                    return Ok(next);
+                }
+                continue;
+            }
             match &mut job.work {
                 Work::Script { .. } => {
                     let Work::Script { module, file, text } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a script") };
                     let main = self.load_script(a.mc, module, &file, text);
-                    return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Script }));
+                    return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Value }));
                 }
                 Work::Module { .. } => {
                     let Work::Module { text, file } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a module") };
                     let module = self.load_module(a, &file, &text)?;
                     Self::link(a, module, &mut Vec::new())?;
-                    let evaluation = a.evaluate_module(module)?;
-                    a.set_promise_handled(evaluation, true);
-                    job.entry = Some(a.global(evaluation.into()));
+                    job.evaluation = Some(a.start_evaluation(module));
+                    let promise = a.evaluation_promise(module);
+                    a.set_promise_handled(promise, true);
+                    job.entry = Some(a.global(promise.into()));
                 }
                 Work::Entry { .. } => {
                     let Work::Entry { text, file } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("an entry module") };
                     let module = self.load_entry(a, &file, &text)?;
                     Self::link(a, module, &mut Vec::new())?;
-                    let namespace = a.evaluate_module_sync(module)?;
+                    a.check_evaluates_at_once(module)?;
+                    job.evaluation = Some(a.start_evaluation(module));
+                    job.work = Work::Default { module, file };
+                }
+                Work::Default { .. } => {
+                    let Work::Default { module, file } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("an evaluated entry module") };
+                    let namespace = a.evaluated_namespace(module)?;
                     let entry = a.get_named(namespace.into(), "default")?;
                     if !a.is_callable(entry) {
                         return Err(a.throw(ErrorKind::Type, &alloc::format!("{file}: an entry module's default export is a function that takes the host object")));
                     }
                     let host = a.host_object();
-                    if let ValueKind::Object(o) = entry.kind()
-                        && let Some(c) = o.closure()
-                        && let l = self.code(&c)
-                        && !l.class_constructor
-                    {
-                        let state = self.state_for(a, l, c, entry, Value::Undefined, Args::Values(&[host.into()]), Opening::Call);
-                        return Ok(Next::Run(Execution { state, after: After::Entry }));
+                    if let Some(next) = self.calling(a, job, entry, &[host.into()], After::Entry)? {
+                        return Ok(next);
                     }
-                    let r = a.call(entry, Value::Undefined, &[host.into()]);
-                    self.finished(a, job, After::Entry, r)?;
+                }
+                Work::Call { .. } => {
+                    let Work::Call { callee, args } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a call") };
+                    let callee = a.local(&callee);
+                    let args: Vec<Value<'scope>> = args.iter().map(|v| a.local(v)).collect();
+                    if let Some(next) = self.calling(a, job, callee, &args, After::Value)? {
+                        return Ok(next);
+                    }
+                }
+                Work::Settle { .. } => {
+                    let Work::Settle { settle, resolve, reject } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a promise to settle") };
+                    Self::settle(a, settle, &resolve, reject.as_ref())?;
                 }
                 Work::Drain => {
                     if *budget == Some(0) {
@@ -2684,7 +2792,7 @@ impl<'p> Executor<'p> {
                         job.work = Work::Spent;
                         return Ok(Next::Done);
                     };
-                    if let Some(r) = self.job_running(a, next)? {
+                    if let Some(r) = self.job_running(a, job, next)? {
                         return Ok(Next::Run(r));
                     }
                 }
@@ -2693,19 +2801,40 @@ impl<'p> Executor<'p> {
         }
     }
 
-    fn job_running<'scope>(&self, a: &mut Scope<'scope, '_>, job: j8framework::Job<'scope>) -> Result<Option<Execution<'scope>>, Error> {
+    fn settle(a: &mut Scope<'_, '_>, settle: j8framework::Settle, resolve: &Root<'p>, reject: Option<&Root<'p>>) -> Result<(), Error> {
+        let (target, value) = match settle(a) {
+            Ok(v) => (resolve, v),
+            Err(Error::Exception) => (reject.ok_or(Error::Exception)?, a.take_exception()),
+            Err(Error::Parked(ticket)) => {
+                let _ = a.unpark(ticket);
+                (reject.ok_or(Error::Exception)?, a.take_exception())
+            }
+            Err(e) => {
+                let message = alloc::string::ToString::to_string(&e);
+                let _ = a.throw(ErrorKind::Error, &message);
+                (reject.ok_or(Error::Exception)?, a.take_exception())
+            }
+        };
+        let f = a.local(target);
+        a.call(f, Value::Undefined, &[value]).map(drop)
+    }
+
+    fn job_running<'scope>(&self, a: &mut Scope<'scope, '_>, all: &mut Job<'p>, job: j8framework::Job<'scope>) -> Result<Option<Execution<'scope>>, Error> {
         use j8framework::{Job as J, Reaction as R};
         match job {
             J::Reaction { reaction: R::Then { on_fulfilled, on_rejected, capability }, value, rejected } => {
                 let handler = if rejected { on_rejected } else { on_fulfilled };
-                if let ValueKind::Object(o) = handler.kind()
-                    && let Some(c) = o.closure()
-                    && let l = self.code(&c)
-                    && !l.class_constructor
-                {
-                    let state = self.state_for(a, l, c, handler, Value::Undefined, Args::Values(&[value]), Opening::Call);
+                if let Some(state) = self.opened(a, handler, &[value]) {
                     return Ok(Some(Execution { state, after: After::Reaction(capability) }));
                 }
+            }
+            J::Reaction { reaction: R::Module { module }, value, rejected } => {
+                all.evaluation = Some(a.module_settled(module, value, rejected)?);
+                return Ok(None);
+            }
+            J::Import { module, promise } => {
+                all.evaluation = Some(a.start_import(module, promise));
+                return Ok(None);
             }
             J::Reaction { reaction: R::Await { coroutine }, value, rejected } if !Self::coroutine(coroutine, |c| c.requests.is_some()) => {
                 let promise = Self::coroutine(coroutine, |c| c.promise);
@@ -2724,7 +2853,11 @@ impl<'p> Executor<'p> {
 
     fn finished<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, after: After<'scope>, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         match after {
-            After::Script => job.value = Some(a.global(r?)),
+            After::Value => job.value = Some(a.global(r?)),
+            After::Module => {
+                let Some(evaluation) = &mut job.evaluation else { unreachable!("a module's body ran") };
+                a.module_ran(evaluation, r)?;
+            }
             After::Entry => job.entry = Some(a.global(r?)),
             After::Reaction(capability) => a.reacted(capability, r)?,
             After::Await(co) => {
