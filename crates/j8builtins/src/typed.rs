@@ -466,6 +466,7 @@ impl Typed {
         let size = kind.size();
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
         let (from, to) = (view.offset + start as usize * size, view.offset + end.max(start) as usize * size);
+        a.work_on(to.saturating_sub(from))?;
         let par = a.par();
         if let ObjectKind::ArrayBuffer(b) = &mut view.buffer.borrow_mut(a.mc).kind
             && let Some(dst) = b.bytes_mut().and_then(|x| x.get_mut(from..to))
@@ -476,7 +477,8 @@ impl Typed {
     }
 
     fn search<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], last: bool, zero: bool) -> Result<Value<'scope>, Error> {
-        let (o, _, _, len) = Self::validate(a, this)?;
+        let (o, kind, _, len) = Self::validate(a, this)?;
+        a.work_on(len.saturating_mul(kind.size()))?;
         let not_found: Value<'scope> = if zero { false.into() } else { (-1.0).into() };
         if len == 0 {
             return Ok(not_found);
@@ -680,6 +682,7 @@ impl Typed {
         Self::comparator(a, args.at(0))?;
         let (o, kind, view, len) = Self::validate_write(a, this)?;
         let values = Self::elements(a, kind, &view, len);
+        a.work(values.len().saturating_mul(values.len().max(2).ilog2() as usize) / 4)?;
         let sorted = Self::sorted(a, args.at(0), values)?;
         let len = Scope::view_length(&view, kind.size()).unwrap_or(0);
         Self::write_all(a, kind, &view, &sorted[..len.min(sorted.len())]);
@@ -691,6 +694,7 @@ impl Typed {
         let (_, kind, view, len) = Self::validate(a, this)?;
         let out = Self::create(a, kind, a.context.typed_protos[Self::index_of_kind(kind)], len)?;
         let values = Self::elements(a, kind, &view, len);
+        a.work(values.len().saturating_mul(values.len().max(2).ilog2() as usize) / 4)?;
         let sorted = Self::sorted(a, args.at(0), values)?;
         let (_, ov) = Scope::typed_array(out).expect("just created");
         Self::write_all(a, kind, &ov, &sorted);

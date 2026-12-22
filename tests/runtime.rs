@@ -1486,3 +1486,194 @@ mod atomics_wait {
         });
     }
 }
+
+/// What a native call starts goes on without another script to push it: a dynamic import, promise reactions and rejections.
+#[test]
+fn a_native_call_leaves_no_job_behind() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let read = |text: &str| {
+            rt.enter(|a| {
+                let v = a.get_named(j8::frame::Value::Object(a.context.global), text).expect("a global");
+                String::from(&**a.to_string(v).expect("text"))
+            })
+        };
+        rt.eval("globalThis.log = ''; globalThis.start = (what) => { import(what).then((ns) => { log += ns.add(1, 2) }, (e) => { log += e.name }); log += 'started '; }", "setup.js").expect("setup");
+        rt.enter(|a| {
+            let start = a.get_named(j8::frame::Value::Object(a.context.global), "start").expect("defined");
+            let natives = j8::Glue::natives(a);
+            natives.define(a.mc, "start", j8::frame::Property::data(start));
+        });
+        rt.call_native("start", "demo:calc".to_owned()).expect("starts");
+        assert_eq!(read("log"), "started 3", "the import has settled when the call returns");
+        rt.call_native("start", "./missing.mjs".to_owned()).expect("starts");
+        assert_eq!(read("log"), "started 3started TypeError");
+        assert!(rt.call_native("absent", 1.0).is_err());
+        rt.run_until_idle().expect("nothing to do");
+        // Code a host runs inside `enter` leaves its jobs to the loop
+        rt.enter(|a| {
+            let start = a.get_named(j8::frame::Value::Object(a.context.global), "start").expect("defined");
+            let what = a.string("demo:calc").into();
+            a.call(start, j8::frame::Value::Undefined, &[what]).expect("runs");
+        });
+        rt.run_until_idle().expect("settles");
+        assert_eq!(read("log"), "started 3started TypeErrorstarted 3");
+    });
+}
+
+/// A native call while a script is paused between two slices: its reactions wait for that script to end.
+#[test]
+fn jobs_of_a_native_call_do_not_run_inside_a_paused_script() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval(
+            "globalThis.log = ''; globalThis.running = false; globalThis.go = true; globalThis.start = () => { go = false; log += running; Promise.resolve().then(() => { log += '|' + running }) }",
+            "setup.js",
+        )
+        .expect("setup");
+        std::thread::scope(|s| {
+            let script = s.spawn(|| rt.eval("running = true; for (let i = 0; go && i < 1e9; i++) {} for (let i = 0; i < 1e6; i++) {} running = false", "long.js").map(drop));
+            while !rt.enter(|a| {
+                let on = a.get_named(j8::frame::Value::Object(a.context.global), "running").expect("defined");
+                let on = a.to_boolean(on);
+                if on {
+                    let start = a.get_named(j8::frame::Value::Object(a.context.global), "start").expect("defined");
+                    a.call(start, j8::frame::Value::Undefined, &[]).expect("runs");
+                }
+                on
+            }) {}
+            script.join().expect("no panic").expect("the script runs");
+        });
+        rt.run_until_idle().expect("settles");
+        let r = rt.eval("log", "check.js").expect("runs");
+        assert_eq!(rt.text(&r), "true|false");
+    });
+}
+
+/// Every way into JavaScript, each running `BODY`.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Eval,
+    Module,
+    StaticImport,
+    AfterAwait,
+    DynamicImport,
+    ImportFromNative,
+    Native,
+    Entry,
+    Reaction,
+}
+
+impl Way {
+    const ALL: [Self; 9] = [Self::Eval, Self::Module, Self::StaticImport, Self::AfterAwait, Self::DynamicImport, Self::ImportFromNative, Self::Native, Self::Entry, Self::Reaction];
+
+    fn go(self, rt: &j8::Runtime<'_>, dir: &std::path::Path, body: &str) -> Result<(), j8::frame::Error> {
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).expect("a file");
+            path.to_str().expect("a path").to_owned()
+        };
+        let body_file = file("body.mjs", body);
+        let main = dir.join("main.mjs").to_str().expect("a path").to_owned();
+        match self {
+            Self::Eval => rt.eval(&format!("{{ {body} }}"), "main.js"),
+            Self::Module => rt.eval_module(body, &main),
+            Self::StaticImport => rt.eval_module("import './body.mjs'", &main),
+            Self::AfterAwait => {
+                file("waits.mjs", "await null;");
+                file("after.mjs", &format!("import './waits.mjs'; {body}"));
+                rt.eval_module("import './after.mjs'", &main)
+            }
+            Self::DynamicImport => rt.eval(&format!("import({body_file:?}).catch((e) => {{ failure = String(e) }})"), "main.js"),
+            Self::ImportFromNative => rt.call_native("load", body_file),
+            Self::Native => rt.call_native("body", 0.0),
+            Self::Entry => rt.boot_module(&format!("export default function () {{ {body} }}"), "entry.mjs"),
+            Self::Reaction => rt.eval(&format!("Promise.resolve().then(() => {{ {body} }})"), "main.js"),
+        }
+        .map(drop)
+    }
+
+    fn run<R>(self, name: &str, body: &str, f: impl FnOnce(&j8::Runtime<'_>, &dyn Fn() -> Result<(), j8::frame::Error>) -> R) -> R {
+        let dir = std::env::temp_dir().join(format!("j8-ways-{name}-{self:?}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let platform = Child::platform(DefaultPlatform::default());
+        let r = j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+            let rt = Child::runtime(set, Executor::default()).expect("runtime");
+            let setup = format!(
+                "globalThis.failure = ''; globalThis.running = false; globalThis.go = false; globalThis.seen = ''; globalThis.load = (what) => {{ import(what).catch((e) => {{ failure = String(e) }}) }}; globalThis.body = () => {{ {body} }};"
+            );
+            rt.eval(&setup, "setup.js").expect("setup");
+            rt.enter(|a| {
+                let natives = j8::Glue::natives(a);
+                for name in ["load", "body"] {
+                    let f = a.get_named(j8::frame::Value::Object(a.context.global), name).expect("defined");
+                    natives.define(a.mc, name, j8::frame::Property::data(f));
+                }
+            });
+            f(&rt, &|| self.go(&rt, &dir, body))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn read(rt: &j8::Runtime<'_>, name: &str) -> String {
+        rt.enter(|a| {
+            let v = a.get_named(j8::frame::Value::Object(a.context.global), name).expect("a global");
+            String::from(&**a.to_string(v).expect("text"))
+        })
+    }
+
+    fn wait_until_running(rt: &j8::Runtime<'_>) {
+        let start = std::time::Instant::now();
+        while Self::read(rt, "running") != "true" {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the code never ran");
+        }
+    }
+}
+
+#[test]
+fn whatever_way_code_is_entered_it_gives_way_to_others() {
+    for way in Way::ALL {
+        let body = "globalThis.running = true; const end = Date.now() + 4000; while (!globalThis.go && Date.now() < end) {} globalThis.seen = globalThis.go;";
+        way.run("slices", body, |rt, go| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    Way::wait_until_running(rt);
+                    rt.enter(|a| {
+                        let global = a.context.global;
+                        global.define(a.mc, "go", j8::frame::Property::data(true.into()));
+                    });
+                });
+                go().unwrap_or_else(|e| panic!("{way:?}: {e:?} {}", rt.exception_text()));
+            });
+            assert_eq!((Way::read(rt, "seen"), Way::read(rt, "failure")), ("true".to_owned(), String::new()), "{way:?} let nobody in while it ran");
+        });
+    }
+}
+
+#[test]
+fn whatever_way_code_is_entered_its_microtasks_have_run_on_return() {
+    for way in Way::ALL {
+        let body = "globalThis.seen += 'a'; Promise.resolve().then(() => { globalThis.seen += 'b' }).then(() => { globalThis.seen += 'c' });";
+        way.run("jobs", body, |rt, go| {
+            go().unwrap_or_else(|e| panic!("{way:?}: {e:?} {}", rt.exception_text()));
+            assert_eq!((Way::read(rt, "seen"), Way::read(rt, "failure")), ("abc".to_owned(), String::new()), "{way:?}");
+        });
+        // Code that throws leaves none behind either
+        way.run("throws", &format!("{body} throw new Error('thrown');"), |rt, go| {
+            let r = go();
+            let failure = Way::read(rt, "failure");
+            match way {
+                Way::DynamicImport | Way::ImportFromNative => assert!(r.is_ok() && failure == "Error: thrown", "{way:?}: {r:?} {failure}"),
+                Way::Reaction => assert!(r.is_ok(), "{way:?}: {r:?}"),
+                _ => {
+                    assert!(matches!(r, Err(j8::frame::Error::Exception)), "{way:?}: {r:?}");
+                    assert!(rt.exception_text().contains("Error: thrown"), "{way:?}: {}", rt.exception_text());
+                }
+            }
+            assert_eq!(Way::read(rt, "seen"), "abc", "{way:?}");
+        });
+    }
+}

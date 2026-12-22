@@ -460,6 +460,7 @@ impl Arrays {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
+        Self::pay(a, o)?;
         match Self::join_plain(a, o, len, sep) {
             Some(Ok(s)) => return Ok(a.try_string(&s)?.into()),
             Some(Err(StringTooLong)) => return Err(a.string_too_long()),
@@ -576,6 +577,7 @@ impl Arrays {
 
     fn reverse<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        Self::pay(a, o)?;
         let middle = libm::floor(len / 2.0);
         let mut lower = 0.0;
         while lower != middle {
@@ -613,6 +615,7 @@ impl Arrays {
         if n == f64::INFINITY {
             return Ok((-1.0).into());
         }
+        Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
         let want = args.at(0);
         while k < len {
@@ -633,6 +636,7 @@ impl Arrays {
         if n == f64::NEG_INFINITY {
             return Ok((-1.0).into());
         }
+        Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
         let want = args.at(0);
         while k >= 0.0 {
@@ -643,6 +647,13 @@ impl Arrays {
         }
         Ok((-1.0).into())
     }
+
+    /// Pays for a native going over the elements an array holds; indices without one are paid for one at a time.
+    fn pay<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> Result<(), Error> {
+        a.work(o.elements().len() / Self::ELEMENTS_PER_UNIT)
+    }
+
+    const ELEMENTS_PER_UNIT: usize = 4;
 
     fn same_value_zero<'scope>(x: Value<'scope>, y: Value<'scope>) -> bool {
         x == y || matches!((x.kind(), y.kind()), (ValueKind::Number(p), ValueKind::Number(q)) if p.is_nan() && q.is_nan())
@@ -657,6 +668,7 @@ impl Arrays {
         if n == f64::INFINITY {
             return Ok(false.into());
         }
+        Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
         let want = args.at(0);
         while k < len {
@@ -1182,6 +1194,7 @@ impl Arrays {
 
     fn fill<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        Self::pay(a, o)?;
         let mut k = Self::relative(a, args.at(1), len, 0.0)?;
         let end = Self::relative(a, args.at(2), len, len)?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "integers in [0, len], checked against u32 first")]
@@ -1378,6 +1391,7 @@ impl Arrays {
             }
             k += 1.0;
         }
+        a.work(items.len().saturating_mul(items.len().max(2).ilog2() as usize) / Self::ELEMENTS_PER_UNIT)?;
         let plain = if f == Value::Undefined { Self::sort_plain(a, &items) } else { None };
         let sorted = match plain {
             Some(s) => s,
@@ -1407,6 +1421,7 @@ impl Arrays {
             items.push(a.get_index(o.into(), k)?);
             k += 1.0;
         }
+        a.work(items.len().saturating_mul(items.len().max(2).ilog2() as usize) / Self::ELEMENTS_PER_UNIT)?;
         let plain = if f == Value::Undefined { Self::sort_plain(a, &items) } else { None };
         let sorted = match plain {
             Some(s) => s,

@@ -188,13 +188,13 @@ impl<'scope> Scope<'scope, '_> {
         Ok(match op {
             UnaryOp::Neg => match self.to_numeric(v)? {
                 Numeric::Number(x) => (-x).into(),
-                Numeric::BigInt(b) => self.bigint(-&b.0),
+                Numeric::BigInt(b) => self.try_bigint(-&b.0)?,
             },
             UnaryOp::Plus => self.to_number(v)?.into(),
             UnaryOp::Not => (!self.to_boolean(v)).into(),
             UnaryOp::BitNot => match self.to_numeric(v)? {
                 Numeric::Number(x) => f64::from(!modulo_u32(x).cast_signed()).into(),
-                Numeric::BigInt(b) => self.bigint(!&b.0),
+                Numeric::BigInt(b) => self.try_bigint(!&b.0)?,
             },
             UnaryOp::Typeof => self.string(self.type_of(v)).into(),
             UnaryOp::Void => Value::Undefined,

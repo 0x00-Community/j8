@@ -218,10 +218,6 @@ impl Termination {
         self.state.fetch_and(!RECLAIM, Ordering::SeqCst);
         drop(answers);
     }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.state.as_ptr().cast_const()
-    }
 }
 
 #[derive(Clone, Debug)]

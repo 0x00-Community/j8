@@ -20,6 +20,9 @@ const CATCHES: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102
 /// (memory (export "m") 1) (func (export "f") (result i32) (loop (br_if 0 (i32.eqz (i32.load (i32.const 0))))) (i32.load (i32.const 0)))
 const WAITS: &str = "[0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0, 5,3,1,0,1, 7,9,2,1,102,0,0,1,109,2,0, 10,20,1,18,0, 3,64, 65,0,40,2,0, 69,13,0, 11, 65,0,40,2,0, 11]";
 
+/// (memory (export "m") 4096) (func (export "f") (loop (memory.fill (i32.const 0) (i32.const 1) (i32.const 0x0fff0000)) (br 0)))
+const FILLS: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 5,4,1,0,128,32, 7,9,2,1,102,0,0,1,109,2,0, 10,22,1,20,0, 3,64, 65,0, 65,1, 65,128,128,252,255,0, 252,11,0, 12,0, 11,11]";
+
 fn exports(module: &str) -> String {
     format!("const {{ f, m }} = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module}))).exports;")
 }
@@ -35,6 +38,7 @@ fn a_termination_ends_webassembly() {
         ("a loop", LOOP, "f()"),
         ("calls without a loop", CALLS, "f(60)"),
         ("a loop in a handler for everything", CATCHES, "f()"),
+        ("a loop of long instructions", FILLS, "f()"),
         ("a loop called by JavaScript that WebAssembly's caller catches", LOOP, "[1].forEach(() => f())"),
     ] {
         for (how, executor) in executors() {

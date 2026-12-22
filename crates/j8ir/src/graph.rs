@@ -188,6 +188,11 @@ pub enum Op {
     Enter(Fs),
     Global(u32, Option<FuncId>, Fs),
     Poll(Fs),
+    /// Takes the price of bytecode instructions that ran from the budget, the first word of the context (`Shared::budget`,
+    /// `WasmCtx::budget`), without looking at what is left.
+    Charge(u32),
+    /// What is left of the budget: read anew each time.
+    Budget,
     /// A global was stored in place: what is cached of globals (`Shared::epoch`) no longer holds.
     GlobalStored,
     Jump(B),
@@ -205,8 +210,6 @@ pub enum Op {
     /// The value at an address and an offset.
     Load(Access, V, i32),
     Store(Access, V, i32, V),
-    /// The byte at an address, which other threads write: read anew each time.
-    Watch(V),
     /// The address of a word of the frame's register file.
     File(u32),
     /// Calls the machine code at an address with words, for a word.
@@ -230,6 +233,8 @@ impl Op {
             | Op::Callee
             | Op::CtxField(_)
             | Op::Poll(_)
+            | Op::Charge(_)
+            | Op::Budget
             | Op::GlobalStored
             | Op::Enter(_)
             | Op::Global(..)
@@ -266,7 +271,6 @@ impl Op {
             | Op::Return(a, _)
             | Op::Cast(a)
             | Op::Load(_, a, _)
-            | Op::Watch(a)
             | Op::Exit(a) => out.push(*a),
             Op::Store(_, a, _, b) => out.extend([*a, *b]),
             Op::Scalar(_, a, b) => {
@@ -295,6 +299,8 @@ impl Op {
             | Op::Callee
             | Op::CtxField(_)
             | Op::Poll(_)
+            | Op::Charge(_)
+            | Op::Budget
             | Op::GlobalStored
             | Op::Enter(_)
             | Op::Global(..)
@@ -334,7 +340,6 @@ impl Op {
             | Op::Return(a, _)
             | Op::Cast(a)
             | Op::Load(_, a, _)
-            | Op::Watch(a)
             | Op::Exit(a) => *a = f(*a),
             Op::Store(_, a, _, b) => {
                 *a = f(*a);
@@ -394,7 +399,7 @@ impl Op {
     pub fn effectful(&self) -> bool {
         match self {
             Op::Int(op, _, _, fs) => fs.is_some() && !op.total(),
-            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
+            Op::Call(..) | Op::CallJit(..) | Op::StoreCell(..) | Op::Poll(_) | Op::Charge(_) | Op::Budget | Op::GlobalStored | Op::Enter(_) | Op::Global(..) | Op::Store(..) | Op::CallAddress(..) => true,
             Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::FloatToInt(..)
@@ -455,6 +460,8 @@ pub struct FrameState {
     pub frames: Vec<Frame>,
     pub objects: Vec<VirtualObject>,
     pub writes: Vec<(V, u32, Slot)>,
+    /// The bytecode instructions that ran and are not charged yet.
+    pub owed: u32,
 }
 
 #[derive(Clone, Default)]
@@ -592,6 +599,8 @@ impl Graph {
                     Op::StoreCellAddr(..) => "StoreCellAddr",
                     Op::Untag(_) => "Untag",
                     Op::Poll(_) => "Poll",
+                    Op::Charge(_) => "Charge",
+                    Op::Budget => "Budget",
                     Op::GlobalStored => "GlobalStored",
                     Op::Enter(_) => "Enter",
                     Op::Return(..) => "Return",
@@ -599,7 +608,6 @@ impl Graph {
                     Op::Callee => "Callee",
                     Op::Cast(_) => "Cast",
                     Op::Select(..) => "Select",
-                    Op::Watch(_) => "Watch",
                     Op::CallAddress(..) => "CallAddress",
                     Op::Exit(_) => "Exit",
                     _ => "?",

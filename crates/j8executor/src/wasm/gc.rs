@@ -282,6 +282,7 @@ impl Objects<'_, '_, '_> {
                 let (id, f) = self.array(w.d());
                 let v = self.get(b, f);
                 let n = Slot(self.word(b + Self::width(f))).u32();
+                self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
                 let obj = WasmObject::alloc(mc, id, n, &layout);
                 if let Some(o) = WasmObject::get(obj) {
@@ -294,6 +295,7 @@ impl Objects<'_, '_, '_> {
             Op::ArrayNewDefault => {
                 let (id, _) = self.array(w.b());
                 let n = Slot(self.word(a)).u32();
+                self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
                 let obj = WasmObject::alloc(mc, id, n, &layout);
                 self.set_word(d, obj);
@@ -301,6 +303,7 @@ impl Objects<'_, '_, '_> {
             Op::ArrayNewFixed => {
                 let (id, f) = self.array(w.d());
                 let n = u32::from(w.a());
+                self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
                 let obj = WasmObject::alloc(mc, id, n, &layout);
                 if let Some(o) = WasmObject::get(obj) {
@@ -327,6 +330,7 @@ impl Objects<'_, '_, '_> {
                     let end = s.checked_add(n).ok_or(WasmTrap::OutOfBoundsTable)?;
                     items.get(s as usize..end as usize).ok_or(WasmTrap::OutOfBoundsTable)?.iter().map(|&w| (w, 0)).collect()
                 };
+                self.store.ctx.work(n as usize);
                 let obj = WasmObject::alloc(mc, id, n, &layout);
                 if let Some(o) = WasmObject::get(obj) {
                     for (i, &v) in (0..n).zip(&items) {
@@ -360,6 +364,7 @@ impl Objects<'_, '_, '_> {
                 let f = layout.fields[0];
                 let v = self.get(b + 2, f);
                 let (at, n) = Self::range(o.len, self.word(b + 1), self.word(b + 2 + Self::width(f)))?;
+                self.store.ctx.work(n as usize);
                 for i in at..at + n {
                     o.write(mc, f, i, layout, v);
                 }
@@ -370,6 +375,7 @@ impl Objects<'_, '_, '_> {
                 let n = self.word(b + 4);
                 let (da, n) = Self::range(dst.len, self.word(b + 1), n)?;
                 let (sa, _) = Self::range(src.len, self.word(b + 3), u64::from(n))?;
+                self.store.ctx.work(n as usize);
                 let layout = &*self.layout(src.head);
                 let f = layout.fields[0];
                 let items: Vec<(u64, u128)> = (sa..sa + n).map(|i| src.read(f, i, layout)).collect();
@@ -382,6 +388,7 @@ impl Objects<'_, '_, '_> {
                 let o = Self::object(self.word(b), WasmTrap::NullArray)?;
                 let (da, s, n) = (self.word(b + 1), Slot(self.word(b + 2)).u32(), self.word(b + 3));
                 let (da, n) = Self::range(o.len, da, n)?;
+                self.store.ctx.work(n as usize);
                 let layout = self.layout(o.head);
                 let f = layout.fields[0];
                 let items: Vec<(u64, u128)> = if op == Op::ArrayInitData {

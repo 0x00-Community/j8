@@ -10,7 +10,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use j8framework::Termination;
 
 use crate::{Compiled, Tier};
 
@@ -31,10 +30,13 @@ macro_rules! native {
 
 native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u64; }
 
-/// The state machine code reads and writes through its first argument. The fields up to `stop` are at the
+/// The state machine code reads and writes through its first argument. The fields up to `globals` are at the
 /// offsets the `WasmCtx::…` constants give.
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
+    /// The instructions left to run until the next look at what was used; below zero when more ran. First, as in
+    /// `j8ir::Shared`.
+    budget: i64,
     mem_base: u64,
     mem_len: u64,
     status: u64,
@@ -43,26 +45,26 @@ pub struct WasmCtx<'a, 'scope> {
     limit: u64,
     osr: u64,
     globals: u64,
-    /// The address of the byte whose `WasmCtx::HALTS` bits ask running code to stop.
-    stop: u64,
     store: *mut WasmStore<'a, 'scope>,
     instance: *const WasmInstance<'scope>,
     /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
     /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
     cells: Vec<u64>,
+    /// What `budget` was when what was used was last taken.
+    granted: i64,
 }
+
+const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, globals) == 56);
 
 /// The layout of `WasmCtx` and the statuses machine code returns.
 impl WasmCtx<'_, '_> {
-    pub const MEM_BASE: i32 = 0;
-    pub const MEM_LEN: i32 = 8;
-    pub const STATUS: i32 = 16;
-    pub const TRAP: i32 = 24;
-    pub const LIMIT: i32 = 32;
-    pub const OSR: i32 = 40;
-    pub const GLOBALS: i32 = 48;
-    pub const STOP: i32 = 56;
-    pub const HALTS: u8 = Termination::HALTS;
+    pub const MEM_BASE: i32 = 8;
+    pub const MEM_LEN: i32 = 16;
+    pub const STATUS: i32 = 24;
+    pub const TRAP: i32 = 32;
+    pub const LIMIT: i32 = 40;
+    pub const OSR: i32 = 48;
+    pub const GLOBALS: i32 = 56;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
@@ -73,12 +75,52 @@ impl WasmCtx<'_, '_> {
     const BUDGET: u64 = 256 * 1024;
     /// The parameter words an entry also takes in registers.
     pub const PARAMS: usize = 6;
+    /// The instructions that run between two looks at what was used.
+    const CHUNK: i64 = 8192;
+    /// The bytes an instruction on a stretch of memory moves for the price of one more instruction.
+    pub(super) const BYTES: usize = 16;
     const INLINE_IO: usize = 16;
 }
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
     fn new() -> Self {
-        Self { mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, stop: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new() }
+        Self { budget: Self::CHUNK, mem_base: 0, mem_len: 0, status: 0, trap: 0, limit: 0, osr: 0, globals: 0, store: core::ptr::null_mut(), instance: core::ptr::null(), cells: Vec::new(), granted: Self::CHUNK }
+    }
+
+    /// Charges the instruction about to run.
+    #[inline]
+    pub(super) fn charge(&mut self) {
+        self.budget -= 1;
+    }
+
+    /// Takes a charge back.
+    pub(super) fn refund(&mut self) {
+        self.budget += 1;
+    }
+
+    #[inline]
+    pub(super) fn is_spent(&self) -> bool {
+        self.budget <= 0
+    }
+
+    /// Charges work worth `n` instructions.
+    pub(super) fn work(&mut self, n: usize) {
+        self.budget = self.budget.saturating_sub_unsigned(n as u64);
+    }
+
+    /// Has the next look at the budget find it spent; what was used stays noted.
+    pub(super) fn poll_soon(&mut self) {
+        if self.budget > 0 {
+            self.granted -= self.budget;
+            self.budget = 0;
+        }
+    }
+
+    /// The instructions that ran since the last call.
+    pub(super) fn take_used(&mut self) -> usize {
+        let used = self.granted.saturating_sub(self.budget);
+        (self.budget, self.granted) = (Self::CHUNK, Self::CHUNK);
+        usize::try_from(used).unwrap_or(0)
     }
 
     /// The store running the machine code.
@@ -440,8 +482,6 @@ impl WasmJit {
         let this = core::ptr::from_mut(store);
         store.ctx.store = this;
         store.ctx.status = WasmCtx::RETURNED;
-        // Without a flag, a byte with no bit set.
-        store.ctx.stop = store.stop.map_or(core::ptr::from_ref(&0u8), Termination::as_ptr) as usize as u64;
         store.ctx.enter(instance);
         let outer = store.ctx.limit == 0;
         if outer {

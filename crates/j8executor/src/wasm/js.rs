@@ -480,6 +480,12 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         if a.stop.observe() { Err(WasmThrow::Trap(WasmTrap::Terminated)) } else { Ok(()) }
     }
 
+    fn spent(&mut self, n: usize) {
+        if let Some(e) = Executor::running(self.a.invoke) {
+            e.owe(n);
+        }
+    }
+
     fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
         self.a.try_charge_external(bytes)
     }

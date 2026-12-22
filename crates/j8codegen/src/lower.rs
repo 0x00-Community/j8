@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use j8bytecode::Op as Bc;
-use j8ir::{Access, B, Graph, Op, Rep, V, scalar};
+use j8ir::{Access, B, Graph, Op, Rep, Shared, V, scalar};
 
 use crate::codegen::Generated;
 
@@ -244,10 +244,16 @@ impl<'g> Lower<'g> {
                     format!("llvm.{} {x} : {memory} to {ty}", if access.signed { "sext" } else { "zext" })
                 }
             }
-            Op::Watch(p) => {
-                let p = self.pointer(&self.name(*p), 0);
-                let x = self.temp(&format!("llvm.load volatile {p} : !llvm.ptr -> i8"));
-                format!("llvm.zext {x} : i8 to {}", Self::ty(rep)?)
+            Op::Charge(n) => {
+                let budget = self.shared(Shared::BUDGET);
+                let n = self.int(Rep::I64, u64::from(*n));
+                let left = self.temp(&format!("llvm.sub {budget}, {n} : i64"));
+                self.set_shared(Shared::BUDGET, &left);
+                return Ok(());
+            }
+            Op::Budget => {
+                let p = self.pointer(Self::CONTEXT, Shared::BUDGET);
+                format!("llvm.load volatile {p} : !llvm.ptr -> i64")
             }
             Op::Store(access, p, off, x) => {
                 let (memory, ty) = (Self::memory(*access)?, Self::ty(access.rep)?);

@@ -357,7 +357,7 @@ impl Numeric {
     pub(crate) fn read<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Self, Error> {
         let p = a.to_primitive(v, Hint::Number)?;
         match p.kind() {
-            ValueKind::BigInt(b) => Ok(Decimal::try_from_str(&b.0.to_str_radix(10)).map_or(Self::NotANumber, Self::Finite)),
+            ValueKind::BigInt(b) => Ok(Decimal::try_from_str(&a.bigint_text(&b.0, 10)?).map_or(Self::NotANumber, Self::Finite)),
             ValueKind::String(s) => {
                 let t = s.trim();
                 let exact = if t.is_empty() { Some(Decimal::from(0u8)) } else { Decimal::try_from_str(t).ok() };

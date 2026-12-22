@@ -11,7 +11,8 @@ use j8codegen::{RESUMED, Reason, THREW};
 use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Shared};
 use j8ir::{Helper, Rep, Slot, Store};
 
-pub const BUDGET_CHUNK: i64 = 1024;
+/// The bytecode instructions machine code runs before it asks the runtime again.
+pub const BUDGET_CHUNK: i64 = 8192;
 
 pub const DEPTH_LIMIT: u64 = 2000;
 
@@ -34,9 +35,28 @@ pub struct Ctx {
     pub resumed: bool,
     /// The frame of the outermost native function, once it is entered.
     outermost: u64,
+    /// What the budget was when what machine code used was last settled.
+    granted: i64,
 }
 
 impl Ctx {
+    /// Hands what machine code used to the executor, which charges it to the running execution.
+    pub fn settle(&mut self, exe: &Executor) {
+        exe.owe(usize::try_from(self.granted - self.budget).unwrap_or(0));
+        self.granted = self.budget;
+    }
+
+    fn grant(&mut self) {
+        self.budget = BUDGET_CHUNK;
+        self.granted = BUDGET_CHUNK;
+    }
+
+    /// Has the next poll ask the runtime; what was used stays noted.
+    fn poll_soon(&mut self) {
+        self.granted -= self.budget;
+        self.budget = 0;
+    }
+
     pub fn new(e: &mut Entry<'_, '_, '_, '_, '_>, jit: &Jit) -> Box<Ctx> {
         let entry: *mut core::ffi::c_void = core::ptr::from_mut(e).cast();
         let exe = e.executor();
@@ -49,7 +69,7 @@ impl Ctx {
         let exe: *const core::ffi::c_void = core::ptr::from_ref(exe).cast();
         let agent: *mut core::ffi::c_void = core::ptr::from_mut(a).cast();
         if let Some(mut c) = jit.spare_ctx() {
-            c.budget = BUDGET_CHUNK;
+            c.grant();
             c.pending = 0;
             c.refresh_ptrs(a);
             c.acc = ValueBits::UNDEFINED;
@@ -94,6 +114,7 @@ impl Ctx {
             error: None,
             resumed: false,
             outermost: 0,
+            granted: BUDGET_CHUNK,
         });
         c.refresh_ptrs(a);
         c
@@ -192,10 +213,10 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = helper(jit, exe, a, h, ops, ctx.epoch, &mut keep);
-    if a.stop.is_set() {
+    if a.stop.is_set() || exe.owes_much() {
         // As in the interpreter: what the helper allocated may have asked for a collection or crossed the heap
-        // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more back edges
-        ctx.budget = 0;
+        // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more instructions
+        ctx.poll_soon();
     }
     if !keep
         && !matches!(
@@ -372,13 +393,15 @@ sysv! {
 
 fn poll(ctx: *mut Ctx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    ctx.budget = BUDGET_CHUNK;
+    let (exe, a) = unsafe { ctx.parts() };
+    let stop = a.stop.is_set();
+    ctx.settle(exe);
+    ctx.grant();
     if ctx.entry.is_null() {
-        let (_, a) = unsafe { ctx.parts() };
-        return u64::from(a.stop.is_set());
+        return u64::from(stop);
     }
     let e = unsafe { ctx.entry() };
-    u64::from(e.spend(BUDGET_CHUNK as usize))
+    u64::from(e.halts())
 }
 
 sysv! {
@@ -411,6 +434,8 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     jit.reach(ctx.epoch);
     let d = jit.deopt(ctx.exit);
     jit.learn(&d, ctx.budget != BUDGET_CHUNK);
+    // An instruction that threw has run; one that machine code leaves at runs again and is charged then.
+    ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
@@ -513,9 +538,9 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
     let r = a.call(f, t, &args[..n]);
-    if a.stop.is_set() {
+    if a.stop.is_set() || exe.owes_much() {
         // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
-        ctx.budget = 0;
+        ctx.poll_soon();
     }
     ctx.epoch = jit.bump();
     match r {

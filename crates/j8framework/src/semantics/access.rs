@@ -427,11 +427,11 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// A native loop over an array-like (indexOf, join, reverse and the like) runs no script, yet may walk up to
-    /// 2^53 − 1 indices. Every index access that misses the elements comes here first: a terminating isolate stops
-    /// the loop. One relaxed load, beside the key this access formats anyway.
+    /// 2^53 − 1 indices. Every index access that misses the elements comes here first and is paid for: a terminating
+    /// isolate stops the loop.
     #[inline]
     fn awake_for_index(&self) -> Result<(), Error> {
-        if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
+        self.work(1)
     }
 
     pub fn get_index(&mut self, o: Value<'scope>, i: f64) -> Result<Value<'scope>, Error> {

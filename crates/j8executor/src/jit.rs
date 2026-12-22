@@ -300,29 +300,11 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         self.st.level()
     }
 
-    /// Spends `n` steps of the budget; true when the execution has to stop for an interrupt, a collection or a
+    /// Charges what is owed (`Executor::owe`); true when the execution has to stop for an interrupt, a collection or a
     /// pause.
-    pub fn spend(&mut self, n: usize) -> bool {
-        let b = &mut *self.budget;
-        if b.stop.is_set() {
-            b.tick = 0;
-            return b.refill();
-        }
-        if n <= b.tick {
-            b.tick -= n;
-            return false;
-        }
-        let mut left = n - b.tick;
-        b.tick = 0;
-        while left > 0 {
-            if b.refill() {
-                return true;
-            }
-            let t = left.min(b.tick + 1);
-            b.tick -= t - 1;
-            left -= t;
-        }
-        false
+    pub fn halts(&mut self) -> bool {
+        self.budget.charge(self.exe.owed.take());
+        if self.budget.stop.is_set() { self.budget.refill() } else { self.budget.spent() }
     }
 
     /// The running frame returned `v` at its `return` instruction `pc`: the interpreter runs that instruction with
@@ -336,6 +318,8 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         let top = self.st.f_mut();
         top.pc = pc;
         top.insn = pc;
+        // Machine code has charged it
+        self.budget.tick += 1;
     }
 
     /// Continues the running frame as `frames[0]` and pushes the frames it had inlined, innermost last.

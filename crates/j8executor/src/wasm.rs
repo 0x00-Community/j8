@@ -212,6 +212,9 @@ pub trait WasmHost<'scope> {
         Ok(())
     }
 
+    /// Pay for `n` instructions that ran.
+    fn spent(&mut self, _n: usize) {}
+
     /// Count `bytes` a linear memory is about to take in the heap's use, or refuse them (None) when the host's heap limit has no room for them.
     fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
         Some(mc.gc_scope().charge_external(bytes))
@@ -254,7 +257,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx() }
     }
 
-    /// Has code look at `stop` at every call and back edge (see `WasmHost::halted`).
+    /// Has code look at `stop` every `WasmCtx::CHUNK` instructions, at a call or a back edge (see `WasmHost::halted`).
     #[must_use]
     pub fn with_stop(mut self, stop: &'a Termination) -> Self {
         self.stop = Some(stop);
@@ -264,11 +267,21 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Stops for a termination or an interrupt when one waits.
     #[inline]
     fn poll(&mut self) -> Result<(), WasmTrap> {
-        if self.stop.is_some_and(Termination::halts) { self.halted() } else { Ok(()) }
+        if self.ctx.is_spent() { self.spent() } else { Ok(()) }
+    }
+
+    /// Has the host pay for what ran since the last time.
+    fn settle(&mut self) {
+        let n = self.ctx.take_used();
+        self.host.spent(n);
     }
 
     #[cold]
-    fn halted(&mut self) -> Result<(), WasmTrap> {
+    fn spent(&mut self) -> Result<(), WasmTrap> {
+        self.settle();
+        if !self.stop.is_some_and(Termination::halts) {
+            return Ok(());
+        }
         self.host.halted().map_err(|t| self.fault(t))
     }
 
@@ -574,6 +587,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         self.reserve(fp + Self::words(&ty.results));
         let r = self.enter(func.get(), fp);
+        self.settle();
         let out = r.map(|()| {
             let mut at = fp;
             ty.results
@@ -618,7 +632,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 v
             })
             .collect();
+        self.settle();
         let results = self.host.call(self.mc, func, &ty, &args).map_err(|t| self.fault(t))?;
+        if self.stop.is_some_and(Termination::halts) {
+            self.ctx.poll_soon();
+        }
         let mut at = fp;
         for (&t, v) in ty.results.iter().zip(results) {
             at += self.put(at, t, v);
@@ -787,6 +805,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Runs the one instruction `act` is at, for machine code.
     fn step(&mut self, act: Activation<'scope>) -> Result<(), WasmTrap> {
         let start = act.pc;
+        // Machine code charges it
+        self.ctx.refund();
         let mut frames: Vec<Activation<'scope>> = vec![act];
         loop {
             match self.run(&mut frames, Some(start)) {
@@ -956,6 +976,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             let Some(op) = w.op() else { return Err(WasmTrap::Unsupported) };
             let at = f.pc;
             f.pc += 1;
+            self.ctx.charge();
             let fp = f.fp;
             let (d, a, b) = (fp + usize::from(w.d()), fp + usize::from(w.a()), fp + usize::from(w.b()));
             let target = |off: i64| usize::try_from(i64::try_from(at).unwrap_or(0) + off).unwrap_or(usize::MAX);
@@ -1077,6 +1098,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let t = f.instance.table(usize::from(w.b()));
                     let (init, n) = (self.stack[d], t.index(self.stack[a]));
                     let old = Self::grow_table(mc, t, init, n);
+                    if old != u64::MAX {
+                        self.ctx.work(usize::try_from(n).unwrap_or(0));
+                    }
                     self.stack[d] = t.index(old);
                 }
                 Op::TableFill => {
@@ -1087,6 +1111,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if i.checked_add(n).is_none_or(|e| e > cells.len()) {
                         return Err(WasmTrap::OutOfBoundsTable);
                     }
+                    self.ctx.work(n);
                     for c in &cells[i..i + n] {
                         c.set(mc.gc_scope(), v);
                     }
@@ -1100,6 +1125,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if s.checked_add(n).is_none_or(|e| e > src.len()) || dd.checked_add(n).is_none_or(|e| e > dst.len()) {
                         return Err(WasmTrap::OutOfBoundsTable);
                     }
+                    self.ctx.work(n);
                     let words: Vec<u64> = src[s..s + n].iter().map(WordSlot::get).collect();
                     for (c, x) in dst[dd..dd + n].iter().zip(words) {
                         c.set(mc.gc_scope(), x);
@@ -1109,6 +1135,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let t = f.instance.table(usize::from(w.d()));
                     let (dd, s, n) = (t.index(self.stack[b]), u32s(self.stack[b + 1]), u32s(self.stack[b + 2]));
                     Self::table_init(mc, f.instance, u32::from(w.d()), u32::from(w.a()), dd, u64::from(s), u64::from(n))?;
+                    self.ctx.work(n as usize);
                 }
                 Op::ElemDrop => f.instance.elems[w.imm32() as usize].set(mc.gc_scope(), None),
                 Op::DataDrop => f.instance.data[w.imm32() as usize].set(true),
@@ -1127,6 +1154,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 Op::MemoryInit => {
                     let (dd, s, n) = (self.stack[b], u32s(self.stack[b + 1]), u32s(self.stack[b + 2]));
                     Self::memory_init(f.instance, u32::from(w.d()), u32::from(w.a()), dd, u64::from(s), u64::from(n))?;
+                    self.ctx.work(n as usize / WasmCtx::BYTES);
                 }
                 Op::MemoryCopy => {
                     let (dm, sm) = (f.instance.memory(usize::from(w.d())), f.instance.memory(usize::from(w.a())));
@@ -1136,6 +1164,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if s.checked_add(n).is_none_or(|e| e > sm.data().len()) || dd.checked_add(n).is_none_or(|e| e > dm.data().len()) {
                         return Err(WasmTrap::OutOfBoundsMemory);
                     }
+                    self.ctx.work(n / WasmCtx::BYTES);
                     if core::ptr::eq(dm, sm) {
                         dm.data().copy_within(s..s + n, dd);
                     } else {
@@ -1151,6 +1180,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
                         return Err(WasmTrap::OutOfBoundsMemory);
                     }
+                    self.ctx.work(n / WasmCtx::BYTES);
                     mem[dd..dd + n].fill(v);
                 }
                 Op::MemorySize => self.stack[d] = f.instance.memory(w.imm32() as usize).pages(),

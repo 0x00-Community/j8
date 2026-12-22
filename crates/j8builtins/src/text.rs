@@ -521,7 +521,7 @@ impl Texts {
     fn as_n<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], signed: bool) -> Result<Value<'scope>, Error> {
         let bits = a.to_index(args.at(0))?;
         let b = a.to_bigint(args.at(1))?;
-        Ok(a.bigint(Scope::wrap_bigint(&b, u64::try_from(bits).unwrap_or(u64::MAX), signed)))
+        a.truncate_bigint(&b, u64::try_from(bits).unwrap_or(u64::MAX), signed)
     }
 
     fn as_int_n<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -537,7 +537,7 @@ impl Texts {
     #[cfg(not(feature = "intl"))]
     fn bigint_to_locale_string_plain<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         match this.unwrapped().kind() {
-            ValueKind::BigInt(b) => Ok(a.string(&b.0.to_str_radix(10)).into()),
+            ValueKind::BigInt(b) => Ok(a.string(&a.bigint_text(&b.0, 10)?).into()),
             _ => Err(a.throw(ErrorKind::Type, "BigInt.prototype.toLocaleString requires that 'this' be a BigInt")),
         }
     }

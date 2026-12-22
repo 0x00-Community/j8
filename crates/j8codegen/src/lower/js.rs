@@ -270,12 +270,12 @@ impl<'g> Lower<'g> {
         Ok(self.temp(&format!("llvm.load {p} : !llvm.ptr -> {ty}")))
     }
 
-    fn shared(&mut self, field: i32) -> String {
+    pub(super) fn shared(&mut self, field: i32) -> String {
         let p = self.pointer(Self::CONTEXT, field);
         self.temp(&format!("llvm.load {p} : !llvm.ptr -> i64"))
     }
 
-    fn set_shared(&mut self, field: i32, w: &str) {
+    pub(super) fn set_shared(&mut self, field: i32, w: &str) {
         let p = self.pointer(Self::CONTEXT, field);
         self.stmt(&format!("llvm.store {w}, {p} : i64, !llvm.ptr"));
     }
@@ -848,12 +848,9 @@ impl<'g> Lower<'g> {
         Ok(())
     }
 
-    /// Counts a back edge; the runtime looks for an interrupt or a collection when the budget is spent.
+    /// Asks the runtime for an interrupt, a collection or a pause when the budget is spent.
     fn poll(&mut self, fs: Fs, host: &Host<'_>) -> Lowering<()> {
-        let budget = self.shared(Shared::BUDGET);
-        let one = self.int(Rep::I64, 1);
-        let left = self.temp(&format!("llvm.sub {budget}, {one} : i64"));
-        self.set_shared(Shared::BUDGET, &left);
+        let left = self.shared(Shared::BUDGET);
         let spent = self.icmp64("sle", &left, 0);
         self.slow(&spent, fs, Reason::Poll, |me| me.call_text(host.poll, &[Self::CONTEXT.into()]))
     }

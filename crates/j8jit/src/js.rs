@@ -605,6 +605,7 @@ impl Jit {
             f(&raw mut *ctx, callee, words[0], words[1], words[2], words[3])
         };
         drop(depth);
+        ctx.settle(e.executor());
         self.reach(ctx.epoch);
         if core::mem::take(&mut ctx.resumed) {
             let threw = ctx.error.take();
@@ -630,6 +631,7 @@ impl Jit {
             f(&raw mut *ctx, window, header)
         };
         drop(depth);
+        ctx.settle(e.executor());
         self.reach(ctx.epoch);
         let r = match status {
             RETURNED => {

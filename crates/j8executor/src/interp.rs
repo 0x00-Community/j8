@@ -756,6 +756,7 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
         {
             f.insn = at;
             f.pc = at + 1;
+            budget.tick -= 1;
             tail!(h(exe, a, st, loaded, prepared, w, budget, generation));
         }
     }

@@ -74,6 +74,11 @@ wast = "263"
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
 [[test]]
+name = "extreme"
+path = "tests/extreme.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "test262"
 path = "tests/test262.rs"
 harness = false

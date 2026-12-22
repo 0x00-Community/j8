@@ -336,18 +336,19 @@ impl<'e> Builder<'e, '_> {
 
     /// The block that traps with `code`.
     fn trap_block(&mut self, code: u64) -> B {
-        if let Some(&b) = self.traps.get(&code) {
+        if let Some(&b) = self.traps.get(&(code, self.trapped)) {
             return b;
         }
         let b = self.g.add_block();
         self.g.blocks[b as usize].cold = true;
+        self.g.push(b, Op::Charge(self.trapped), Rep::None);
         for (off, k) in [(WasmCtx::TRAP, code), (WasmCtx::STATUS, WasmCtx::TRAPPED)] {
             let v = self.g.push(b, Op::Bits(k), Rep::I64);
             self.g.push(b, Op::Store(Access::word(), self.ctx, off, v), Rep::None);
         }
         let s = self.g.push(b, Op::Bits(WasmCtx::TRAPPED), Rep::I64);
         self.g.push(b, Op::Exit(s), Rep::None);
-        self.traps.insert(code, b);
+        self.traps.insert((code, self.trapped), b);
         b
     }
 
@@ -373,11 +374,12 @@ impl<'e> Builder<'e, '_> {
     }
 
     /// Leaves with the status of a callback unless it returned.
-    fn check(&mut self, status: V) -> R<()> {
+    fn check(&mut self, st: &St, status: V) -> R<()> {
         let ok = self.bits(Rep::I64, WasmCtx::RETURNED);
         let bad = self.scalar(Bc::Sne64, status, Some(ok))?;
         let out = self.g.add_block();
         self.g.blocks[out as usize].cold = true;
+        self.g.push(out, Op::Charge(st.owed), Rep::None);
         self.g.push(out, Op::Exit(status), Rep::None);
         self.leave_if(bad, out).map(|_| ())
     }
@@ -460,7 +462,7 @@ impl<'e> Builder<'e, '_> {
         self.undef = self.bits(Rep::I64, 0);
         self.ctx = self.emit(Op::Param(0), Rep::I64);
         self.io = self.emit(Op::Param(1), Rep::I64);
-        let mut st = St { r: alloc::vec![self.undef; cfg.regs], base: 0, heap: Heap::default() };
+        let mut st = St { r: alloc::vec![self.undef; cfg.regs], base: 0, heap: Heap::default(), owed: 0, at: usize::MAX };
         self.reload(f, &mut st)?;
         let last = f.len() - 1;
         let mut act = self.activation(unit, 0, false, None, 0, alloc::vec![Region { start: 0, end: last, peel: None }]);
@@ -533,22 +535,19 @@ impl<'e> Builder<'e, '_> {
         Ok(())
     }
 
-    /// Stops when another thread asks: at every loop header and on entry. What answers may do anything, so the builder's
+    /// Asks the runtime when the budget is spent, which stops for another thread: at every loop header and on entry. What answers may do anything, so the builder's
     /// registers are defined again on that way.
     pub(super) fn wasm_poll(&mut self, f: &Wasm<'_>, st: &mut St, live: &Bits) -> R<()> {
-        let flag = self.context(WasmCtx::STOP);
-        let flags = self.emit(Op::Watch(flag), Rep::I32);
-        let mask = self.bits(Rep::I32, u64::from(WasmCtx::HALTS));
-        let asked = self.scalar(Bc::And32, flags, Some(mask))?;
-        let zero = self.bits(Rep::I32, 0);
-        let halt = self.scalar(Bc::Sne32, asked, Some(zero))?;
+        let left = self.emit(Op::Budget, Rep::I64);
+        let none = self.bits(Rep::I64, 0);
+        let halt = self.scalar(Bc::Sle64, left, Some(none))?;
         let from = self.cur.ok_or(Reject::Unsupported)?;
         let slow = self.g.add_block();
         self.g.blocks[slow as usize].cold = true;
         let go = self.leave_if(halt, slow)?;
         self.cur = Some(slow);
         let s = self.callback(f.f.poll, alloc::vec![self.ctx]);
-        self.check(s)?;
+        self.check(st, s)?;
         let mut after = st.clone();
         self.reload(f, &mut after)?;
         let back = self.jump(go);
@@ -633,6 +632,7 @@ impl<'e> Builder<'e, '_> {
                     let v = self.read(st, a + i, Rep::I64)?;
                     self.store_word(self.io, Self::word_at(i)?, v);
                 }
+                self.charge(st);
                 self.returned();
                 return Ok(Flow::End);
             }
@@ -650,6 +650,7 @@ impl<'e> Builder<'e, '_> {
                     let v = self.load_at(Access::word(), p, 0);
                     self.store_word(self.io, Self::word_at(i)?, v);
                 }
+                self.charge(st);
                 self.returned();
                 return Ok(Flow::End);
             }
@@ -680,6 +681,7 @@ impl<'e> Builder<'e, '_> {
                 } else {
                     self.step(f, st, pc)?;
                     if !Cfg::falls(op) {
+                        self.charge(st);
                         let s = self.context(WasmCtx::STATUS);
                         self.exit(s);
                         return Ok(Flow::End);
@@ -887,7 +889,7 @@ impl<'e> Builder<'e, '_> {
         let regs = self.file(0)?;
         let code = self.bits(Rep::I64, f.f.this);
         let s = self.callback(f.f.step, alloc::vec![self.ctx, k, regs, code]);
-        self.check(s)?;
+        self.check(st, s)?;
         self.reload(f, st)?;
         self.unspill(st, 0..f.n)
     }
@@ -908,7 +910,7 @@ impl<'e> Builder<'e, '_> {
             let args = self.file(from)?;
             self.callback(address, alloc::vec![self.ctx, what, callee, args])
         };
-        self.check(s)?;
+        self.check(st, s)?;
         self.reload(f, st)?;
         // What lies above the window belongs to the callee; the results are at its start.
         self.unspill(st, from..f.n)

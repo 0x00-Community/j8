@@ -129,6 +129,11 @@ pub(super) struct St {
     pub(super) r: Regs,
     pub(super) base: usize,
     pub(super) heap: Heap,
+    /// The bytecode instructions that ran on the way here since the last `Op::Charge`, the one at `at` included. What an
+    /// instruction costs is settled here, before anything is optimized: the interpreter charges the same.
+    pub(super) owed: u32,
+    /// The instruction being built.
+    pub(super) at: usize,
 }
 
 /// The frame of a call the builder inlined: its state at the call, continuing after it.
@@ -173,6 +178,18 @@ struct Header {
     mem: Vec<(V, u32, V)>,
     known: Vec<Fact>,
     st: St,
+}
+
+/// What a header takes from its back edges.
+struct Carried {
+    /// The registers with a phi.
+    regs: Vec<usize>,
+    /// The context slots with a phi, by the back edge's context.
+    mem: Vec<(V, u32)>,
+    /// The objects that stay virtual around the loop, by the header's id.
+    objs: Vec<V>,
+    /// The back edge's objects that stay virtual in a context slot.
+    kept: Vec<V>,
 }
 
 pub(super) struct Act<'e> {
@@ -258,7 +275,10 @@ pub struct Builder<'e, 'p> {
     /// Its values of no type of their own.
     pub(super) soft: BTreeSet<V>,
     /// Its trap blocks, by trap code.
-    pub(super) traps: BTreeMap<u64, B>,
+    /// The exits of traps, by cause and by what they charge.
+    pub(super) traps: BTreeMap<(u64, u32), B>,
+    /// What a trap in the block being built charges.
+    pub(super) trapped: u32,
 }
 
 pub(super) type R<T> = Result<T, Reject>;
@@ -298,6 +318,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 io: 0,
                 soft: BTreeSet::new(),
                 traps: BTreeMap::new(),
+                trapped: 0,
             };
             let run = match source {
                 Source::Js(js) => b.run(js),
@@ -435,11 +456,12 @@ impl<'e, 'p> Builder<'e, 'p> {
             Some((nt, this)) => ([nt, this].into_iter().chain(regs).collect(), 2),
             None => (regs, 0),
         };
-        let st = St { r, base, heap: Heap::default() };
+        let st = St { r, base, heap: Heap::default(), owed: 0, at: usize::MAX };
         let mut act = self.activation(Unit::Js(f), argc, construct.is_some(), None, 0, regions);
         if let Kind::Native(_) = self.kind {
             let fs = self.state(&act, &st, 0);
             self.emit(Op::Enter(fs), Rep::None);
+            self.emit(Op::Poll(fs), Rep::None);
         }
         let from = self.jump(u32::MAX);
         let key = (0, cfg.block_of[start_pc]);
@@ -621,11 +643,57 @@ impl<'e, 'p> Builder<'e, 'p> {
         st.heap.objs.iter().find(|(id, _)| *id == v).map(|(_, o)| o)
     }
 
+    /// Allocates the virtual objects that fields of an object virtual on every edge would bring into a phi: a phi takes
+    /// values, and a virtual object has none. Whether there was one.
+    fn materialize_joined_fields(&mut self, edges: &mut [(B, St)], header: bool) -> bool {
+        let ids: Vec<V> = edges[0].1.heap.objs.iter().map(|(id, _)| *id).filter(|&id| edges.iter().all(|(_, s)| Self::is_virtual(s, id))).collect();
+        for id in ids {
+            let parts: Vec<Vec<V>> = edges.iter().map(|(_, s)| Self::vobj(s, id).map_or_else(Vec::new, |o| core::iter::once(o.proto).chain(o.fields.iter().copied()).collect())).collect();
+            for i in 0..parts[0].len() {
+                let vals: Vec<V> = parts.iter().map(|x| x.get(i).copied().unwrap_or(parts[0][i])).collect();
+                if !header && vals.iter().all(|v| *v == vals[0]) {
+                    continue;
+                }
+                if let Some(j) = (0..edges.len()).find(|&j| Self::is_virtual(&edges[j].1, vals[j])) {
+                    let (p, s) = &mut edges[j];
+                    self.materialize(s, vals[j], Some(*p));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Allocates the virtual objects the back edge `b` would bring into a phi of the header `h`. False when one of them is
+    /// itself carried around the loop as a virtual object (`map`: the header's and the back edge's): it can't be both.
+    fn materialize_carried(&mut self, st: &mut St, h: &Carried, map: &[(V, V)], b: B) -> bool {
+        loop {
+            let mut into: Vec<V> = h.regs.iter().map(|&i| st.r[i]).collect();
+            into.extend(st.heap.mem.iter().filter(|m| m.dirty || h.mem.contains(&(m.ctx, m.idx))).map(|m| m.val).filter(|v| !h.kept.contains(v)));
+            for (_, y) in map.iter().filter(|(x, _)| h.objs.contains(x)) {
+                if let Some(o) = Self::vobj(st, *y) {
+                    into.push(o.proto);
+                    into.extend(o.fields.iter().copied());
+                }
+            }
+            let Some(v) = into.into_iter().find(|&v| Self::is_virtual(st, v)) else { return true };
+            if map.iter().any(|(_, y)| *y == v) {
+                return false;
+            }
+            self.materialize(st, v, Some(b));
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "the parts of a merge")]
     fn merge(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, b: B, edges: &[(B, St)], live: &Bits, header: bool) -> St {
         let cfg = act.cfg.clone();
         let n = cfg.regs;
         let mut edges: Vec<(B, St)> = edges.to_vec();
+        // A header owes nothing: its back edges have paid for the iteration.
+        let keep = if header { 0 } else { edges.iter().map(|(_, s)| s.owed).min().unwrap_or(0) };
+        for (p, s) in &mut edges {
+            self.settle(*p, s, keep);
+        }
         let hkey = |k: Key| (act.inst, ri, bb as usize, k);
         // The callers' registers are all kept: their liveness is not known here.
         let base = edges[0].1.base;
@@ -651,6 +719,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     }
                 }
             }
+            changed |= self.materialize_joined_fields(&mut edges, header);
             if !changed {
                 break;
             }
@@ -925,7 +994,25 @@ impl<'e, 'p> Builder<'e, 'p> {
                 writes.push((m.ctx, m.idx, s));
             }
         }
-        self.g.add_state(FrameState { frames, objects, writes })
+        // An instruction that is to run again is charged when it does.
+        let owed = st.owed.saturating_sub(u32::from(pc == st.at));
+        self.g.add_state(FrameState { frames, objects, writes, owed })
+    }
+
+    /// Charges what `st` owes above `keep`, at the end of the block `b`.
+    fn settle(&mut self, b: B, st: &mut St, keep: u32) {
+        if st.owed > keep {
+            self.emit_before_end(b, Op::Charge(st.owed - keep), Rep::None);
+            st.owed = keep;
+        }
+    }
+
+    /// Charges everything `st` owes, here.
+    pub(super) fn charge(&mut self, st: &mut St) {
+        if st.owed > 0 {
+            self.emit(Op::Charge(st.owed), Rep::None);
+            st.owed = 0;
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "a frame's parts")]
@@ -954,11 +1041,15 @@ impl<'e, 'p> Builder<'e, 'p> {
         let reg = act.regions[ri];
         let start = cfg.starts[bb as usize];
         let end = cfg.starts.get(bb as usize + 1).copied().unwrap_or(act.f.len());
+        // The traps of a block share an exit for each cause, which charges the whole block: never less than what ran.
+        self.trapped = st.owed.saturating_add(u32::try_from(end - start).unwrap_or(u32::MAX));
         for pc in start..end {
             if self.cur.is_none() {
                 return Ok(());
             }
             let w = act.f.insn(pc);
+            st.at = pc;
+            st.owed += 1;
             let flow = match act.f {
                 Unit::Js(_) => self.insn(act, &mut st, pc, w),
                 Unit::Wasm(f) => self.wasm_insn(f, &mut st, pc, w),
@@ -998,14 +1089,16 @@ impl<'e, 'p> Builder<'e, 'p> {
                     let b = self.cur.expect("a live block");
                     let (bt, bf) = (self.g.add_block(), self.g.add_block());
                     self.g.push(b, Op::Branch(cond, bt, bf), Rep::None);
-                    let fs = self.state(act, &st, t);
+                    let mut again = st.clone();
+                    self.g.push(bt, Op::Charge(core::mem::take(&mut again.owed)), Rep::None);
+                    let fs = self.state(act, &again, t);
                     self.g.push(bt, Op::Poll(fs), Rep::None);
                     for side in [bt, bf] {
                         self.g.blocks[side as usize].preds.push(b);
                         self.g.push(side, Op::Jump(u32::MAX), Rep::None);
                     }
                     self.cur = None;
-                    self.edge_from(act, ri, &reg, bt, t, st.clone(), true);
+                    self.edge_from(act, ri, &reg, bt, t, again, true);
                     self.edge_from(act, ri, &reg, bf, pc + 1, st, false);
                     return Ok(());
                 }
@@ -1091,8 +1184,10 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.restart = true;
             return;
         };
-        let cfg = act.cfg.clone();
         let hb = h.block;
+        self.settle(b, &mut st, 0);
+        let h = act.headers.get(&(ri, tb)).expect("checked above");
+        let cfg = act.cfg.clone();
         let key = |k: Key| (act.inst, ri, tb as usize, k);
         let mut fail = false;
         let mut map: Vec<(V, V)> = Vec::new();
@@ -1230,12 +1325,25 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.restart = true;
             return;
         }
+        let kept = hst.heap.mem.iter().filter(|m| Self::is_virtual(&hst, m.val)).filter_map(|m| map.iter().find(|(x, _)| *x == m.val).map(|(_, y)| *y)).collect();
+        let regs = slots.iter().filter_map(|(k, _)| if let Key::Reg(i) = k { Some(*i) } else { None }).collect();
+        let carried = Carried { regs, mem: h.mem.iter().map(|(c, i, _)| (cb(*c), *i)).collect(), objs: h.objs.iter().map(|(id, _)| *id).collect(), kept };
+        if !self.materialize_carried(&mut st, &carried, &map, b) {
+            for &k in keys.iter().filter(|k| Self::is_virtual(&hst, get(&hst, **k))) {
+                self.widen.real.insert(key(k));
+            }
+            for (mi, _) in hst.heap.mem.iter().enumerate().filter(|(_, m)| Self::is_virtual(&hst, m.val)) {
+                self.widen.real.insert(key(Key::Mem(mi)));
+            }
+            if self.log {
+                std::eprintln!("j8jit: restart: a virtual object inside one the loop carries");
+            }
+            self.restart = true;
+            return;
+        }
         let mut inputs: Vec<(V, V)> = Vec::new();
         for (k, phi) in &slots {
             let mut v = get(&st, *k);
-            if Self::is_virtual(&st, v) && !map.iter().any(|(_, y)| *y == v) {
-                v = self.materialize(&mut st, v, Some(b));
-            }
             if self.g.rep(*phi) == Rep::Word && v != *phi {
                 let own = match self.g.op(v) {
                     Op::Untag(w) | Op::CheckObject(w, _) => *w == *phi,
@@ -1284,9 +1392,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         for (phi, v) in &inputs {
             let want = self.g.rep(*phi);
             let have = self.g.rep(*v);
-            if Self::is_virtual(&st, *v) {
-                continue;
-            }
             if self.is_wasm() {
                 let Some(at) = slots.iter().find(|(_, p)| p == phi).map(|(k, _)| key(*k)) else { continue };
                 if let Some(rep) = self.wasm_widen(*phi, *v, self.widen.word.get(&at).copied()) {
@@ -2104,7 +2209,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         for (i, a) in args.iter().take(tf.params()).enumerate() {
             regs[base + 2 + i] = *a;
         }
-        let inner = St { r: regs, base, heap: core::mem::take(&mut st.heap) };
+        let inner = St { r: regs, base, heap: core::mem::take(&mut st.heap), owed: st.owed, at: usize::MAX };
         let regions = vec![Region { start: 0, end: tf.len().saturating_sub(1), peel: None }];
         let mut a = self.activation(Unit::Js(tf), u32::try_from(args.len()).unwrap_or(0), construct.is_some(), Some(caller), act.depth + 1, regions);
         let start = self.jump(u32::MAX);
@@ -2133,10 +2238,15 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let mut s = s.clone();
                 s.r.truncate(outer);
                 s.base = st.base;
+                s.at = st.at;
                 s.r[dest] = *v;
                 (*b, s)
             })
             .collect();
+        let keep = edges.iter().map(|(_, s)| s.owed).min().unwrap_or(0);
+        for (p, s) in &mut edges {
+            self.settle(*p, s, keep);
+        }
         if edges.len() == 1 {
             let (_, s) = edges.pop().expect("one edge");
             self.cur = Some(join);
@@ -2206,6 +2316,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         let result = merged[dest];
         st.r = merged;
+        st.owed = keep;
         let mut known = edges[0].1.heap.known.clone();
         known.retain(|f| edges.iter().all(|(_, s)| s.heap.known.contains(f)));
         let mut done = edges[0].1.heap.done.clone();
@@ -2454,6 +2565,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             Bc::Jump => return Ok(Flow::Jump(branch_to)),
             Bc::JumpLong => return Ok(Flow::Jump(target(i64::from(w.imm32().cast_signed())))),
             Bc::JumpLoop => {
+                self.charge(st);
                 let fs = self.state(act, st, branch_to);
                 self.emit(Op::Poll(fs), Rep::None);
                 return Ok(Flow::Loop(branch_to));
@@ -2541,6 +2653,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
                 let w = self.real(st, v);
                 self.flush(st);
+                self.charge(st);
                 self.emit(Op::Return(w, u32::try_from(pc).unwrap_or(0)), Rep::None);
                 self.cur = None;
                 return Ok(Flow::End);

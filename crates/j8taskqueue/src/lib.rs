@@ -41,6 +41,7 @@ pub enum Flow {
 #[derive(Debug)]
 pub struct Quota {
     left: usize,
+    over: usize,
 }
 
 impl Quota {
@@ -56,6 +57,16 @@ impl Quota {
         n
     }
 
+    /// Spends `n` steps that are already taken, more than are left if need be.
+    pub fn charge(&mut self, n: usize) {
+        self.over = self.over.saturating_add(n - self.spend(n));
+    }
+
+    /// The steps taken beyond the quota.
+    pub(crate) fn over(&self) -> usize {
+        self.over
+    }
+
     pub fn exhausted(&self) -> bool {
         self.left == 0
     }
@@ -63,7 +74,7 @@ impl Quota {
 
 impl From<usize> for Quota {
     fn from(left: usize) -> Self {
-        Self { left }
+        Self { left, over: 0 }
     }
 }
 
