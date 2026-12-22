@@ -101,3 +101,14 @@ fn a_loop_whose_calls_return_integers_stays_compiled() {
     let (_, asked, ran) = calls("x");
     assert!(ran > 0 && asked - ran < 10, "{asked} rounds asked for machine code, {ran} ran it");
 }
+
+/// A comparison with a number, of values that are none: guessed to be numbers each time, the loop would be given up as well.
+#[test]
+fn a_loop_that_compares_other_values_with_numbers_stays_compiled() {
+    let compare = |values: &str| run(&format!("const v = [{values}]; let n = 0; for (let i = 0; i < 20000; i++) {{ if (v[i & 3] === 0) n++; if (v[i & 3] !== 1) n += 2; }} n"));
+    for (values, want) in [("'0', {}, null, 0n", "40000"), ("0, 1, 2, 3", "35000"), ("0, 1.5, NaN, 'x'", "45000")] {
+        let (got, asked, ran) = compare(values);
+        assert_eq!(got, want, "{values}");
+        assert!(asked - ran < 10, "{values}: {asked} rounds asked for machine code, {ran} ran it");
+    }
+}

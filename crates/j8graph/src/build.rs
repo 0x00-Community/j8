@@ -1663,7 +1663,8 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn strict_equals(&mut self, act: &Act<'e>, st: &mut St, l: V, r: V, pc: usize) -> R<V> {
         let (lr, rr) = (self.g.rep(l), self.g.rep(r));
-        if (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
+        if self.hint(act.id, pc) & HINT_GENERIC == 0
+            && (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
             && let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)?
         {
             return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
