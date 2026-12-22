@@ -225,6 +225,9 @@ impl Cases {
         let s = a.to_string(this)?;
         let requested = Tags::list(a, args.at(0))?;
         let language = requested.first().map_or_else(|| Tags::default_locale(a).id.language, |l| l.id.language);
+        if !Self::has_rules(language.as_str()) {
+            return crate::string::Strings::case(a, s, upper);
+        }
         let id = LanguageIdentifier::from(language);
         let mapper = CaseMapper::new();
         if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 {
@@ -234,8 +237,13 @@ impl Cases {
                 return Err(a.string_too_long());
             }
         }
-        let out = if upper { mapper.uppercase_to_string(s.as_str(), &id) } else { mapper.lowercase_to_string(s.as_str(), &id) };
-        Ok(a.try_string(&out)?.into())
+        crate::string::Strings::map_text(a, s, |t| if upper { mapper.uppercase_to_string(t, &id).into_owned() } else { mapper.lowercase_to_string(t, &id).into_owned() })
+    }
+
+    /// Whether a language has case mappings of its own (icu_casemap's `CaseMapLocale`); in all others a string maps as
+    /// `toUpperCase` and `toLowerCase` do.
+    fn has_rules(language: &str) -> bool {
+        matches!(language, "az" | "el" | "hy" | "lt" | "nl" | "tr")
     }
 
     pub(crate) fn to_upper<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

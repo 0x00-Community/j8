@@ -30,6 +30,21 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        what: "in a language without rules of its own every character maps as in none",
+        text: "let bad = 0; for (let c = 0; c < 0x110000; c++) { const s = String.fromCodePoint(c); for (const l of ['de', 'ja']) if (s.toUpperCase() !== s.toLocaleUpperCase(l) || s.toLowerCase() !== s.toLocaleLowerCase(l)) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "languages with rules of their own keep them",
+        text: "['i'.toLocaleUpperCase('tr'), 'I'.toLocaleLowerCase('az'), 'ά'.toLocaleUpperCase('el'), 'և'.toLocaleUpperCase('hy'), 'i\\u0307'.toLocaleUpperCase('lt'), 'ά'.toLocaleUpperCase('de'), 'i'.toLocaleUpperCase('en')].join()",
+        want: "İ,ı,Α,ԵՎ,I,Ά,I",
+    },
+    Case {
+        what: "a surrogate without a partner stays, whatever the language",
+        text: "['de', 'tr', 'el'].map(l => { const u = 'a\\ud800b'.toLocaleUpperCase(l), d = 'A\\udc00B'.toLocaleLowerCase(l); return [u.length, u.charCodeAt(1).toString(16), u[2], d.charCodeAt(1).toString(16), d[2]].join(''); }).join()",
+        want: "3d800Bdc00b,3d800Bdc00b,3d800Bdc00b",
+    },
+    Case {
         what: "string and number in either order, including -0, fractions, non-finite and exponent forms",
         text: "function nums() { const xs = [0, -0, 1, -4, 12, 1.5, NaN, Infinity, -Infinity, 1e21, 1e-7, 9007199254740991, -9007199254740991, 2 ** 53]; const out = []; for (const x of xs) out.push('k' + x, x + 'k'); out.push('' + (-0), '' + '', 'a' + '', '' + 'b'); return out.join(','); } nums()",
         want: "k0,0k,k0,0k,k1,1k,k-4,-4k,k12,12k,k1.5,1.5k,kNaN,NaNk,kInfinity,Infinityk,k-Infinity,-Infinityk,k1e+21,1e+21k,k1e-7,1e-7k,k9007199254740991,9007199254740991k,k-9007199254740991,-9007199254740991k,k9007199254740992,9007199254740992k,0,,a,b",
