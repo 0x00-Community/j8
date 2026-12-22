@@ -36,6 +36,8 @@
 
 ## 📦 安装
 
+j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-2026-12-17` 构建。
+
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
 cargo add j8 --features jit                     # 加 JIT (x86-64 Unix / Windows、AArch64 Linux)

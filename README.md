@@ -36,6 +36,8 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 ## 📦 Install
 
+j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nightly-2026-12-17`.
+
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
 cargo add j8 --features jit                     # plus the JIT (x86-64 Unix / Windows, AArch64 Linux)
