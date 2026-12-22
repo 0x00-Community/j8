@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use j8builtins::Builtins;
-use j8executor::{EventLoop, EventLoopSet, Executor};
+use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
 use j8framework::{CodeKind, Error, HeapLimitCallback, ScriptKind, Source, Value};
 use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
@@ -17,7 +17,7 @@ fn limited<R>(jit: bool, callback: Option<HeapLimitCallback<'static>>, f: impl F
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
-        let js = set.spawn(executor, &Builtins);
+        let js = set.spawn(executor, &WebAssembly::from(Builtins));
         js.set_heap_limit(NonZeroUsize::new(LIMIT), callback);
         f(&js)
     })
@@ -299,4 +299,145 @@ fn making_functions_stops_at_the_limit() {
     let (went_on, called) = made("f(1); keep.push(f);");
     assert!(!went_on && called < kept / 2.0, "{called} functions that were called, {kept} that were not");
     assert_eq!(made("f(1);"), (true, 10_000.0), "functions that are dropped");
+}
+
+// The scripts from here on are classic ones: a module of a name runs once.
+
+/// The bytes of a module as JavaScript.
+fn wasm(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lexes");
+    let bytes = wast::parser::parse::<wast::Wat>(&buf).expect("parses").encode().expect("encodes");
+    format!("new Uint8Array({bytes:?})")
+}
+
+/// A memory grown page by page towards 512 MiB until that is refused, by JavaScript and by its own module; `held` or left behind. `globalThis.pages` is how far it got.
+fn growing_memories(held: bool) -> [String; 2] {
+    let module = wasm(
+        r#"(module (memory (export "m") 1)
+            (func (export "fill") (result i32)
+                (loop $more (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1)) (then (br_if $more (i32.lt_u (memory.size) (i32.const 8192))))))
+                (memory.size)))"#,
+    );
+    let keep = if held { "globalThis.held = made;" } else { "" };
+    [
+        format!(
+            "(() => {{ const made = new WebAssembly.Memory({{ initial: 1 }}); {keep} let n = 1; try {{ while (n < 8192) {{ made.grow(1); n++; }} }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} globalThis.pages = n; }})()"
+        ),
+        format!("(() => {{ const made = new WebAssembly.Instance(new WebAssembly.Module({module})); {keep} globalThis.pages = made.exports.fill(); }})()"),
+    ]
+}
+
+fn pages(js: &EventLoop<'_>) -> f64 {
+    let v = js.eval(&Source { text: "pages", file: "check.js" }, ScriptKind::Classic).expect("the script ran to its end");
+    js.enter(|a| a.local(&v).as_number().expect("a number"))
+}
+
+#[test]
+fn wasm_memory_grows_to_the_limit_and_no_further() {
+    for jit in [false, true] {
+        for text in growing_memories(true) {
+            limited(jit, None, |js| {
+                let r = run(js, &text, ScriptKind::Classic);
+                assert!(r.is_ok(), "jit {jit}: {:?}: {text}", r.err());
+                let grown = pages(js) * 65536.0;
+                assert!((f64::from(u32::try_from(LIMIT).unwrap()) * 0.75..=f64::from(u32::try_from(LIMIT).unwrap())).contains(&grown), "jit {jit}: it got to {grown} bytes: {text}");
+                assert!(js.heap_used() <= LIMIT + LIMIT / 8, "jit {jit}: {}: {text}", js.heap_used());
+            });
+        }
+    }
+}
+
+#[test]
+fn wasm_memory_left_behind_is_collected() {
+    for jit in [false, true] {
+        for text in growing_memories(false) {
+            limited(jit, None, |js| {
+                for _ in 0..4 {
+                    let r = run(js, &text, ScriptKind::Classic);
+                    assert!(r.is_ok(), "jit {jit}: {:?}: {text}", r.err());
+                    assert!(pages(js) >= 256.0, "jit {jit}: there is room again: {}: {text}", pages(js));
+                }
+                js.reclaimer().collect(|| ());
+                assert!(run(js, "0", ScriptKind::Classic).is_ok());
+                assert!(js.heap_used() < LIMIT / 8, "jit {jit}: the memories are gone: {}: {text}", js.heap_used());
+            });
+        }
+    }
+}
+
+#[test]
+fn garbage_memories_are_collected_before_the_limit_stops_them() {
+    let module = wasm("(module (memory 64))");
+    let text =
+        format!("for (let i = 0; i < 100; i++) new WebAssembly.Memory({{ initial: 64 }}); {{ const m = new WebAssembly.Module({module}); for (let i = 0; i < 100; i++) new WebAssembly.Instance(m) }}");
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, &text, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+        });
+    }
+}
+
+fn churn(array: &str, n: u32) -> String {
+    let module = wasm(&format!(
+        r#"(module (type $s (struct (field i64))) (type $a (array (mut i64)))
+            (func (export "churn") (param $n i32)
+                (loop $more (drop {array}) (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#
+    ));
+    format!("new WebAssembly.Instance(new WebAssembly.Module({module})).exports.churn({n})")
+}
+
+/// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: past twice the limit small objects stop it, and a large one is refused.
+#[test]
+fn garbage_made_in_one_long_wasm_call_is_bounded() {
+    for (made, enough, too_many) in [("(struct.new $s (i64.const 1))", 100_000, 10_000_000), ("(array.new_default $a (i32.const 100000))", 30, 2_000)] {
+        for jit in [false, true] {
+            limited(jit, None, |js| {
+                assert!(run(js, &churn(made, enough), ScriptKind::Classic).is_ok(), "jit {jit}: {made}: less than the limit");
+                let r = run(js, &format!("try {{ {} }} catch (e) {{ globalThis.said = e.name + ': ' + e.message }}", churn(made, too_many)), ScriptKind::Classic);
+                if made.starts_with("(struct") {
+                    assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+                } else {
+                    assert!(r.is_ok(), "jit {jit}: {:?}", r.as_ref().err());
+                    assert!(run(js, "if (said !== 'RuntimeError: no memory for an object') throw said", ScriptKind::Classic).is_ok(), "jit {jit}: a trap that can be caught");
+                }
+                assert!(run(js, "0", ScriptKind::Classic).is_ok(), "jit {jit}: the loop stays usable");
+                assert!(js.heap_used() < LIMIT, "jit {jit}: {made}: what it left behind is collected: {}", js.heap_used());
+            });
+        }
+    }
+}
+
+/// What a WebAssembly array holds is in what the heap uses, until it dies; one there can be no memory for is a trap, not the end of the process.
+#[test]
+fn wasm_arrays_count() {
+    const ELEMENTS: usize = 1_000_000;
+    let module = wasm(
+        r#"(module (type $a (array (mut i64))) (type $r (array (mut anyref))) (type $v (array (mut v128))) (global $held (mut anyref) (ref.null any))
+            (func (export "words") (param i32) (global.set $held (array.new $a (i64.const 7) (local.get 0))))
+            (func (export "refs") (param i32) (global.set $held (array.new_default $r (local.get 0))))
+            (func (export "vectors") (param i32) (global.set $held (array.new_default $v (local.get 0)))))"#,
+    );
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let setup = format!("globalThis.made = new WebAssembly.Instance(new WebAssembly.Module({module})).exports");
+            assert!(run(js, &setup, ScriptKind::Classic).is_ok());
+            for (make, each) in [("words", 8), ("refs", 16), ("vectors", 16)] {
+                let settled = |js: &EventLoop<'_>| {
+                    js.reclaimer().collect(|| ());
+                    assert!(run(js, "0", ScriptKind::Classic).is_ok());
+                    js.heap_used()
+                };
+                assert!(run(js, "made.words(0)", ScriptKind::Classic).is_ok());
+                let before = settled(js);
+                assert!(run(js, &format!("made.{make}({ELEMENTS})"), ScriptKind::Classic).is_ok(), "jit {jit}: {make}");
+                let held = settled(js) - before;
+                assert!((ELEMENTS * each..ELEMENTS * each + 100_000).contains(&held), "jit {jit}: {make}: {held}");
+                for n in ["4294967295", "2147483648", "536870912"] {
+                    let r = run(js, &format!("{{ let said = ''; try {{ made.{make}({n}) }} catch (e) {{ said = e.name }} if (said !== 'RuntimeError') throw said }}"), ScriptKind::Classic);
+                    assert!(r.is_ok(), "jit {jit}: {make} {n}: {:?}", r.err());
+                }
+            }
+        });
+    }
 }

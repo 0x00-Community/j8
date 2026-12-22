@@ -301,6 +301,18 @@ impl<'scope> Scope<'scope, '_> {
         Some(charge)
     }
 
+    /// Charges `bytes` that an object is about to take outside the heap where nothing can be collected (a WebAssembly array), as part of the heap and not of what buffers
+    /// may take: None when they would bring the heap past twice its limit, where [`Scope::defer_heap_limit`] stops what grows it in small steps.
+    pub fn try_charge_held(&self, bytes: usize) -> Option<crate::ExternalCharge> {
+        let gc = self.mc.gc_scope();
+        if let Some(limit) = self.heap_limit
+            && gc.effective().saturating_add(bytes) > limit.bound(gc.external()).saturating_add(limit.current())
+        {
+            return None;
+        }
+        Some(gc.charge_held(bytes))
+    }
+
     pub fn heap_limit_pending(&self) -> bool {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }

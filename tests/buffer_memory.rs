@@ -480,3 +480,82 @@ fn bytes_that_move_under_running_code_are_not_used_any_more() {
         }
     }
 }
+
+/// The bytes of a module as JavaScript.
+fn wasm(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lexes");
+    let bytes = wast::parser::parse::<wast::Wat>(&buf).expect("parses").encode().expect("encodes");
+    format!("new Uint8Array({bytes:?})")
+}
+
+fn throws(expr: &str) -> String {
+    format!("(() => {{ try {{ {expr}; return 'no error' }} catch (e) {{ return e.constructor.name }} }})()")
+}
+
+#[test]
+fn the_room_callback_grants_room_for_wasm_memory() {
+    for jit in [false, true] {
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(Box::new(|room, want| if want <= 512 * MIB { want } else { room })));
+            let r = run(js, "globalThis.m = new WebAssembly.Memory({ initial: 1 }); m.grow(6399); globalThis.result = 'granted'; try { m.grow(3200) } catch (e) { result = e.name }");
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert_eq!(read(js, "result + ' ' + m.buffer.byteLength / 65536"), "RangeError 6400", "jit {jit}: 400 MiB of the 512, and not 200 more");
+        });
+    }
+}
+
+/// A guest that asks for more than there may be, or than there is, gets an error it can catch; the process goes on. The JavaScript interface has memories of 65,536 pages at
+/// most with 32-bit addresses and 262,144 with 64-bit ones, though a descriptor or a module may name a larger maximum.
+#[test]
+fn wasm_memory_too_large_is_refused() {
+    let grows = wasm(
+        r#"(module (memory (export "m") i64 1)
+            (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0)))
+            (func (export "size") (result i64) (memory.size)))"#,
+    );
+    let mut cases = vec![
+        (
+            format!(
+                "(() => {{ const {{ grow, size }} = new WebAssembly.Instance(new WebAssembly.Module({grows})).exports; return [grow(2n ** 36n), grow(262_144n), grow(2n ** 63n), grow(1n), size()].join() }})()"
+            ),
+            "-1,-1,-1,1,2",
+        ),
+        ("String(new WebAssembly.Memory({ initial: 1n, maximum: 2n ** 37n - 1n, address: 'i64' }).buffer.byteLength)".into(), "65536"),
+    ];
+    for expr in [
+        "new WebAssembly.Memory({ initial: 2n ** 36n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 2n ** 36n, maximum: 2n ** 37n - 1n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 262_145n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 1n, maximum: 2n ** 37n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 65_537 })",
+        "new WebAssembly.Memory({ initial: 1n, address: 'i64' }).grow(262_144n)",
+        "new WebAssembly.Memory({ initial: 1n, address: 'i64' }).grow(2n ** 48n)",
+        "new WebAssembly.Memory({ initial: 1 }).grow(65_536)",
+    ] {
+        cases.push((throws(expr), "RangeError"));
+    }
+    for declared in ["i64 68719476736", "i64 262145"] {
+        cases.push((throws(&format!("new WebAssembly.Instance(new WebAssembly.Module({}))", wasm(&format!("(module (memory {declared}))")))), "RangeError"));
+    }
+    for jit in [false, true] {
+        with_loop(jit, None, |js| {
+            for (text, want) in &cases {
+                assert_eq!(read(js, text), *want, "jit {jit}: {text}");
+            }
+        });
+    }
+}
+
+/// With 64-bit addresses a memory grows past 4 GiB, and pages nobody touched are not written: this takes a second or two if they are.
+#[test]
+fn a_memory_of_gigabytes_takes_what_is_touched() {
+    for jit in [false, true] {
+        with_loop(jit, None, |js| {
+            let start = std::time::Instant::now();
+            let text = "(() => { const m = new WebAssembly.Memory({ initial: 1n, address: 'i64' }); new Uint8Array(m.buffer)[7] = 9; const was = m.grow(81_919n); \
+                        return [was, m.buffer.byteLength, new Uint8Array(m.buffer, 0, 8)[7], new Uint8Array(m.buffer, 2 ** 32 + 5, 1)[0]].join() })()";
+            assert_eq!(read(js, text), "1,5368709120,9,0", "jit {jit}");
+            assert!(start.elapsed() < std::time::Duration::from_millis(500), "jit {jit}: {:?}", start.elapsed());
+        });
+    }
+}

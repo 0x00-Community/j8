@@ -44,6 +44,8 @@ pub enum WasmTrap {
     NullI31,
     CastFailure,
     OutOfBoundsArray,
+    /// No room for an object
+    OutOfMemory,
     Exception,
     Unsupported,
     /// The agent is being terminated: no handler catches it.
@@ -69,6 +71,7 @@ impl WasmTrap {
             Self::NullI31 => "null i31 reference",
             Self::CastFailure => "cast failure",
             Self::OutOfBoundsArray => "out of bounds array access",
+            Self::OutOfMemory => "no memory for an object",
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
             Self::Terminated => "terminated",
@@ -219,6 +222,11 @@ pub trait WasmHost<'scope> {
     fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
         Some(mc.gc_scope().charge_external(bytes))
     }
+
+    /// As `charge`, for bytes an object of the guest's is about to take.
+    fn hold(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
+        Some(mc.gc_scope().charge_held(bytes))
+    }
 }
 
 struct Activation<'scope> {
@@ -229,7 +237,6 @@ struct Activation<'scope> {
 }
 
 const MAX_DEPTH: usize = 50_000;
-const MAX_PAGES: u64 = 65_536;
 const MAX_TABLE: u64 = 10_000_000;
 
 impl WasmTypes {
@@ -685,7 +692,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
         let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
+        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(WasmMemory::most_pages(memory.ty.0));
         match old.checked_add(delta) {
             Some(n) if n <= limit => {
                 let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };

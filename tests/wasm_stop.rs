@@ -23,6 +23,13 @@ const WAITS: &str = "[0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0, 5,3,1,0,1
 /// (memory (export "m") 4096) (func (export "f") (loop (memory.fill (i32.const 0) (i32.const 1) (i32.const 0x0fff0000)) (br 0)))
 const FILLS: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 5,4,1,0,128,32, 7,9,2,1,102,0,0,1,109,2,0, 10,22,1,20,0, 3,64, 65,0, 65,1, 65,128,128,252,255,0, 252,11,0, 12,0, 11,11]";
 
+/// (func (export "f") (loop (br_if 0 (i32.const 1))))
+const LOOPS_IF: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102,0,0, 10,11,1,9,0, 3,64,65,1,13,0,11,11]";
+/// (func (export "f") (loop (br_table 0 0 (i32.const 0))))
+const LOOPS_BY_TABLE: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102,0,0, 10,13,1,11,0, 3,64,65,0,14,1,0,0,11,11]";
+/// (func (export "f") (return_call 0))
+const TAIL_CALLS: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102,0,0, 10,6,1,4,0, 18,0,11]";
+
 fn exports(module: &str) -> String {
     format!("const {{ f, m }} = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module}))).exports;")
 }
@@ -36,6 +43,9 @@ fn a_termination_ends_webassembly() {
     let platform = DefaultPlatform::default();
     for (what, module, call) in [
         ("a loop", LOOP, "f()"),
+        ("a loop with a condition", LOOPS_IF, "f()"),
+        ("a loop that goes back by a table", LOOPS_BY_TABLE, "f()"),
+        ("tail calls to itself", TAIL_CALLS, "f()"),
         ("calls without a loop", CALLS, "f(60)"),
         ("a loop in a handler for everything", CATCHES, "f()"),
         ("a loop of long instructions", FILLS, "f()"),

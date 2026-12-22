@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use j8bytecode::{Constant, Insn, Op, WasmRefType, WasmStorageType, WasmValType};
 use j8framework::paragc::WORD_POINTER_MIN;
-use j8framework::{Collect, IsoCell, Mutation, ScopeLocal, WordSlot};
+use j8framework::{Collect, ExternalCharge, IsoCell, Mutation, ScopeLocal, WordSlot};
 
 use super::entity::{Ptr, WasmInstance, WasmTag};
 use super::types::{Field, Hierarchy, Layout};
@@ -29,6 +29,9 @@ pub struct WasmObject<'scope> {
     js: WordSlot<'scope>,
     refs: Box<[WordSlot<'scope>]>,
     data: Box<[IsoCell<u64>]>,
+    /// For the bytes of the two, when they are many
+    #[collect(require_static)]
+    charge: Option<ExternalCharge>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,22 +101,35 @@ impl<'scope> WasmObject<'scope> {
     }
 
     pub fn boxed_value(mc: &Mutation<'scope>, bits: u64) -> u64 {
-        Ptr::of(mc.alloc(Self { head: BOX, len: 0, aux: WordSlot::new(0), js: WordSlot::new(0), refs: Box::new([]), data: Box::new([IsoCell::new(bits)]) }))
+        Ptr::of(mc.alloc(Self { head: BOX, len: 0, aux: WordSlot::new(0), js: WordSlot::new(0), refs: Box::new([]), data: Box::new([IsoCell::new(bits)]), charge: None }))
     }
 
-    fn make(mc: &Mutation<'scope>, head: u32, aux: u64, len: u32, layout: &Layout) -> u64 {
-        let n = len.max(1);
-        let refs = (0..layout.refs * n).map(|_| WordSlot::new(0)).collect();
-        let data = (0..layout.words * n).map(|_| IsoCell::new(0)).collect();
-        Ptr::of(mc.alloc(Self { head, len, aux: WordSlot::new(aux), js: WordSlot::new(0), refs, data }))
+    /// Below this many bytes an object's fields are not charged: a charge costs more than making it, and the heap counts the rest of the object, which is as large.
+    const CHARGED_FROM: usize = 128;
+
+    /// The bytes that `n` elements of `layout` take.
+    fn bytes(n: u32, layout: &Layout) -> usize {
+        let each = layout.refs as usize * size_of::<WordSlot<'scope>>() + layout.words as usize * size_of::<u64>();
+        (n.max(1) as usize).saturating_mul(each)
     }
 
-    pub fn alloc(mc: &Mutation<'scope>, head: u32, len: u32, layout: &Layout) -> u64 {
-        Self::make(mc, head, 0, len, layout)
+    fn cells<T>(n: usize, make: impl Fn() -> T) -> Option<Box<[T]>> {
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(n).ok()?;
+        cells.extend(core::iter::repeat_with(make).take(n));
+        Some(cells.into_boxed_slice())
+    }
+
+    /// None when the system has no memory for its fields.
+    fn make(mc: &Mutation<'scope>, head: u32, aux: u64, len: u32, layout: &Layout, charge: Option<ExternalCharge>) -> Option<u64> {
+        let n = len.max(1) as usize;
+        let refs = Self::cells((layout.refs as usize).checked_mul(n)?, || WordSlot::new(0))?;
+        let data = Self::cells((layout.words as usize).checked_mul(n)?, || IsoCell::new(0))?;
+        Some(Ptr::of(mc.alloc(Self { head, len, aux: WordSlot::new(aux), js: WordSlot::new(0), refs, data, charge })))
     }
 
     pub fn exception(mc: &Mutation<'scope>, tag: ScopeLocal<'scope, WasmTag<'scope>>, layout: &Layout) -> u64 {
-        Self::make(mc, EXCEPTION, Ptr::of(tag), 1, layout)
+        Self::make(mc, EXCEPTION, Ptr::of(tag), 1, layout, None).expect("memory for a few words")
     }
 
     fn at(f: Field, i: u32, layout: &Layout) -> usize {
@@ -202,6 +218,13 @@ impl Objects<'_, '_, '_> {
         self.store.registry().get(id).layout.clone()
     }
 
+    /// A new object of `n` elements, all zero or null; a trap when the heap's limit has no room for it, or the system.
+    fn alloc(&mut self, id: u32, n: u32, layout: &Layout) -> Result<u64, WasmTrap> {
+        let (mc, bytes) = (self.store.mc, WasmObject::bytes(n, layout));
+        let charge = if bytes < WasmObject::CHARGED_FROM { None } else { Some(self.store.host.hold(mc, bytes).ok_or(WasmTrap::OutOfMemory)?) };
+        WasmObject::make(mc, id, 0, n, layout, charge).ok_or(WasmTrap::OutOfMemory)
+    }
+
     fn array(&self, k: u16) -> (u32, Field) {
         let id = self.ty(k);
         (id, self.layout(id).fields[0])
@@ -249,7 +272,7 @@ impl Objects<'_, '_, '_> {
             Op::StructNew => {
                 let id = self.ty(w.d());
                 let layout = self.layout(id);
-                let obj = WasmObject::alloc(mc, id, 1, &layout);
+                let obj = self.alloc(id, 1, &layout)?;
                 if let Some(o) = WasmObject::get(obj) {
                     let mut r = b;
                     for &f in &layout.fields {
@@ -262,7 +285,7 @@ impl Objects<'_, '_, '_> {
             Op::StructNewDefault => {
                 let id = self.ty(u16::try_from(w.imm32()).unwrap_or(u16::MAX));
                 let layout = self.layout(id);
-                let obj = WasmObject::alloc(mc, id, 1, &layout);
+                let obj = self.alloc(id, 1, &layout)?;
                 self.set_word(d, obj);
             }
             Op::StructGet | Op::StructGetS | Op::StructGetU => {
@@ -284,7 +307,7 @@ impl Objects<'_, '_, '_> {
                 let n = Slot(self.word(b + Self::width(f))).u32();
                 self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
-                let obj = WasmObject::alloc(mc, id, n, &layout);
+                let obj = self.alloc(id, n, &layout)?;
                 if let Some(o) = WasmObject::get(obj) {
                     for i in 0..n {
                         o.write(mc, f, i, &layout, v);
@@ -297,7 +320,7 @@ impl Objects<'_, '_, '_> {
                 let n = Slot(self.word(a)).u32();
                 self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
-                let obj = WasmObject::alloc(mc, id, n, &layout);
+                let obj = self.alloc(id, n, &layout)?;
                 self.set_word(d, obj);
             }
             Op::ArrayNewFixed => {
@@ -305,7 +328,7 @@ impl Objects<'_, '_, '_> {
                 let n = u32::from(w.a());
                 self.store.ctx.work(n as usize);
                 let layout = self.layout(id);
-                let obj = WasmObject::alloc(mc, id, n, &layout);
+                let obj = self.alloc(id, n, &layout)?;
                 if let Some(o) = WasmObject::get(obj) {
                     let mut r = b;
                     for i in 0..n {
@@ -331,7 +354,7 @@ impl Objects<'_, '_, '_> {
                     items.get(s as usize..end as usize).ok_or(WasmTrap::OutOfBoundsTable)?.iter().map(|&w| (w, 0)).collect()
                 };
                 self.store.ctx.work(n as usize);
-                let obj = WasmObject::alloc(mc, id, n, &layout);
+                let obj = self.alloc(id, n, &layout)?;
                 if let Some(o) = WasmObject::get(obj) {
                     for (i, &v) in (0..n).zip(&items) {
                         o.write(mc, f, i, &layout, v);
