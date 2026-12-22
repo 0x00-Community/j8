@@ -81,3 +81,23 @@ fn a_loop_that_ends_often_stays_compiled() {
     assert_eq!(got, "28000");
     assert!(ran >= 90, "only {ran} of 100 loops ran in machine code");
 }
+
+/// Calls of `f`, too large to be built into the loop, whose result is `result` of an integer.
+fn calls(result: &str) -> (String, usize, usize) {
+    let work = "x = (x * 3 + 1) & 1023;".repeat(40);
+    run(&format!("function f(x) {{ {work} return {result}; }} let n = 0; for (let i = 0; i < 20000; i++) {{ const r = f(i); n += typeof r === 'object' ? r.x : r; }} n"))
+}
+
+/// Compiled code takes a call's result for an integer until it sees another: guessed wrong each time, the loop would be given up and stay interpreted.
+#[test]
+fn a_loop_whose_calls_return_objects_stays_compiled() {
+    let (got, asked, ran) = calls("{ x }");
+    assert_eq!(got, calls("x").0);
+    assert!(asked - ran < 10, "{asked} rounds asked for machine code, {ran} ran it");
+}
+
+#[test]
+fn a_loop_whose_calls_return_integers_stays_compiled() {
+    let (_, asked, ran) = calls("x");
+    assert!(ran > 0 && asked - ran < 10, "{asked} rounds asked for machine code, {ran} ran it");
+}

@@ -2065,7 +2065,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     let k = self.target(t);
                     let v = self.emit(Op::CallJit(k, cw, tw, aw, fs), Rep::Word);
                     Self::forget(st);
-                    if self.hint(act.id, pc + 1) & HINT_FLOAT == 0 {
+                    if self.hint(act.id, pc + 1) & (HINT_FLOAT | HINT_GENERIC) == 0 {
                         let mut after = st.clone();
                         Self::set_reg(&mut after, dest, v)?;
                         let fs = self.state(act, &after, pc + 1);
