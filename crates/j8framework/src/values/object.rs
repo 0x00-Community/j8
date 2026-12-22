@@ -857,7 +857,7 @@ impl<'scope> Object<'scope> {
             self.spill(mc, i as usize);
         }
         if let Some(i) = self.position(k) {
-            self.props.remove(mc, i);
+            self.props.remove(mc, i, self.is_wide());
         }
     }
 
@@ -888,9 +888,14 @@ impl<'scope> Object<'scope> {
             self.note_digit();
         }
         let proto = self.proto();
-        self.props.push(mc, key, prop, self.class() & Class::WIDE != 0, || proto.map(|p| p.get().root_shape(mc)));
+        self.props.push(mc, key, prop, self.is_wide(), || proto.map(|p| p.get().root_shape(mc)));
     }
 
+    fn is_wide(&self) -> bool {
+        self.class() & Class::WIDE != 0
+    }
+
+    /// The object keeps a shape however many properties it gets (up to `MAX_WIDE` when one is removed or redefined).
     pub fn widen(&self) {
         self.class.set(self.class.get() | Class::WIDE);
     }
@@ -967,7 +972,7 @@ impl<'scope> Object<'scope> {
 
     pub fn define(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>) {
         match self.position(key) {
-            Some(i) => self.props.replace(mc, i, prop),
+            Some(i) => self.props.replace(mc, i, prop, self.is_wide()),
             None => self.push_prop(mc, key, prop),
         }
     }
@@ -975,7 +980,7 @@ impl<'scope> Object<'scope> {
     pub fn remove(&self, mc: &Mutation<'scope>, key: &str) -> bool {
         match self.position(key) {
             Some(i) if self.props.attrs(i).configurable() => {
-                self.props.remove(mc, i);
+                self.props.remove(mc, i, self.is_wide());
                 true
             }
             Some(_) => false,

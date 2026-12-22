@@ -16,6 +16,9 @@ const INDEX_AFTER: u32 = 4;
 
 const MAX_FAST: usize = 64;
 
+/// The most properties of a wide object (`Object::widen`) that a removed or redefined one leaves fast.
+const MAX_WIDE: usize = 1024;
+
 const INLINE: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,8 +43,10 @@ impl Attrs {
 }
 
 impl From<&Property<'_>> for Attrs {
+    /// An accessor is never writable here, so that a writable property of a shape is data.
     fn from(p: &Property<'_>) -> Self {
-        Self((u8::from(p.enumerable) * Self::ENUMERABLE) | (u8::from(p.writable) * Self::WRITABLE) | (u8::from(p.configurable) * Self::CONFIGURABLE))
+        let writable = p.writable && matches!(p.slot, Slot::Data(_));
+        Self((u8::from(p.enumerable) * Self::ENUMERABLE) | (u8::from(writable) * Self::WRITABLE) | (u8::from(p.configurable) * Self::CONFIGURABLE))
     }
 }
 
@@ -602,10 +607,39 @@ impl<'scope> Props<'scope> {
         self.shape.set(Some(to));
     }
 
-    pub fn replace(&self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>) {
+    /// Whether to give the object a shape of its own rather than a dictionary when a property is removed or gets other
+    /// attributes: a script's globals are read through caches, which only know shapes. It costs what a dictionary's
+    /// removal does, which makes its index again.
+    fn reshapes(&self, wide: bool) -> bool {
+        wide && !self.is_dict() && self.len() <= MAX_WIDE
+    }
+
+    /// The object holds just `props`, under a shape no other object has: what was cached for the old one is not found again.
+    fn reshape(&self, mc: &Mutation<'scope>, props: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) {
+        let (keys, slots): (Vec<_>, Vec<_>) = props.map(|(k, a, s)| ((k, a), s)).unzip();
+        let to = Shape::rooted(mc, &keys);
+        self.shape.set(None);
+        let store = (slots.len() > INLINE).then(|| Store::reserve(mc, slots.len() - INLINE).gc());
+        self.store.set(mc.gc_scope(), store);
+        for cell in &self.inline {
+            cell.set(mc, Value::Undefined);
+        }
+        self.fill(mc, to, slots);
+    }
+
+    fn all(&self) -> Vec<(SmallStr, Attrs, Slot<'scope>)> {
+        (0..self.len()).map(|i| (self.key(i), self.attrs(i), self.slot(i))).collect()
+    }
+
+    pub fn replace(&self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>, wide: bool) {
         let attrs = Attrs::from(&prop);
         if self.attrs(i) == attrs {
             return self.set_slot(mc, i, prop.slot);
+        }
+        if self.reshapes(wide) {
+            let mut all = self.all();
+            (all[i].1, all[i].2) = (attrs, prop.slot);
+            return self.reshape(mc, all.into_iter());
         }
         self.with_dict(mc, |d| {
             d.keys[i].1 = attrs;
@@ -613,7 +647,12 @@ impl<'scope> Props<'scope> {
         });
     }
 
-    pub fn remove(&self, mc: &Mutation<'scope>, i: usize) {
+    pub fn remove(&self, mc: &Mutation<'scope>, i: usize, wide: bool) {
+        if self.reshapes(wide) {
+            let mut all = self.all();
+            all.remove(i);
+            return self.reshape(mc, all.into_iter());
+        }
         self.with_dict(mc, |d| {
             d.keys.remove(i);
             d.slots.remove(i);
