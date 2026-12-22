@@ -72,7 +72,7 @@ impl Installer<'_, '_> {
         let g = self.context.global;
         self.set(g, "globalThis", g.into());
         for (name, v) in [("undefined", Value::Undefined), ("NaN", f64::NAN.into()), ("Infinity", f64::INFINITY.into())] {
-            g.borrow_mut(self.mc).define(name, j8framework::Property { slot: j8framework::Slot::Data(v), enumerable: false, writable: false, configurable: false });
+            g.define(self.mc, name, j8framework::Property { slot: j8framework::Slot::Data(v), enumerable: false, writable: false, configurable: false });
         }
         let console = self.plain();
         self.method(console, "log", Global::log, 0);

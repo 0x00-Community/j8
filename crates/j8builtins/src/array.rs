@@ -50,7 +50,7 @@ impl Arrays {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in [0, 2^32 − 1]")]
         let n = len as u32;
         let arr = ObjectData { kind: ObjectKind::Array, proto: Some(proto.unwrap_or(a.context.array_proto)), ..ObjectData::default() }.alloc(a.mc);
-        arr.borrow_mut(a.mc).set_array_length(n);
+        arr.set_array_length(a.mc, n);
         Ok(arr)
     }
 
@@ -113,7 +113,7 @@ impl Arrays {
             }
             ref items => {
                 let arr = a.array(items.to_vec());
-                arr.borrow_mut(a.mc).set_proto(Some(proto));
+                arr.set_proto(a.mc, Some(proto));
                 Ok(arr.into())
             }
         }
@@ -506,7 +506,7 @@ impl Arrays {
         let d = o.borrow();
         let items = o.elements().to_vec();
         #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
-        let dense = items.len() as f64 == len && d.sparse_length() == 0;
+        let dense = items.len() as f64 == len && d.object().sparse_length() == 0;
         if !dense {
             return None;
         }
@@ -1185,7 +1185,7 @@ impl Arrays {
         let mut k = Self::relative(a, args.at(1), len, 0.0)?;
         let end = Self::relative(a, args.at(2), len, len)?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "integers in [0, len], checked against u32 first")]
-        if k < end && end < f64::from(u32::MAX) && o.borrow_mut(a.mc).fill_index(k as u32, end as u32, args.at(0)) {
+        if k < end && end < f64::from(u32::MAX) && o.fill_index(a.mc, k as u32, end as u32, args.at(0)) {
             return Ok(o.into());
         }
         while k < end {
@@ -1540,7 +1540,7 @@ impl Installer<'_, '_> {
         self.method(proto, "with", Arrays::with, 2);
         let unscopables = ObjectData::default().alloc(self.mc);
         for name in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
-            unscopables.borrow_mut(self.mc).define(name, Property::data(true.into()));
+            unscopables.define(self.mc, name, Property::data(true.into()));
         }
         proto.borrow_mut(self.mc).define_symbol(self.context.symbols.unscopables, Property { slot: Slot::Data(unscopables.into()), enumerable: false, writable: false, configurable: true });
     }

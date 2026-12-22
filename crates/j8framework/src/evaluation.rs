@@ -104,7 +104,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
+    pub(crate) fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
         let slots = alloc::vec![self.module_namespace(m).into(), promise.into()];
         let on_fulfilled = self.import_reaction(Import::fulfilled, slots.clone());
         let on_rejected = self.import_reaction(Import::rejected, slots);

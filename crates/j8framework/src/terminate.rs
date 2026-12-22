@@ -189,7 +189,7 @@ impl Termination {
         true
     }
 
-    pub fn wants_reclaim(&self) -> bool {
+    pub(crate) fn wants_reclaim(&self) -> bool {
         self.state.load(Ordering::Relaxed) & RECLAIM != 0
     }
 
@@ -204,7 +204,7 @@ impl Termination {
     }
 
     /// The isolate is going away: drop the answers waiting for a collection, and every one asked for from now on.
-    pub fn close_reclaims(&self) {
+    pub(crate) fn close_reclaims(&self) {
         let answers = self.reclaims.seal();
         self.state.fetch_and(!RECLAIM, Ordering::SeqCst);
         drop(answers);

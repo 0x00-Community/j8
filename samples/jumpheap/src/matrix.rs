@@ -124,7 +124,7 @@ impl<'gc> IntoJs<'gc> for Rows {
             .into_js(a)?;
         let o = a.object();
         for (key, v) in [("path", path), ("index", index), ("rows", buffers)] {
-            o.borrow_mut(a.mc).define(key, Property::data(v));
+            o.define(a.mc, key, Property::data(v));
         }
         Ok(o.into())
     }
@@ -184,6 +184,6 @@ impl Heaps {
     pub fn attach(a: &mut Scope<'_, '_>, space: Arc<Space>) {
         let natives = Glue::natives(a);
         let heaps = <Self as Class>::install(a, natives).instance(a, Self { space });
-        natives.borrow_mut(a.mc).define("heaps", Property::hidden(heaps.into()));
+        natives.define(a.mc, "heaps", Property::hidden(heaps.into()));
     }
 }

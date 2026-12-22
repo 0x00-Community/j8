@@ -19,23 +19,23 @@ impl Errors {
         let args = if kind == ErrorKind::Aggregate { all.get(1..).unwrap_or(&[]) } else { all };
         let proto = a.proto_from_ctor(new_target, a.context.error_proto(kind))?;
         let e = a.error(kind, "");
-        e.borrow_mut(a.mc).set_proto(Some(proto));
-        e.borrow_mut(a.mc).remove("message");
+        e.set_proto(a.mc, Some(proto));
+        e.remove(a.mc, "message");
         if args.at(0) != Value::Undefined {
             let m = a.to_string(args.at(0))?;
-            e.borrow_mut(a.mc).define("message", j8framework::Property::hidden(m.into()));
+            e.define(a.mc, "message", j8framework::Property::hidden(m.into()));
         }
         let options = args.at(1);
         if let Some(opts) = options.as_object()
             && a.has_key(opts, j8framework::Key::Str("cause"))?
         {
             let cause = a.get_named(options, "cause")?;
-            e.borrow_mut(a.mc).define("cause", j8framework::Property::hidden(cause));
+            e.define(a.mc, "cause", j8framework::Property::hidden(cause));
         }
         if kind == ErrorKind::Aggregate {
             let list = a.to_list(all.at(0))?;
             let arr = a.array(list);
-            e.borrow_mut(a.mc).define("errors", j8framework::Property::hidden(arr.into()));
+            e.define(a.mc, "errors", j8framework::Property::hidden(arr.into()));
         }
         Ok(e.into())
     }
@@ -52,7 +52,7 @@ impl Errors {
         let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, "Invalid argument")) };
         let header = a.error_text(target)?;
         let text = a.string(&alloc::format!("{}{}", &**header, a.stack_frames(&a.capture())));
-        o.borrow_mut(a.mc).define(STACK, Property::hidden(text.into()));
+        o.define(a.mc, STACK, Property::hidden(text.into()));
         Ok(Value::Undefined)
     }
 
@@ -99,7 +99,7 @@ impl Installer<'_, '_> {
             match base {
                 None => {
                     self.method(ctor, "captureStackTrace", Errors::capture_stack_trace, 2);
-                    ctor.borrow_mut(self.mc).define("stackTraceLimit", Property::data(Value::from(STACK_TRACE_LIMIT)));
+                    ctor.define(self.mc, "stackTraceLimit", Property::data(Value::from(STACK_TRACE_LIMIT)));
                     base = Some(ctor);
                 }
                 Some(b) => ctor.set_proto(self.mc, Some(b)),
@@ -111,6 +111,6 @@ impl Installer<'_, '_> {
         let get = self.context.named_native(self.mc, Errors::stack_get, &alloc::format!("get {STACK}"), 0);
         let set = self.context.named_native(self.mc, Errors::stack_set, &alloc::format!("set {STACK}"), 1);
         let accessor = Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true };
-        self.context.error_proto(ErrorKind::Error).borrow_mut(self.mc).define(STACK, accessor);
+        self.context.error_proto(ErrorKind::Error).define(self.mc, STACK, accessor);
     }
 }

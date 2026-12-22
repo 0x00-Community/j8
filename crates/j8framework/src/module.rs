@@ -193,7 +193,7 @@ impl<'scope> Scope<'scope, '_> {
         found.map_or(Resolution::NotFound, Resolution::Found)
     }
 
-    pub fn exported_names(&self, m: u32, seen: &mut Vec<u32>) -> Vec<Box<str>> {
+    pub(crate) fn exported_names(&self, m: u32, seen: &mut Vec<u32>) -> Vec<Box<str>> {
         if seen.contains(&m) {
             return Vec::new();
         }
@@ -220,7 +220,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn module_namespace(&mut self, m: u32) -> JsObject<'scope> {
+    pub(crate) fn module_namespace(&mut self, m: u32) -> JsObject<'scope> {
         let ns = self.modules()[m as usize].namespace;
         if let Some(ns) = ns {
             return ns;

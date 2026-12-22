@@ -131,7 +131,7 @@ impl Installer<'_, '_> {
         self.method(r.array_iterator_proto, "next", Iters::array_next, 0);
         r.symbol_method(self.mc, r.string_proto, sym.iterator, Iters::string_iterator, 0);
         self.method(r.string_iterator_proto, "next", Iters::string_next, 0);
-        let nexts = [r.array_iterator_proto, r.string_iterator_proto].map(|o| match o.borrow().own(self.mc, "next").map(Value::kind) {
+        let nexts = [r.array_iterator_proto, r.string_iterator_proto].map(|o| match o.own(self.mc, "next").map(Value::kind) {
             Some(ValueKind::Object(f)) => Some(f),
             _ => None,
         });

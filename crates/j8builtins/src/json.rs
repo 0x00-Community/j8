@@ -230,7 +230,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         }
         let o = self.a.object_with(n);
         for (k, v) in pairs {
-            o.borrow_mut(self.a.mc).define(k, Property::data(*v));
+            o.define(self.a.mc, k, Property::data(*v));
         }
         if self.shapes.len() < SHAPES_CACHED
             && let Some(shape) = o.get().props().shape().filter(|s| s.len() == n)
@@ -470,7 +470,7 @@ impl<'scope> Writer<'scope> {
         if o.is_array() {
             keys.extend((0..o.elements().len()).map(|i| (j8framework::number_text(f64::from(u32::try_from(i).unwrap_or(u32::MAX))), None)));
         }
-        let props = d.props();
+        let props = d.object().props();
         let direct = o.get().is_plain() && !props.is_dict();
         keys.extend((0..props.len()).filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
         keys
@@ -960,7 +960,7 @@ impl Json {
             return Ok(v);
         }
         let root = a.object();
-        root.borrow_mut(a.mc).set("", v);
+        root.set(a.mc, "", v);
         let key = a.string("");
         Self::revive(a, root.into(), key, reviver)
     }
@@ -1029,7 +1029,7 @@ impl Json {
             plain: Vec::new(),
         };
         let wrapper = ObjectData { proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
-        wrapper.borrow_mut(a.mc).set("", args.at(0));
+        wrapper.set(a.mc, "", args.at(0));
         let key = SmallStr::from("");
         let mut out = String::new();
         if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.try_string(&out)?.into()) } else { Ok(Value::Undefined) }

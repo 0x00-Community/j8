@@ -109,7 +109,7 @@ impl<'scope> Scope<'scope, '_> {
         (x.is_finite() && libm::trunc(x) == x).then(|| BigInt::from_f64(x)).flatten()
     }
 
-    pub fn cmp_bigint_number(a: &BigInt, x: f64) -> Option<Ordering> {
+    pub(crate) fn cmp_bigint_number(a: &BigInt, x: f64) -> Option<Ordering> {
         if x.is_nan() {
             return None;
         }

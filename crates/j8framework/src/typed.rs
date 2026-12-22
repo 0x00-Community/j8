@@ -113,7 +113,7 @@ impl ElementKind {
         out[..n].to_vec()
     }
 
-    pub fn encode_into(self, v: &Element, out: &mut [u8; 8]) -> usize {
+    pub(crate) fn encode_into(self, v: &Element, out: &mut [u8; 8]) -> usize {
         let n = self.size();
         match (self, v) {
             (ElementKind::BigInt64 | ElementKind::BigUint64, Element::BigInt(b)) => {
@@ -164,7 +164,7 @@ impl ElementKind {
     }
 }
 
-pub fn canonical_numeric(key: &str) -> Option<f64> {
+pub(crate) fn canonical_numeric(key: &str) -> Option<f64> {
     if key == "-0" {
         return Some(-0.0);
     }

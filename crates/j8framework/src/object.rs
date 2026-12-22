@@ -119,8 +119,8 @@ impl ContextShape {
 }
 
 impl<'scope> Env<'scope> {
-    pub const SLOTS_OFFSET: usize = core::mem::offset_of!(Env<'static>, slots);
-    pub const PARENT_OFFSET: usize = core::mem::offset_of!(Env<'static>, parent);
+    pub(crate) const SLOTS_OFFSET: usize = core::mem::offset_of!(Env<'static>, slots);
+    pub(crate) const PARENT_OFFSET: usize = core::mem::offset_of!(Env<'static>, parent);
 
     pub fn new(slots: Vec<Value<'scope>>, parent: Option<JsEnv<'scope>>) -> Self {
         let n = slots.len();
@@ -1028,7 +1028,7 @@ pub enum ObjectKind<'scope> {
 }
 
 impl ObjectKind<'_> {
-    pub fn has_ordinary_properties(&self) -> bool {
+    pub(crate) fn has_ordinary_properties(&self) -> bool {
         !(matches!(self, ObjectKind::Proxy(_) | ObjectKind::Array | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::Arguments(_))
             || matches!(self, ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::String(_))))
     }
@@ -1085,10 +1085,6 @@ impl<T> Few<T> {
 
     pub fn pop(&mut self) -> Option<T> {
         self.0.as_mut()?.pop()
-    }
-
-    pub fn into_vec(self) -> Vec<T> {
-        self.0.map_or_else(Vec::new, |v| *v)
     }
 }
 
@@ -1416,61 +1412,20 @@ impl Drop for ObjMut<'_, '_> {
     }
 }
 
-macro_rules! forward_reads {
-    ($($guard:ident)*) => {$(
-        impl<'a, 'scope> $guard<'a, 'scope> {
-            pub fn object(&self) -> &'a Object<'scope> {
-                self.obj
-            }
-            pub fn proto(&self) -> Option<JsObject<'scope>> {
-                self.obj.proto()
-            }
-            pub fn props(&self) -> &'a crate::Props<'scope> {
-                &self.obj.props
-            }
-            pub fn elements(&self) -> &'a crate::ValueArray<'scope> {
-                &self.obj.elements
-            }
-            pub fn non_extensible(&self) -> bool {
-                self.obj.non_extensible()
-            }
-            pub fn length_readonly(&self) -> bool {
-                self.obj.length_readonly()
-            }
-            pub fn digit_keys(&self) -> bool {
-                self.obj.digit_keys()
-            }
-            pub fn sparse_length(&self) -> u32 {
-                self.obj.sparse_length()
-            }
-            pub fn array_length(&self) -> Option<u32> {
-                self.obj.array_length()
-            }
-            pub fn sparse_elements(&self) -> Vec<(u32, Value<'scope>)> {
-                self.obj.sparse_elements()
-            }
-            pub fn prop_at(&self, mc: &Mutation<'scope>, at: usize, key: &str) -> Option<Property<'scope>> {
-                self.obj.prop_at(mc, at, key)
-            }
-            pub fn position(&self, key: &str) -> Option<usize> {
-                self.obj.position(key)
-            }
-            pub fn get_own(&self, mc: &Mutation<'scope>, key: &str) -> Option<Property<'scope>> {
-                self.obj.get_own(mc, key)
-            }
-            pub fn own(&self, mc: &Mutation<'scope>, key: &str) -> Option<Value<'scope>> {
-                self.obj.own(mc, key)
-            }
-            pub fn root_shape(&self, mc: &Mutation<'scope>) -> crate::ShapeRef<'scope> {
-                self.obj.root_shape(mc)
-            }
-        }
-    )*};
+impl<'a, 'scope> ObjRef<'a, 'scope> {
+    pub fn object(&self) -> &'a Object<'scope> {
+        self.obj
+    }
 }
-forward_reads!(ObjRef ObjMut);
+
+impl<'a, 'scope> ObjMut<'a, 'scope> {
+    pub fn object(&self) -> &'a Object<'scope> {
+        self.obj
+    }
+}
 
 impl<'scope> ObjRef<'_, 'scope> {
-    pub fn own_slot(&self, mc: &Mutation<'scope>, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
+    pub(crate) fn own_slot(&self, mc: &Mutation<'scope>, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
         match key {
             Key::Str(k) => self.obj.own_str(mc, k),
             Key::Sym(s) => self.get_own_symbol(s),
@@ -1479,61 +1434,6 @@ impl<'scope> ObjRef<'_, 'scope> {
 }
 
 impl<'scope> ObjMut<'_, 'scope> {
-    pub fn own_slot(&mut self, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
-        match key {
-            Key::Str(k) => self.obj.own_str(self.mc, k),
-            Key::Sym(s) => self.deref_mut().get_own_symbol(s),
-        }
-    }
-
-    pub fn set_proto(&self, proto: Option<JsObject<'scope>>) {
-        self.obj.set_proto(self.mc, proto);
-    }
-
-    pub fn set_non_extensible(&self, v: bool) {
-        self.obj.non_extensible.set(v);
-    }
-
-    pub fn set_length_readonly(&self, v: bool) {
-        self.obj.length_readonly.set(v);
-    }
-
-    pub fn write_index(&self, i: u32, value: Value<'scope>) -> bool {
-        self.obj.write_index(self.mc, i, value)
-    }
-
-    pub fn fill_index(&self, from: u32, to: u32, value: Value<'scope>) -> bool {
-        self.obj.fill_index(self.mc, from, to, value)
-    }
-
-    pub fn spill(&self, from: usize) {
-        self.obj.spill(self.mc, from);
-    }
-
-    pub fn set_array_length(&self, n: u32) {
-        self.obj.set_array_length(self.mc, n);
-    }
-
-    pub fn set_at(&self, at: usize, value: Value<'scope>) {
-        self.obj.set_at(self.mc, at, value);
-    }
-
-    pub fn push_to(&self, to: crate::ShapeRef<'scope>, slot: Slot<'scope>) {
-        self.obj.push_to(self.mc, to, slot);
-    }
-
-    pub fn set(&self, key: &str, value: Value<'scope>) {
-        self.obj.set(self.mc, key, value);
-    }
-
-    pub fn define(&self, key: &str, prop: Property<'scope>) {
-        self.obj.define(self.mc, key, prop);
-    }
-
-    pub fn remove(&self, key: &str) -> bool {
-        self.obj.remove(self.mc, key)
-    }
-
     pub fn store(&mut self, key: Key<'_, 'scope>, prop: Property<'scope>) {
         match key {
             Key::Sym(s) => self.deref_mut().define_symbol(s, prop),
@@ -1541,14 +1441,14 @@ impl<'scope> ObjMut<'_, 'scope> {
         }
     }
 
-    pub fn unstore(&mut self, key: Key<'_, 'scope>) {
+    pub(crate) fn unstore(&mut self, key: Key<'_, 'scope>) {
         match key {
             Key::Sym(s) => self.deref_mut().symbols.retain(|(k, _)| !ScopeLocal::ptr_eq(*k, s)),
             Key::Str(k) => self.obj.unstore_str(self.mc, k),
         }
     }
 
-    pub fn ordinary_put(&mut self, key: Key<'_, 'scope>, value: Value<'scope>) -> Option<bool> {
+    pub(crate) fn ordinary_put(&mut self, key: Key<'_, 'scope>, value: Value<'scope>) -> Option<bool> {
         if !self.obj.has_ordinary_properties() {
             return None;
         }
@@ -1576,11 +1476,11 @@ impl<'scope> ObjMut<'_, 'scope> {
 }
 
 impl<'scope> Object<'scope> {
-    pub const PROTO_OFFSET: usize = core::mem::offset_of!(Object<'static>, proto);
-    pub const CALL_OFFSET: usize = core::mem::offset_of!(Object<'static>, call);
-    pub const PROPS_OFFSET: usize = core::mem::offset_of!(Object<'static>, props);
-    pub const CLASS_OFFSET: usize = core::mem::offset_of!(Object<'static>, class);
-    pub const PLAIN_BIT: u8 = Class::PLAIN;
+    pub(crate) const PROTO_OFFSET: usize = core::mem::offset_of!(Object<'static>, proto);
+    pub(crate) const CALL_OFFSET: usize = core::mem::offset_of!(Object<'static>, call);
+    pub(crate) const PROPS_OFFSET: usize = core::mem::offset_of!(Object<'static>, props);
+    pub(crate) const CLASS_OFFSET: usize = core::mem::offset_of!(Object<'static>, class);
+    pub(crate) const PLAIN_BIT: u8 = Class::PLAIN;
     pub const FAST_NATIVE_TAG: u8 = 1;
     pub const FAST_NATIVE_FN: usize = 8;
 
@@ -1660,13 +1560,12 @@ impl<'scope> Object<'scope> {
         &self.elements
     }
 
-    pub const FLAG_DIGIT: u8 = 1;
-    pub const FLAG_WATCHED: u8 = 2;
-    pub const SPARSE_OFFSET: usize = core::mem::offset_of!(Object<'static>, sparse_length);
-    pub const FLAGS_OFFSET: usize = core::mem::offset_of!(Object<'static>, flags);
-    pub const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
+    pub(crate) const FLAG_DIGIT: u8 = 1;
+    pub(crate) const FLAG_WATCHED: u8 = 2;
+    pub(crate) const SPARSE_OFFSET: usize = core::mem::offset_of!(Object<'static>, sparse_length);
+    pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
 
-    pub fn digit_keys(&self) -> bool {
+    pub(crate) fn digit_keys(&self) -> bool {
         self.flags() & Self::FLAG_DIGIT != 0
     }
 
@@ -1674,7 +1573,7 @@ impl<'scope> Object<'scope> {
         self.flags() & Self::FLAG_WATCHED != 0
     }
 
-    pub fn mark_watched(&self) {
+    pub(crate) fn mark_watched(&self) {
         self.flags.set(self.flags() | Self::FLAG_WATCHED);
     }
 
@@ -1691,7 +1590,7 @@ impl<'scope> Object<'scope> {
         }
     }
 
-    pub fn anchors_plain_arrays(&self, root: JsObject<'scope>) -> bool {
+    pub(crate) fn anchors_plain_arrays(&self, root: JsObject<'scope>) -> bool {
         let quiet = |o: &Object<'scope>| o.sparse_length() == 0 && !o.digit_keys();
         self.is_array() && quiet(self) && self.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, root)) && root.has_ordinary_properties() && quiet(&root) && root.proto().is_none()
     }
@@ -1706,7 +1605,7 @@ impl<'scope> Object<'scope> {
     }
 
     #[inline]
-    pub fn has_ordinary_properties(&self) -> bool {
+    pub(crate) fn has_ordinary_properties(&self) -> bool {
         self.class() & Class::ORDINARY != 0
     }
 
@@ -1734,7 +1633,7 @@ impl<'scope> Object<'scope> {
         self.is_array().then(|| u32::try_from(self.elements.len()).unwrap_or(u32::MAX).max(self.sparse_length()))
     }
 
-    pub fn write_index(&self, mc: &Mutation<'scope>, i: u32, value: Value<'scope>) -> bool {
+    pub(crate) fn write_index(&self, mc: &Mutation<'scope>, i: u32, value: Value<'scope>) -> bool {
         if !self.is_array() {
             return false;
         }
@@ -1797,24 +1696,6 @@ impl<'scope> Object<'scope> {
         self.raise_sparse_length(u32::try_from(n).unwrap_or(u32::MAX));
     }
 
-    pub fn sparse_elements(&self) -> Vec<(u32, Value<'scope>)> {
-        let dense = self.elements.len();
-        if !self.is_array() || self.sparse_length() as usize <= dense {
-            return Vec::new();
-        }
-        let mut out: Vec<(u32, Value<'scope>)> = self
-            .props
-            .entries()
-            .into_iter()
-            .filter_map(|(k, p)| match (crate::ops::index_of_str(&k), p.slot) {
-                (Some(i), Slot::Data(v)) if i as usize >= dense => Some((i, v)),
-                _ => None,
-            })
-            .collect();
-        out.sort_unstable_by_key(|&(i, _)| i);
-        out
-    }
-
     pub fn set_array_length(&self, mc: &Mutation<'scope>, n: u32) {
         if !self.is_array() {
             return;
@@ -1833,7 +1714,7 @@ impl<'scope> Object<'scope> {
         }
     }
 
-    pub fn own_str(&self, mc: &Mutation<'scope>, k: &str) -> Option<Property<'scope>> {
+    pub(crate) fn own_str(&self, mc: &Mutation<'scope>, k: &str) -> Option<Property<'scope>> {
         if self.is_array()
             && let Some(i) = crate::ops::index_of_str(k)
             && let Some(v) = self.elements.get(i as usize)
@@ -1843,7 +1724,7 @@ impl<'scope> Object<'scope> {
         self.get_own(mc, k)
     }
 
-    pub fn own_slot(&self, mc: &Mutation<'scope>, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
+    pub(crate) fn own_slot(&self, mc: &Mutation<'scope>, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
         match key {
             Key::Str(k) => self.own_str(mc, k),
             Key::Sym(_) if !self.has_symbols() => None,
@@ -1869,7 +1750,7 @@ impl<'scope> Object<'scope> {
         }
     }
 
-    pub fn store_str(&self, mc: &Mutation<'scope>, k: &str, prop: Property<'scope>) {
+    pub(crate) fn store_str(&self, mc: &Mutation<'scope>, k: &str, prop: Property<'scope>) {
         let plain = prop.enumerable && prop.writable && prop.configurable;
         let index = if self.is_array() { crate::ops::index_of_str(k) } else { None };
         if let Some(i) = index {
@@ -1888,7 +1769,7 @@ impl<'scope> Object<'scope> {
         }
     }
 
-    pub fn unstore_str(&self, mc: &Mutation<'scope>, k: &str) {
+    pub(crate) fn unstore_str(&self, mc: &Mutation<'scope>, k: &str) {
         if self.is_array()
             && let Some(i) = crate::ops::index_of_str(k)
             && (i as usize) < self.elements.len()
@@ -1898,11 +1779,6 @@ impl<'scope> Object<'scope> {
         if let Some(i) = self.position(k) {
             self.props.remove(mc, i);
         }
-    }
-
-    pub fn prop_at(&self, mc: &Mutation<'scope>, at: usize, key: &str) -> Option<Property<'scope>> {
-        let p = self.props.get_if(at, key)?;
-        Some(self.resolved(mc, at, p))
     }
 
     #[inline]
@@ -1939,7 +1815,7 @@ impl<'scope> Object<'scope> {
         self.class.set(self.class.get() | Class::WIDE);
     }
 
-    pub fn root_shape(&self, mc: &Mutation<'scope>) -> crate::ShapeRef<'scope> {
+    pub(crate) fn root_shape(&self, mc: &Mutation<'scope>) -> crate::ShapeRef<'scope> {
         match self.shape_root.get() {
             Some(h) => h,
             None => {

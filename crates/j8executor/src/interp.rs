@@ -692,7 +692,7 @@ impl Executor<'_> {
         let cooked = a.array(cooked);
         let raw = a.array(raw);
         let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-        cooked.borrow_mut(a.mc).define("raw", frozen(raw.into()));
+        cooked.define(a.mc, "raw", frozen(raw.into()));
         a.context.templates.update(a.mc, |m| {
             let mut m = m.clone();
             m.insert(key, cooked);

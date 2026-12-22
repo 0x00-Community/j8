@@ -376,7 +376,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn error(&self, kind: ErrorKind, message: &str) -> JsObject<'scope> {
         let e = ObjectData { kind: ObjectKind::Error(self.capture()), proto: Some(self.context.error_proto(kind)), ..ObjectData::default() }.alloc(self.mc);
         let m = self.string(message);
-        e.borrow_mut(self.mc).define("message", Property::hidden(m.into()));
+        e.define(self.mc, "message", Property::hidden(m.into()));
         e
     }
 
@@ -471,14 +471,6 @@ impl<'scope> Scope<'scope, '_> {
         Ok(modulo_u32(self.to_number(v)?))
     }
 
-    pub fn text_of(&mut self, v: Value<'scope>) -> Result<crate::SmallStr, Error> {
-        Ok(match v.kind() {
-            ValueKind::String(s) => crate::SmallStr::from(s.as_str()),
-            ValueKind::Number(x) => number_text(x),
-            _ => crate::SmallStr::from(self.to_string(v)?.as_str()),
-        })
-    }
-
     pub fn to_string(&mut self, v: Value<'scope>) -> Result<JsString<'scope>, Error> {
         Ok(match v.kind() {
             ValueKind::String(s) => s,
@@ -516,7 +508,7 @@ impl<'scope> Scope<'scope, '_> {
     /// `lhs + rhs` when one is a string and the other a primitive that needs no conversion: None for other operands, a RangeError when the result
     /// would be too long.
     #[inline]
-    pub fn try_concat(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
+    pub(crate) fn try_concat(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
         let made = match (lhs.kind(), rhs.kind()) {
             (ValueKind::String(a), ValueKind::String(b)) => crate::JsStr::try_concat(self.mc, a, b),
             (ValueKind::String(s), ValueKind::Number(x)) => self.concat_number(s, x, false),
@@ -903,14 +895,14 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn try_set_symbol(&mut self, target: Value<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> Result<bool, Error> {
+    pub(crate) fn try_set_symbol(&mut self, target: Value<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> Result<bool, Error> {
         self.set_key(target, Key::Sym(key), value, target)
     }
 
     fn set_failure(&self, target: Value<'scope>, key: &str) -> Error {
         if let Some(o) = target.as_object() {
             let d = o.borrow();
-            if d.non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
+            if d.object().non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
                 return self.throw(ErrorKind::Type, &format!("Cannot add property {key}, object is not extensible"));
             }
         }
@@ -973,7 +965,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
+    pub(crate) fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         if target.is_nullish() {
             let k = self.key_text(key);
             return Err(self.nullish_error(target, "delete", &k));
@@ -1039,9 +1031,9 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn try_set_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>) -> Result<bool, Error> {
+    pub(crate) fn try_set_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>) -> Result<bool, Error> {
         if let (ValueKind::Object(o), Some(i)) = (target.kind(), index_of_str(key))
-            && o.borrow_mut(self.mc).write_index(i, value)
+            && o.write_index(self.mc, i, value)
         {
             return Ok(true);
         }
@@ -1052,13 +1044,13 @@ impl<'scope> Scope<'scope, '_> {
         if self.try_set_named(target, key, value)? { Ok(()) } else { Err(self.set_failure(target, key)) }
     }
 
-    pub fn try_set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<bool, Error> {
+    pub(crate) fn try_set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<bool, Error> {
         if let ValueKind::Symbol(k) = key.kind() {
             return self.try_set_symbol(target, k, value);
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
-            && o.borrow_mut(self.mc).write_index(i, value)
+            && o.write_index(self.mc, i, value)
         {
             return Ok(true);
         }
@@ -1118,7 +1110,7 @@ impl<'scope> Scope<'scope, '_> {
         self.define_key(o, Key::Str(key), prop)
     }
 
-    pub fn define_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, prop: Property<'scope>) -> Result<(), Error> {
+    pub(crate) fn define_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, prop: Property<'scope>) -> Result<(), Error> {
         if self.define_own_property(o, key, prop.into())? {
             Ok(())
         } else {
@@ -1172,7 +1164,7 @@ impl<'scope> Scope<'scope, '_> {
             ValueKind::Object(o) => {
                 let d = o.borrow();
                 if d.kind.is_callable() {
-                    match d.get_own(self.mc, "name").and_then(|p| p.value()).map(Value::kind) {
+                    match d.object().get_own(self.mc, "name").and_then(|p| p.value()).map(Value::kind) {
                         Some(ValueKind::String(n)) if !n.is_empty() => String::from(&**n),
                         _ => String::from("function"),
                     }
@@ -1245,7 +1237,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn length_of_array_like(&mut self, o: Value<'scope>) -> Result<f64, Error> {
         if let Some(x) = o.as_object()
-            && let Some(n) = x.borrow().array_length()
+            && let Some(n) = x.array_length()
         {
             return Ok(f64::from(n));
         }
@@ -1253,7 +1245,7 @@ impl<'scope> Scope<'scope, '_> {
         self.to_length(len)
     }
 
-    pub fn index_key(i: f64) -> String {
+    pub(crate) fn index_key(i: f64) -> String {
         String::from(&*number_text(i))
     }
 
@@ -1284,7 +1276,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn set_index(&mut self, o: Value<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
         if let (ValueKind::Object(x), Some(n)) = (o.kind(), index_of_number(i))
-            && x.borrow_mut(self.mc).write_index(n, v)
+            && x.write_index(self.mc, n, v)
         {
             return Ok(());
         }
@@ -1497,8 +1489,8 @@ impl<'scope> Scope<'scope, '_> {
     pub fn iter_result(&self, value: Value<'scope>, done: bool) -> JsObject<'scope> {
         let o = self.object();
         let d = o.borrow_mut(self.mc);
-        d.set("value", value);
-        d.set("done", done.into());
+        o.set(self.mc, "value", value);
+        o.set(self.mc, "done", done.into());
         drop(d);
         o
     }

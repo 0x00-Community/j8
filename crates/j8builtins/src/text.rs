@@ -736,7 +736,7 @@ natives! {
 
 impl<'scope> Installer<'_, 'scope> {
     fn global_fn(&self, name: &str) -> Value<'scope> {
-        self.context.global.borrow().own(self.mc, name).unwrap_or_default()
+        self.context.global.own(self.mc, name).unwrap_or_default()
     }
 
     pub(crate) fn texts(&mut self) {
@@ -774,7 +774,7 @@ impl<'scope> Installer<'_, 'scope> {
             self.method(sp, name, f, n);
         }
         for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
-            let f = sp.borrow().own(self.mc, original).unwrap_or_default();
+            let f = sp.own(self.mc, original).unwrap_or_default();
             self.set(sp, alias, f);
         }
         if let Some(ctor) = self.global_fn("Number").as_object() {

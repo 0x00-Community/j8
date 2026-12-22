@@ -496,8 +496,8 @@ impl Objects {
         let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
         let n = a.string(&name);
         let d = f.borrow_mut(a.mc);
-        d.define("length", prop(length.into()));
-        d.define("name", prop(n.into()));
+        f.define(a.mc, "length", prop(length.into()));
+        f.define(a.mc, "name", prop(n.into()));
         drop(d);
         Ok(f.into())
     }
@@ -511,7 +511,7 @@ impl Objects {
             return Ok(a.string(&text).into());
         }
         let name = match this.kind() {
-            ValueKind::Object(o) => match o.borrow().get_own(a.mc, "name").and_then(|p| p.value()).map(Value::kind) {
+            ValueKind::Object(o) => match o.get_own(a.mc, "name").and_then(|p| p.value()).map(Value::kind) {
                 Some(ValueKind::String(s)) if Self::native_name(&s) => alloc::string::String::from(&**s),
                 _ => alloc::string::String::new(),
             },
@@ -606,7 +606,7 @@ impl Installer<'_, '_> {
         }
         let get = self.context.named_native(self.mc, Objects::proto_getter, "get __proto__", 0);
         let set = self.context.named_native(self.mc, Objects::proto_setter, "set __proto__", 1);
-        proto.borrow_mut(self.mc).define("__proto__", Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
+        proto.define(self.mc, "__proto__", Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
     }
 
     pub(crate) fn function(&mut self) {
@@ -616,7 +616,7 @@ impl Installer<'_, '_> {
         self.method(proto, "call", Objects::call, 1);
         self.method(proto, "apply", Objects::apply, 2);
         for (name, forward) in [("call", j8framework::Forward::Call), ("apply", j8framework::Forward::Apply)] {
-            let f = proto.borrow().own(self.mc, name);
+            let f = proto.own(self.mc, name);
             if let Some(ValueKind::Object(f)) = f.map(Value::kind)
                 && let ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind
             {

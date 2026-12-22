@@ -195,7 +195,7 @@ impl Default for FastTable {
 }
 
 impl FastTable {
-    pub const CAP: usize = 24;
+    pub(crate) const CAP: usize = 24;
 
     pub fn push(&mut self, entry: FastBuiltin) {
         let i = usize::from(self.len);
@@ -368,11 +368,10 @@ impl<'scope> Context<'scope> {
 
     pub fn name_function(&self, mc: &Mutation<'scope>, f: JsObject<'scope>, name: &str, length: Option<u32>) {
         let prop = |v: Value<'scope>| Property { slot: crate::Slot::Data(v), enumerable: false, writable: false, configurable: true };
-        let d = f.borrow_mut(mc);
         if let Some(n) = length {
-            d.define("length", prop(f64::from(n).into()));
+            f.define(mc, "length", prop(f64::from(n).into()));
         }
-        d.define("name", prop(Value::String(crate::JsStr::alloc(mc, name))));
+        f.define(mc, "name", prop(Value::String(crate::JsStr::alloc(mc, name))));
     }
 
     pub fn named_native(&self, mc: &Mutation<'scope>, f: NativeFn, name: &str, length: u32) -> JsObject<'scope> {
@@ -389,7 +388,7 @@ impl<'scope> Context<'scope> {
 
     pub fn method(&self, mc: &Mutation<'scope>, target: JsObject<'scope>, name: &str, f: NativeFn, length: u32) {
         let func = self.named_native(mc, f, name, length);
-        target.borrow_mut(mc).define(name, Property::hidden(Value::Object(func)));
+        target.define(mc, name, Property::hidden(Value::Object(func)));
     }
 
     pub fn add_fast(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut) {

@@ -896,7 +896,7 @@ impl<'scope> Installer<'_, 'scope> {
         let proto = r.typed_array_proto;
         base.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Typed::abstract_ctor));
         r.name_function(self.mc, base, "TypedArray", Some(0));
-        base.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        base.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", base.into());
         self.method(base, "from", Typed::from, 1);
         self.method(base, "of", Typed::of, 0);
@@ -943,9 +943,9 @@ impl<'scope> Installer<'_, 'scope> {
         for (name, f, n) in methods {
             self.method(proto, name, f, n);
         }
-        let values = proto.borrow().own(self.mc, "values").unwrap_or_default();
+        let values = proto.own(self.mc, "values").unwrap_or_default();
         proto.borrow_mut(self.mc).define_symbol(r.symbols.iterator, Property::hidden(values));
-        let to_string = r.array_proto.borrow().own(self.mc, "toString").unwrap_or_default();
+        let to_string = r.array_proto.own(self.mc, "toString").unwrap_or_default();
         self.set(proto, "toString", to_string);
         let ctors: [j8framework::NativeFn; 12] = [
             Typed::construct::<0>,
@@ -969,9 +969,9 @@ impl<'scope> Installer<'_, 'scope> {
             let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
             #[expect(clippy::cast_precision_loss, reason = "element size is 1 / 2 / 4 / 8 bytes")]
             let bytes = Value::Number(kind.size() as f64);
-            c.borrow_mut(self.mc).define("prototype", fixed(p.into()));
-            c.borrow_mut(self.mc).define("BYTES_PER_ELEMENT", fixed(bytes));
-            p.borrow_mut(self.mc).define("BYTES_PER_ELEMENT", fixed(bytes));
+            c.define(self.mc, "prototype", fixed(p.into()));
+            c.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
+            p.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
             self.set(p, "constructor", c.into());
             self.set(r.global, kind.name(), c.into());
             if kind == ElementKind::Uint8 {

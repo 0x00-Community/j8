@@ -256,7 +256,7 @@ const _: () = assert!(JsStr::UNITS_OFFSET == 12);
 type Tail<'a> = &'a mut [MaybeUninit<u8>];
 
 impl<'scope> JsStr<'scope> {
-    pub const UNITS_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, units);
+    pub(crate) const UNITS_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, units);
 
     const LONE: u32 = 1 << 31;
 
@@ -398,12 +398,12 @@ impl<'scope> JsStr<'scope> {
         Self::alloc_known(mc, s, s.is_ascii())
     }
 
-    pub fn alloc_known(mc: &Mutation<'scope>, s: &str, ascii: bool) -> ScopeLocal<'scope, Self> {
+    pub(crate) fn alloc_known(mc: &Mutation<'scope>, s: &str, ascii: bool) -> ScopeLocal<'scope, Self> {
         Self::text(mc, s, ascii, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.len()))
     }
 
     /// As [`JsStr::alloc`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
-    pub fn try_alloc(mc: &Mutation<'scope>, s: &str) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+    pub(crate) fn try_alloc(mc: &Mutation<'scope>, s: &str) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         Self::text(mc, s, s.is_ascii(), MAX_STRING_LENGTH)
     }
 
@@ -415,12 +415,12 @@ impl<'scope> JsStr<'scope> {
         })
     }
 
-    pub fn alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> ScopeLocal<'scope, Self> {
+    pub(crate) fn alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> ScopeLocal<'scope, Self> {
         Self::units_text(mc, units, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} code units cannot be made", units.len()))
     }
 
     /// As [`JsStr::alloc_units`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
-    pub fn try_alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+    pub(crate) fn try_alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         Self::units_text(mc, units, MAX_STRING_LENGTH)
     }
 
@@ -472,7 +472,7 @@ impl<'scope> JsStr<'scope> {
     }
 
     /// `a + b`, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
-    pub fn try_concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+    pub(crate) fn try_concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         if b.len == 0 {
             return Ok(a);
         }
@@ -510,12 +510,8 @@ impl<'scope> JsStr<'scope> {
         Self::try_own(mc, total, units, cap, false, MAX_STRING_LENGTH, &fill).or_else(|StringTooLong| Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill))
     }
 
-    pub fn concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
-        Self::try_concat_ascii(mc, s, extra, extra_first).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.byte_len() + extra.len()))
-    }
-
     /// `s` with ASCII text before or after it, refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
-    pub fn try_concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+    pub(crate) fn try_concat_ascii(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         debug_assert!(extra.is_ascii(), "appended text is ASCII");
         if extra.is_empty() {
             return Ok(s);
@@ -776,9 +772,9 @@ mod tests {
         with_heap(|mc| {
             let left = JsStr::alloc(mc, "é");
             let digits = JsStr::alloc(mc, "21");
-            let joined = JsStr::concat_ascii(mc, left, b"21", false);
+            let joined = JsStr::try_concat_ascii(mc, left, b"21", false).expect("within the limit");
             assert_eq!(&*joined, &*JsStr::concat(mc, left, digits), "ASCII digits after a non-ASCII string");
-            let before = JsStr::concat_ascii(mc, left, b"21", true);
+            let before = JsStr::try_concat_ascii(mc, left, b"21", true).expect("within the limit");
             assert_eq!(&*before, &*JsStr::concat(mc, digits, left), "ASCII digits before a non-ASCII string");
             let high = JsStr::alloc_units(mc, &[0xD800]);
             let low = JsStr::alloc_units(mc, &[0xDE00]);
@@ -787,7 +783,7 @@ mod tests {
             assert_eq!(pair.utf16_len(), 2, "the pair is two units");
             assert_eq!((pair.code_unit(0), pair.code_unit(1)), (Some(0xD800), Some(0xDE00)), "the units stay the surrogate pair");
             assert_eq!(pair.as_str().chars().count(), 1, "the pair is one scalar");
-            let held = JsStr::concat_ascii(mc, high, b"A", false);
+            let held = JsStr::try_concat_ascii(mc, high, b"A", false).expect("within the limit");
             assert_eq!(&*held, &*JsStr::concat(mc, high, JsStr::alloc(mc, "A")), "a digit cannot complete a lone surrogate");
             assert!(held.lone_surrogates(), "the high surrogate is still lone");
             let grown = JsStr::concat(mc, JsStr::concat(mc, JsStr::alloc(mc, "ab"), high), low);
@@ -823,7 +819,7 @@ mod tests {
             let other = JsStr::concat(mc, prefix, JsStr::alloc(mc, "b"));
             assert_eq!(one.as_str(), &("m".repeat(180) + "a"), "the first continuation");
             assert_eq!(other.as_str(), &("m".repeat(180) + "b"), "the second continuation of the same prefix");
-            let pre = JsStr::concat_ascii(mc, fresh, b"n", true);
+            let pre = JsStr::try_concat_ascii(mc, fresh, b"n", true).expect("within the limit");
             assert_eq!(pre.capacity(), pre.byte_len(), "a prepend has no spare an append could not claim");
             assert_eq!(pre.as_str(), &("n".to_owned() + &"x".repeat(200)), "the digits come first");
         });

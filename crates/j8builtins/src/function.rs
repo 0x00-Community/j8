@@ -34,9 +34,9 @@ impl Functions {
         if let Some(fo) = f.as_object()
             && new_target != Value::Undefined
         {
-            let fallback = fo.borrow().proto().unwrap_or(a.context.function_proto);
+            let fallback = fo.proto().unwrap_or(a.context.function_proto);
             let proto = a.proto_from_ctor(new_target, fallback)?;
-            fo.borrow_mut(a.mc).set_proto(Some(proto));
+            fo.set_proto(a.mc, Some(proto));
         }
         Ok(f)
     }
@@ -85,16 +85,16 @@ impl<'scope> Installer<'_, 'scope> {
                 n.constructor = true;
             }
             let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-            c.borrow_mut(self.mc).define("prototype", fixed(proto.into()));
-            c.borrow_mut(self.mc).set_proto(Some(ctor));
-            proto.borrow_mut(self.mc).define("constructor", Property { writable: false, ..Property::hidden(c.into()) });
+            c.define(self.mc, "prototype", fixed(proto.into()));
+            c.set_proto(self.mc, Some(ctor));
+            proto.define(self.mc, "constructor", Property { writable: false, ..Property::hidden(c.into()) });
             if let Some(i) = instances {
-                proto.borrow_mut(self.mc).define("prototype", Property { writable: false, ..Property::hidden(i.into()) });
-                i.borrow_mut(self.mc).define("constructor", Property { writable: false, ..Property::hidden(proto.into()) });
+                proto.define(self.mc, "prototype", Property { writable: false, ..Property::hidden(i.into()) });
+                i.define(self.mc, "constructor", Property { writable: false, ..Property::hidden(proto.into()) });
             }
         }
         r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval));
         r.name_function(self.mc, r.eval, "eval", Some(1));
-        r.global.borrow_mut(self.mc).define("eval", Property::hidden(r.eval.into()));
+        r.global.define(self.mc, "eval", Property::hidden(r.eval.into()));
     }
 }

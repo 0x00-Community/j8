@@ -100,7 +100,7 @@ impl Promises {
         }
         let proto = a.proto_from_ctor(new_target, a.context.promise_proto)?;
         let p = a.new_promise();
-        p.borrow_mut(a.mc).set_proto(Some(proto));
+        p.set_proto(a.mc, Some(proto));
         let (resolve, reject) = a.promise_resolvers(p);
         match a.call(executor, Value::Undefined, &[resolve.into(), reject.into()]) {
             Ok(_) => {}
@@ -334,7 +334,7 @@ impl Promises {
         let arr = a.array(list);
         if how == Combinator::Any {
             let e = a.error(ErrorKind::Aggregate, "All promises were rejected");
-            e.borrow_mut(a.mc).define("errors", Property::hidden(arr.into()));
+            e.define(a.mc, "errors", Property::hidden(arr.into()));
             a.call(cap.reject, Value::Undefined, &[e.into()])?;
         } else {
             a.call(cap.resolve, Value::Undefined, &[arr.into()])?;
@@ -356,7 +356,7 @@ impl Promises {
             let arr = a.array(list);
             if how == Combinator::Any {
                 let e = a.error(ErrorKind::Aggregate, "All promises were rejected");
-                e.borrow_mut(a.mc).define("errors", Property::hidden(arr.into()));
+                e.define(a.mc, "errors", Property::hidden(arr.into()));
                 return a.call(s[slot::SETTLE], Value::Undefined, &[e.into()]);
             }
             return a.call(s[slot::SETTLE], Value::Undefined, &[arr.into()]);
@@ -404,7 +404,7 @@ impl Installer<'_, '_> {
         let ctor = r.promise_ctor;
         ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Promises::construct));
         r.name_function(self.mc, ctor, "Promise", Some(1));
-        ctor.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());
         self.set(r.global, "Promise", ctor.into());
         let statics: [(&str, j8framework::NativeFn, u32); 8] = [

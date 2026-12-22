@@ -61,8 +61,8 @@ impl<'scope> Scope<'scope, '_> {
         self.invoke.capture(self, self.stack_trace_limit())
     }
 
-    pub fn stack_trace_limit(&self) -> usize {
-        let limit = self.context.error_ctor.borrow().get_own(self.mc, STACK_TRACE_LIMIT).and_then(|p| p.value());
+    pub(crate) fn stack_trace_limit(&self) -> usize {
+        let limit = self.context.error_ctor.get_own(self.mc, STACK_TRACE_LIMIT).and_then(|p| p.value());
         match limit.and_then(Value::as_number) {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a positive limit, saturating")]
             Some(n) if n > 0.0 => n as usize,
