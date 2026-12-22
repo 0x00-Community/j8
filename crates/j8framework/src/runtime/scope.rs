@@ -205,6 +205,15 @@ impl<'scope> Scope<'scope, '_> {
 
     const BYTES_PER_UNIT: usize = 16;
 
+    /// Throws what a compilation or a load failed with, where a script can catch it.
+    pub fn raise(&self, e: Error) -> Error {
+        match e {
+            Error::Syntax(m) => self.throw(crate::ErrorKind::Syntax, &m),
+            Error::Range(m) => self.throw(crate::ErrorKind::Range, &m),
+            e => e,
+        }
+    }
+
     pub fn heap_used(&self) -> usize {
         self.mc.gc_scope().used()
     }

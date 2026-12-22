@@ -7,6 +7,7 @@ mod eval;
 mod flavor;
 mod js;
 mod layout;
+mod nesting;
 mod scope;
 mod wasm;
 

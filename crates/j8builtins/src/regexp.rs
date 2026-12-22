@@ -329,6 +329,9 @@ impl Filling<'_, '_> {
 pub(crate) struct Regexps;
 
 impl Regexps {
+    /// The engine takes time with the square of the groups in a pattern.
+    const MAX_GROUPS: usize = 10_000;
+
     fn compile(a: &Scope<'_, '_>, source: &str, flags: &str) -> Result<regress::Regex, Error> {
         Self::compile_units(a, source.encode_utf16(), source, flags)
     }
@@ -337,6 +340,9 @@ impl Regexps {
         Self::check_flags(a, flags)?;
         let engine: String = flags.chars().filter(|&c| ENGINE_FLAGS.contains(c)).collect();
         let points = Self::pattern_points(units, flags.contains('u') || flags.contains('v'));
+        if points.iter().filter(|&&c| c == u32::from(b'(')).count() > Self::MAX_GROUPS {
+            return Err(a.throw(ErrorKind::Syntax, "Invalid regular expression: too many groups"));
+        }
         regress::Regex::from_unicode(points.into_iter(), engine.as_str()).map_err(|e| a.throw(ErrorKind::Syntax, &alloc::format!("Invalid regular expression: /{source}/{flags}: {e}")))
     }
 

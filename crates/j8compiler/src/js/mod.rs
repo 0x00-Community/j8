@@ -33,6 +33,7 @@ use crate::emit::{Emitter, JumpTable, Label, Overflow, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::Flavor;
 use crate::layout::{Layout, ModuleName};
+use crate::nesting::Nesting;
 use crate::scope::{Decls, Key, Resolver};
 
 /// Whether to keep what a debugger needs: statement positions and local names.
@@ -339,17 +340,48 @@ pub fn compile_direct_unit(src: &Source<'_>, strict: bool, hidden: bool, debug: 
     Compiler::compile_script(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller)
 }
 
+/// Code that nests no deeper is compiled on the stack of the caller.
+const LEVELS_HERE: usize = 100;
+
+/// Code that nests deeper is refused.
+pub(crate) const MAX_LEVELS: usize = 20_000;
+
+/// As `MAX_LEVELS`, for text whose nesting is not known well: a large program may seem to nest this deeply.
+const MAX_LOOSE_LEVELS: usize = 200_000;
+
+/// The most native stack one level takes in the parser and in what follows it, with room to spare.
+const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) { 64 << 10 } else { 8 << 10 };
+
+const STACK_BASE: usize = 1 << 20;
+
 impl Compiler<'_, '_> {
     /// A script, or the code of an indirect / direct eval.
     pub(crate) fn compile_script(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Unit, Error> {
-        let mut long = false;
-        loop {
-            match Self::script_once(src, kind, direct_parameters, hidden, debug, caller, long)? {
-                Some(unit) => return Ok(unit),
-                None if !long => long = true,
-                None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
+        Self::with_stack_for(src, || {
+            let mut long = false;
+            loop {
+                match Self::script_once(src, kind, direct_parameters, hidden, debug, caller, long)? {
+                    Some(unit) => return Ok(unit),
+                    None if !long => long = true,
+                    None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
+                }
             }
-        }
+        })
+    }
+
+    /// Runs `compile` with the native stack the nesting of `src` may take: here when it is little, else on a thread of its own.
+    fn with_stack_for<R: Send>(src: &Source<'_>, compile: impl FnOnce() -> Result<R, Error> + Send) -> Result<R, Error> {
+        let levels = match Nesting::of(src.text) {
+            Nesting::Known(n) | Nesting::Loose(n) if n <= LEVELS_HERE => return compile(),
+            Nesting::Known(n) if n <= MAX_LEVELS => n,
+            Nesting::Loose(n) if n <= MAX_LOOSE_LEVELS => n,
+            Nesting::Known(_) | Nesting::Loose(_) => return Err(Error::Range(format!("{}: the code nests too deeply", src.file))),
+        };
+        std::thread::scope(|s| {
+            let run = std::thread::Builder::new().stack_size(STACK_BASE + levels * STACK_PER_LEVEL).spawn_scoped(s, compile);
+            let run = run.map_err(|e| Error::Range(format!("{}: no stack for code that nests {levels} levels: {e}", src.file)))?;
+            run.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     fn script_once(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller, long: bool) -> Result<Option<Unit>, Error> {
@@ -379,14 +411,16 @@ impl Compiler<'_, '_> {
     }
 
     pub(crate) fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Unit, ModuleInfo), Error> {
-        let mut long = false;
-        loop {
-            match Self::module_once(src, debug, long)? {
-                Some(done) => return Ok(done),
-                None if !long => long = true,
-                None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
+        Self::with_stack_for(src, || {
+            let mut long = false;
+            loop {
+                match Self::module_once(src, debug, long)? {
+                    Some(done) => return Ok(done),
+                    None if !long => long = true,
+                    None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
+                }
             }
-        }
+        })
     }
 
     fn module_once(src: &Source<'_>, debug: DebugInfo, long: bool) -> Result<Option<(Unit, ModuleInfo)>, Error> {
