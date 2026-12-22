@@ -16,6 +16,10 @@ const ROUND: &str = "-- round";
 const F: &str = "const f = o => o.x * 2 + o.y * 3 + o.z * 5 + o.w * 7;
 const mk = h => ({ x: 1 + h, y: 2 + h, z: 3 + h, w: 4 + h });
 const ints = mk(0), floats = mk(0.5), texts = { x: '1', y: '2', z: '3', w: '4' };
+function same(a, b) { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; }
+function check(ok) { if (ok !== true) throw new Error('wrong'); }
+function checks(a) { check(same(a, a)); check(same([1], [1])); check(same([a], [a])); check(same(a, [1, 2])); check(same([2], [2])); return 1; }
+const sum = n => { let s = 0; for (let i = 0; i < n; i++) s += checks([1, 2]); return s; };
 const run = (o, n) => { let s = 0; for (let i = 0; i < n; i++) s += f(o); return s; };";
 
 /// Runs `rounds` one after another; for each how often something was compiled, and how often machine code left for a wrong guess.
@@ -67,6 +71,15 @@ fn numbers_that_become_strings_are_learnt_at_once() {
 fn types_that_stay_are_compiled_for_once() {
     let rounds = [("run(ints, 20000)", "1020000"), ("run(ints, 20000)", "1020000")];
     let [first, again] = counts("types_that_stay_are_compiled_for_once", &rounds)[..] else { panic!("two rounds") };
+    assert!(first.0 >= 1, "it is compiled");
+    assert_eq!((first.1, again.1), (0, 0), "no guess is wrong");
+}
+
+#[test]
+fn what_calls_give_is_not_guessed_without_reason() {
+    // Booleans and undefined, and the undefined receiver of `check`, which went through the loop in `same`
+    let rounds = [("sum(20000)", "20000"), ("sum(20000)", "20000")];
+    let [first, again] = counts("what_calls_give_is_not_guessed_without_reason", &rounds)[..] else { panic!("two rounds") };
     assert!(first.0 >= 1, "it is compiled");
     assert_eq!((first.1, again.1), (0, 0), "no guess is wrong");
 }

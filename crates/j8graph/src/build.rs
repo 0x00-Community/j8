@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc};
+use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, LiteralValue, Op as Bc};
 use j8executor::{CallSeen, Elements, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
@@ -2081,7 +2081,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     let k = self.target(t);
                     let v = self.emit(Op::CallJit(k, cw, tw, aw, fs), Rep::Word);
                     Self::forget(st);
-                    if self.hint(act.id, pc + 1) & (HINT_FLOAT | HINT_GENERIC) == 0 {
+                    if self.wants_int(act, pc, dest) {
                         let mut after = st.clone();
                         Self::set_reg(&mut after, dest, v)?;
                         let fs = self.state(act, &after, pc + 1);
@@ -2179,9 +2179,59 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let g = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
                 Some(g)
             }
-            None if self.g.rep(this) == Rep::Word => Some(self.object(act, st, this, pc)),
+            None if self.g.rep(this) == Rep::Word => {
+                if let Some(undefined) = self.entered_as(this).filter(|w| matches!(*w, ValueBits::UNDEFINED | ValueBits::NULL)) {
+                    let fs = self.state(act, st, pc);
+                    let w = self.word(undefined);
+                    let same = self.emit(Op::CmpWord(Cond::Eq, this, w), Rep::Bool);
+                    self.emit(Op::Check(same, true, fs), Rep::None);
+                    return Some(self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr));
+                }
+                Some(self.object(act, st, this, pc))
+            }
             _ => None,
         }
+    }
+
+    /// The constant `v` was before the loops it went through, which may have changed it.
+    fn entered_as(&self, v: V) -> Option<u64> {
+        let mut v = v;
+        while let Op::Phi(ins) = self.g.op(v) {
+            // What a loop starts with is older than its phi
+            v = *ins.first().filter(|x| **x < v)?;
+        }
+        self.const_word(v)
+    }
+
+    /// Whether what the call at `pc` leaves in `dest` is worth a guess that it is an int32: arithmetic that has seen nothing else takes it. A wrong
+    /// guess costs a compilation, at each call anew.
+    fn wants_int(&self, act: &Act<'e>, pc: usize, dest: u16) -> bool {
+        const FAR: usize = 16;
+        const OTHER: u8 = HINT_FLOAT | HINT_GENERIC;
+        if self.hint(act.id, pc + 1) & OTHER != 0 {
+            return false;
+        }
+        let f = act.js();
+        let mut at = dest;
+        for pc in pc + 1..f.len().min(pc + 1 + FAR) {
+            let w = f.insn(pc);
+            let Some(op) = w.op() else { return false };
+            let spec = op.spec();
+            let [p, q, r] = spec.args();
+            let branch = matches!(spec.fmt(), Fmt::B);
+            let (first, second) = if branch { (p, q) } else { (q, r) };
+            if first == Arg::Reg && w.a() == at || second == Arg::Reg && w.b() == at {
+                if op == Bc::Mov {
+                    at = w.d();
+                    continue;
+                }
+                return matches!(spec.feedback(), FeedbackKind::TypeHistory) && self.hint(act.id, pc) & OTHER == 0;
+            }
+            if branch || p == Arg::Reg && w.d() == at {
+                return false;
+            }
+        }
+        false
     }
 
     fn known_target(&self, act: &Act<'e>, pc: usize) -> Option<FuncId> {
