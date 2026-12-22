@@ -1,0 +1,83 @@
+//! A hot loop at the top level of a script is the JIT's like one in a function.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use j8builtins::Builtins;
+use j8executor::{Entry, Executor, Tier, Tiered};
+use j8framework::{CreateParams, Isolate, Source};
+use j8platform::DefaultPlatform;
+
+const THRESHOLD: u32 = 10;
+
+/// The JIT, counting the loops it is asked to go on with and those it does.
+struct Counting {
+    jit: j8jit::Jit,
+    asked: Arc<AtomicUsize>,
+    ran: Arc<AtomicUsize>,
+}
+
+impl Tier for Counting {
+    fn threshold(&self) -> u32 {
+        THRESHOLD
+    }
+
+    fn enter(&self, _: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
+        Tiered::Interpret
+    }
+
+    fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let r = self.jit.osr(e, at);
+        if matches!(r, Tiered::Resumed) {
+            self.ran.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+/// What `text` gives, and how many loops the JIT was asked to go on with and did.
+fn run(text: &str) -> (String, usize, usize) {
+    let (asked, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let tier = Counting { jit: j8jit::Jit::from(THRESHOLD), asked: Arc::clone(&asked), ran: Arc::clone(&ran) };
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let executor = Executor::default().with_tier(tier);
+    let context = isolate.create_context(&Builtins);
+    let r = executor.eval(&mut isolate, &context, &Source { text, file: "main.js" }).expect("the script runs");
+    let got = isolate.enter(&context, &executor, |a| {
+        let v = a.local(&r);
+        String::from(&**a.to_string(v).expect("a primitive"))
+    });
+    (got, asked.load(Ordering::Relaxed), ran.load(Ordering::Relaxed))
+}
+
+#[test]
+fn a_hot_top_level_loop_runs_compiled() {
+    let (got, _, ran) = run("let s = 0; for (let i = 0; i < 100000; i++) s += i & 7; s");
+    assert_eq!(got, "350000");
+    assert!(ran > 0, "the loop went on in machine code");
+}
+
+#[test]
+fn a_loop_below_the_threshold_stays_interpreted() {
+    let (got, asked, _) = run("var s = 0; for (var i = 0; i < 5; i++) s += i; s");
+    assert_eq!((got.as_str(), asked), ("10", 0));
+}
+
+/// Assigning a global is not compiled, so machine code leaves in the first round every time.
+#[test]
+fn a_loop_that_never_gets_round_in_machine_code_is_given_up() {
+    let (got, _, ran) = run("var s = 0; for (var i = 0; i < 20000; i++) s += i & 7; s");
+    assert_eq!(got, "70000");
+    assert!(ran < 100, "machine code was entered {ran} times for nothing");
+}
+
+/// Leaving at the loop's end is no reason to give it up. (The calls are not in a loop, which would take the function in.)
+#[test]
+fn a_loop_that_ends_often_stays_compiled() {
+    let calls = "t += f(80);".repeat(100);
+    let (got, _, ran) = run(&format!("function f(n) {{ let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; }} let t = 0; {calls} t"));
+    assert_eq!(got, "28000");
+    assert!(ran >= 90, "only {ran} of 100 loops ran in machine code");
+}

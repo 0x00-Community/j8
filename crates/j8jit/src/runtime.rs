@@ -413,7 +413,7 @@ fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     let d = jit.deopt(id);
-    jit.learn(&d);
+    jit.learn(&d, ctx.budget != BUDGET_CHUNK);
     let (exe, a) = unsafe { ctx.parts() };
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();

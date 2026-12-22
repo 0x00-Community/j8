@@ -59,6 +59,9 @@ impl Deopt {
 struct Func {
     enter: Option<usize>,
     osr: BTreeMap<usize, usize>,
+    /// How often in a row the code of a loop left before going round once: it stops at something in the body that is
+    /// not compiled, and going in and out costs more than interpreting.
+    idle: BTreeMap<usize, u32>,
     native: Option<usize>,
     stub: usize,
     native_calls: u32,
@@ -216,7 +219,8 @@ impl Jit {
         &mut st.funcs[i]
     }
 
-    pub(crate) fn learn(&self, d: &Deopt) {
+    /// Takes note of why `d` left; `progress`: it had gone round a loop.
+    pub(crate) fn learn(&self, d: &Deopt, progress: bool) {
         let Some(fr) = d.state().frames.last() else { return };
         if self.debug.log {
             std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, d.reason, d.op);
@@ -228,7 +232,11 @@ impl Jit {
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
             Reason::Poll | Reason::Throw | Reason::Hole | Reason::Depth => return,
             Reason::Always => {
-                if let Kind::Osr(_) = d.kind {
+                if let Kind::Osr(at) = d.kind {
+                    // The loop's end is such an exit too.
+                    let mut st = self.st.borrow_mut();
+                    let n = Self::func(&mut st, d.root).idle.entry(at).or_default();
+                    *n = if progress { 0 } else { *n + 1 };
                     return;
                 }
                 let frames = &d.state().frames;
@@ -603,7 +611,7 @@ impl Tier for Jit {
         let code = {
             let mut st = self.st.borrow_mut();
             let fs = Self::func(&mut st, id);
-            if fs.never {
+            if fs.never || fs.idle.get(&at).is_some_and(|&n| n >= MAX_DEOPTS) {
                 return Tiered::Interpret;
             }
             fs.osr.get(&at).copied()
