@@ -74,11 +74,6 @@ wast = "263"
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
 [[test]]
-name = "extreme"
-path = "tests/extreme.rs"
-required-features = ["jit"]
-
-[[test]]
 name = "test262"
 path = "tests/test262.rs"
 harness = false
@@ -173,6 +168,11 @@ required-features = ["jit"]
 [[test]]
 name = "wasm_stop"
 path = "tests/wasm_stop.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "extreme"
+path = "tests/extreme.rs"
 required-features = ["jit"]
 
 [[test]]
@@ -283,7 +283,7 @@ j8jit = { version = "=0.7.0", path = "crates/j8jit" }
 j8ir = { version = "=0.7.0", path = "crates/j8ir" }
 j8graph = { version = "=0.7.0", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.0", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.19", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
+mliruno = { version = "=0.3.22", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
@@ -291,7 +291,7 @@ dunce = "1"
 j8macros = { version = "=0.7.0", path = "crates/j8macros" }
 j8binding = { version = "=0.7.0", path = "crates/j8binding" }
 j8napi = { version = "=0.7.0", path = "crates/j8napi" }
-moremath = { version = "=0.2.13", default-features = false }
+moremath = { version = "=0.2.14", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.7.5"
