@@ -299,15 +299,11 @@ impl Executor<'_> {
         let mark = a.modules().len();
         let module = match self.load_module(a, path, text) {
             Ok(m) => m,
-            Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(a.raise(e)),
         };
         if let Err(e) = Self::link(a, module, &mut Vec::new()) {
             self.rollback_modules(a, mark);
-            return match e {
-                Error::Syntax(m) => Err(a.throw(ErrorKind::Syntax, &m)),
-                other => Err(other),
-            };
+            return Err(a.raise(e));
         }
         a.evaluate_module_sync(module)
     }
@@ -322,10 +318,9 @@ impl Executor<'_> {
             let module = self.load_request(a, load)?;
             Self::import_loaded(a, module)
         })();
-        let reason = match r {
+        let reason = match r.map_err(|e| a.raise(e)) {
             Ok(promise) => return Ok(promise.into()),
             Err(Error::Exception) => a.take_exception(),
-            Err(Error::Syntax(msg)) => a.error(ErrorKind::Syntax, &msg).into(),
             Err(e) => return Err(e),
         };
         let promise = a.new_promise();

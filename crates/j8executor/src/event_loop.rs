@@ -114,7 +114,16 @@ impl Bell {
 
     /// Whether nothing runs until units are added; a termination runs, to unwind.
     fn paused(&self) -> bool {
-        self.units.is_paused() && !(self.handle.0.is_terminating() && self.units.go_on())
+        self.units.is_paused() && !self.handle.0.is_terminating()
+    }
+
+    /// As `paused`, for who runs the code if it is not. Only they take the pause away for a termination: whoever asked for it rings the bell only
+    /// while it sees the pause.
+    fn stays_paused(&self) -> bool {
+        self.paused() || {
+            self.units.go_on();
+            false
+        }
     }
 
     pub(crate) fn ring(self: &Arc<Self>) {
@@ -386,7 +395,7 @@ impl<'p> ITask<'p> for JsTask<'p> {
     fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, quota: &mut Quota) -> Flow {
         let js = Arc::clone(&self.js);
         let st = unsafe { js.state() };
-        if st.bell.paused() || st.engine.has_to_wait(&st.isolate) {
+        if st.bell.stays_paused() || st.engine.has_to_wait(&st.isolate) {
             quota.spend(quota.left());
             return Flow::Yield;
         }
@@ -524,7 +533,7 @@ impl<'p> Lane<'p> {
             self.entered();
         }
         unsafe { self.js.state() }.isolate.serve_reclaim();
-        if self.bell.paused() {
+        if self.bell.stays_paused() {
             return 0;
         }
         self.take_in();

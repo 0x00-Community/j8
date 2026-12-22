@@ -287,18 +287,14 @@ impl<'a> Compiler<'a, '_> {
                     c.release(t);
                     continue;
                 };
-                let (binding, default) = match e {
-                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init)),
-                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None),
+                let (binding, default, name) = match e {
+                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init), Self::identifier_ref(d.span.start, &d.binding)),
+                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None, None),
                 };
                 let mark = c.mark();
                 let pre = c.pre_target(binding)?;
                 let v = c.temp();
                 c.iterator_next(iter, v);
-                let name = match binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
                 let v2 = match default {
                     Some(d) => c.with_default(v, d, name)?,
                     None => v,
@@ -344,11 +340,7 @@ impl<'a> Compiler<'a, '_> {
     fn assign_maybe_default(&mut self, e: &'a AssignmentTargetMaybeDefault<'a>, value: Reg) -> Result<(), Error> {
         match e {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let name = match &d.binding {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                };
-                let v = self.with_default(value, &d.init, name)?;
+                let v = self.with_default(value, &d.init, Self::identifier_ref(d.span.start, &d.binding))?;
                 self.assign_target(&d.binding, v)?;
                 self.release(v);
                 Ok(())

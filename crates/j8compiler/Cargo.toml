@@ -21,5 +21,8 @@ wasmparser.workspace = true
 ryu-js.workspace = true
 rustc-hash.workspace = true
 
+[dev-dependencies]
+oxc_ast_visit.workspace = true
+
 [lints]
 workspace = true
