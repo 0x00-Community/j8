@@ -3,6 +3,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(target_arch = "aarch64")]
@@ -22,46 +23,66 @@ use mliruno::pass::{Canonicalize, CommonSubexpressionElimination, LoopHoist, P64
 const LOOP_ALIGN: usize = 16;
 const LOOP_MAX_PAD: usize = 8;
 
+/// What is known of the host's instructions. It takes long to put together (tens of milliseconds for x86) and is only read then: every backend of a process
+/// can have the same.
+#[derive(Clone)]
+pub struct Isa(Arc<Dialects>);
+
 /// The dialects, context and pipeline: built once, used for every function.
 pub struct NativeBackend {
-    dialects: Dialects,
+    dialects: Arc<Dialects>,
     ctx: Context,
     pipeline: PassManager,
 }
 
-impl Default for NativeBackend {
-    /// The host's backend.
+impl Default for Isa {
     fn default() -> Self {
         let mut dialects = Dialects::new();
-        let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
         #[cfg(target_arch = "aarch64")]
-        let pipeline = {
-            dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
-            let mut lower = mliruno::pass::LlvmToAarch64::new();
-            a64::register(lower.rules_mut());
-            pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
-        };
+        dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
         #[cfg(target_arch = "x86_64")]
-        let pipeline = {
-            dialects.add(<mliruno::format::dialects::x86::X86>::default());
-            pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new())
-        };
-        // RV64GC, LP64D
+        dialects.add(<mliruno::format::dialects::x86::X86>::default());
         #[cfg(target_arch = "riscv64")]
-        let pipeline = {
+        {
             let mut isa = mliruno::format::dialects::riscv::Riscv::<mliruno::format::dialects::riscv::Rv64>::default();
             isa.register_c();
             dialects.add(isa);
-            pipeline.add(<mliruno::pass::LlvmToRiscv>::rv64()).add(<mliruno::pass::RiscvRegAlloc>::new())
-        };
+        }
         let mut f = FuncDialect::default();
         f.register_op::<FuncOp>();
         dialects.add(f);
         dialects.add(BuiltinDialect::all());
         dialects.add(LlvmDialect::all());
+        Self(Arc::new(dialects))
+    }
+}
+
+impl Isa {
+    /// A backend of its own for the thread that compiles.
+    pub fn backend(&self) -> NativeBackend {
+        let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
+        #[cfg(target_arch = "aarch64")]
+        let pipeline = {
+            let mut lower = mliruno::pass::LlvmToAarch64::new();
+            a64::register(lower.rules_mut());
+            pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
+        };
+        #[cfg(target_arch = "x86_64")]
+        let pipeline = pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new());
+        // RV64GC, LP64D
+        #[cfg(target_arch = "riscv64")]
+        let pipeline = pipeline.add(<mliruno::pass::LlvmToRiscv>::rv64()).add(<mliruno::pass::RiscvRegAlloc>::new());
+        let dialects = Arc::clone(&self.0);
         let mut ctx = Context::new();
         dialects.declare_traits(&mut ctx);
-        Self { dialects, ctx, pipeline }
+        NativeBackend { dialects, ctx, pipeline }
+    }
+}
+
+impl Default for NativeBackend {
+    /// The host's backend.
+    fn default() -> Self {
+        Isa::default().backend()
     }
 }
 

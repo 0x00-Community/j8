@@ -29,4 +29,4 @@ mod native;
 pub use arena::{Arena, Trampolines};
 pub use codegen::*;
 pub use lower::Host;
-pub use native::NativeBackend;
+pub use native::{Isa, NativeBackend};

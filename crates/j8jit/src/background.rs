@@ -12,14 +12,21 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
 use functable::{Executor, MultiThreadExecutor};
-use j8codegen::NativeBackend;
+use j8codegen::{Isa, NativeBackend};
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
 
 /// Compiles one thing after another.
 #[derive(Default)]
 pub struct Worker {
+    isa: Option<Isa>,
     backend: Option<NativeBackend>,
     done: usize,
+}
+
+impl From<Isa> for Worker {
+    fn from(isa: Isa) -> Self {
+        Self { isa: Some(isa), ..Self::default() }
+    }
 }
 
 impl Worker {
@@ -28,10 +35,15 @@ impl Worker {
 
     pub fn run<T>(&mut self, job: impl FnOnce(&NativeBackend) -> T) -> T {
         if self.done == Self::RENEW {
-            *self = Self::default();
+            self.renew();
         }
         self.done += 1;
-        job(self.backend.get_or_insert_with(NativeBackend::default))
+        job(self.backend.get_or_insert_with(|| self.isa.get_or_insert_with(Isa::default).backend()))
+    }
+
+    fn renew(&mut self) {
+        self.backend = None;
+        self.done = 0;
     }
 
     /// Runs the jobs of `desk` until it is closed and none is left; sleeps while there is none.
@@ -87,7 +99,9 @@ impl Background {
         let theirs = Arc::clone(&desk);
         let serve = move || {
             let desk = &*theirs;
-            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| move || Worker::default().serve(desk)).collect());
+            let isa = Isa::default();
+            let serve = |worker: Worker| move || worker.serve(desk);
+            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone().into())).collect());
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
         Some(Self(desk))
@@ -103,7 +117,7 @@ impl Background {
         let job: Job = Box::new(move |worker| {
             let made = std::panic::catch_unwind(AssertUnwindSafe(|| worker.run(job))).ok();
             if made.is_none() {
-                *worker = Worker::default();
+                worker.renew();
             }
             send.send(made);
         });
