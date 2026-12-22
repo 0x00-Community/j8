@@ -247,6 +247,15 @@ const CASES: &[(&str, &str)] = &[
     ),
     (r####"const s = 'x'.repeat(200000) + 'é'; const r = /y\d+/y; let n = 0; for (let i = 0; i < 20000; i++) { r.lastIndex = i; if (r.exec(s) === null) n++; } n"####, "20000"),
     (
+        r####"['aa','bb','ab','aabb','abab'].map((s) => { const m = /(?:(?<x>a)|(?<x>b))\k<x>/.exec(s); return m ? [m[0], m[1], m[2], m.groups.x].join() : 'null'; }).join('|')"####,
+        "aa,a,,a|bb,,b,b|null|aa,a,,a|null",
+    ),
+    (
+        r####"[/^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xz'), /^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xzx'), /(?:(?<\u{61}>x)|(?<a>y))\k<a>/u.test('yy'), /(?<b>q)(?:(?<a>x)|(?<a>y))\k<a>\k<b>/.test('qyyq'), /(?<a>x)\k<a>/.test('xx'), /(?<a>x)\k<a>/.test('xy')].join('|')"####,
+        "true|false|true|true|true|false",
+    ),
+    (r####"['\u00A0', ' ', '\u2003', '\uFEFF', '\t', '\u2028'].map((c) => RegExp.escape(c)).join('|')"####, r####"\xa0|\x20|\u2003|\ufeff|\t|\u2028"####),
+    (
         r####"['a1b22c', 'é1b22é', '😀1😀'].map((s) => [s.split(/\d/y), s.split(/(\d)/y), s.split(/\d+/uy, 2), s.split(/(?:)/uy).length, s.split(/é/y).length, s.split(/b/y).length].join(';')).join('|')"####,
         "a,b,,c;a,1,b,2,,2,c;a,b;6;1;2|é,b,,é;é,1,b,2,,2,é;é,b;6;3;2|😀,😀;😀,1,😀;😀,😀;3;1;1",
     ),

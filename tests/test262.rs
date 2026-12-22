@@ -391,7 +391,7 @@ impl Case {
 const HOST_262: &str = "var $262 = (function (transfer, detached, apply) { return { global: globalThis, gc: (function (collect) { return collect ? function () { collect(); } : function () {}; })(globalThis.__j8Test262Gc), evalScript: function (s) { return (0, eval)(s); }, \
 createRealm: function () { throw new TypeError('createRealm is not supported'); }, \
 detachArrayBuffer: function (b) { if (!apply(detached, b, [])) apply(transfer, b, [0]); return null; }, agent: globalThis.__j8Test262Agent || {} }; })(ArrayBuffer.prototype.transfer, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get, Reflect.apply);\n\
-delete globalThis.__j8Test262Agent;\ndelete globalThis.__j8Test262Gc;\n";
+delete globalThis.__j8Test262Agent;\ndelete globalThis.__j8Test262Gc;\nif (typeof print === 'undefined') Object.defineProperty(globalThis, 'print', { value: function print() {}, writable: true, configurable: true });\n";
 
 struct Ran {
     rel: String,

@@ -362,7 +362,7 @@ impl Regexps {
     fn compile_units(a: &Scope<'_, '_>, units: impl Iterator<Item = u16>, source: &str, flags: &str) -> Result<Program, Error> {
         Self::check_flags(a, flags)?;
         let engine: String = flags.chars().filter(|&c| ENGINE_FLAGS.contains(c)).collect();
-        let points = Self::pattern_points(units, flags.contains('u') || flags.contains('v'));
+        let points = Self::shared_names(Self::pattern_points(units, flags.contains('u') || flags.contains('v')));
         if points.iter().filter(|&&c| c == u32::from(b'(')).count() > Self::MAX_GROUPS {
             return Err(a.throw(ErrorKind::Syntax, "Invalid regular expression: too many groups"));
         }
@@ -377,6 +377,62 @@ impl Regexps {
             Ok(regex) => Program { regex, anchored: true },
             Err(_) => Program { regex, anchored: false },
         })
+    }
+
+    /// A name that several groups share refers to the one that took part. The engine tries the groups one after the other and takes one that did not
+    /// as empty text, so `\k<n>` is given to it as all the groups in a row, `(?:\1\2)`: such groups are in different alternatives, so one at most took
+    /// part, and the others add nothing.
+    fn shared_names(points: Vec<u32>) -> Vec<u32> {
+        const ESCAPE: u32 = b'\\' as u32;
+        let is = |at: usize, text: &str| points.get(at..).is_some_and(|rest| text.bytes().enumerate().all(|(i, b)| rest.get(i) == Some(&u32::from(b))));
+        let name = |at: usize| points.get(at..).and_then(|rest| rest.iter().position(|&c| c == u32::from(b'>'))).map(|len| &points[at..at + len]);
+        let mut groups: Vec<(usize, &[u32])> = Vec::new();
+        let mut references = Vec::new();
+        let (mut at, mut count, mut in_class) = (0, 0, false);
+        while let Some(&c) = points.get(at) {
+            if c == ESCAPE {
+                if !in_class
+                    && is(at, "\\k<")
+                    && let Some(n) = name(at + 3)
+                {
+                    references.push((at, n));
+                }
+                at += 2;
+                continue;
+            }
+            match char::from_u32(c) {
+                Some('[') => in_class = true,
+                Some(']') => in_class = false,
+                Some('(') if !in_class => {
+                    let named = is(at, "(?<") && !is(at, "(?<=") && !is(at, "(?<!");
+                    if named || !is(at, "(?") {
+                        count += 1;
+                    }
+                    if named && let Some(n) = name(at + 3) {
+                        groups.push((count, n));
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        let mut out = Vec::new();
+        let mut copied = 0;
+        for (at, n) in references {
+            let sharing = || groups.iter().filter(|(_, g)| *g == n);
+            if sharing().count() < 2 {
+                continue;
+            }
+            out.extend_from_slice(&points[copied..at]);
+            let all: String = sharing().map(|(i, _)| alloc::format!("\\{i}")).collect();
+            out.extend(alloc::format!("(?:{all})").chars().map(u32::from));
+            copied = at + 4 + n.len();
+        }
+        if copied == 0 {
+            return points;
+        }
+        out.extend_from_slice(&points[copied..]);
+        out
     }
 
     fn pattern_points(units: impl Iterator<Item = u16>, unicode: bool) -> Vec<u32> {
@@ -1980,7 +2036,7 @@ impl Regexps {
                 '\u{b}' => out.push_str("\\v"),
                 '\u{c}' => out.push_str("\\f"),
                 '\r' => out.push_str("\\r"),
-                ' ' => out.push_str("\\x20"),
+                ' ' | '\u{a0}' => _ = write!(out, "\\x{:02x}", u32::from(c)),
                 _ if Strings::is_space(c) => {
                     for u in c.encode_utf16(&mut [0; 2]) {
                         let _ = write!(out, "\\u{:04x}", *u);
