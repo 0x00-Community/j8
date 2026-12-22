@@ -50,7 +50,7 @@ platform = ["dep:j8platform"]
 taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
-# j8::jit: the speculative JIT, bytecode ⇒ machine code. Name the architecture it runs on too (arch-*): none is on by default, each takes a while to build
+# j8::jit: the speculative JIT, bytecode ⇒ machine code of the architecture this is built for, unless some are named below
 jit = ["executor", "dep:j8jit"]
 # x86-64 (Unix and Windows)
 arch-x86 = ["j8jit?/arch-x86"]
@@ -62,7 +62,7 @@ arch-riscv = ["j8jit?/arch-riscv"]
 json = ["j8binding/json"]
 # j8::napi: Node-API (the C interface native addons link against)
 napi = ["dep:j8napi"]
-full = ["runtime", "taskqueue", "lockfree", "jit", "arch-x86", "arch-arm", "arch-riscv", "json", "napi", "intl"]
+full = ["runtime", "taskqueue", "lockfree", "jit", "json", "napi", "intl"]
 # Cross-process JS objects (Linux only): a paragc cross-heap as the old generation, objects shared by signature
 crossheap = ["j8framework/crossheap"]
 
@@ -77,14 +77,6 @@ j8jit.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 wast = "263"
-
-# The tests run the JIT of the host
-[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
-j8jit = { workspace = true, features = ["arch-x86"] }
-[target.'cfg(target_arch = "aarch64")'.dev-dependencies]
-j8jit = { workspace = true, features = ["arch-arm"] }
-[target.'cfg(target_arch = "riscv64")'.dev-dependencies]
-j8jit = { workspace = true, features = ["arch-riscv"] }
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
 [[test]]

@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(all(feature = "arch-arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 mod a64;
 
 use crate::codegen::Generated;
@@ -34,20 +34,20 @@ impl Default for NativeBackend {
     fn default() -> Self {
         let mut dialects = Dialects::new();
         let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
-        #[cfg(all(feature = "arch-arm", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         let pipeline = {
             dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
             let mut lower = mliruno::pass::LlvmToAarch64::new();
             a64::register(lower.rules_mut());
             pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
         };
-        #[cfg(all(feature = "arch-x86", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         let pipeline = {
             dialects.add(<mliruno::format::dialects::x86::X86>::default());
             pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new())
         };
         // RV64GC, LP64D
-        #[cfg(all(feature = "arch-riscv", target_arch = "riscv64"))]
+        #[cfg(target_arch = "riscv64")]
         let pipeline = {
             let mut isa = mliruno::format::dialects::riscv::Riscv::<mliruno::format::dialects::riscv::Rv64>::default();
             isa.register_c();
@@ -66,8 +66,12 @@ impl Default for NativeBackend {
 }
 
 impl NativeBackend {
-    /// Whether this was built with the host's architecture.
-    const HOST: bool = cfg!(any(all(feature = "arch-x86", target_arch = "x86_64"), all(feature = "arch-arm", target_arch = "aarch64"), all(feature = "arch-riscv", target_arch = "riscv64")));
+    /// Whether code is generated for the architecture this is built for: it is one of those named by a feature, or none is.
+    const HOST: bool = if cfg!(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")) {
+        cfg!(any(all(feature = "arch-x86", target_arch = "x86_64"), all(feature = "arch-arm", target_arch = "aarch64"), all(feature = "arch-riscv", target_arch = "riscv64")))
+    } else {
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
+    };
 
     /// The machine code of each of a WebAssembly function's graphs.
     pub fn wasm(&self, graphs: &[Graph]) -> Result<Vec<Vec<u8>>, String> {
@@ -90,7 +94,7 @@ impl NativeBackend {
 
     fn assemble(&self, module: &str) -> Result<Vec<Vec<u8>>, String> {
         if !Self::HOST {
-            return Err(format!("built without the feature for {} (arch-x86, arch-arm or arch-riscv)", std::env::consts::ARCH));
+            return Err(format!("no code is generated for {}", std::env::consts::ARCH));
         }
         let exec = moremath::ThreadSingle;
         let mut ssa = self.dialects.parse(&self.ctx, module, &exec).map_err(|e| format!("parse: {e}"))?;

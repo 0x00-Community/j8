@@ -10,7 +10,7 @@ together. The attribute-by-attribute reference for the binding macros is
 ```toml
 [dependencies]
 j8 = "0.4"                                          # default feature `runtime`: executor + built-ins + platform
-# j8 = { version = "0.4", features = ["jit", "arch-x86"] }  # + the JIT, for the architectures named: arch-x86, arch-arm, arch-riscv
+# j8 = { version = "0.4", features = ["jit"] }      # + the JIT
 # j8 = { version = "0.4", features = ["json"] }     # + j8::Json<T> (serde)
 ```
 
@@ -610,8 +610,8 @@ lookups try the child's modules first, then the parent's. The parent does not ch
 
 ## 8. The JIT
 
-With feature `jit` and that of the architecture it runs on, `arch-x86`, `arch-arm` or `arch-riscv` (none is on by default, as each takes a while to
-build; without the host's, `jit` does not compile):
+With feature `jit`. It generates code for the architecture you build for. The features `arch-x86`, `arch-arm` and
+`arch-riscv` name the architectures instead: the one you build for has to be among them.
 
 ```rust,ignore
 let executor = Executor::default().with_tier(j8::jit::Jit::default());

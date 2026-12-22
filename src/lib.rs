@@ -1,11 +1,11 @@
 #![doc = include_str!("../EMBEDDING.md")]
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "arch-x86")))]
-compile_error!("the feature `jit` needs `arch-x86` to run on x86-64");
-#[cfg(all(feature = "jit", target_arch = "aarch64", not(feature = "arch-arm")))]
-compile_error!("the feature `jit` needs `arch-arm` to run on AArch64");
-#[cfg(all(feature = "jit", target_arch = "riscv64", not(feature = "arch-riscv")))]
-compile_error!("the feature `jit` needs `arch-riscv` to run on RV64");
+#[cfg(all(
+    feature = "jit",
+    any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv"),
+    not(any(all(feature = "arch-x86", target_arch = "x86_64"), all(feature = "arch-arm", target_arch = "aarch64"), all(feature = "arch-riscv", target_arch = "riscv64")))
+))]
+compile_error!("the features arch-* name other architectures than the one this is built for: name it too, or none");
 
 #[cfg(feature = "json")]
 pub use j8binding::Json;
