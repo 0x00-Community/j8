@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 mod a64;
 
 use crate::codegen::Generated;
-use crate::lower::{Host, Lower};
+use crate::lower::{Host, Lower, Unit};
 use j8ir::Graph;
 use mliruno::context::Context;
 use mliruno::format::dialects::builtin::BuiltinDialect;
@@ -76,30 +76,27 @@ impl NativeBackend {
 
     /// The machine code of each of a WebAssembly function's graphs.
     pub fn wasm(&self, graphs: &[Graph]) -> Result<Vec<Vec<u8>>, String> {
-        let functions = graphs.iter().enumerate().map(|(i, g)| Lower::wasm(&format!("f{i}"), g)).collect::<Result<Vec<_>, _>>()?;
-        self.compile(&functions.concat())
+        let mut unit = Unit::new(&self.ctx, &self.dialects);
+        for (i, g) in graphs.iter().enumerate() {
+            unit = Lower::wasm(&format!("f{i}"), g, unit)?;
+        }
+        self.compile(unit.finish())
     }
 
     /// The machine code of a JavaScript function's graph, its exits and its helper calls.
     pub fn js(&self, g: &Graph, host: &Host<'_>) -> Result<Generated, String> {
-        let (function, mut out) = Lower::js("js", g, host)?;
-        out.bytes = self.compile(&function)?.pop().ok_or("no code")?;
+        let (unit, mut out) = Lower::js("js", g, host, Unit::new(&self.ctx, &self.dialects))?;
+        out.bytes = self.compile(unit.finish())?.pop().ok_or("no code")?;
         Ok(out)
     }
 
-    /// The machine code of each `llvm.func` of `functions`.
-    fn compile(&self, functions: &str) -> Result<Vec<Vec<u8>>, String> {
-        let module = format!("module {{\n{functions}}}\n");
-        self.assemble(&module).map_err(|e| format!("{e}\n{module}"))
-    }
-
-    fn assemble(&self, module: &str) -> Result<Vec<Vec<u8>>, String> {
+    /// The machine code of each `llvm.func` of the module.
+    fn compile(&self, mut ssa: SsaCfg<'_>) -> Result<Vec<Vec<u8>>, String> {
         if !Self::HOST {
             return Err(format!("no code is generated for {}", std::env::consts::ARCH));
         }
         let exec = moremath::ThreadSingle;
-        let mut ssa = self.dialects.parse(&self.ctx, module, &exec).map_err(|e| format!("parse: {e}"))?;
-        self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}"))?;
+        self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}\n{}", self.dialects.print(&self.ctx, &ssa, false, &exec)))?;
         let mut out = Vec::new();
         for (name, region) in Self::functions(&ssa) {
             let (bytes, fixups) = self.dialects.print_mc(&self.ctx, &ssa, region, LOOP_ALIGN, LOOP_MAX_PAD).map_err(|e| format!("@{name}: {e}"))?.into_parts();
@@ -137,11 +134,18 @@ impl NativeBackend {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+
     use super::NativeBackend;
+
+    fn assemble(b: &NativeBackend, module: &str) -> Result<Vec<Vec<u8>>, String> {
+        b.compile(b.dialects.parse(&b.ctx, module, &moremath::ThreadSingle).map_err(|e| e.to_string())?)
+    }
 
     #[test]
     fn code_needs_the_feature_of_the_host() {
-        let made = NativeBackend::default().assemble("module {\n}\n");
+        let made = assemble(&NativeBackend::default(), "module {\n}\n");
         assert_eq!(made.is_ok(), NativeBackend::HOST, "{made:?}");
     }
 
@@ -177,7 +181,7 @@ mod tests {
   }
 }
 "#;
-        let fs = b.assemble(m).unwrap_or_else(|e| panic!("{e}"));
+        let fs = assemble(&b, m).unwrap_or_else(|e| panic!("{e}"));
         let f = &fs[0];
         let mut arena = crate::arena::Arena::default();
         let at = arena.place(f).expect("placed");
