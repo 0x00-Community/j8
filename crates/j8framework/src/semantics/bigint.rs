@@ -1,12 +1,15 @@
+mod digits;
+
 use crate::ValueKind;
 use core::cmp::Ordering;
 
-use num_bigint::BigInt;
+use digits::Digits;
+use num_bigint::{BigInt, Sign};
 use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 
 use crate::{BigIntData, BinaryOp, Error, ErrorKind, Hint, JsBigInt, Scope, Value};
 
-/// The most bits a BigInt has. Its arithmetic cannot be stopped half way: at this size the slowest operation still ends in a fraction of a second.
+/// The most bits a BigInt has. An operation of its arithmetic cannot be stopped half way: at this size the slowest still ends in a fraction of a second.
 const MAX_BITS: u64 = 1 << 20;
 /// The digits below which the heap does not count them.
 const SMALL_BITS: u64 = 512;
@@ -42,7 +45,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn bigint_text(&self, b: &BigInt, radix: u32) -> Result<alloc::string::String, Error> {
         let n = Self::words(b);
         self.work(n * n / 8)?;
-        Ok(b.to_str_radix(radix))
+        let mut text = Digits::write(b.magnitude(), radix, &|| self.check_stop())?;
+        if b.is_negative() {
+            text.insert(0, '-');
+        }
+        Ok(text)
     }
 
     fn words(b: &BigInt) -> usize {
@@ -68,7 +75,7 @@ impl<'scope> Scope<'scope, '_> {
         match (self.to_primitive(v, Hint::Number)?).kind() {
             ValueKind::BigInt(b) => Ok(b.0.clone()),
             ValueKind::Bool(t) => Ok(BigInt::from(u8::from(t))),
-            ValueKind::String(s) => Self::parse_bigint(&s).ok_or_else(|| self.throw(ErrorKind::Syntax, &alloc::format!("Cannot convert {} to a BigInt", &**s))),
+            ValueKind::String(s) => self.text_to_bigint(&s),
             other => {
                 let what = self.describe(other.into());
                 Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot convert {what} to a BigInt")))
@@ -123,6 +130,19 @@ impl<'scope> Scope<'scope, '_> {
         })
     }
 
+    /// The BigInt a program's text spells: a SyntaxError when it spells none.
+    pub fn text_to_bigint(&self, s: &str) -> Result<BigInt, Error> {
+        self.read_bigint(s)?.ok_or_else(|| self.throw(ErrorKind::Syntax, &alloc::format!("Cannot convert {s} to a BigInt")))
+    }
+
+    /// [`Self::parse_bigint`] of text a program made, paid for.
+    pub(crate) fn read_bigint(&self, s: &str) -> Result<Option<BigInt>, Error> {
+        // A word has sixteen digits or more
+        let words = s.len() / 16;
+        self.work(Self::product_work(words, words))?;
+        Ok(Self::parse_bigint(s))
+    }
+
     pub fn parse_bigint(s: &str) -> Option<BigInt> {
         let t = s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
         if t.is_empty() {
@@ -148,8 +168,8 @@ impl<'scope> Scope<'scope, '_> {
             if digits.is_empty() || digits.len() as u64 > MAX_BITS / 3 || !digits.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
-            let n = BigInt::parse_bytes(digits.as_bytes(), 10)?;
-            return Some(if neg { -n } else { n });
+            let sign = if neg { Sign::Minus } else { Sign::Plus };
+            return Some(BigInt::from_biguint(sign, Digits::read(digits.as_bytes(), 10)?));
         }
         let digits = &t.as_bytes()[2..];
         if digits.is_empty() || !digits.iter().all(|&c| char::from(c).is_digit(radix)) {
@@ -180,8 +200,8 @@ impl<'scope> Scope<'scope, '_> {
 
     pub(crate) fn numeric_order(&mut self, l: Value<'scope>, r: Value<'scope>) -> Result<Option<Ordering>, Error> {
         Ok(match (l.kind(), r.kind()) {
-            (ValueKind::BigInt(a), ValueKind::String(s)) => Self::parse_bigint(&s).map(|b| a.0.cmp(&b)),
-            (ValueKind::String(s), ValueKind::BigInt(b)) => Self::parse_bigint(&s).map(|a| a.cmp(&b.0)),
+            (ValueKind::BigInt(a), ValueKind::String(s)) => self.read_bigint(&s)?.map(|b| a.0.cmp(&b)),
+            (ValueKind::String(s), ValueKind::BigInt(b)) => self.read_bigint(&s)?.map(|a| a.cmp(&b.0)),
             _ => match (self.to_numeric(l)?, self.to_numeric(r)?) {
                 (Numeric::Number(a), Numeric::Number(b)) => a.partial_cmp(&b),
                 (Numeric::BigInt(a), Numeric::BigInt(b)) => Some(a.0.cmp(&b.0)),

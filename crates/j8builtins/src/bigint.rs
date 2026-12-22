@@ -14,7 +14,7 @@ impl BigInts {
                 .ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("The number {} cannot be converted to a BigInt because it is not an integer", ryu_js::Buffer::new().format(x))))?,
             ValueKind::Bool(t) => BigInt::from(u8::from(t)),
             ValueKind::BigInt(b) => return Ok(Value::BigInt(b)),
-            ValueKind::String(s) => Scope::parse_bigint(&s).ok_or_else(|| a.throw(ErrorKind::Syntax, &alloc::format!("Cannot convert {} to a BigInt", &**s)))?,
+            ValueKind::String(s) => a.text_to_bigint(&s)?,
             other => {
                 let what = match other {
                     ValueKind::Symbol(s) => a.symbol_descriptive(s),
