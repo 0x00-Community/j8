@@ -89,8 +89,7 @@ impl Compiled {
     fn new(program: Program, source: &str, flags: &str) -> Self {
         let bits = Self::bits(flags);
         let atom = (!source.is_empty() && !Self::on(bits, Self::IGNORE_CASE) && !source.contains(|c| Self::SYNTAX.contains(c))).then(|| source.into());
-        // The automaton only searches forward
-        let dfa = if atom.is_none() && !Self::on(bits, Self::STICKY) { crate::dfa::Dfa::new(source, flags) } else { None };
+        let dfa = if atom.is_none() { crate::dfa::Dfa::new(source, flags) } else { None };
         Self { program, atom, dfa, flags: bits, named: source.contains("(?<") }
     }
 
