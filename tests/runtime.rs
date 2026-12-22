@@ -1392,6 +1392,9 @@ mod atomics_wait {
         });
     }
 
+    /// For what comes at once, on a full machine too: only a test that fails takes this long.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
     #[test]
     fn notify_across_agents_uses_the_shared_backing_and_byte_offset() {
         let shared = Shared(SharedMemory::new(32, None).unwrap());
@@ -1403,15 +1406,15 @@ mod atomics_wait {
                 with_agent(backing, true, |eval| {
                     assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
                     waiting.send(()).unwrap();
-                    assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
+                    assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 60000)"), "ok");
                 });
             });
-            start.recv_timeout(Duration::from_secs(2)).unwrap();
+            start.recv_timeout(PATIENCE).unwrap();
             with_agent(other, false, |eval| assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0"));
             with_agent(shared, false, |eval| {
                 assert_eq!(eval("Atomics.notify(new Int32Array(shared), 1)"), "0");
                 assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2, -3)"), "0");
-                let deadline = Instant::now() + Duration::from_secs(1);
+                let deadline = Instant::now() + PATIENCE;
                 loop {
                     let count = eval("Atomics.notify(new Int32Array(shared), 2, 1.9)");
                     if count == "1" {
