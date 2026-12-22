@@ -732,9 +732,10 @@ macro_rules! tail {
 /// tier, or [`unsupported`]. `generation` is the collector's generation the loop loaded the code at.
 pub(crate) type Handler = for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, Insn, &mut Budget<'b>, u64) -> Result<Flow<'scope>, Error>;
 
-/// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler while the
-/// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
-/// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
+/// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler, in the
+/// same frame or in the one a call or a return made the running one, so every handler ends in its own indirect jump.
+/// Anything else (a check that is due, a collection, a breakpoint, the end of the code) goes back to
+/// [`Executor::run`].
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
 fn handler<'scope, const OP: u16, const RECORD: bool>(
     exe: &Executor<'_>,
@@ -754,6 +755,28 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
         if let (Some(&w), Some(h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at).map(core::cell::Cell::get))
             && !(exe.debug.is_some() && prepared.armed[at].get())
         {
+            f.insn = at;
+            f.pc = at + 1;
+            budget.tick -= 1;
+            tail!(h(exe, a, st, loaded, prepared, w, budget, generation));
+        }
+    }
+    #[cfg(tail_calls)]
+    if matches!(flow, Flow::Switched) && a.mc.generation() == generation && exe.debug.is_none() && exe.owed.get() == 0 && budget.runs_on() {
+        // What `run` does for a frame when no check is due
+        if exe.tier.is_some() && st.f().pc == 0 && exe.tier_enter(a, st, budget)? {
+            return Ok(Flow::Frame);
+        }
+        let generation = a.mc.generation();
+        let f = st.f_mut();
+        // SAFETY: a running frame's code is alive, and stays where it is until the next collection
+        let loaded: &Loaded = unsafe { f.loaded.get() };
+        let prepared = loaded.prepared();
+        if exe.tier.is_some() {
+            prepared.record_types(&loaded.func.code);
+        }
+        let at = f.pc;
+        if let (Some(&w), Some(h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at).map(core::cell::Cell::get)) {
             f.insn = at;
             f.pc = at + 1;
             budget.tick -= 1;

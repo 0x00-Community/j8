@@ -496,7 +496,7 @@ impl<'scope> State<'scope> {
         match self.pop_frame() {
             Some(done) => {
                 self.regs[done.ret] = v;
-                Flow::Frame
+                Flow::Switched
             }
             None => Flow::Done(Outcome::Return(v)),
         }
@@ -669,6 +669,13 @@ impl<'s> Budget<'s> {
         true
     }
 
+    /// Whether the execution may run on without a check.
+    #[cfg(tail_calls)]
+    #[inline]
+    fn runs_on(&self) -> bool {
+        self.tick > 0 && !self.interrupted
+    }
+
     #[inline]
     fn spent(&mut self) -> bool {
         self.tick <= 0 && self.refill()
@@ -761,7 +768,9 @@ const _: () = {
 enum Flow<'scope> {
     /// The next instruction of the same frame.
     Next,
-    /// Another frame runs, or the code may have moved: reload it.
+    /// Another frame runs, and nothing else happened: a call or a return.
+    Switched,
+    /// Back to [`Executor::run`]: something may wait to be served, or the code may have moved.
     Frame,
     /// The budget ran out: pause the execution.
     Pause,
@@ -1639,7 +1648,7 @@ impl Executor<'_> {
                 let Some(h) = prepared.handlers.get(at).map(Cell::get) else { unreachable!("one handler per instruction") };
                 match h(self, a, st, loaded, prepared, w, budget, generation)? {
                     Flow::Next if a.mc.generation() == generation => {}
-                    Flow::Next | Flow::Frame => break,
+                    Flow::Next | Flow::Switched | Flow::Frame => break,
                     Flow::Pause => return Ok(None),
                     Flow::Done(o) => return Ok(Some(o)),
                 }
@@ -1839,11 +1848,19 @@ impl Executor<'_> {
         ret: usize,
     ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
+        if let Some(closure) = callee.as_object().and_then(|o| o.closure()) {
+            let loaded = self.code(&closure);
+            if !loaded.class_constructor {
+                let next = Self::open(a, st, loaded, closure, callee, this, args, Opening::Call, base, ret);
+                st.frames.push(next);
+                return Ok(Flow::Switched);
+            }
+        }
         match self.resolve(a, &st.regs, callee, this, args, level)? {
             Callee::Closure { closure, callee, this, args } => {
                 let next = Self::open(a, st, self.code(&closure), closure, callee, this, args.args(), Opening::Call, base, ret);
                 st.frames.push(next);
-                Ok(Flow::Frame)
+                Ok(Flow::Switched)
             }
             Callee::Done(v) => {
                 st.regs[ret] = v;
@@ -1868,7 +1885,7 @@ impl Executor<'_> {
         match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
                 st.frames.push(next);
-                Ok(Flow::Frame)
+                Ok(Flow::Switched)
             }
             Prepared::Done(v) => {
                 st.regs[ret] = v;
