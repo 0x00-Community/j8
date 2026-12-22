@@ -546,16 +546,25 @@ fn wasm_memory_too_large_is_refused() {
     }
 }
 
-/// With 64-bit addresses a memory grows past 4 GiB, and pages nobody touched are not written: this takes a second or two if they are.
+/// Bytes of memory this process has now.
+fn resident() -> usize {
+    let ps = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&ps.stdout).trim().parse::<usize>().expect("KiB") << 10
+}
+
+/// With 64-bit addresses a memory grows past 4 GiB, and the system backs only the pages that were touched. The other tests here hold much less than half of it.
 #[test]
 fn a_memory_of_gigabytes_takes_what_is_touched() {
+    const GROWN: usize = 5 << 30;
     for jit in [false, true] {
         with_loop(jit, None, |js| {
-            let start = std::time::Instant::now();
-            let text = "(() => { const m = new WebAssembly.Memory({ initial: 1n, address: 'i64' }); new Uint8Array(m.buffer)[7] = 9; const was = m.grow(81_919n); \
-                        return [was, m.buffer.byteLength, new Uint8Array(m.buffer, 0, 8)[7], new Uint8Array(m.buffer, 2 ** 32 + 5, 1)[0]].join() })()";
-            assert_eq!(read(js, text), "1,5368709120,9,0", "jit {jit}");
-            assert!(start.elapsed() < std::time::Duration::from_millis(500), "jit {jit}: {:?}", start.elapsed());
+            let before = resident();
+            let text = "globalThis.m = new WebAssembly.Memory({ initial: 1n, address: 'i64' }); new Uint8Array(m.buffer)[7] = 9; const was = m.grow(81_919n); \
+                        [was, m.buffer.byteLength, new Uint8Array(m.buffer, 0, 8)[7], new Uint8Array(m.buffer, 2 ** 32 + 5, 1)[0]].join()";
+            assert_eq!(read(js, text), format!("1,{GROWN},9,0"), "jit {jit}");
+            let more = resident().saturating_sub(before);
+            assert!(more < GROWN / 2, "jit {jit}: {} MiB for a page or two", more >> 20);
+            assert_eq!(read(js, "m.buffer.byteLength"), GROWN.to_string(), "jit {jit}: it was there all the while");
         });
     }
 }
