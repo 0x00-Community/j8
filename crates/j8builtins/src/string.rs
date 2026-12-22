@@ -83,11 +83,15 @@ impl Strings {
     }
 
     /// `s` case-mapped. A mapping can take a string three times longer, so a string that long is measured first and refused before it is mapped.
-    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, upper: bool) -> Result<Value<'scope>, Error> {
+    pub(crate) fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, upper: bool) -> Result<Value<'scope>, Error> {
         if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 && Self::mapped_units(s, upper) > j8framework::MAX_STRING_LENGTH {
             return Err(a.string_too_long());
         }
-        let map: fn(&str) -> String = if upper { str::to_uppercase } else { str::to_lowercase };
+        Self::map_text(a, s, if upper { str::to_uppercase } else { str::to_lowercase })
+    }
+
+    /// `s` with its text mapped by `map`; surrogates without a partner stay as they are.
+    pub(crate) fn map_text<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: impl Fn(&str) -> String) -> Result<Value<'scope>, Error> {
         let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.try_string(&map(&s))?.into()) };
         let mut out = Vec::with_capacity(w.len());
         let mut run = String::new();
