@@ -560,6 +560,10 @@ impl Report<'_> {
         } else if gained > 0 {
             println!("{gained} newly passing; rerun with {UPDATE_ENV}=1 to record them");
         }
+        let mut all = Vec::new();
+        Suite::walk(&Suite::test_dir(), &mut all)?;
+        let open = all.iter().filter(|r| !base.contains(*r)).count();
+        println!("test262 has {} cases: {} in the baseline, which run by default, and {open} not in it", all.len(), base.len());
         Ok(lost)
     }
 }
