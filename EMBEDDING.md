@@ -487,7 +487,7 @@ checks cost what they did before. See the book's Framework chapter.
 ### 5.8 A heap limit
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` (or `Runtime::set_heap_limit`) limits the bytes the GC heap holds
-(paragc's `Heap::used`: its blocks plus its large objects; `heap_used()` reports it). `callback` is
+(paragc's `Heap::effective`: what its objects take, buffers and garbage not yet collected included; `heap_used()` reports it). `callback` is
 `Box<dyn FnMut(current, initial) -> new_limit>`, the shape of V8's near-heap-limit callback, but it runs once the heap has
 gone past the limit, not before:
 

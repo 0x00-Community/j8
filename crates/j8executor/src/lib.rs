@@ -1701,7 +1701,7 @@ impl Executor<'_> {
             let used = budget.unpaid();
             m.open().set(m.open().get().saturating_add(used - budget.opened));
             budget.opened = used;
-            m.check(a.stop, || a.heap_used(), 0, false);
+            m.check(a.stop, || a.su_current(), 0, false);
         }
     }
 
@@ -1709,7 +1709,7 @@ impl Executor<'_> {
     pub fn owe_nested(&self, a: &Scope<'_, '_>, n: usize) {
         self.owe(n);
         if let Some(m) = &self.meter {
-            m.check(a.stop, || a.heap_used(), self.owed.get(), false);
+            m.check(a.stop, || a.su_current(), self.owed.get(), false);
         }
     }
 

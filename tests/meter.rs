@@ -116,7 +116,7 @@ fn whatever_runs_on_is_terminated_when_the_host_says_so() {
                 assert!(began.elapsed() < Duration::from_secs(5), "{what}: {:?}", began.elapsed());
                 let first = asked.lock().unwrap()[0];
                 assert!((-1..=0).contains(&first.cu), "{what}: {first:?}");
-                assert!(first.su_current > 0, "{what}: {first:?}");
+                assert!(first.su.total > 0, "{what}: {first:?}");
                 rt.purse().add(1000);
                 assert_eq!(eval(rt, "1 + 1").unwrap(), 2.0, "{what}: the isolate goes on");
             },

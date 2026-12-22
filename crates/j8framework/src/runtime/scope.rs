@@ -215,19 +215,25 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// As [`crate::Isolate::heap_used`].
     pub fn heap_used(&self) -> usize {
-        self.mc.gc_scope().used()
+        self.mc.gc_scope().effective()
+    }
+
+    /// As [`crate::Isolate::su_current`].
+    pub fn su_current(&self) -> paragc::SuUsage {
+        self.mc.gc_scope().su_current()
     }
 
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();
         let bound = limit.bound(gc.external());
-        if gc.used() > bound {
+        if gc.effective() > bound {
             limit.pending().set(true);
             self.stop.request_collect();
         } else {
-            gc.set_limit(Some(bound));
+            crate::HeapLimit::arm(gc, bound);
         }
     }
 
@@ -265,7 +271,7 @@ impl<'scope> Scope<'scope, '_> {
         let gc = self.mc.gc_scope();
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
         let external = gc.external();
-        if !limit.admits(gc.used(), external, bytes) {
+        if !limit.admits(gc.effective(), external, bytes) {
             if collect_if_refused {
                 limit.pending().set(true);
                 self.stop.request_collect();
@@ -274,10 +280,10 @@ impl<'scope> Scope<'scope, '_> {
         }
         let bound = limit.bound(external.saturating_add(bytes));
         if !limit.pending().get() {
-            gc.set_limit(Some(bound));
+            crate::HeapLimit::arm(gc, bound);
         }
         let charge = gc.charge_external(bytes);
-        if gc.taken_since_collection() >= bound.saturating_sub(gc.used()) {
+        if gc.taken_since_collection() >= bound.saturating_sub(gc.effective()) {
             limit.pending().set(true);
             self.stop.request_collect();
         }
@@ -307,10 +313,10 @@ impl<'scope> Scope<'scope, '_> {
         }
         let gc = self.mc.gc_scope();
         let doubled = limit.bound(gc.external()).saturating_add(limit.current());
-        if gc.used() > doubled {
+        if gc.effective() > doubled {
             self.recheck_heap_limit();
         } else {
-            gc.set_limit(Some(doubled));
+            crate::HeapLimit::arm(gc, doubled);
         }
     }
 
@@ -321,11 +327,11 @@ impl<'scope> Scope<'scope, '_> {
         }
         let gc = self.mc.gc_scope();
         let external = gc.external();
-        if limit.exceeded(gc.used(), external) {
+        if limit.exceeded(gc.effective(), external) {
             limit.stopped().set(true);
             self.stop.request();
         } else {
-            gc.set_limit(Some(limit.bound(external)));
+            crate::HeapLimit::arm(gc, limit.bound(external));
         }
     }
 
