@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 #[derive(Default)]
 pub struct Arena {
     chunks: Vec<(Mapped, Mapped)>,
+    /// What code takes of the last chunk, and of those before it.
     used: usize,
+    before: usize,
 }
 
 impl Arena {
@@ -39,12 +41,17 @@ impl Arena {
         Some((Mapped { at, len }, Mapped { at, len }))
     }
 
+    /// What the code takes: none of it is ever freed.
+    pub fn bytes(&self) -> usize {
+        self.before + self.used
+    }
+
     pub fn place(&mut self, bytes: &[u8]) -> Option<usize> {
         let len = bytes.len().max(1);
         let at = self.used.next_multiple_of(Self::ALIGN);
         if self.chunks.last().is_none_or(|(w, _)| at + len > w.len) {
             self.chunks.push(Self::chunk(len.next_multiple_of(Self::CHUNK))?);
-            self.used = 0;
+            self.before += core::mem::take(&mut self.used);
             return self.place(bytes);
         }
         let (w, x) = self.chunks.last()?;

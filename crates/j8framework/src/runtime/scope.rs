@@ -231,6 +231,11 @@ impl<'scope> Scope<'scope, '_> {
         self.mc.gc_scope().su_current()
     }
 
+    /// How many bytes the heap may take now, when that is limited.
+    pub fn heap_limit(&self) -> Option<usize> {
+        self.heap_limit.map(crate::HeapLimit::current)
+    }
+
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();

@@ -35,10 +35,11 @@ fn terminate_from_another_thread() {
     assert_eq!(text, "undefined undefined 2");
 }
 
-const SPINS: [(&str, &str); 4] = [
+const SPINS: [(&str, &str); 5] = [
     ("top level", "for (;;) {}"),
     ("in a function", "function spin() { for (;;) {} } spin()"),
     ("after an await", "async function spin() { await null; for (;;) {} } spin()"),
+    ("in two functions that call each other in turn", "const h = [(n) => n < 2 ? n : h[n & 1](n - 1) + h[n & 1](n - 2), (n) => n < 2 ? n : h[n & 1](n - 2) + h[n & 1](n - 1)]; h[0](90)"),
     ("in a promise callback", "Promise.resolve().then(() => { for (;;) {} })"),
 ];
 

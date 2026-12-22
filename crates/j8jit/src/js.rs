@@ -9,10 +9,11 @@ use core::cell::RefCell;
 use j8codegen::sysv;
 
 use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
-use j8framework::{Callback, FuncId, ShapeKey, Value};
+use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 
 use crate::background::{Answer, Background, Worker};
 use crate::callback::NativeCallback;
+use crate::entries::{Entries, Target};
 use crate::runtime::{self, Ctx};
 use crate::wasm;
 use j8codegen::{Arena, Generated, Host, NativeBackend, RETURNED, Reason, THREW, Trampolines};
@@ -62,7 +63,6 @@ impl Deopt {
 struct Func {
     enter: Option<usize>,
     loops: BTreeMap<usize, Loop>,
-    native: Option<usize>,
     stub: usize,
     native_calls: u32,
     /// How often the code its calls enter guessed wrong.
@@ -162,7 +162,10 @@ pub enum Work<T> {
 #[derive(Default)]
 struct State {
     sites: Vec<Site>,
-    funcs: Vec<Func>,
+    /// Of the functions that got hot.
+    funcs: BTreeMap<u32, Func>,
+    /// The native code of each function.
+    entries: Entries,
     codes: Vec<Code>,
     /// The code that is being compiled in the background.
     pending: BTreeMap<(u32, Kind), Pending>,
@@ -172,6 +175,33 @@ struct State {
     code: Arena,
     tramps: Vec<Trampolines>,
     hints: Hints,
+    /// What `State::bytes` said last, in the heap's use.
+    charge: Option<ExternalCharge>,
+}
+
+impl State {
+    /// The part of the heap's limit that is for machine code, and the most there is for it.
+    const SHARE: usize = 8;
+    const MOST: usize = 64 << 20;
+
+    /// What grows with the functions that are compiled, and stays when they are dropped.
+    fn bytes(&self) -> usize {
+        self.code.bytes() + self.entries.bytes() + self.funcs.len() * size_of::<(u32, Func)>()
+    }
+
+    /// Whether what is not compiled yet stays interpreted: a script that makes functions without end goes on, slower.
+    fn is_full(&self, a: &Scope<'_, '_>) -> bool {
+        self.bytes() >= a.heap_limit().map_or(Self::MOST, |limit| (limit / Self::SHARE).min(Self::MOST))
+    }
+
+    /// Has the heap count what was added, so that its limit holds for it too.
+    fn count(&mut self, mc: &Mutation<'_>) {
+        let bytes = self.bytes();
+        match &mut self.charge {
+            Some(c) => c.grow(bytes.saturating_sub(c.bytes())),
+            none => *none = Some(mc.gc_scope().charge_held(bytes)),
+        }
+    }
 }
 
 pub struct Jit {
@@ -312,12 +342,12 @@ impl Jit {
         self.installs.get()
     }
 
-    pub(crate) fn native_code(&self, f: FuncId) -> Option<usize> {
-        self.st.borrow().funcs.get(f.0 as usize)?.native
+    pub(crate) fn native_code(&self, f: FuncId) -> Option<Target> {
+        self.st.borrow().entries.get(f)
     }
 
     pub(crate) fn may_be_native(&self, f: FuncId) -> bool {
-        self.st.borrow().funcs.get(f.0 as usize).is_none_or(|f| !f.native_never)
+        self.st.borrow().funcs.get(&f.0).is_none_or(|f| !f.native_never)
     }
 
     pub(crate) fn site(&self, k: u32) -> (FuncId, u32, u32, Option<FuncId>) {
@@ -336,11 +366,7 @@ impl Jit {
     }
 
     fn func(st: &mut State, f: FuncId) -> &mut Func {
-        let i = f.0 as usize;
-        if st.funcs.len() <= i {
-            st.funcs.resize_with(i + 1, Func::default);
-        }
-        &mut st.funcs[i]
+        st.funcs.entry(f.0).or_default()
     }
 
     /// Takes note of why `d` left; `progress`: it had gone round a loop.
@@ -399,15 +425,17 @@ impl Jit {
                     l.deopts += 1;
                 }
                 Kind::Native(_) => {
-                    f.native = None;
                     f.native_calls = 0;
                     self.installs.set(self.installs.get() + 1);
                 }
             }
             native_stub = (matches!(d.kind, Kind::Native(_)), f.stub);
         }
-        if native_stub.0 && native_stub.1 != 0 {
-            Self::point(&st, native_stub.1, runtime::j8_interp as *const () as usize);
+        if native_stub.0 {
+            st.entries.clear(d.root);
+            if native_stub.1 != 0 {
+                Self::point(&st, native_stub.1, runtime::j8_interp as *const () as usize);
+            }
         }
     }
 
@@ -438,8 +466,11 @@ impl Jit {
     pub(crate) fn native_hot(&self, exe: &j8executor::Executor, a: &mut j8framework::Scope<'_, '_>, f: FuncId) {
         {
             let mut st = self.st.borrow_mut();
+            if st.entries.get(f).is_some() || st.is_full(a) {
+                return;
+            }
             let fs = Self::func(&mut st, f);
-            if fs.native_never || fs.native.is_some() {
+            if fs.native_never {
                 return;
             }
             fs.native_calls += 1;
@@ -457,7 +488,8 @@ impl Jit {
         let mut st = self.st.borrow_mut();
         match r {
             Compiled::Ready(addr) => {
-                Self::func(&mut st, f).native = Some(addr);
+                st.entries.set(f, Target { code: addr, wraps_this: exe.jit_function(f).wraps_this() });
+                st.count(a.mc);
                 self.installs.set(self.installs.get() + 1);
                 let stub = Self::stub(&mut st, f);
                 Self::point(&st, stub, addr);
@@ -477,11 +509,14 @@ impl Jit {
                 self.st.borrow_mut().pending.insert(key, p);
                 return Compiled::Later;
             };
-            return made.and_then(|m| self.install(f, kind, &p.draft, m)).map_or(Compiled::Never, Compiled::Ready);
+            return self.installed(a, f, kind, &p.draft, made);
+        }
+        if self.st.borrow().is_full(a) {
+            return Compiled::Later;
         }
         let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
         match self.work(move |backend| job.compile(backend)) {
-            Work::Done(made) => made.and_then(|m| self.install(f, kind, &draft, m)).map_or(Compiled::Never, Compiled::Ready),
+            Work::Done(made) => self.installed(a, f, kind, &draft, made),
             Work::Later(answer) => {
                 self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
                 Compiled::Later
@@ -565,6 +600,12 @@ impl Jit {
         Some((draft, Job { graph, kind, code, globals: all_addrs, targets }))
     }
 
+    fn installed(&self, a: &Scope<'_, '_>, f: FuncId, kind: Kind, draft: &Draft, made: Option<Made>) -> Compiled<usize> {
+        let code = made.and_then(|m| self.install(f, kind, draft, m));
+        self.st.borrow_mut().count(a.mc);
+        code.map_or(Compiled::Never, Compiled::Ready)
+    }
+
     /// Puts compiled code where it can run.
     fn install(&self, f: FuncId, kind: Kind, draft: &Draft, made: Made) -> Option<usize> {
         let mut graph = made.graph;
@@ -639,9 +680,8 @@ impl Jit {
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
         ctx.expect_outermost();
-        type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
         let r = unsafe {
-            let f: NativeFn = core::mem::transmute::<usize, NativeFn>(addr);
+            let f: runtime::NativeFn = core::mem::transmute::<usize, runtime::NativeFn>(addr);
             f(&raw mut *ctx, callee, words[0], words[1], words[2], words[3])
         };
         drop(depth);
@@ -715,34 +755,28 @@ impl Tier for Jit {
         }
         if Self::native_entry(e) {
             let formals = f.params();
-            let native = {
-                let mut st = self.st.borrow_mut();
-                let fs = Self::func(&mut st, id);
-                if fs.native_never { None } else { Some(fs.native) }
+            let addr = match self.native_code(id) {
+                Some(t) => Some(t.code),
+                None if self.may_be_native(id) => match self.native(e.executor(), e.scope(), id, formals) {
+                    Compiled::Ready(a) => Some(a),
+                    Compiled::Later => return Tiered::Interpret,
+                    Compiled::Never => None,
+                },
+                None => None,
             };
-            if let Some(native) = native {
-                let addr = match native {
-                    Some(a) => Some(a),
-                    None => match self.native(e.executor(), e.scope(), id, formals) {
-                        Compiled::Ready(a) => Some(a),
-                        Compiled::Later => return Tiered::Interpret,
-                        Compiled::Never => None,
-                    },
-                };
-                if let Some(addr) = addr
-                    && let Some(ret) = Self::return_pc(f)
-                {
-                    return self.run_native(e, addr, ret);
-                }
+            if let Some(addr) = addr
+                && let Some(ret) = Self::return_pc(f)
+            {
+                return self.run_native(e, addr, ret);
             }
         }
         let code = {
-            let mut st = self.st.borrow_mut();
-            let fs = Self::func(&mut st, id);
-            if fs.enter_never {
+            let st = self.st.borrow();
+            let fs = st.funcs.get(&id.0);
+            if fs.is_some_and(|f| f.enter_never) {
                 return Tiered::Interpret;
             }
-            fs.enter
+            fs.and_then(|f| f.enter)
         };
         let addr = match code {
             Some(a) => a,
@@ -769,8 +803,8 @@ impl Tier for Jit {
             return Tiered::Interpret;
         }
         let code = {
-            let mut st = self.st.borrow_mut();
-            let l = Self::func(&mut st, id).loops.get(&at);
+            let st = self.st.borrow();
+            let l = st.funcs.get(&id.0).and_then(|f| f.loops.get(&at));
             if l.is_some_and(Loop::is_given_up) {
                 return Tiered::Interpret;
             }

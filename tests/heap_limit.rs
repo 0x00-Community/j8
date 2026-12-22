@@ -266,6 +266,22 @@ fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
     });
 }
 
+/// Machine code stays when its function is dropped, so there is only so much of it: what is made later runs interpreted, and right.
+#[test]
+fn compiling_functions_without_end_goes_on_with_the_interpreter() {
+    // The code of all of them, a thousand bytes each, does not fit
+    const SMALL: usize = LIMIT / 8;
+    limited(true, None, |js| {
+        js.set_heap_limit(NonZeroUsize::new(SMALL), None);
+        let text =
+            "globalThis.wrong = 0; for (let i = 0; i < 4000; i++) { const f = new Function('a', 'return ' + 'a+'.repeat(10) + i); for (let k = 0; k < 3; k++) if (f(k) !== 10 * k + i) wrong++; }";
+        let r = run(js, text, ScriptKind::Module);
+        assert!(r.is_ok(), "{:?}", r.err());
+        let wrong = js.eval(&Source { text: "globalThis.wrong", file: "check.js" }, ScriptKind::Classic).expect("the loop stays usable");
+        assert_eq!(js.enter(|a| a.local(&wrong).as_number()), Some(0.0));
+    });
+}
+
 /// Functions a script makes from text stop it at the limit by what their code takes, called or not; those it drops do not.
 #[test]
 fn making_functions_stops_at_the_limit() {

@@ -248,3 +248,19 @@ fn every_way_to_run_uses_the_same_units_and_a_callback_is_paid_for_once() {
         assert!((three - other).abs() <= 1, "{way:?}: {three} and {other}");
     }
 }
+
+/// Machine code that goes from one function straight into another charges for both, and the callee's own loop too.
+#[test]
+fn functions_called_in_turn_use_the_same_units_however_they_run() {
+    let text = "{ const h = [(x) => { for (let k = 0; k < 3; k++) x++; return x; }, (x) => x + 2]; let s = 0; for (let i = 0; i < 400000; i++) s = h[i & 1](s) & 1023; }";
+    let used = Way::ALL.map(|way| {
+        with_loop(way, |rt| {
+            rt.set_meter(Some(Box::new(Host { asked: Asked::default(), say: |_: &Usage| Verdict::Terminate })));
+            rt.purse().add(1000);
+            rt.eval(&Source { text, file: "meter.js" }, ScriptKind::Classic).expect("enough units");
+            1000 - rt.purse().left()
+        })
+    });
+    assert!(used[0] > 5, "{used:?}");
+    assert!(used.iter().all(|u| (u - used[0]).abs() <= 1), "{used:?}");
+}

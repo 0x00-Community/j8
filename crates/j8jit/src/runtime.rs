@@ -21,6 +21,9 @@ pub const NATIVE_STACK: u64 = 1 << 20;
 #[cfg(windows)]
 pub(crate) const STACK_MARGIN: u64 = NATIVE_STACK / 4;
 
+/// The native code of a function: the context, the callee, its receiver and three arguments.
+pub type NativeFn = j8codegen::sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
+
 #[repr(C)]
 pub struct Ctx {
     /// What machine code reads and writes, at the offsets it names.
@@ -206,11 +209,43 @@ sysv! {
     }
 }
 
+/// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
+/// no code yet, it is no function, or a primitive receiver is to be wrapped.
+#[inline]
+fn compiled(ctx: &Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64; 5])> {
+    let in_context = n > 4;
+    // First, as a host's function goes no further
+    let callee = if in_context { ctx.args[0] } else { a };
+    let target = ctx.jit().native_code(unsafe { val(callee) }.as_object()?.closure()?.func)?;
+    let mut this = if in_context { ctx.args[1] } else { b };
+    if target.wraps_this {
+        match this {
+            ValueBits::UNDEFINED | ValueBits::NULL => this = ctx.global | OBJECT_TAG,
+            _ => _ = unsafe { val(this) }.as_object()?,
+        }
+    }
+    let none = ValueBits::UNDEFINED;
+    let args = match n {
+        2 => [none; 3],
+        3 => [c, none, none],
+        4 => [c, d, none],
+        _ => [ctx.args[2], ctx.args[3], ctx.args[4]],
+    };
+    Some((target.code, [callee, this, args[0], args[1], args[2]]))
+}
+
 fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+    let at = ctx;
+    let ctx = unsafe { &mut *at };
     let jit = ctx.jit();
-    jit.reach(ctx.epoch);
     let (h, n) = jit.call(id);
+    if h == Helper::Call
+        && let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d])
+    {
+        // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
+        return unsafe { core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2) };
+    }
+    jit.reach(ctx.epoch);
     let mut buf = [0u64; ARGS_WORDS];
     if n > 4 {
         buf[..n].copy_from_slice(&ctx.args[..n]);

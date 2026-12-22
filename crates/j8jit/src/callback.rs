@@ -7,9 +7,7 @@ use j8executor::Executor;
 use j8framework::{Callback, Error, FuncId, Scope, Value, ValueBits};
 
 use crate::js::Jit;
-use crate::runtime::Ctx;
-
-type NativeFn = j8codegen::sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
+use crate::runtime::{Ctx, NativeFn};
 
 pub struct NativeCallback {
     jit: *const Jit,
@@ -60,7 +58,7 @@ impl NativeCallback {
         let jit = unsafe { &*me.jit };
         if me.installs != jit.installs() {
             me.installs = jit.installs();
-            me.code = jit.native_code(me.func);
+            me.code = jit.native_code(me.func).map(|t| t.code);
         }
         let stopped = a.stop.halts() || a.gc_safe.get() && a.stop.is_set();
         let Some(code) = me.code.filter(|_| !stopped && jit.stack_room()) else {
