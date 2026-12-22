@@ -29,7 +29,7 @@ executor serves one isolate only; isolates share compiled code through a `CodeCa
 
 ## The interpreter loop
 
-`interp.rs` is one `match` arm per operation, generic tier. `Executor::run` fetches the next 64-bit word of the running
+`interp.rs` is one `match` arm per operation. `Executor::run` fetches the next 64-bit word of the running
 frame and calls `step`, which reads `d`, `a`, `b` relative to the frame's `base`. It leaves the inner loop when the
 frame changes (calls and returns), after a collection (code may have moved), on an exception, or when the execution
 ends. Before running a `TypeHistory` instruction it records the operand types in the instruction's feedback entry.

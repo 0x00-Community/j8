@@ -957,7 +957,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                         f.pc = target(i64::from(w.off()));
                     }
                 }
-                Op::JumpTable => {
+                Op::JumpTable32 => {
                     let Some(Constant::JumpTable(cases)) = f.code.code.constants.get(usize::from(w.b())) else { return Err(WasmTrap::Unsupported) };
                     let i = u32s(self.stack[a]) as usize;
                     if let Some(&o) = cases.get(i)
@@ -1127,9 +1127,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let old = Self::grow_memory(mc, m, n, |bytes| host.charge(mc, bytes));
                     self.stack[d] = m.index(old);
                 }
-                Op::LoadInt => self.stack[d] = u64::from(w.imm32()),
+                Op::LoadInt32 => self.stack[d] = u64::from(w.imm32()),
                 Op::LoadInt64 => self.stack[d] = i64::from(w.imm32().cast_signed()).cast_unsigned(),
-                Op::LoadConst => {
+                Op::LoadBits => {
                     let Some(&Constant::Bits(v)) = f.code.code.constants.get(w.imm32() as usize) else { return Err(WasmTrap::Unsupported) };
                     self.stack[d] = v;
                 }
@@ -1284,15 +1284,15 @@ impl WasmScalar {
                 }
                 v
             }
-            Op::Add => {
+            Op::Add32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_add(y))
             }
-            Op::Sub => {
+            Op::Sub32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_sub(y))
             }
-            Op::Mul => {
+            Op::Mul32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_mul(y))
             }
@@ -1317,27 +1317,27 @@ impl WasmScalar {
                 }
                 i32s(x.wrapping_rem(y))
             }
-            Op::And => {
+            Op::And32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x & y)
             }
-            Op::Or => {
+            Op::Or32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x | y)
             }
-            Op::Xor => {
+            Op::Xor32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x ^ y)
             }
-            Op::Shl => {
+            Op::Shl32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x.wrapping_shl(y))
             }
-            Op::Sar => {
+            Op::Sar32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 i32s(x.wrapping_shr(y.cast_unsigned()))
             }
-            Op::Shr => {
+            Op::Shr32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 u32s(x.wrapping_shr(y))
             }
@@ -1365,15 +1365,15 @@ impl WasmScalar {
                 let x = Slot(x0).u32();
                 b(x == 0)
             }
-            Op::Seq => {
+            Op::Seq32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x == y)
             }
-            Op::Sne => {
+            Op::Sne32 => {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x != y)
             }
-            Op::Slt => {
+            Op::Slt32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x < y)
             }
@@ -1381,7 +1381,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x < y)
             }
-            Op::Sgt => {
+            Op::Sgt32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x > y)
             }
@@ -1389,7 +1389,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x > y)
             }
-            Op::Sle => {
+            Op::Sle32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x <= y)
             }
@@ -1397,7 +1397,7 @@ impl WasmScalar {
                 let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
                 b(x <= y)
             }
-            Op::Sge => {
+            Op::Sge32 => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 b(x >= y)
             }

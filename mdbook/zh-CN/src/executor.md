@@ -25,7 +25,7 @@
 
 ## 解释循环
 
-`interp.rs` 一个运算一个 `match` 分支，执行 generic 档。`Executor::run` 取当前帧的下一个 64 位字交给 `step`，
+`interp.rs` 一个运算一个 `match` 分支。`Executor::run` 取当前帧的下一个 64 位字交给 `step`，
 `step` 按帧的 `base` 读 `d`、`a`、`b`。帧变化（调用、返回）、发生回收（代码可能被搬动）、异常、执行结束时离开内层
 循环。执行 `TypeHistory` 指令前，先把操作数类型记进这条指令的反馈项。
 

@@ -52,21 +52,21 @@ impl ModuleBuilder<'_> {
                 Operator::End => {}
                 Operator::I32Const { value } => {
                     let d = push(&mut at, &mut e, 1);
-                    e.wide(Op::LoadInt, d, value.cast_unsigned());
+                    e.wide(Op::LoadInt32, d, value.cast_unsigned());
                 }
                 Operator::I64Const { value } => {
                     let d = push(&mut at, &mut e, 1);
                     let k = e.constant(Constant::Bits(value.cast_unsigned()));
-                    e.wide(Op::LoadConst, d, k);
+                    e.wide(Op::LoadBits, d, k);
                 }
                 Operator::F32Const { value } => {
                     let d = push(&mut at, &mut e, 1);
-                    e.wide(Op::LoadInt, d, value.bits());
+                    e.wide(Op::LoadInt32, d, value.bits());
                 }
                 Operator::F64Const { value } => {
                     let d = push(&mut at, &mut e, 1);
                     let k = e.constant(Constant::Bits(value.bits()));
-                    e.wide(Op::LoadConst, d, k);
+                    e.wide(Op::LoadBits, d, k);
                 }
                 Operator::V128Const { value } => {
                     let d = push(&mut at, &mut e, 2);
@@ -90,9 +90,9 @@ impl ModuleBuilder<'_> {
                 }
                 Operator::I32Add | Operator::I32Sub | Operator::I32Mul | Operator::I64Add | Operator::I64Sub | Operator::I64Mul => {
                     let o = match op {
-                        Operator::I32Add => Op::Add,
-                        Operator::I32Sub => Op::Sub,
-                        Operator::I32Mul => Op::Mul,
+                        Operator::I32Add => Op::Add32,
+                        Operator::I32Sub => Op::Sub32,
+                        Operator::I32Mul => Op::Mul32,
                         Operator::I64Add => Op::Add64,
                         Operator::I64Sub => Op::Sub64,
                         _ => Op::Mul64,

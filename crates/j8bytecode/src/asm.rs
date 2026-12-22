@@ -2,14 +2,13 @@
 //!
 //! ```text
 //! L0:
-//!   add.g      r4, r2, r3   ; comments run to the end of the line
+//!   add        r4, r2, r3   ; comments run to the end of the line
 //!   jlt.ri     r2, 10, L0
 //!   call.named #3, 1, r5
 //!   ret        r4
 //! ```
 //!
-//! The tier is a mnemonic suffix: none for generic, `.g` for guarded, `.r` for raw. Operands are written by their
-//! kind (`Arg`): `r12`, `-5`, `#12`, `2`, and branch targets as a label or `.+3` / `.-2` (in instructions, from the
+//! Operands are written by their kind (`Arg`): `r12`, `-5`, `#12`, `2`, and branch targets as a label or `.+3` / `.-2` (in instructions, from the
 //! branch itself).
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -18,7 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::{Arg, Fmt, Insn, InsnError, Op, Tier};
+use crate::{Arg, Fmt, Insn, InsnError, Op};
 
 /// Where and why assembly text was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +97,7 @@ impl Asm {
             }
             let op = w.check()?;
             let spec = op.spec();
-            let name = format!("{}{}", spec.mnemonic(), w.tier().suffix());
+            let name = spec.mnemonic();
             let operands = spec
                 .args()
                 .into_iter()
@@ -163,11 +162,8 @@ impl Asm {
 
     fn line(pc: usize, line: &str, labels: &BTreeMap<String, usize>) -> Result<Insn, String> {
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let (op, tier) = Self::mnemonic(name).ok_or_else(|| format!("unknown instruction `{name}`"))?;
+        let op = Op::from_mnemonic(name).ok_or_else(|| format!("unknown instruction `{name}`"))?;
         let spec = op.spec();
-        if !spec.tiers().has(tier) {
-            return Err(format!("`{}` has no {tier:?} tier", spec.mnemonic()));
-        }
         let words: Vec<&str> = if rest.trim().is_empty() { Vec::new() } else { rest.split(',').map(str::trim).collect() };
         let wanted: Vec<(usize, Arg)> = spec.args().into_iter().enumerate().filter(|(_, a)| *a != Arg::None).collect();
         if words.len() != wanted.len() {
@@ -187,17 +183,7 @@ impl Asm {
                 }
             }
         }
-        Ok(Insn::dab(op, tier, d, a, b))
-    }
-
-    fn mnemonic(name: &str) -> Option<(Op, Tier)> {
-        if let Some(base) = name.strip_suffix(".g") {
-            return Op::from_mnemonic(base).map(|op| (op, Tier::Guarded));
-        }
-        if let Some(base) = name.strip_suffix(".r") {
-            return Op::from_mnemonic(base).map(|op| (op, Tier::Raw));
-        }
-        Op::from_mnemonic(name).map(|op| (op, Tier::Generic))
+        Ok(Insn::dab(op, d, a, b))
     }
 
     /// The operand's bits: 16 of them, or 32 for a `U` immediate.
@@ -238,20 +224,15 @@ mod tests {
     #[test]
     fn every_instruction_round_trips() {
         for op in Op::ALL {
-            for tier in [Tier::Generic, Tier::Guarded, Tier::Raw] {
-                if !op.spec().tiers().has(tier) {
-                    continue;
-                }
-                let w = match op.spec().fmt() {
-                    Fmt::U => Insn::wide(op, tier, 7, 0xFFFF_FFFE),
-                    Fmt::B => Insn::branch(op, tier, 3, 0xFFFB, 0),
-                    _ => Insn::dab(op, tier, 1, 2, 0xFFFD),
-                };
-                let w = masked(op, w);
-                assert_eq!(w.check(), Ok(op));
-                let text = Asm::print(&[w]).unwrap();
-                assert_eq!(Asm::parse(&text).unwrap(), [w], "{op:?} {tier:?}: {text}");
-            }
+            let w = match op.spec().fmt() {
+                Fmt::U => Insn::wide(op, 7, 0xFFFF_FFFE),
+                Fmt::B => Insn::branch(op, 3, 0xFFFB, 0),
+                _ => Insn::dab(op, 1, 2, 0xFFFD),
+            };
+            let w = masked(op, w);
+            assert_eq!(w.check(), Ok(op));
+            let text = Asm::print(&[w]).unwrap();
+            assert_eq!(Asm::parse(&text).unwrap(), [w], "{op:?}: {text}");
         }
     }
 
@@ -273,15 +254,15 @@ mod tests {
                 }
             }
         }
-        Insn::dab(op, w.tier(), d, a, b)
+        Insn::dab(op, d, a, b)
     }
 
     #[test]
     fn labels_and_offsets() {
         let text = "\
 L0:
-  addi.r     r2, r2, 1
-  jlt.ri.g   r2, 10, L0   ; loop
+  addi       r2, r2, 1
+  jlt.ri     r2, 10, L0   ; loop
   call.named #3, 1, r5
   j          L5
   ret        r4
@@ -298,16 +279,9 @@ L5:
     }
 
     #[test]
-    fn guard_rewrite_changes_only_the_tier() {
-        let w = Asm::parse("add.g r1, r2, r3").unwrap()[0];
-        let generic = w.with_tier(Tier::Generic);
-        assert_eq!(generic.bits() & !3, w.bits() & !3);
-        assert_eq!(Asm::print(&[generic]).unwrap().trim(), "add        r1, r2, r3");
-    }
-
-    #[test]
     fn rejects() {
-        assert!(Asm::parse("mov.g r1, r2").is_err(), "mov has no guarded tier");
+        assert!(Asm::parse("add.r r1, r2, r3").is_err());
+        assert_eq!(Insn::from_bits(Insn::dab(Op::Mov, 1, 2, 0).bits() | 1).check(), Err(InsnError::ReservedBits(Op::Mov)));
         assert!(Asm::parse("add r1, r2").is_err());
         assert!(Asm::parse("addi r1, r2, 40000").is_err());
         assert!(Asm::parse("j nowhere").is_err());

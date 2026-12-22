@@ -28,8 +28,7 @@ pub struct KindMap {
 /// The code of one function.
 ///
 /// `handlers` and `positions` count instructions, not bytes. Feedback entries and safepoints are not stored: an
-/// instruction has a feedback entry when its opcode declares a kind, and is a safepoint when its opcode says so
-/// and its tier is not raw.
+/// instruction has a feedback entry when its opcode declares a kind, and is a safepoint when its opcode says so.
 #[derive(Clone, Debug, Default)]
 pub struct Code {
     pub insns: Box<[Insn]>,

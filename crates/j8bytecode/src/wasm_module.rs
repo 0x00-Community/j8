@@ -252,7 +252,7 @@ pub struct WasmFunction {
     /// The parameter and result values (a `v128` is one value in two registers).
     pub params: u32,
     pub results: u32,
-    /// Raw-tier code: the parameters from `r0`, then the locals, then the operand stack; `handlers` and
+    /// The code: the parameters from `r0`, then the locals, then the operand stack; `handlers` and
     /// `WasmCatch::target` count instructions.
     pub code: crate::Code,
     pub handlers: Box<[WasmHandler]>,

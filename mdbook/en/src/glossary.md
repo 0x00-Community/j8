@@ -26,7 +26,6 @@
 | **Realm** | the spec's realm: a set of global object and built-ins; j8 calls it `Context`, as V8 does |
 | **rope** | a lazy string concatenation: two halves plus the total length |
 | **Shape (hidden class)** | the layout of an object's properties, shared by objects built the same way |
-| **tier (of an instruction)** | generic, guarded (`.g`) or raw (`.r`): which semantics an instruction runs with |
 | **Tier** | the executor's JIT hook |
 | **TDZ (temporal dead zone)** | the region before a `let` / `const` / `class` is initialized |
 | **trampoline** | one jump per function, to its machine code or the interpreter |

@@ -70,7 +70,7 @@ impl<'a> Compiler<'a, '_> {
         self.get_named(t, r, "value");
         self.op(Op::SetInArrayLiteral, t, arr, index);
         self.op_n(Op::AddImm, index, index, 1);
-        self.e().branch_back(Op::JumpLoop, j8bytecode::Tier::Generic, 0, 0, header);
+        self.e().branch_back(Op::JumpLoop, 0, 0, header);
         self.bind(&mut end);
         self.mov(d, arr);
         self.release(arr);
@@ -298,7 +298,7 @@ impl<'a> Compiler<'a, '_> {
         self.bind(&mut skip);
         self.bind_continues();
         self.op_n(Op::AddImm, index, index, 1);
-        self.e().branch_back(Op::JumpLoop, j8bytecode::Tier::Generic, 0, 0, header);
+        self.e().branch_back(Op::JumpLoop, 0, 0, header);
         self.pop_jump();
         self.bind(&mut exit);
         self.release(receiver);

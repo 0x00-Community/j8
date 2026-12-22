@@ -143,7 +143,7 @@ fn targets(f: &WasmJitFunction<'_>, pc: usize) -> Vec<usize> {
     match w.op() {
         Some(Op::Jump | Op::JumpIfZero | Op::JumpIfNonZero | Op::BrOnNull | Op::BrOnNonNull | Op::BrOnCast | Op::BrOnCastFail) => vec![at(i64::from(w.off()))],
         Some(Op::JumpLong) => vec![at(i64::from(w.imm32().cast_signed()))],
-        Some(Op::JumpTable) => match f.code.constants.get(usize::from(w.b())) {
+        Some(Op::JumpTable32) => match f.code.constants.get(usize::from(w.b())) {
             Some(Constant::JumpTable(t)) => t.iter().filter(|&&o| o != u32::MAX).map(|&o| at(i64::from(o))).collect(),
             _ => Vec::new(),
         },
@@ -159,8 +159,8 @@ fn falls(op: Op) -> bool {
 fn native(op: Op) -> Option<Ty> {
     use Op as O;
     Some(match op {
-        O::Add | O::Sub | O::Mul | O::And | O::Or | O::Xor | O::Shl | O::Sar | O::Shr | O::Rotl | O::Rotr | O::DivS | O::DivU | O::RemS | O::RemU => Ty::I32,
-        O::Seq | O::Sne | O::Slt | O::SltU | O::Sgt | O::SgtU | O::Sle | O::SleU | O::Sge | O::SgeU | O::Eqz => Ty::I32,
+        O::Add32 | O::Sub32 | O::Mul32 | O::And32 | O::Or32 | O::Xor32 | O::Shl32 | O::Sar32 | O::Shr32 | O::Rotl | O::Rotr | O::DivS | O::DivU | O::RemS | O::RemU => Ty::I32,
+        O::Seq32 | O::Sne32 | O::Slt32 | O::SltU | O::Sgt32 | O::SgtU | O::Sle32 | O::SleU | O::Sge32 | O::SgeU | O::Eqz => Ty::I32,
         O::Seq64 | O::Sne64 | O::Slt64 | O::SltU64 | O::Sgt64 | O::SgtU64 | O::Sle64 | O::SleU64 | O::Sge64 | O::SgeU64 | O::Eqz64 | O::RefEq | O::RefIsNull => Ty::I32,
         O::Add64 | O::Sub64 | O::Mul64 | O::And64 | O::Or64 | O::Xor64 | O::Shl64 | O::Sar64 | O::Shr64 | O::Rotl64 | O::Rotr64 | O::DivS64 | O::DivU64 | O::RemS64 | O::RemU64 => Ty::I64,
         O::Sext8 | O::Sext16 | O::WrapI64 => Ty::I32,
@@ -307,7 +307,7 @@ impl<'f> Lower<'f> {
         for pc in 0..insns.len() {
             let Some(op) = insns[pc].op() else { return Err(Refused(format!("pc {pc}: not an instruction"))) };
             let ts = targets(f, pc);
-            if !ts.is_empty() || !falls(op) || op == Op::JumpTable {
+            if !ts.is_empty() || !falls(op) || op == Op::JumpTable32 {
                 start[pc + 1] = true;
             }
             for t in ts {
@@ -392,9 +392,9 @@ impl<'f> Lower<'f> {
             && !matches!(
                 op,
                 Op::Mov
-                    | Op::LoadInt
+                    | Op::LoadInt32
                     | Op::LoadInt64
-                    | Op::LoadConst
+                    | Op::LoadBits
                     | Op::RefNull
                     | Op::Select
                     | Op::GlobalGet
@@ -405,7 +405,7 @@ impl<'f> Lower<'f> {
                     | Op::JumpIfNonZero
                     | Op::BrOnNull
                     | Op::BrOnNonNull
-                    | Op::JumpTable
+                    | Op::JumpTable32
                     | Op::ReturnN
                     | Op::Unreachable
                     | Op::CallFunction
@@ -434,12 +434,12 @@ impl<'f> Lower<'f> {
                 u.uses.extend([d, a, b]);
                 u.defs.push(d);
             }
-            Op::LoadInt | Op::LoadInt64 | Op::LoadConst | Op::RefNull => u.defs.push(d),
+            Op::LoadInt32 | Op::LoadInt64 | Op::LoadBits | Op::RefNull => u.defs.push(d),
             Op::GlobalGet if self.numeric(w.imm32()).is_some() => u.defs.push(d),
             Op::GlobalSet if self.numeric(w.imm32()).is_some() => u.uses.push(d),
             Op::GlobalGet => {}
             Op::GlobalSet => u.uses.extend([d, d + 1]),
-            Op::JumpIfZero | Op::JumpIfNonZero | Op::BrOnNull | Op::BrOnNonNull | Op::JumpTable => u.uses.push(a),
+            Op::JumpIfZero | Op::JumpIfNonZero | Op::BrOnNull | Op::BrOnNonNull | Op::JumpTable32 => u.uses.push(a),
             Op::Jump | Op::JumpLong | Op::Unreachable => {}
             Op::ReturnN => u.uses.extend(a..a + b),
             Op::CallFunction | Op::CallIndirect | Op::CallRef => {
@@ -517,9 +517,9 @@ impl<'f> Lower<'f> {
         match op {
             Op::Mov => Effect::Copy(d, a),
             Op::Select => Effect::Select(d, a, b),
-            Op::LoadInt | Op::RefNull => Effect::Const(d, if op == Op::RefNull { 0 } else { u64::from(w.imm32()) }),
+            Op::LoadInt32 | Op::RefNull => Effect::Const(d, if op == Op::RefNull { 0 } else { u64::from(w.imm32()) }),
             Op::LoadInt64 => Effect::Const(d, i64::from(w.imm32().cast_signed()).cast_unsigned()),
-            Op::LoadConst => match self.f.code.constants.get(usize::try_from(w.imm32()).unwrap_or(usize::MAX)) {
+            Op::LoadBits => match self.f.code.constants.get(usize::try_from(w.imm32()).unwrap_or(usize::MAX)) {
                 Some(&Constant::Bits(v)) => Effect::Const(d, v),
                 _ => Effect::Reload(vec![d]),
             },
@@ -599,7 +599,7 @@ impl<'f> Lower<'f> {
         for &w in &self.f.code.insns {
             let Some(op) = w.op() else { continue };
             match op {
-                Op::JumpIfZero | Op::JumpIfNonZero | Op::JumpTable => vote(w.a(), Ty::I32),
+                Op::JumpIfZero | Op::JumpIfNonZero | Op::JumpTable32 => vote(w.a(), Ty::I32),
                 Op::Select => vote(w.d(), Ty::I32),
                 Op::GlobalSet => {
                     if let Some(t) = self.numeric(w.imm32()) {
@@ -999,17 +999,17 @@ impl<'f> Lower<'f> {
         let t = ty.llvm();
         let bits = if ty == Ty::I32 { 31 } else { 63 };
         let name = match op {
-            O::Add | O::Add64 => "add",
-            O::Sub | O::Sub64 => "sub",
-            O::Mul | O::Mul64 => "mul",
-            O::And | O::And64 => "and",
-            O::Or | O::Or64 => "or",
-            O::Xor | O::Xor64 => "xor",
-            O::Shl | O::Shl64 | O::Sar | O::Sar64 | O::Shr | O::Shr64 => {
+            O::Add32 | O::Add64 => "add",
+            O::Sub32 | O::Sub64 => "sub",
+            O::Mul32 | O::Mul64 => "mul",
+            O::And32 | O::And64 => "and",
+            O::Or32 | O::Or64 => "or",
+            O::Xor32 | O::Xor64 => "xor",
+            O::Shl32 | O::Shl64 | O::Sar32 | O::Sar64 | O::Shr32 | O::Shr64 => {
                 let s = self.masked(b, ty, bits);
                 let name = match op {
-                    O::Shl | O::Shl64 => "shl",
-                    O::Sar | O::Sar64 => "ashr",
+                    O::Shl32 | O::Shl64 => "shl",
+                    O::Sar32 | O::Sar64 => "ashr",
                     _ => "lshr",
                 };
                 return self.val(&format!("llvm.{name} {a}, {s} : {t}"));
@@ -1072,15 +1072,15 @@ impl<'f> Lower<'f> {
     fn cmp_pred(op: Op) -> &'static str {
         use Op as O;
         match op {
-            O::Seq | O::Seq64 | O::RefEq => "eq",
-            O::Sne | O::Sne64 => "ne",
-            O::Slt | O::Slt64 => "slt",
+            O::Seq32 | O::Seq64 | O::RefEq => "eq",
+            O::Sne32 | O::Sne64 => "ne",
+            O::Slt32 | O::Slt64 => "slt",
             O::SltU | O::SltU64 => "ult",
-            O::Sgt | O::Sgt64 => "sgt",
+            O::Sgt32 | O::Sgt64 => "sgt",
             O::SgtU | O::SgtU64 => "ugt",
-            O::Sle | O::Sle64 => "sle",
+            O::Sle32 | O::Sle64 => "sle",
             O::SleU | O::SleU64 => "ule",
-            O::Sge | O::Sge64 => "sge",
+            O::Sge32 | O::Sge64 => "sge",
             _ => "uge",
         }
     }
@@ -1197,19 +1197,21 @@ impl<'f> Lower<'f> {
         let b = if r == Arg::Reg { self.read(w.b(), ot) } else { String::new() };
         let t = ot.llvm();
         let v = match op {
-            O::Add | O::Sub | O::Mul | O::And | O::Or | O::Xor | O::Shl | O::Sar | O::Shr | O::Rotl | O::Rotr | O::DivS | O::DivU | O::RemS | O::RemU => self.int_bin(op, &a, &b, Ty::I32),
+            O::Add32 | O::Sub32 | O::Mul32 | O::And32 | O::Or32 | O::Xor32 | O::Shl32 | O::Sar32 | O::Shr32 | O::Rotl | O::Rotr | O::DivS | O::DivU | O::RemS | O::RemU => {
+                self.int_bin(op, &a, &b, Ty::I32)
+            }
             O::Add64 | O::Sub64 | O::Mul64 | O::And64 | O::Or64 | O::Xor64 | O::Shl64 | O::Sar64 | O::Shr64 | O::Rotl64 | O::Rotr64 | O::DivS64 | O::DivU64 | O::RemS64 | O::RemU64 => {
                 self.int_bin(op, &a, &b, Ty::I64)
             }
-            O::Seq
-            | O::Sne
-            | O::Slt
+            O::Seq32
+            | O::Sne32
+            | O::Slt32
             | O::SltU
-            | O::Sgt
+            | O::Sgt32
             | O::SgtU
-            | O::Sle
+            | O::Sle32
             | O::SleU
-            | O::Sge
+            | O::Sge32
             | O::SgeU
             | O::Seq64
             | O::Sne64
@@ -1341,7 +1343,7 @@ impl<'f> Lower<'f> {
                 let v = self.read(a, t);
                 self.write(d, &v, t, t);
             }
-            O::Mov | O::LoadInt | O::LoadInt64 | O::LoadConst | O::RefNull if !matches!(self.effect(pc), Effect::Reload(_)) => {
+            O::Mov | O::LoadInt32 | O::LoadInt64 | O::LoadBits | O::RefNull if !matches!(self.effect(pc), Effect::Reload(_)) => {
                 let e = self.effect(pc);
                 let mut st = core::mem::take(&mut self.st);
                 self.apply(&e, &mut st);
@@ -1377,7 +1379,7 @@ impl<'f> Lower<'f> {
                 let c = self.icmp(p, &x, &z, ty);
                 self.branch(&c, at(i64::from(w.off())), pc);
             }
-            O::JumpTable => {
+            O::JumpTable32 => {
                 let Some(Constant::JumpTable(cases)) = self.f.code.constants.get(usize::from(b)).cloned() else { return Err(Refused("a jump table".into())) };
                 let x = self.read(a, Ty::I32);
                 // Runs of equal targets over 0..len; anything else falls through.
@@ -1643,7 +1645,7 @@ impl<'f> Lower<'f> {
             loop {
                 self.op(p)?;
                 let op = self.insn(p).op();
-                let ends = !op.is_some_and(falls) || !targets(self.f, p).is_empty() || op == Some(Op::JumpTable);
+                let ends = !op.is_some_and(falls) || !targets(self.f, p).is_empty() || op == Some(Op::JumpTable32);
                 if ends {
                     break;
                 }

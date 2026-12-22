@@ -3,7 +3,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc, Tier as InsnTier};
+use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc};
 use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
@@ -2157,11 +2157,11 @@ impl<'e, 'p> Builder<'e, 'p> {
     /// The JS binary operation of an arithmetic instruction.
     fn binary_op(op: Bc) -> Option<BinaryOp> {
         Some(match op {
-            Bc::Add | Bc::AddImm | Bc::FAdd => BinaryOp::Add,
-            Bc::Sub | Bc::FSub => BinaryOp::Sub,
-            Bc::Mul | Bc::FMul => BinaryOp::Mul,
-            Bc::Div | Bc::FDiv => BinaryOp::Div,
-            Bc::Mod | Bc::FRem => BinaryOp::Rem,
+            Bc::Add | Bc::AddImm => BinaryOp::Add,
+            Bc::Sub => BinaryOp::Sub,
+            Bc::Mul => BinaryOp::Mul,
+            Bc::Div => BinaryOp::Div,
+            Bc::Mod => BinaryOp::Rem,
             Bc::Exp => BinaryOp::Exp,
             Bc::And | Bc::AndImm => BinaryOp::BitAnd,
             Bc::Or | Bc::OrImm => BinaryOp::BitOr,
@@ -2176,16 +2176,16 @@ impl<'e, 'p> Builder<'e, 'p> {
     /// A comparison: what it compares, and whether its result is negated.
     fn compare_op(op: Bc) -> Option<(CompareOp, bool)> {
         Some(match op {
-            Bc::Seq | Bc::JumpIfEq | Bc::JumpIfEqImm | Bc::FEq | Bc::JumpIfFEq => (CompareOp::StrictEq, false),
-            Bc::Sne | Bc::JumpIfNe | Bc::JumpIfNeImm | Bc::FNe | Bc::JumpIfFNe => (CompareOp::StrictEq, true),
+            Bc::Seq | Bc::JumpIfEq | Bc::JumpIfEqImm => (CompareOp::StrictEq, false),
+            Bc::Sne | Bc::JumpIfNe | Bc::JumpIfNeImm => (CompareOp::StrictEq, true),
             Bc::LooseEq => (CompareOp::Eq, false),
-            Bc::Slt | Bc::JumpIfLt | Bc::JumpIfLtImm | Bc::FLt | Bc::JumpIfFLt => (CompareOp::Lt, false),
+            Bc::Slt | Bc::JumpIfLt | Bc::JumpIfLtImm => (CompareOp::Lt, false),
             Bc::JumpIfNotLt | Bc::JumpIfNotLtImm => (CompareOp::Lt, true),
-            Bc::Sle | Bc::JumpIfLe | Bc::JumpIfLeImm | Bc::FLe | Bc::JumpIfFLe => (CompareOp::Le, false),
+            Bc::Sle | Bc::JumpIfLe | Bc::JumpIfLeImm => (CompareOp::Le, false),
             Bc::JumpIfNotLe | Bc::JumpIfNotLeImm => (CompareOp::Le, true),
-            Bc::Sgt | Bc::JumpIfGt | Bc::JumpIfGtImm | Bc::FGt | Bc::JumpIfFGt => (CompareOp::Gt, false),
+            Bc::Sgt | Bc::JumpIfGt | Bc::JumpIfGtImm => (CompareOp::Gt, false),
             Bc::JumpIfNotGt | Bc::JumpIfNotGtImm => (CompareOp::Gt, true),
-            Bc::Sge | Bc::JumpIfGe | Bc::JumpIfGeImm | Bc::FGe | Bc::JumpIfFGe => (CompareOp::Ge, false),
+            Bc::Sge | Bc::JumpIfGe | Bc::JumpIfGeImm => (CompareOp::Ge, false),
             Bc::JumpIfNotGe | Bc::JumpIfNotGeImm => (CompareOp::Ge, true),
             _ => return None,
         })
@@ -2222,9 +2222,6 @@ impl<'e, 'p> Builder<'e, 'p> {
     /// named, so the state is only the registers.
     fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, w: Insn) -> R<Flow> {
         let Some(op) = w.op() else { return Err(Reject::Unsupported) };
-        if w.tier() == InsnTier::Raw {
-            return Err(Reject::Unsupported);
-        }
         let (d, a, b) = (w.d(), w.a(), w.b());
         let target = |off: i64| Cfg::at(pc, off);
         let branch_to = target(i64::from(w.off()));
@@ -2252,7 +2249,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let v = self.word(bits);
                 Self::set_reg(st, d, v)?;
             }
-            Bc::Add | Bc::Sub | Bc::Mul | Bc::Div | Bc::Mod | Bc::Exp | Bc::And | Bc::Or | Bc::Xor | Bc::Shl | Bc::Sar | Bc::Shr | Bc::FAdd | Bc::FSub | Bc::FMul | Bc::FDiv | Bc::FRem => {
+            Bc::Add | Bc::Sub | Bc::Mul | Bc::Div | Bc::Mod | Bc::Exp | Bc::And | Bc::Or | Bc::Xor | Bc::Shl | Bc::Sar | Bc::Shr => {
                 let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
                 let bin = Self::binary_op(op).ok_or(Reject::Unsupported)?;
                 let generic = self.hint(act.id, pc) & HINT_GENERIC != 0;
@@ -2299,28 +2296,13 @@ impl<'e, 'p> Builder<'e, 'p> {
                 };
                 Self::set_reg(st, d, v)?;
             }
-            Bc::Seq | Bc::Sne | Bc::LooseEq | Bc::Slt | Bc::Sle | Bc::Sgt | Bc::Sge | Bc::FEq | Bc::FNe | Bc::FLt | Bc::FLe | Bc::FGt | Bc::FGe => {
+            Bc::Seq | Bc::Sne | Bc::LooseEq | Bc::Slt | Bc::Sle | Bc::Sgt | Bc::Sge => {
                 let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
                 let v = self.comparison(act, st, cmp, negate, l, r, pc)?;
                 Self::set_reg(st, d, v)?;
             }
-            Bc::JumpIfEq
-            | Bc::JumpIfNe
-            | Bc::JumpIfLt
-            | Bc::JumpIfLe
-            | Bc::JumpIfGt
-            | Bc::JumpIfGe
-            | Bc::JumpIfFEq
-            | Bc::JumpIfFNe
-            | Bc::JumpIfFLt
-            | Bc::JumpIfFLe
-            | Bc::JumpIfFGt
-            | Bc::JumpIfFGe
-            | Bc::JumpIfNotLt
-            | Bc::JumpIfNotLe
-            | Bc::JumpIfNotGt
-            | Bc::JumpIfNotGe => {
+            Bc::JumpIfEq | Bc::JumpIfNe | Bc::JumpIfLt | Bc::JumpIfLe | Bc::JumpIfGt | Bc::JumpIfGe | Bc::JumpIfNotLt | Bc::JumpIfNotLe | Bc::JumpIfNotGt | Bc::JumpIfNotGe => {
                 let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
                 // A negated compare branches on the compare being false: no `not`.
