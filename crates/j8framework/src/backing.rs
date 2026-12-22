@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 use core::time::Duration;
 use std::sync::OnceLock;
 
-pub(crate) mod waiters;
 pub(crate) mod wait_async;
+pub(crate) mod waiters;
 pub use waiters::WaitResult;
 
 use crate::{Error, Termination};

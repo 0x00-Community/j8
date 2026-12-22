@@ -51,22 +51,86 @@ const INCREMENT_MAX: u32 = 5000;
 const INCREMENTS: [u32; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
 const CURRENCY_DIGITS: u32 = 2;
 const CURRENCY_EXCEPTIONS: [(&str, u32); 26] = [
-    ("BHD", 3), ("BIF", 0), ("CLF", 4), ("CLP", 0), ("DJF", 0), ("GNF", 0), ("IQD", 3), ("ISK", 0), ("JOD", 3), ("JPY", 0), ("KMF", 0), ("KRW", 0),
-    ("KWD", 3), ("LYD", 3), ("OMR", 3), ("PYG", 0), ("RWF", 0), ("TND", 3), ("UGX", 0), ("UYI", 0), ("UYW", 4), ("VND", 0), ("VUV", 0), ("XAF", 0),
-    ("XOF", 0), ("XPF", 0),
+    ("BHD", 3),
+    ("BIF", 0),
+    ("CLF", 4),
+    ("CLP", 0),
+    ("DJF", 0),
+    ("GNF", 0),
+    ("IQD", 3),
+    ("ISK", 0),
+    ("JOD", 3),
+    ("JPY", 0),
+    ("KMF", 0),
+    ("KRW", 0),
+    ("KWD", 3),
+    ("LYD", 3),
+    ("OMR", 3),
+    ("PYG", 0),
+    ("RWF", 0),
+    ("TND", 3),
+    ("UGX", 0),
+    ("UYI", 0),
+    ("UYW", 4),
+    ("VND", 0),
+    ("VUV", 0),
+    ("XAF", 0),
+    ("XOF", 0),
+    ("XPF", 0),
 ];
 const SANCTIONED_UNITS: [&str; 45] = [
-    "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", "fluid-ounce", "foot", "gallon", "gigabit", "gigabyte", "gram",
-    "hectare", "hour", "inch", "kilobit", "kilobyte", "kilogram", "kilometer", "liter", "megabit", "megabyte", "meter", "microsecond", "mile",
-    "mile-scandinavian", "milliliter", "millimeter", "millisecond", "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound",
-    "second", "stone", "terabit", "terabyte", "week", "yard", "year",
+    "acre",
+    "bit",
+    "byte",
+    "celsius",
+    "centimeter",
+    "day",
+    "degree",
+    "fahrenheit",
+    "fluid-ounce",
+    "foot",
+    "gallon",
+    "gigabit",
+    "gigabyte",
+    "gram",
+    "hectare",
+    "hour",
+    "inch",
+    "kilobit",
+    "kilobyte",
+    "kilogram",
+    "kilometer",
+    "liter",
+    "megabit",
+    "megabyte",
+    "meter",
+    "microsecond",
+    "mile",
+    "mile-scandinavian",
+    "milliliter",
+    "millimeter",
+    "millisecond",
+    "minute",
+    "month",
+    "nanosecond",
+    "ounce",
+    "percent",
+    "petabyte",
+    "pound",
+    "second",
+    "stone",
+    "terabit",
+    "terabyte",
+    "week",
+    "yard",
+    "year",
 ];
 const DECIMAL_MAX_FRACTION: u32 = 3;
 const COMPACT_MAX_SIGNIFICANT: u32 = 2;
 
 const NUMBERING_SYSTEMS: [&str; 26] = [
-    "adlm", "arab", "arabext", "beng", "cakm", "deva", "fullwide", "gujr", "guru", "hanidec", "khmr", "knda", "laoo", "latn", "mlym", "mong", "mtei",
-    "mymr", "nkoo", "olck", "orya", "tamldec", "telu", "thai", "tibt", "vaii",
+    "adlm", "arab", "arabext", "beng", "cakm", "deva", "fullwide", "gujr", "guru", "hanidec", "khmr", "knda", "laoo", "latn", "mlym", "mong", "mtei", "mymr", "nkoo", "olck", "orya", "tamldec",
+    "telu", "thai", "tibt", "vaii",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -482,11 +546,13 @@ impl NumberFormat {
                 let mut cprefs = CompactDecimalFormatterPreferences::from(&Locale::from(locale.id.clone()));
                 cprefs.numbering_system = prefs.numbering_system;
                 let copts = CompactDecimalFormatterOptions::from(strategy);
-                Some(match display {
-                    CompactDisplay::Short => CompactDecimalFormatter::try_new_short(cprefs, copts),
-                    CompactDisplay::Long => CompactDecimalFormatter::try_new_long(cprefs, copts),
-                }
-                .map_err(failed)?)
+                Some(
+                    match display {
+                        CompactDisplay::Short => CompactDecimalFormatter::try_new_short(cprefs, copts),
+                        CompactDisplay::Long => CompactDecimalFormatter::try_new_long(cprefs, copts),
+                    }
+                    .map_err(failed)?,
+                )
             }
         };
         Ok(Self { decimal, exponent, compact, settings })
@@ -666,11 +732,21 @@ impl NumberFormat {
             };
         }
         let payload = first_loaded!(
-            UnitsNamesDurationCoreV1, UnitsNamesDurationExtendedV1, UnitsNamesDurationOutlierV1,
-            UnitsNamesLengthCoreV1, UnitsNamesLengthExtendedV1, UnitsNamesLengthOutlierV1,
-            UnitsNamesMassCoreV1, UnitsNamesMassExtendedV1, UnitsNamesMassOutlierV1,
-            UnitsNamesVolumeCoreV1, UnitsNamesVolumeExtendedV1, UnitsNamesVolumeOutlierV1,
-            UnitsNamesAreaCoreV1, UnitsNamesAreaExtendedV1, UnitsNamesAreaOutlierV1
+            UnitsNamesDurationCoreV1,
+            UnitsNamesDurationExtendedV1,
+            UnitsNamesDurationOutlierV1,
+            UnitsNamesLengthCoreV1,
+            UnitsNamesLengthExtendedV1,
+            UnitsNamesLengthOutlierV1,
+            UnitsNamesMassCoreV1,
+            UnitsNamesMassExtendedV1,
+            UnitsNamesMassOutlierV1,
+            UnitsNamesVolumeCoreV1,
+            UnitsNamesVolumeExtendedV1,
+            UnitsNamesVolumeOutlierV1,
+            UnitsNamesAreaCoreV1,
+            UnitsNamesAreaExtendedV1,
+            UnitsNamesAreaOutlierV1
         )?;
         let rules = icu_plurals::PluralRules::try_new_cardinal(icu_plurals::PluralRulesPreferences::from(&locale)).ok()?;
         let operands = match x {
@@ -706,11 +782,8 @@ impl Settings {
         let o = a.object();
         let text = |a: &mut Scope<'scope, '_>, s: &str| -> Value<'scope> { a.string(s).into() };
         let d = &self.digits;
-        let mut fields: alloc::vec::Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", text(a, &self.locale)),
-            ("numberingSystem", text(a, &self.numbering_system)),
-            ("style", text(a, self.style.name())),
-        ];
+        let mut fields: alloc::vec::Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", text(a, &self.locale)), ("numberingSystem", text(a, &self.numbering_system)), ("style", text(a, self.style.name())),];
         if let Some((code, display, sign)) = &self.currency {
             fields.push(("currency", text(a, code)));
             fields.push(("currencyDisplay", text(a, display.name())));
@@ -776,7 +849,6 @@ impl NumberFormats {
         let settings = Self::with(a, this, "Intl.NumberFormat.prototype.resolvedOptions", |n| n.settings.clone())?;
         settings.resolved(a)
     }
-
 
     pub(crate) fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, x: &Numeric, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let nf = NumberFormat::new(a, args.at(0), args.at(1))?;

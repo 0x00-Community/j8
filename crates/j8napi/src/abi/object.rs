@@ -4,8 +4,8 @@ use core::ffi::{c_char, c_void};
 
 use j8framework::{Descriptor, Integrity, JsObject, PropertyKey, SymbolData, Value};
 
-use crate::convert::Name;
 use crate::convert::Ffi;
+use crate::convert::Name;
 use crate::{Attributes, Callback, Env, Finalize, Finalizer, Handle, KeyConversion, KeyFilter, KeyMode, PropertyDescriptor, Status, TypeTag, napi};
 
 struct Wrapped {
@@ -51,11 +51,7 @@ pub struct Reference<'e> {
 
 impl Env<'_> {
     pub fn define<'scope>(&self, a: &mut j8framework::Scope<'scope, '_>, target: JsObject<'scope>, p: &PropertyDescriptor) -> Result<(), Status> {
-        let name: Name<'scope> = if p.utf8name.is_null() {
-            self.name(p.name)?
-        } else {
-            Name::Str(a.string(&Ffi::utf8(p.utf8name, crate::AUTO_LENGTH)?))
-        };
+        let name: Name<'scope> = if p.utf8name.is_null() { self.name(p.name)? } else { Name::Str(a.string(&Ffi::utf8(p.utf8name, crate::AUTO_LENGTH)?)) };
         let label = match &name {
             Name::Str(s) => alloc::string::String::from(&***s),
             Name::Sym(_) => alloc::string::String::new(),
@@ -63,7 +59,13 @@ impl Env<'_> {
         let attrs = p.attributes;
         let func = |cb: Callback| cb.map(|cb| self.function(a, &label, cb, p.data, false));
         let desc = if p.getter.is_some() || p.setter.is_some() {
-            Descriptor { get: Some(func(p.getter)), set: Some(func(p.setter)), enumerable: Some(attrs.has(Attributes::ENUMERABLE)), configurable: Some(attrs.has(Attributes::CONFIGURABLE)), ..Descriptor::default() }
+            Descriptor {
+                get: Some(func(p.getter)),
+                set: Some(func(p.setter)),
+                enumerable: Some(attrs.has(Attributes::ENUMERABLE)),
+                configurable: Some(attrs.has(Attributes::CONFIGURABLE)),
+                ..Descriptor::default()
+            }
         } else {
             let value = match p.method {
                 Some(cb) => self.function(a, &label, cb, p.data, false).into(),
@@ -90,9 +92,7 @@ impl Env<'_> {
         while let Some(cur) = at {
             for k in self.js(a.own_property_keys(cur))? {
                 let Some(p) = self.js(a.get_own_property(cur, Name::from(k).key()))? else { continue };
-                let keep = (!filter.has(KeyFilter::ENUMERABLE) || p.enumerable)
-                    && (!filter.has(KeyFilter::WRITABLE) || p.writable)
-                    && (!filter.has(KeyFilter::CONFIGURABLE) || p.configurable);
+                let keep = (!filter.has(KeyFilter::ENUMERABLE) || p.enumerable) && (!filter.has(KeyFilter::WRITABLE) || p.writable) && (!filter.has(KeyFilter::CONFIGURABLE) || p.configurable);
                 let v: Value<'scope> = match k {
                     PropertyKey::String(_) if filter.has(KeyFilter::SKIP_STRINGS) => continue,
                     PropertyKey::Symbol(_) if filter.has(KeyFilter::SKIP_SYMBOLS) => continue,

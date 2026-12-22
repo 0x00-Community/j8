@@ -12,7 +12,7 @@ use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Budget, Executor, Frame, Loaded, LoadedRef, State, WasmTier, NO_IC, NO_RESULT};
+use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmTier};
 
 /// An optimizing tier.
 pub trait Tier {

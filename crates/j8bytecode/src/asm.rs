@@ -71,7 +71,12 @@ impl Field {
 /// The text form of instructions.
 pub struct Asm;
 
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, reason = "operands are packed into 16- or 32-bit fields after their range is checked; pcs are far below 2^63")]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "operands are packed into 16- or 32-bit fields after their range is checked; pcs are far below 2^63"
+)]
 impl Asm {
     /// Disassembles `code`; branch targets get labels `L<pc>`.
     pub fn print(code: &[Insn]) -> Result<String, InsnError> {

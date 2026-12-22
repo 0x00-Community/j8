@@ -5,8 +5,8 @@ use std::vec::Vec;
 use std::format;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 
@@ -221,7 +221,10 @@ impl Template {
 
     /// `llvm.func @name(%ctx: i64, %fp: i64) attributes {stencil}`, in the generic form the parser takes.
     pub fn func(name: &str, body: &str) -> String {
-        format!("  \"llvm.func\"() <{{function_type = !llvm.func<void (i64, i64)>, sym_name = \"{name}\"}}> ({{\n  ^entry(%ctx: i64, %fp: i64):\n{body}    llvm.return\n  }}) {{{}}} : () -> ()\n", Self::ATTR)
+        format!(
+            "  \"llvm.func\"() <{{function_type = !llvm.func<void (i64, i64)>, sym_name = \"{name}\"}}> ({{\n  ^entry(%ctx: i64, %fp: i64):\n{body}    llvm.return\n  }}) {{{}}} : () -> ()\n",
+            Self::ATTR
+        )
     }
 
     /// `llvm.call @callee(args) : (tys) -> result`, generic; `result` is `None` for a call that returns nothing.
@@ -264,12 +267,40 @@ pub trait Predicate: Sized + Copy + 'static {
 }
 
 impl Predicate for ICmpPredicate {
-    const ALL: &'static [Self] = &[ICmpPredicate::Eq, ICmpPredicate::Ne, ICmpPredicate::Slt, ICmpPredicate::Sle, ICmpPredicate::Sgt, ICmpPredicate::Sge, ICmpPredicate::Ult, ICmpPredicate::Ule, ICmpPredicate::Ugt, ICmpPredicate::Uge];
+    const ALL: &'static [Self] = &[
+        ICmpPredicate::Eq,
+        ICmpPredicate::Ne,
+        ICmpPredicate::Slt,
+        ICmpPredicate::Sle,
+        ICmpPredicate::Sgt,
+        ICmpPredicate::Sge,
+        ICmpPredicate::Ult,
+        ICmpPredicate::Ule,
+        ICmpPredicate::Ugt,
+        ICmpPredicate::Uge,
+    ];
     const NAMES: &'static [&'static str] = &["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"];
 }
 
 impl Predicate for FCmpPredicate {
-    const ALL: &'static [Self] = &[FCmpPredicate::False, FCmpPredicate::Oeq, FCmpPredicate::Ogt, FCmpPredicate::Oge, FCmpPredicate::Olt, FCmpPredicate::Ole, FCmpPredicate::One, FCmpPredicate::Ord, FCmpPredicate::Ueq, FCmpPredicate::Ugt, FCmpPredicate::Uge, FCmpPredicate::Ult, FCmpPredicate::Ule, FCmpPredicate::Une, FCmpPredicate::Uno, FCmpPredicate::True];
+    const ALL: &'static [Self] = &[
+        FCmpPredicate::False,
+        FCmpPredicate::Oeq,
+        FCmpPredicate::Ogt,
+        FCmpPredicate::Oge,
+        FCmpPredicate::Olt,
+        FCmpPredicate::Ole,
+        FCmpPredicate::One,
+        FCmpPredicate::Ord,
+        FCmpPredicate::Ueq,
+        FCmpPredicate::Ugt,
+        FCmpPredicate::Uge,
+        FCmpPredicate::Ult,
+        FCmpPredicate::Ule,
+        FCmpPredicate::Une,
+        FCmpPredicate::Uno,
+        FCmpPredicate::True,
+    ];
     const NAMES: &'static [&'static str] = &["false", "oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno", "true"];
 }
 

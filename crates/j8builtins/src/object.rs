@@ -1,8 +1,8 @@
-use j8framework::ValueKind;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Bound, Descriptor, Error, ErrorKind, Integrity, IterKind, JsObject, Key, ObjectData, ObjectKind, Property, PropertyKey, Slot, Value};
+use j8framework::{Bound, Descriptor, Error, ErrorKind, Integrity, IterKind, JsObject, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
@@ -477,7 +477,13 @@ impl Objects {
             && let ValueKind::Number(n) = (a.get_named(this, "length")?).kind()
         {
             {
-                let n = if n == f64::INFINITY { n } else if n == f64::NEG_INFINITY { 0.0 } else { a.to_integer_or_infinity(n.into())? };
+                let n = if n == f64::INFINITY {
+                    n
+                } else if n == f64::NEG_INFINITY {
+                    0.0
+                } else {
+                    a.to_integer_or_infinity(n.into())?
+                };
                 #[expect(clippy::cast_precision_loss, reason = "argument count is far below 2^53")]
                 let k = pre.len() as f64;
                 length = (n - k).max(0.0);

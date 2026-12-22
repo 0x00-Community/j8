@@ -10,27 +10,33 @@ use core::ptr::NonNull;
 
 use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
-use j8framework::{Scope, Closure, Code, ShapeKey, SmallStr, Collect, ContextKind, ContextName, ContextShape, ShapeId, Env, Error, ErrorKind, FuncId, FunctionInfo, ScopeLocal, Lazy, Invoke, JsEnv, JsObject, ObjectData, ObjectKind, Property, Resume, Slot, Step, Value, ValueKind};
+use j8framework::{
+    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property, Resume, Scope,
+    ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+};
 use j8lockfree::SegVec;
 
 mod cache;
 mod debug;
+mod event_loop;
 mod ic;
 mod interp;
+mod interrupt;
+mod jit;
 mod module;
 mod source;
 mod wasm;
-mod event_loop;
-mod interrupt;
-mod jit;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
-pub use wasm::{WasmExtern, WasmHost, WasmInstantiateError, WasmLinkError, WasmStore, WasmTrap, WasmValue, WasmRef, CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmThrow, WasmTypes, WebAssembly, WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
-pub use event_loop::{EventLoop, EventLoopSet, Reclaimer, Ticket, CHECK, SLICE};
+pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use wasm::{
+    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue, WebAssembly,
+};
 
 const STACK_LIMIT: usize = 10_000;
 
@@ -99,17 +105,27 @@ impl ExecutionData {
             *count += 1;
             i
         };
-        let feedback = code.insns.iter().map(|w| match w.op() {
-            Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
-            Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
-            Some(op) => match op.spec().feedback() {
-                FeedbackKind::TypeHistory => next(&mut types),
-                FeedbackKind::LoopCounter => next(&mut loops),
-                _ => NO_IC,
-            },
-            None => NO_IC,
-        }).collect();
-        let calls = code.insns.iter().enumerate().filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct))).map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default())).collect();
+        let feedback = code
+            .insns
+            .iter()
+            .map(|w| match w.op() {
+                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
+                Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
+                Some(op) => match op.spec().feedback() {
+                    FeedbackKind::TypeHistory => next(&mut types),
+                    FeedbackKind::LoopCounter => next(&mut loops),
+                    _ => NO_IC,
+                },
+                None => NO_IC,
+            })
+            .collect();
+        let calls = code
+            .insns
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)))
+            .map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default()))
+            .collect();
         let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
@@ -214,19 +230,37 @@ impl Loaded {
     }
 
     fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>) -> Self {
-        let shapes = func.code.constants.iter().enumerate().filter_map(|(index, c)| {
-            let Constant::Scope(info) = c else { return None };
-            let shape = Self::shape(info);
-            let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
-            let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
-            Some((index, id, slots))
-        }).collect();
+        let shapes = func
+            .code
+            .constants
+            .iter()
+            .enumerate()
+            .filter_map(|(index, c)| {
+                let Constant::Scope(info) = c else { return None };
+                let shape = Self::shape(info);
+                let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
+                let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
+                Some((index, id, slots))
+            })
+            .collect();
         let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
         let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
         let k = func.kind;
         use FunctionKind as F;
-        let generator = matches!(k, F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod);
-        let asynchronous = matches!(k, F::AsyncFunction | F::AsyncArrowFunction | F::AsyncConciseMethod | F::StaticAsyncConciseMethod | F::AsyncGeneratorFunction | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod);
+        let generator = matches!(
+            k,
+            F::GeneratorFunction | F::AsyncGeneratorFunction | F::ConciseGeneratorMethod | F::StaticConciseGeneratorMethod | F::AsyncConciseGeneratorMethod | F::StaticAsyncConciseGeneratorMethod
+        );
+        let asynchronous = matches!(
+            k,
+            F::AsyncFunction
+                | F::AsyncArrowFunction
+                | F::AsyncConciseMethod
+                | F::StaticAsyncConciseMethod
+                | F::AsyncGeneratorFunction
+                | F::AsyncConciseGeneratorMethod
+                | F::StaticAsyncConciseGeneratorMethod
+        );
         let class_constructor = matches!(k, F::BaseConstructor | F::DerivedConstructor | F::DefaultBaseConstructor | F::DefaultDerivedConstructor);
         let derived = matches!(k, F::DerivedConstructor | F::DefaultDerivedConstructor);
         let normal = matches!(k, F::NormalFunction);
@@ -291,16 +325,20 @@ impl Loaded {
             Some(ScopeType::ModuleScope) => ContextKind::Module,
             Some(_) => ContextKind::Block,
         };
-        let names = s.variables.iter().map(|v| ContextName {
-            name: (&*v.name).into(),
-            constant: v.mode == j8bytecode::VariableMode::Const,
-            lexical: matches!(v.mode, j8bytecode::VariableMode::Let | j8bytecode::VariableMode::Const) && v.role != j8bytecode::VariableRole::FunctionName,
-            parameter: match v.role {
-                j8bytecode::VariableRole::Parameter(p) => Some(p),
-                _ => None,
-            },
-            function_name: v.role == j8bytecode::VariableRole::FunctionName,
-        }).collect();
+        let names = s
+            .variables
+            .iter()
+            .map(|v| ContextName {
+                name: (&*v.name).into(),
+                constant: v.mode == j8bytecode::VariableMode::Const,
+                lexical: matches!(v.mode, j8bytecode::VariableMode::Let | j8bytecode::VariableMode::Const) && v.role != j8bytecode::VariableRole::FunctionName,
+                parameter: match v.role {
+                    j8bytecode::VariableRole::Parameter(p) => Some(p),
+                    _ => None,
+                },
+                function_name: v.role == j8bytecode::VariableRole::FunctionName,
+            })
+            .collect();
         ContextShape { kind, names }
     }
 }
@@ -802,7 +840,18 @@ impl Executor<'_> {
     /// arguments may already be in place (`Args::Regs` from `base + 2`); otherwise they are copied there.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     #[inline]
-    fn open<'scope>(a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, closure: Closure<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>, how: Opening<'scope>, base: usize, ret: usize) -> Frame {
+    fn open<'scope>(
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        closure: Closure<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        how: Opening<'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Frame {
         a.profiler.enter(closure.func);
         let code = &loaded.func.code;
         let receiver = match this.kind() {
@@ -847,7 +896,15 @@ impl Executor<'_> {
         usize::from(slot).saturating_sub(Context::MIN_SLOTS as usize)
     }
 
-    fn resolve<'a, 'scope>(&self, a: &mut Scope<'scope, '_>, regs: &[Value<'scope>], mut callee: Value<'scope>, mut this: Value<'scope>, args: Args<'a, 'scope>, level: usize) -> Result<Callee<'a, 'scope>, Error> {
+    fn resolve<'a, 'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        regs: &[Value<'scope>],
+        mut callee: Value<'scope>,
+        mut this: Value<'scope>,
+        args: Args<'a, 'scope>,
+        level: usize,
+    ) -> Result<Callee<'a, 'scope>, Error> {
         let mut args = Argv::Same(args);
         while let ValueKind::Object(o) = callee.kind() {
             let step = if let Some(c) = o.closure() {
@@ -917,7 +974,18 @@ impl Executor<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "the parts of a construction, and whether it comes straight from the interpreter")]
-    fn prepare<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, mut callee: Value<'scope>, mut args: Vec<Value<'scope>>, mut new_target: Value<'scope>, level: usize, base: usize, ret: usize, dispatched: bool) -> Result<Prepared<'scope>, Error> {
+    fn prepare<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        mut callee: Value<'scope>,
+        mut args: Vec<Value<'scope>>,
+        mut new_target: Value<'scope>,
+        level: usize,
+        base: usize,
+        ret: usize,
+        dispatched: bool,
+    ) -> Result<Prepared<'scope>, Error> {
         while let ValueKind::Object(o) = callee.kind() {
             let step = match &o.borrow().kind {
                 ObjectKind::Function(c) => CallStep::Closure(*c),
@@ -1074,7 +1142,9 @@ impl Executor<'_> {
                 let mut flags = [0u8; REGEXP_FLAGS.len()];
                 let mut n = 0;
                 for (c, b) in REGEXP_FLAGS {
-                    if bits & b != 0 && let Some(f) = flags.get_mut(n) {
+                    if bits & b != 0
+                        && let Some(f) = flags.get_mut(n)
+                    {
                         *f = c;
                         n += 1;
                     }
@@ -1313,7 +1383,9 @@ impl Executor<'_> {
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}"))),
+            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
+                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
+            }
             _ => Ok(()),
         }
     }
@@ -1364,7 +1436,9 @@ impl Executor<'_> {
                 (g.get_own(a.mc, name), !g.non_extensible())
             };
             match existing {
-                Some(p) if d.function.is_some() && !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}"))),
+                Some(p) if d.function.is_some() && !p.configurable && !(p.writable && p.enumerable && matches!(p.slot, Slot::Data(_))) => {
+                    return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")));
+                }
                 None if !extensible => return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
                 _ => {}
             }
@@ -1664,7 +1738,16 @@ impl Executor<'_> {
         }
     }
 
-    fn call_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>, base: usize, ret: usize) -> Result<Flow<'scope>, Error> {
+    fn call_from<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         match self.resolve(a, &st.regs, callee, this, args, level)? {
             Callee::Closure { closure, callee, this, args } => {
@@ -1681,7 +1764,16 @@ impl Executor<'_> {
 
     /// Constructs `callee` with the window at `base`; the result goes to `ret`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a construction")]
-    fn construct_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, args: Vec<Value<'scope>>, new_target: Value<'scope>, base: usize, ret: usize) -> Result<Flow<'scope>, Error> {
+    fn construct_from<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        callee: Value<'scope>,
+        args: Vec<Value<'scope>>,
+        new_target: Value<'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
@@ -1930,10 +2022,16 @@ impl Executor<'_> {
         }
         match rt {
             Runtime::DeclareGlobals => {
-                let decls = loaded.func.code.constants.iter().find_map(|c| match c {
-                    Constant::Declarations(d) => Some(d.clone()),
-                    _ => None,
-                }).unwrap_or_default();
+                let decls = loaded
+                    .func
+                    .code
+                    .constants
+                    .iter()
+                    .find_map(|c| match c {
+                        Constant::Declarations(d) => Some(d.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let env = arg(1).as_object().and_then(|o| o.closure()).and_then(|c| c.env);
                 self.declare_globals(a, loaded.base, env, &decls)?;
                 Ok(Value::Undefined)
@@ -1966,13 +2064,21 @@ impl Executor<'_> {
                 Ok(Value::Symbol(a.private_name(&desc)))
             }
             Runtime::CreatePrivateAccessors => Ok(ObjectData { kind: ObjectKind::AccessorPair { get: arg(0).as_object(), set: arg(1).as_object() }, ..ObjectData::default() }.alloc(a.mc).into()),
-            Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(match arg(0).as_object().map(|o| match o.borrow().kind {
-                ObjectKind::AccessorPair { get, set } => if rt == Runtime::LoadPrivateGetter { get } else { set },
-                _ => None,
-            }) {
-                Some(Some(fo)) => fo.into(),
-                _ => Value::Undefined,
-            }),
+            Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(
+                match arg(0).as_object().map(|o| match o.borrow().kind {
+                    ObjectKind::AccessorPair { get, set } => {
+                        if rt == Runtime::LoadPrivateGetter {
+                            get
+                        } else {
+                            set
+                        }
+                    }
+                    _ => None,
+                }) {
+                    Some(Some(fo)) => fo.into(),
+                    _ => Value::Undefined,
+                },
+            ),
             Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => a.super_get(arg(1), arg(2), arg(0)),
             Runtime::StoreToSuper | Runtime::StoreKeyedToSuper => {
                 a.super_set(arg(1), arg(2), arg(3), arg(0))?;
@@ -2059,7 +2165,16 @@ impl Executor<'_> {
 
     /// An execution of `closure`, called (or resumed) with `this` and `args`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
-    fn state_for<'scope>(&self, a: &mut Scope<'scope, '_>, loaded: &Loaded, closure: Closure<'scope>, callee: Value<'scope>, this: Value<'scope>, args: Args<'_, 'scope>, how: Opening<'scope>) -> State<'scope> {
+    fn state_for<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        loaded: &Loaded,
+        closure: Closure<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        how: Opening<'scope>,
+    ) -> State<'scope> {
         let mut st = self.state(a);
         let f = Self::open(a, &mut st, loaded, closure, callee, this, args, how, 0, NO_RESULT);
         st.frames.push(f);
@@ -2455,7 +2570,13 @@ impl<'p> Executor<'p> {
         Job::from(Work::Drain)
     }
 
-    pub fn resume(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, job: &mut Job<'p>, quota: &mut j8framework::Quota) -> Result<Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>, Error> {
+    pub fn resume(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        job: &mut Job<'p>,
+        quota: &mut j8framework::Quota,
+    ) -> Result<Option<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>>, Error> {
         let mut budget = Some(quota.left());
         let done = isolate.enter(cx, self, |a| self.advance(a, job, &mut budget));
         quota.spend(quota.left() - budget.unwrap_or(0));
@@ -2608,15 +2729,31 @@ impl<'p> Executor<'p> {
         Ok(())
     }
 
-    pub fn eval(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn eval(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         self.run_to_end(isolate, cx, src, j8framework::ScriptKind::Classic)
     }
 
-    pub fn eval_module(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn eval_module(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         self.run_to_end(isolate, cx, src, j8framework::ScriptKind::Module)
     }
 
-    pub fn run_to_end(&self, isolate: &mut j8framework::Isolate<'p>, cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>, src: &j8framework::Source<'_>, kind: j8framework::ScriptKind) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
+    pub fn run_to_end(
+        &self,
+        isolate: &mut j8framework::Isolate<'p>,
+        cx: &j8framework::ScopeGlobal<'p, j8framework::ContextBrand>,
+        src: &j8framework::Source<'_>,
+        kind: j8framework::ScriptKind,
+    ) -> Result<j8framework::ScopeGlobal<'p, j8framework::ValueBrand>, Error> {
         let mut job = self.start(src, kind)?;
         loop {
             if let Some(g) = self.resume(isolate, cx, &mut job, &mut j8framework::Quota::from(Self::SLICE))? {

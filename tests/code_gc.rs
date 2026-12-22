@@ -1,6 +1,6 @@
 use j8builtins::Builtins;
 use j8executor::Executor;
-use j8framework::{CreateParams, Isolate, ContextBrand, ScopeGlobal, Source};
+use j8framework::{ContextBrand, CreateParams, Isolate, ScopeGlobal, Source};
 use j8platform::DefaultPlatform;
 
 const FUNCTIONS: usize = 200;
@@ -13,9 +13,7 @@ const SUM: f64 = 39_800.0;
 
 fn number<'p>(isolate: &mut Isolate<'p>, executor: &Executor<'p>, cx: &ScopeGlobal<'p, ContextBrand>, text: &str) -> f64 {
     let g = executor.eval(isolate, cx, &Source { text, file: "code_gc.js" }).expect("runs");
-    isolate.enter(cx, executor, |a| {
-        a.local(&g).as_number().expect("a number")
-    })
+    isolate.enter(cx, executor, |a| a.local(&g).as_number().expect("a number"))
 }
 
 fn moves_and_frees_code(tiered: bool) {

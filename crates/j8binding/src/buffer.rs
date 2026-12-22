@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use j8framework::{Scope, Backing, BufferData, Error, ErrorKind, JsObject, ObjectData, ObjectKind, SharedMemory, Value};
+use j8framework::{Backing, BufferData, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Scope, SharedMemory, Value};
 
 use crate::{FromJs, IntoJs};
 

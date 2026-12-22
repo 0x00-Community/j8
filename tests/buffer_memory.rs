@@ -66,7 +66,10 @@ fn discarded_buffers_are_collected_and_given_back() {
 fn buffers_past_the_limit_throw_a_range_error() {
     for jit in [false, true] {
         with_loop(jit, Some(LIMIT), |js| {
-            let r = run(js, "globalThis.keep = []; try { for (let i = 0; i < 30; i++) keep.push(new ArrayBuffer(120 * 2 ** 20)); globalThis.result = 'ok' } catch (e) { globalThis.result = e.name + ': ' + e.message }");
+            let r = run(
+                js,
+                "globalThis.keep = []; try { for (let i = 0; i < 30; i++) keep.push(new ArrayBuffer(120 * 2 ** 20)); globalThis.result = 'ok' } catch (e) { globalThis.result = e.name + ': ' + e.message }",
+            );
             assert!(r.is_ok(), "jit {jit}: the script goes on: {:?}", r.err());
             assert_eq!(read(js, "result"), "RangeError: Array buffer allocation failed", "jit {jit}");
             let kept: usize = read(js, "keep.length").parse().expect("a count");
@@ -157,7 +160,10 @@ fn objects_keep_their_limit_beside_room_for_buffers() {
         let pool = Arc::new(AtomicUsize::new(GIB));
         with_loop(jit, Some(64 * MIB), |js| {
             js.set_heap_room(Some(from_pool(&pool)));
-            let r = run(js, "globalThis.big = new ArrayBuffer(300 * 2 ** 20); new Uint8Array(big).fill(1); globalThis.objects = []; for (let i = 0; i < 200; i++) objects.push(new Array(10000).fill(i)); globalThis.done = 'yes'");
+            let r = run(
+                js,
+                "globalThis.big = new ArrayBuffer(300 * 2 ** 20); new Uint8Array(big).fill(1); globalThis.objects = []; for (let i = 0; i < 200; i++) objects.push(new Array(10000).fill(i)); globalThis.done = 'yes'",
+            );
             assert!(r.is_ok(), "jit {jit}: 32 MB of objects fit the 64 MiB limit beside a 300 MiB buffer: {:?}", r.err());
             assert_eq!(read(js, "done + ' ' + big.byteLength + ' ' + objects.length"), "yes 314572800 200", "jit {jit}");
             assert!(pool.load(Ordering::SeqCst) <= GIB - 300 * MIB, "jit {jit}: the buffer's room came from the pool");

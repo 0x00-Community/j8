@@ -109,12 +109,10 @@ fn breakpoint_steps_scopes_and_evaluation() {
     let bp = session.breakpoint(&executor, "main.js", 7, 0).expect("a debugger is attached");
     assert_eq!(bp.location, None, "the script is not loaded yet");
     assert_eq!(session.run(&executor, SCRIPT, "main.js"), Ok(String::from("30")));
-    assert_eq!(recorder.pauses(), [
-        "breakpoint 1 | main:7 | 2 | x=1,y=undefined | 42",
-        "step | add:2 | 3 | a=1,b=2,sum=undefined | 2",
-        "step | add:3 | 3 | a=1,b=2,sum=3 | 3",
-        "step | main:8 | 2 | x=1,y=3 | 3",
-    ]);
+    assert_eq!(
+        recorder.pauses(),
+        ["breakpoint 1 | main:7 | 2 | x=1,y=undefined | 42", "step | add:2 | 3 | a=1,b=2,sum=undefined | 2", "step | add:3 | 3 | a=1,b=2,sum=3 | 3", "step | main:8 | 2 | x=1,y=3 | 3",]
+    );
 }
 
 #[test]
@@ -165,11 +163,14 @@ fn exceptions_pause_by_mode() {
     assert!(session.run(&executor, script, "uncaught.js").is_err());
     executor.pause_on_exceptions(PauseOnExceptions::All);
     assert!(session.run(&executor, script, "all.js").is_err());
-    assert_eq!(recorder.pauses(), [
-        "exception Error: finally uncaught=true | boom:1 | 2 | m=finally | ",
-        "exception Error: caught uncaught=false | boom:1 | 2 | m=caught | ",
-        "exception Error: finally uncaught=true | boom:1 | 2 | m=finally | ",
-    ]);
+    assert_eq!(
+        recorder.pauses(),
+        [
+            "exception Error: finally uncaught=true | boom:1 | 2 | m=finally | ",
+            "exception Error: caught uncaught=false | boom:1 | 2 | m=caught | ",
+            "exception Error: finally uncaught=true | boom:1 | 2 | m=finally | ",
+        ]
+    );
 }
 
 #[test]
@@ -181,10 +182,7 @@ fn an_exception_through_a_native_pauses_once() {
     executor.pause_on_exceptions(PauseOnExceptions::All);
     let script = "try { [1].forEach(() => { throw new Error('inner'); }); } catch (e) {}\n[2].forEach(() => { throw new Error('outer'); });\n";
     assert!(session.run(&executor, script, "native.js").is_err());
-    assert_eq!(recorder.pauses(), [
-        "exception Error: inner uncaught=false | :1 | 2 |  | ",
-        "exception Error: outer uncaught=true | :2 | 2 |  | ",
-    ]);
+    assert_eq!(recorder.pauses(), ["exception Error: inner uncaught=false | :1 | 2 |  | ", "exception Error: outer uncaught=true | :2 | 2 |  | ",]);
 }
 
 #[test]

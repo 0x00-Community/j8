@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use icu_locale_core::Locale;
@@ -204,5 +204,4 @@ impl Segmenters {
         }
         Ok(o.into())
     }
-
 }

@@ -110,7 +110,10 @@ fn code_that_cannot_collect_yet_answers_once_it_can() {
         std::thread::scope(|threads| {
             let inside = threads.spawn(|| {
                 js.enter(|a| {
-                    let r = a.eval_code("let held = []; for (let i = 0; i < 6; i++) held.push(new ArrayBuffer(100 * 2 ** 20)); held = null; const end = Date.now() + 1500; while (Date.now() < end); 1", CodeKind::Eval);
+                    let r = a.eval_code(
+                        "let held = []; for (let i = 0; i < 6; i++) held.push(new ArrayBuffer(100 * 2 ** 20)); held = null; const end = Date.now() + 1500; while (Date.now() < end); 1",
+                        CodeKind::Eval,
+                    );
                     assert!(r.is_ok());
                     Instant::now()
                 })

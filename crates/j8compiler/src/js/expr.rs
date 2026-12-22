@@ -1,13 +1,14 @@
 //! Expressions. `expr(e, d)` may write `d` at any point, so `d` must be a register `e` cannot read: a temporary of the
 //! caller's (or the completion register), never a variable's own register.
 
-use oxc_ast::ast::{
-    ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, BinaryExpression, BinaryOperator, ChainElement, ComputedMemberExpression, Expression, LogicalOperator, MemberExpression,
-    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, StaticMemberExpression, TemplateElement, UnaryOperator, UpdateExpression, UpdateOperator,
-};
-use oxc_span::{GetSpan, Span};
 use j8bytecode::{ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerplate, Op, Runtime};
 use j8framework::Error;
+use oxc_ast::ast::{
+    ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, BinaryExpression, BinaryOperator, ChainElement, ComputedMemberExpression, Expression,
+    LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, StaticMemberExpression, TemplateElement, UnaryOperator, UpdateExpression,
+    UpdateOperator,
+};
+use oxc_span::{GetSpan, Span};
 
 use super::Compiler;
 use super::pattern::Target;
@@ -174,7 +175,13 @@ impl<'a> Compiler<'a, '_> {
     /// Whether evaluating `e` cannot assign a variable that lives in a register.
     pub(super) fn cannot_assign(e: &Expression<'_>) -> bool {
         match e {
-            Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_) | Expression::NullLiteral(_) | Expression::BigIntLiteral(_) | Expression::Identifier(_) | Expression::ThisExpression(_) => true,
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::Identifier(_)
+            | Expression::ThisExpression(_) => true,
             Expression::ParenthesizedExpression(p) => Self::cannot_assign(&p.expression),
             Expression::UnaryExpression(u) => u.operator != UnaryOperator::Delete && Self::cannot_assign(&u.argument),
             Expression::BinaryExpression(b) => Self::cannot_assign(&b.left) && Self::cannot_assign(&b.right),
@@ -570,7 +577,10 @@ impl<'a> Compiler<'a, '_> {
                     self.set_named(d, obj, m.property.name.as_str());
                     return Ok(());
                 }
-                MemberExpression::ComputedMemberExpression(m) if Self::cannot_assign(&m.expression) && let Some(obj) = self.in_register(&m.object) => {
+                MemberExpression::ComputedMemberExpression(m)
+                    if Self::cannot_assign(&m.expression)
+                        && let Some(obj) = self.in_register(&m.object) =>
+                {
                     let mark = self.mark();
                     let key = self.value(&m.expression)?;
                     self.expr(&a.right, d)?;

@@ -1,9 +1,9 @@
 //! Classes: their scope, members, fields, private names and brands; `super`.
 
-use oxc_ast::ast::{Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey};
-use oxc_span::{GetSpan, Span};
 use j8bytecode::{ClassBoilerplate, ClassMember, Constant, MemberKind, Op, Runtime, ScopeType};
 use j8framework::Error;
+use oxc_ast::ast::{Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey};
+use oxc_span::{GetSpan, Span};
 
 use super::Compiler;
 use crate::class_info::{ClassInfo, Private};

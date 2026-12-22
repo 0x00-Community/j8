@@ -26,11 +26,17 @@ pub enum Constant {
     /// The memory argument of `mem.ld` / `mem.st` and the lane loads and stores.
     MemArg(WasmMemArg),
     /// `call.ind`: the table and the signature's type index.
-    Indirect { table: u32, ty: u32 },
+    Indirect {
+        table: u32,
+        ty: u32,
+    },
     /// A WebAssembly reference type: of `ref.null`, `ref.test`, `ref.cast`.
     RefType(WasmRefType),
     /// The source and target types of `br.cast` / `br.castfail`.
-    Cast { from: WasmRefType, to: WasmRefType },
+    Cast {
+        from: WasmRefType,
+        to: WasmRefType,
+    },
     /// A WebAssembly type index: of `struct.new`, `array.new`, ….
     Type(u32),
     AsyncIteratorSymbol,

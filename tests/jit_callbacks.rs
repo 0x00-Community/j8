@@ -49,11 +49,7 @@ const CASES: &[Case] = &[
         text: "const a = []; for (let i = 0; i < 2000; i++) a.push(i * 2); a.map((x, i, all) => x + i + all.length).reduce((s, x) => s + x, 0)",
         want: "9997000",
     },
-    Case {
-        what: "forEach writing to a captured variable",
-        text: "const a = []; for (let i = 0; i < 2000; i++) a.push(i); let s = 0; a.forEach((x) => { s += x * x; }); s",
-        want: "2664667000",
-    },
+    Case { what: "forEach writing to a captured variable", text: "const a = []; for (let i = 0; i < 2000; i++) a.push(i); let s = 0; a.forEach((x) => { s += x * x; }); s", want: "2664667000" },
     Case {
         what: "some, every, find, findIndex, findLast and findLastIndex",
         text: "const a = []; for (let i = 0; i < 2000; i++) a.push(i); let s = 0; for (let r = 0; r < 20; r++) { s += a.some((x) => x === 1500) ? 1 : 0; s += a.every((x) => x < 1999) ? 1 : 0; s += a.find((x) => x > 1000); s += a.findIndex((x) => x === 77); s += a.findLast((x) => x % 7 === 0); s += a.findLastIndex((x) => x < 10); } s",

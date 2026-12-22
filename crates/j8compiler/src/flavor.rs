@@ -1,7 +1,7 @@
 //! What kind of function is being compiled.
 
-use oxc_ast::ast::{Class, Directive, Expression, Function as AstFunction, Statement};
 use j8bytecode::FunctionKind;
+use oxc_ast::ast::{Class, Directive, Expression, Function as AstFunction, Statement};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Kind {
@@ -11,8 +11,12 @@ pub enum Kind {
     Method,
     Getter,
     Setter,
-    Constructor { derived: bool },
-    Initializer { statik: bool },
+    Constructor {
+        derived: bool,
+    },
+    Initializer {
+        statik: bool,
+    },
 }
 
 #[derive(Clone, Copy, Default)]

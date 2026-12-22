@@ -2,7 +2,7 @@
 use j8::{Class, Object, Rest};
 use j8builtins::Builtins;
 use j8executor::Executor;
-use j8framework::{Scope, CreateParams, Error, Isolate, Source, Value};
+use j8framework::{CreateParams, Error, Isolate, Scope, Source, Value};
 use j8platform::DefaultPlatform;
 
 #[derive(j8::Trace)]

@@ -9,15 +9,17 @@ pub use j8macros::{Trace, class, function, module, object};
 #[cfg(all(feature = "executor", feature = "builtins"))]
 mod runtime;
 #[cfg(all(feature = "executor", feature = "builtins"))]
-pub use runtime::{Host, HostPlatform, Runtime};
-#[cfg(all(feature = "executor", feature = "builtins"))]
 pub use j8executor::{EventLoop, EventLoopSet, Reclaimer};
+#[cfg(all(feature = "executor", feature = "builtins"))]
+pub use runtime::{Host, HostPlatform, Runtime};
 
 pub use j8binding::Glue;
 pub use j8framework as frame;
 
 #[cfg(feature = "builtins")]
 pub use j8builtins as builtins;
+#[cfg(feature = "bytecode")]
+pub use j8bytecode as bytecode;
 #[cfg(feature = "compiler")]
 pub use j8compiler as compiler;
 #[cfg(feature = "executor")]
@@ -32,5 +34,3 @@ pub use j8napi as napi;
 pub use j8platform as platform;
 #[cfg(feature = "taskqueue")]
 pub use j8taskqueue as taskqueue;
-#[cfg(feature = "bytecode")]
-pub use j8bytecode as bytecode;

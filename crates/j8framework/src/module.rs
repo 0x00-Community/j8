@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{CellRef, Collect, ScopeLocal};
 
-use crate::{Scope, Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, Key, ObjectKind, Property, PropertyKey, Slot, Value};
+use crate::{Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportName {

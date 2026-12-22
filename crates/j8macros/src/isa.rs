@@ -41,11 +41,7 @@ fn idents(e: &ExprArray) -> syn::Result<Vec<Ident>> {
 }
 
 fn one_of(id: &Ident, allowed: &[&str], what: &str) -> syn::Result<()> {
-    if allowed.iter().any(|a| id == a) {
-        Ok(())
-    } else {
-        Err(syn::Error::new_spanned(id, format!("unknown {what} `{id}`, expected one of: {}", allowed.join(", "))))
-    }
+    if allowed.iter().any(|a| id == a) { Ok(()) } else { Err(syn::Error::new_spanned(id, format!("unknown {what} `{id}`, expected one of: {}", allowed.join(", ")))) }
 }
 
 impl Spec {

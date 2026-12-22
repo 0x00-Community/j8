@@ -323,7 +323,26 @@ impl<'f> Lower<'f> {
         headers.sort_unstable();
         headers.dedup();
         let cb = Callbacks { step: f.step, call: f.call, global: f.global, indirect: f.indirect, call_ref: f.call_ref };
-        let mut me = Lower { f, n, cb, start, live: Vec::new(), entry: vec![None; insns.len() + 1], headers, slots: BTreeSet::new(), out: String::new(), vals: 0, labels: 0, traps: BTreeSet::new(), st: Vec::new(), known: BTreeMap::new(), conds: vec![None; n], pending: None, checked: Vec::new(), cells: BTreeSet::new() };
+        let mut me = Lower {
+            f,
+            n,
+            cb,
+            start,
+            live: Vec::new(),
+            entry: vec![None; insns.len() + 1],
+            headers,
+            slots: BTreeSet::new(),
+            out: String::new(),
+            vals: 0,
+            labels: 0,
+            traps: BTreeSet::new(),
+            st: Vec::new(),
+            known: BTreeMap::new(),
+            conds: vec![None; n],
+            pending: None,
+            checked: Vec::new(),
+            cells: BTreeSet::new(),
+        };
         me.cells = insns.iter().filter(|w| matches!(w.op(), Some(Op::GlobalGet | Op::GlobalSet)) && me.numeric(w.imm32()).is_some()).map(|w| w.imm32()).collect();
         me.liveness();
         me.dataflow()?;
@@ -372,7 +391,26 @@ impl<'f> Lower<'f> {
             && !self.direct_memory(op)
             && !matches!(
                 op,
-                Op::Mov | Op::LoadInt | Op::LoadInt64 | Op::LoadConst | Op::RefNull | Op::Select | Op::GlobalGet | Op::GlobalSet | Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero | Op::BrOnNull | Op::BrOnNonNull | Op::JumpTable | Op::ReturnN | Op::Unreachable | Op::CallFunction | Op::CallIndirect | Op::CallRef
+                Op::Mov
+                    | Op::LoadInt
+                    | Op::LoadInt64
+                    | Op::LoadConst
+                    | Op::RefNull
+                    | Op::Select
+                    | Op::GlobalGet
+                    | Op::GlobalSet
+                    | Op::Jump
+                    | Op::JumpLong
+                    | Op::JumpIfZero
+                    | Op::JumpIfNonZero
+                    | Op::BrOnNull
+                    | Op::BrOnNonNull
+                    | Op::JumpTable
+                    | Op::ReturnN
+                    | Op::Unreachable
+                    | Op::CallFunction
+                    | Op::CallIndirect
+                    | Op::CallRef
             )
     }
 
@@ -1101,7 +1139,11 @@ impl<'f> Lower<'f> {
                 if m - 1.0 != m { f64::from(m - 1.0) } else { f64::from(m.next_down()) }
             }
             _ => {
-                if min - 1.0 != min { min - 1.0 } else { min.next_down() }
+                if min - 1.0 != min {
+                    min - 1.0
+                } else {
+                    min.next_down()
+                }
             }
         };
         let fk = |me: &mut Self, v: f64| match from {
@@ -1134,7 +1176,13 @@ impl<'f> Lower<'f> {
         let y = self.val(&format!("llvm.select {low}, {fmin}, {y} : i1, {f}"));
         let high = self.val(&format!("llvm.fcmp \"ogt\" {y}, {fmax} : {f}"));
         let r = self.val(&format!("llvm.{conv} {y} : {f} to {}", to.llvm()));
-        let top = if signed { (1u64 << (bits - 1)) - 1 } else if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let top = if signed {
+            (1u64 << (bits - 1)) - 1
+        } else if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
         let ktop = self.k(to, top);
         self.val(&format!("llvm.select {high}, {ktop}, {r} : i1, {}", to.llvm()))
     }
@@ -1150,8 +1198,30 @@ impl<'f> Lower<'f> {
         let t = ot.llvm();
         let v = match op {
             O::Add | O::Sub | O::Mul | O::And | O::Or | O::Xor | O::Shl | O::Sar | O::Shr | O::Rotl | O::Rotr | O::DivS | O::DivU | O::RemS | O::RemU => self.int_bin(op, &a, &b, Ty::I32),
-            O::Add64 | O::Sub64 | O::Mul64 | O::And64 | O::Or64 | O::Xor64 | O::Shl64 | O::Sar64 | O::Shr64 | O::Rotl64 | O::Rotr64 | O::DivS64 | O::DivU64 | O::RemS64 | O::RemU64 => self.int_bin(op, &a, &b, Ty::I64),
-            O::Seq | O::Sne | O::Slt | O::SltU | O::Sgt | O::SgtU | O::Sle | O::SleU | O::Sge | O::SgeU | O::Seq64 | O::Sne64 | O::Slt64 | O::SltU64 | O::Sgt64 | O::SgtU64 | O::Sle64 | O::SleU64 | O::Sge64 | O::SgeU64 | O::RefEq => {
+            O::Add64 | O::Sub64 | O::Mul64 | O::And64 | O::Or64 | O::Xor64 | O::Shl64 | O::Sar64 | O::Shr64 | O::Rotl64 | O::Rotr64 | O::DivS64 | O::DivU64 | O::RemS64 | O::RemU64 => {
+                self.int_bin(op, &a, &b, Ty::I64)
+            }
+            O::Seq
+            | O::Sne
+            | O::Slt
+            | O::SltU
+            | O::Sgt
+            | O::SgtU
+            | O::Sle
+            | O::SleU
+            | O::Sge
+            | O::SgeU
+            | O::Seq64
+            | O::Sne64
+            | O::Slt64
+            | O::SltU64
+            | O::Sgt64
+            | O::SgtU64
+            | O::Sle64
+            | O::SleU64
+            | O::Sge64
+            | O::SgeU64
+            | O::RefEq => {
                 let c = self.icmp(Self::cmp_pred(op), &a, &b, ot);
                 self.bool32(&c)
             }
@@ -1248,8 +1318,12 @@ impl<'f> Lower<'f> {
                 };
                 self.val(&format!("llvm.intr.{name}({a}) : ({t}) -> {t}"))
             }
-            O::I32SConvertF32 | O::I32UConvertF32 | O::I32SConvertF64 | O::I32UConvertF64 | O::I64SConvertF32 | O::I64UConvertF32 | O::I64SConvertF64 | O::I64UConvertF64 => self.truncate(&a, ot, ty, Self::signed(op), false),
-            O::I32SConvertSatF32 | O::I32UConvertSatF32 | O::I32SConvertSatF64 | O::I32UConvertSatF64 | O::I64SConvertSatF32 | O::I64UConvertSatF32 | O::I64SConvertSatF64 | O::I64UConvertSatF64 => self.truncate(&a, ot, ty, Self::signed(op), true),
+            O::I32SConvertF32 | O::I32UConvertF32 | O::I32SConvertF64 | O::I32UConvertF64 | O::I64SConvertF32 | O::I64UConvertF32 | O::I64SConvertF64 | O::I64UConvertF64 => {
+                self.truncate(&a, ot, ty, Self::signed(op), false)
+            }
+            O::I32SConvertSatF32 | O::I32UConvertSatF32 | O::I32SConvertSatF64 | O::I32UConvertSatF64 | O::I64SConvertSatF32 | O::I64UConvertSatF32 | O::I64SConvertSatF64 | O::I64UConvertSatF64 => {
+                self.truncate(&a, ot, ty, Self::signed(op), true)
+            }
             _ => return Err(Refused(format!("{op:?} is not computed"))),
         };
         Ok((v, ty))

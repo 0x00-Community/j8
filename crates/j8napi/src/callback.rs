@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use j8framework::{Scope, Error, JsObject, NativeClosure, ObjectData, ObjectKind, Value};
+use j8framework::{Error, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, Value};
 
 use crate::{Env, Handle};
 

@@ -57,4 +57,3 @@ pub fn heap(attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as syn::ItemStruct);
     heap::expand(&attr.into(), item).unwrap_or_else(syn::Error::into_compile_error).into()
 }
-

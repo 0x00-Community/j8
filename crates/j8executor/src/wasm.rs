@@ -9,15 +9,21 @@ mod js;
 mod simd;
 mod types;
 
-pub use entity::{CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag, WasmTypes};
+pub use entity::{
+    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag,
+    WasmTypes,
+};
 use entity::{Code, Ptr};
 use gc::{Objects, WasmObject, Word};
-pub use js::WebAssembly;
-pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
-use jit::WasmJit;
-use j8bytecode::{Constant, Insn, Op, WasmCatchKind, WasmMemArg, WasmRefType, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType, WasmTableType, WasmValType};
+use j8bytecode::{
+    Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
+    WasmTableType, WasmValType,
+};
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
+use jit::WasmJit;
+pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
+pub use js::WebAssembly;
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,11 +329,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn limits_match(have: (u64, Option<u64>), want: (u64, Option<u64>)) -> bool {
-        have.0 >= want.0 && match (have.1, want.1) {
-            (_, None) => true,
-            (Some(h), Some(w)) => h <= w,
-            (None, Some(_)) => false,
-        }
+        have.0 >= want.0
+            && match (have.1, want.1) {
+                (_, None) => true,
+                (Some(h), Some(w)) => h <= w,
+                (None, Some(_)) => false,
+            }
     }
 
     fn link(&self, kind: &WasmImportKind, ext: WasmExtern<'scope>, ids: &[u32]) -> Result<(), WasmLinkError> {
@@ -338,7 +345,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             (WasmImportKind::Table(t), WasmExtern::Table(x)) => {
                 let have = x.get();
                 let size = u64::try_from(have.cells().len()).unwrap_or(0);
-                WasmValType::Ref(have.ty.element) == WasmValType::Ref(t.element).map(&canon) && have.ty.table64 == t.table64 && Self::limits_match((size, have.ty.limits.max), (t.limits.min, t.limits.max))
+                WasmValType::Ref(have.ty.element) == WasmValType::Ref(t.element).map(&canon)
+                    && have.ty.table64 == t.table64
+                    && Self::limits_match((size, have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
@@ -366,7 +375,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         let canon = |i: u32| ids[i as usize];
         let count = |k: WasmExternKind, defined: usize| module.imported(k).count() + defined;
-        let (mut funcs, mut tables, mut memories, mut globals, mut tags) = (Self::slots(module.functions.len()), Self::slots(count(WasmExternKind::Table, module.tables.len())), Self::slots(count(WasmExternKind::Memory, module.memories.len())), Self::slots(count(WasmExternKind::Global, module.globals.len())), Self::slots(count(WasmExternKind::Tag, module.tags.len())));
+        let (mut funcs, mut tables, mut memories, mut globals, mut tags) = (
+            Self::slots(module.functions.len()),
+            Self::slots(count(WasmExternKind::Table, module.tables.len())),
+            Self::slots(count(WasmExternKind::Memory, module.memories.len())),
+            Self::slots(count(WasmExternKind::Global, module.globals.len())),
+            Self::slots(count(WasmExternKind::Tag, module.tags.len())),
+        );
         let mut at = [0usize; 5];
         for &ext in imports {
             match ext {
@@ -522,11 +537,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let r = self.enter(func.get(), fp);
         let out = r.map(|()| {
             let mut at = fp;
-            ty.results.iter().map(|&t| {
-                let (v, w) = self.take(at, t);
-                at += w;
-                v
-            }).collect()
+            ty.results
+                .iter()
+                .map(|&t| {
+                    let (v, w) = self.take(at, t);
+                    at += w;
+                    v
+                })
+                .collect()
         });
         self.truncate(fp);
         let thrown = core::mem::take(&mut self.thrown);
@@ -551,11 +569,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn host(&mut self, func: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
         let ty = self.func_type(func);
         let mut at = fp;
-        let args: Vec<(u64, u128)> = ty.params.iter().map(|&t| {
-            let (v, w) = self.take(at, t);
-            at += w;
-            v
-        }).collect();
+        let args: Vec<(u64, u128)> = ty
+            .params
+            .iter()
+            .map(|&t| {
+                let (v, w) = self.take(at, t);
+                at += w;
+                v
+            })
+            .collect();
         let results = match self.host.call(self.mc, func, &ty, &args) {
             Ok(r) => r,
             Err(WasmThrow::Trap(t)) => return Err(t),
@@ -841,7 +863,19 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 [d, a, d, 0, 0, 0]
             }
-            Op::S128LoadMem | Op::S128Load8x8S | Op::S128Load8x8U | Op::S128Load16x4S | Op::S128Load16x4U | Op::S128Load32x2S | Op::S128Load32x2U | Op::S128Load8Splat | Op::S128Load16Splat | Op::S128Load32Splat | Op::S128Load64Splat | Op::S128Load32Zero | Op::S128Load64Zero => [d, a, 0, b, 0, 0],
+            Op::S128LoadMem
+            | Op::S128Load8x8S
+            | Op::S128Load8x8U
+            | Op::S128Load16x4S
+            | Op::S128Load16x4U
+            | Op::S128Load32x2S
+            | Op::S128Load32x2U
+            | Op::S128Load8Splat
+            | Op::S128Load16Splat
+            | Op::S128Load32Splat
+            | Op::S128Load64Splat
+            | Op::S128Load32Zero
+            | Op::S128Load64Zero => [d, a, 0, b, 0, 0],
             Op::S128StoreMem => [a, d, 0, b, 0, 0],
             Op::S128Load8Lane | Op::S128Load16Lane | Op::S128Load32Lane | Op::S128Load64Lane => {
                 let m = Self::memarg(code, w.b())?;
@@ -852,7 +886,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 [a, d, u64::from(m.memory), m.offset, u64::from(m.lane), 0]
             }
             Op::I8x16ReplaceLane | Op::I16x8ReplaceLane | Op::I32x4ReplaceLane | Op::I64x2ReplaceLane | Op::F32x4ReplaceLane | Op::F64x2ReplaceLane => [d, d, a, b, 0, 0],
-            Op::S128Select | Op::F32x4Qfma | Op::F32x4Qfms | Op::F64x2Qfma | Op::F64x2Qfms | Op::I8x16RelaxedLaneSelect | Op::I16x8RelaxedLaneSelect | Op::I32x4RelaxedLaneSelect | Op::I64x2RelaxedLaneSelect | Op::I32x4DotI8x16I7x16AddS => [d, a, b, d, 0, 0],
+            Op::S128Select
+            | Op::F32x4Qfma
+            | Op::F32x4Qfms
+            | Op::F64x2Qfma
+            | Op::F64x2Qfms
+            | Op::I8x16RelaxedLaneSelect
+            | Op::I16x8RelaxedLaneSelect
+            | Op::I32x4RelaxedLaneSelect
+            | Op::I64x2RelaxedLaneSelect
+            | Op::I32x4DotI8x16I7x16AddS => [d, a, b, d, 0, 0],
             _ => [d, a, b, 0, 0, 0],
         };
         simd::Vector { store: self, fp, instance }.run(op, o, k)
@@ -1092,7 +1135,29 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 Op::RefNull => self.stack[d] = 0,
                 Op::RefFunc => self.stack[d] = f.instance.funcs[w.imm32() as usize].get().map_or(0, Ptr::of),
-                Op::I32Load | Op::I64Load | Op::F32Load | Op::F64Load | Op::I32Load8S | Op::I32Load8U | Op::I32Load16S | Op::I32Load16U | Op::I64Load8S | Op::I64Load8U | Op::I64Load16S | Op::I64Load16U | Op::I64Load32S | Op::I64Load32U | Op::I32Store | Op::I64Store | Op::F32Store | Op::F64Store | Op::I32Store8 | Op::I32Store16 | Op::I64Store8 | Op::I64Store16 | Op::I64Store32 => {
+                Op::I32Load
+                | Op::I64Load
+                | Op::F32Load
+                | Op::F64Load
+                | Op::I32Load8S
+                | Op::I32Load8U
+                | Op::I32Load16S
+                | Op::I32Load16U
+                | Op::I64Load8S
+                | Op::I64Load8U
+                | Op::I64Load16S
+                | Op::I64Load16U
+                | Op::I64Load32S
+                | Op::I64Load32U
+                | Op::I32Store
+                | Op::I64Store
+                | Op::F32Store
+                | Op::F64Store
+                | Op::I32Store8
+                | Op::I32Store16
+                | Op::I64Store8
+                | Op::I64Store16
+                | Op::I64Store32 => {
                     let inst = f.instance;
                     self.access(inst, op, 0, u64::from(w.b()), d, a)?;
                 }
@@ -1147,11 +1212,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 },
             }
             // A back edge: continue a hot loop in machine code.
-            if matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero)
-                && single.is_none()
-                && self.tier.is_some()
-                && frames.last().is_some_and(|f| f.pc <= at)
-            {
+            if matches!(op, Op::Jump | Op::JumpLong | Op::JumpIfZero | Op::JumpIfNonZero) && single.is_none() && self.tier.is_some() && frames.last().is_some_and(|f| f.pc <= at) {
                 WasmJit::osr(self, frames)?;
             }
         }
@@ -1199,7 +1260,15 @@ impl WasmScalar {
     }
 
     #[inline]
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::float_cmp, reason = "one arm per scalar bytecode, with WebAssembly's wrapping and bit-level numeric semantics")]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        reason = "one arm per scalar bytecode, with WebAssembly's wrapping and bit-level numeric semantics"
+    )]
     fn eval(op: Op, x0: u64, y0: u64) -> Result<Option<u64>, WasmTrap> {
         let i32s = |v: i32| u64::from(v.cast_unsigned());
         let u32s = |v: u32| u64::from(v);
@@ -1215,9 +1284,18 @@ impl WasmScalar {
                 }
                 v
             }
-            Op::Add => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_add(y)) }
-            Op::Sub => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_sub(y)) }
-            Op::Mul => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_mul(y)) }
+            Op::Add => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_add(y))
+            }
+            Op::Sub => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_sub(y))
+            }
+            Op::Mul => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_mul(y))
+            }
             Op::DivS => {
                 let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
                 if y == 0 {
@@ -1239,31 +1317,106 @@ impl WasmScalar {
                 }
                 i32s(x.wrapping_rem(y))
             }
-            Op::And => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x & y) }
-            Op::Or => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x | y) }
-            Op::Xor => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x ^ y) }
-            Op::Shl => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.wrapping_shl(y)) }
-            Op::Sar => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); i32s(x.wrapping_shr(y.cast_unsigned())) }
-            Op::Shr => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.wrapping_shr(y)) }
-            Op::Rotl => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.rotate_left(y % 32)) }
-            Op::Rotr => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s(x.rotate_right(y % 32)) }
-            Op::Clz => { let x = Slot(x0).u32(); u32s(x.leading_zeros()) }
-            Op::Ctz => { let x = Slot(x0).u32(); u32s(x.trailing_zeros()) }
-            Op::Popcnt => { let x = Slot(x0).u32(); u32s(x.count_ones()) }
-            Op::Eqz => { let x = Slot(x0).u32(); b(x == 0) }
-            Op::Seq => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x == y) }
-            Op::Sne => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x != y) }
-            Op::Slt => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x < y) }
-            Op::SltU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x < y) }
-            Op::Sgt => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x > y) }
-            Op::SgtU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x > y) }
-            Op::Sle => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x <= y) }
-            Op::SleU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x <= y) }
-            Op::Sge => { let (x, y) = (Slot(x0).i32(), Slot(y0).i32()); b(x >= y) }
-            Op::SgeU => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); b(x >= y) }
-            Op::Add64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_add(y) as u64 }
-            Op::Sub64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_sub(y) as u64 }
-            Op::Mul64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_mul(y) as u64 }
+            Op::And => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x & y)
+            }
+            Op::Or => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x | y)
+            }
+            Op::Xor => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x ^ y)
+            }
+            Op::Shl => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.wrapping_shl(y))
+            }
+            Op::Sar => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                i32s(x.wrapping_shr(y.cast_unsigned()))
+            }
+            Op::Shr => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.wrapping_shr(y))
+            }
+            Op::Rotl => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.rotate_left(y % 32))
+            }
+            Op::Rotr => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s(x.rotate_right(y % 32))
+            }
+            Op::Clz => {
+                let x = Slot(x0).u32();
+                u32s(x.leading_zeros())
+            }
+            Op::Ctz => {
+                let x = Slot(x0).u32();
+                u32s(x.trailing_zeros())
+            }
+            Op::Popcnt => {
+                let x = Slot(x0).u32();
+                u32s(x.count_ones())
+            }
+            Op::Eqz => {
+                let x = Slot(x0).u32();
+                b(x == 0)
+            }
+            Op::Seq => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x == y)
+            }
+            Op::Sne => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x != y)
+            }
+            Op::Slt => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x < y)
+            }
+            Op::SltU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x < y)
+            }
+            Op::Sgt => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x > y)
+            }
+            Op::SgtU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x > y)
+            }
+            Op::Sle => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x <= y)
+            }
+            Op::SleU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x <= y)
+            }
+            Op::Sge => {
+                let (x, y) = (Slot(x0).i32(), Slot(y0).i32());
+                b(x >= y)
+            }
+            Op::SgeU => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                b(x >= y)
+            }
+            Op::Add64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_add(y) as u64
+            }
+            Op::Sub64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_sub(y) as u64
+            }
+            Op::Mul64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_mul(y) as u64
+            }
             Op::DivS64 => {
                 let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
                 if y == 0 {
@@ -1285,69 +1438,258 @@ impl WasmScalar {
                 }
                 x.wrapping_rem(y) as u64
             }
-            Op::And64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x & y }
-            Op::Or64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x | y }
-            Op::Xor64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x ^ y }
-            Op::Shl64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.wrapping_shl(y as u32) }
-            Op::Sar64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); x.wrapping_shr(y as u32) as u64 }
-            Op::Shr64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.wrapping_shr(y as u32) }
-            Op::Rotl64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.rotate_left((y % 64) as u32) }
-            Op::Rotr64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); x.rotate_right((y % 64) as u32) }
-            Op::Clz64 => { let x = Slot(x0).u64(); u64::from(x.leading_zeros()) }
-            Op::Ctz64 => { let x = Slot(x0).u64(); u64::from(x.trailing_zeros()) }
-            Op::Popcnt64 => { let x = Slot(x0).u64(); u64::from(x.count_ones()) }
-            Op::Eqz64 => { let x = Slot(x0).u64(); b(x == 0) }
-            Op::Seq64 | Op::RefEq => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x == y) }
-            Op::Sne64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x != y) }
-            Op::Slt64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x < y) }
-            Op::SltU64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x < y) }
-            Op::Sgt64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x > y) }
-            Op::SgtU64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x > y) }
-            Op::Sle64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x <= y) }
-            Op::SleU64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x <= y) }
-            Op::Sge64 => { let (x, y) = (Slot(x0).i64(), Slot(y0).i64()); b(x >= y) }
-            Op::SgeU64 => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); b(x >= y) }
-            Op::F32Eq => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x == y) }
-            Op::F32Ne => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x != y) }
-            Op::F32Lt => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x < y) }
-            Op::F32Gt => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x > y) }
-            Op::F32Le => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x <= y) }
-            Op::F32Ge => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); b(x >= y) }
-            Op::FEq => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x == y) }
-            Op::FNe => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x != y) }
-            Op::FLt => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x < y) }
-            Op::FGt => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x > y) }
-            Op::FLe => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x <= y) }
-            Op::FGe => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); b(x >= y) }
-            Op::F32Abs => { let x = Slot(x0).u32(); u32s(x & 0x7fff_ffff) }
-            Op::F32Neg => { let x = Slot(x0).u32(); u32s(x ^ 0x8000_0000) }
-            Op::F32Ceil => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.ceil() }) }
-            Op::F32Floor => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.floor() }) }
-            Op::F32Trunc => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.trunc() }) }
-            Op::F32Nearest => { let x = Slot(x0).f32(); f32s(if x.is_nan() { x + x } else { x.round_ties_even() }) }
-            Op::F32Sqrt => { let x = Slot(x0).f32(); f32s(x.sqrt()) }
-            Op::F32Add => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x + y) }
-            Op::F32Sub => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x - y) }
-            Op::F32Mul => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x * y) }
-            Op::F32Div => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(x / y) }
-            Op::F32Min => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(Float::min32(x, y)) }
-            Op::F32Max => { let (x, y) = (Slot(x0).f32(), Slot(y0).f32()); f32s(Float::max32(x, y)) }
-            Op::F32CopySign => { let (x, y) = (Slot(x0).u32(), Slot(y0).u32()); u32s((x & 0x7fff_ffff) | (y & 0x8000_0000)) }
-            Op::FAbs => { let x = Slot(x0).u64(); x & 0x7fff_ffff_ffff_ffff }
-            Op::FNeg => { let x = Slot(x0).u64(); x ^ 0x8000_0000_0000_0000 }
-            Op::FCeil => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.ceil() }) }
-            Op::FFloor => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.floor() }) }
-            Op::FTrunc => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.trunc() }) }
-            Op::FNearest => { let x = Slot(x0).f64(); f64s(if x.is_nan() { x + x } else { x.round_ties_even() }) }
-            Op::FSqrt => { let x = Slot(x0).f64(); f64s(x.sqrt()) }
-            Op::FAdd => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x + y) }
-            Op::FSub => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x - y) }
-            Op::FMul => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x * y) }
-            Op::FDiv => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(x / y) }
-            Op::FMin => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(Float::min64(x, y)) }
-            Op::FMax => { let (x, y) = (Slot(x0).f64(), Slot(y0).f64()); f64s(Float::max64(x, y)) }
-            Op::FCopySign => { let (x, y) = (Slot(x0).u64(), Slot(y0).u64()); (x & 0x7fff_ffff_ffff_ffff) | (y & 0x8000_0000_0000_0000) }
-            Op::WrapI64 => { let x = Slot(x0).u64(); x & u64::from(u32::MAX) }
+            Op::And64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x & y
+            }
+            Op::Or64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x | y
+            }
+            Op::Xor64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x ^ y
+            }
+            Op::Shl64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.wrapping_shl(y as u32)
+            }
+            Op::Sar64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                x.wrapping_shr(y as u32) as u64
+            }
+            Op::Shr64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.wrapping_shr(y as u32)
+            }
+            Op::Rotl64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.rotate_left((y % 64) as u32)
+            }
+            Op::Rotr64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                x.rotate_right((y % 64) as u32)
+            }
+            Op::Clz64 => {
+                let x = Slot(x0).u64();
+                u64::from(x.leading_zeros())
+            }
+            Op::Ctz64 => {
+                let x = Slot(x0).u64();
+                u64::from(x.trailing_zeros())
+            }
+            Op::Popcnt64 => {
+                let x = Slot(x0).u64();
+                u64::from(x.count_ones())
+            }
+            Op::Eqz64 => {
+                let x = Slot(x0).u64();
+                b(x == 0)
+            }
+            Op::Seq64 | Op::RefEq => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x == y)
+            }
+            Op::Sne64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x != y)
+            }
+            Op::Slt64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x < y)
+            }
+            Op::SltU64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x < y)
+            }
+            Op::Sgt64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x > y)
+            }
+            Op::SgtU64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x > y)
+            }
+            Op::Sle64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x <= y)
+            }
+            Op::SleU64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x <= y)
+            }
+            Op::Sge64 => {
+                let (x, y) = (Slot(x0).i64(), Slot(y0).i64());
+                b(x >= y)
+            }
+            Op::SgeU64 => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                b(x >= y)
+            }
+            Op::F32Eq => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x == y)
+            }
+            Op::F32Ne => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x != y)
+            }
+            Op::F32Lt => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x < y)
+            }
+            Op::F32Gt => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x > y)
+            }
+            Op::F32Le => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x <= y)
+            }
+            Op::F32Ge => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                b(x >= y)
+            }
+            Op::FEq => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x == y)
+            }
+            Op::FNe => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x != y)
+            }
+            Op::FLt => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x < y)
+            }
+            Op::FGt => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x > y)
+            }
+            Op::FLe => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x <= y)
+            }
+            Op::FGe => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                b(x >= y)
+            }
+            Op::F32Abs => {
+                let x = Slot(x0).u32();
+                u32s(x & 0x7fff_ffff)
+            }
+            Op::F32Neg => {
+                let x = Slot(x0).u32();
+                u32s(x ^ 0x8000_0000)
+            }
+            Op::F32Ceil => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.ceil() })
+            }
+            Op::F32Floor => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.floor() })
+            }
+            Op::F32Trunc => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.trunc() })
+            }
+            Op::F32Nearest => {
+                let x = Slot(x0).f32();
+                f32s(if x.is_nan() { x + x } else { x.round_ties_even() })
+            }
+            Op::F32Sqrt => {
+                let x = Slot(x0).f32();
+                f32s(x.sqrt())
+            }
+            Op::F32Add => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x + y)
+            }
+            Op::F32Sub => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x - y)
+            }
+            Op::F32Mul => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x * y)
+            }
+            Op::F32Div => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(x / y)
+            }
+            Op::F32Min => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(Float::min32(x, y))
+            }
+            Op::F32Max => {
+                let (x, y) = (Slot(x0).f32(), Slot(y0).f32());
+                f32s(Float::max32(x, y))
+            }
+            Op::F32CopySign => {
+                let (x, y) = (Slot(x0).u32(), Slot(y0).u32());
+                u32s((x & 0x7fff_ffff) | (y & 0x8000_0000))
+            }
+            Op::FAbs => {
+                let x = Slot(x0).u64();
+                x & 0x7fff_ffff_ffff_ffff
+            }
+            Op::FNeg => {
+                let x = Slot(x0).u64();
+                x ^ 0x8000_0000_0000_0000
+            }
+            Op::FCeil => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.ceil() })
+            }
+            Op::FFloor => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.floor() })
+            }
+            Op::FTrunc => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.trunc() })
+            }
+            Op::FNearest => {
+                let x = Slot(x0).f64();
+                f64s(if x.is_nan() { x + x } else { x.round_ties_even() })
+            }
+            Op::FSqrt => {
+                let x = Slot(x0).f64();
+                f64s(x.sqrt())
+            }
+            Op::FAdd => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x + y)
+            }
+            Op::FSub => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x - y)
+            }
+            Op::FMul => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x * y)
+            }
+            Op::FDiv => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(x / y)
+            }
+            Op::FMin => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(Float::min64(x, y))
+            }
+            Op::FMax => {
+                let (x, y) = (Slot(x0).f64(), Slot(y0).f64());
+                f64s(Float::max64(x, y))
+            }
+            Op::FCopySign => {
+                let (x, y) = (Slot(x0).u64(), Slot(y0).u64());
+                (x & 0x7fff_ffff_ffff_ffff) | (y & 0x8000_0000_0000_0000)
+            }
+            Op::WrapI64 => {
+                let x = Slot(x0).u64();
+                x & u64::from(u32::MAX)
+            }
             Op::I32SConvertF32 => Self::trunc(Slot(x0).f32(), -2_147_483_904.0_f32, 2_147_483_648.0_f32, |t| i32s(t as i32))?,
             Op::I32UConvertF32 => Self::trunc(Slot(x0).f32(), -1.0_f32, 4_294_967_296.0_f32, |t| u32s(t as u32))?,
             Op::I32SConvertF64 => Self::trunc(Slot(x0).f64(), -2_147_483_649.0_f64, 2_147_483_648.0_f64, |t| i32s(t as i32))?,
@@ -1356,33 +1698,111 @@ impl WasmScalar {
             Op::I64UConvertF32 => Self::trunc(Slot(x0).f32(), -1.0_f32, 18_446_744_073_709_551_616.0_f32, |t| t as u64)?,
             Op::I64SConvertF64 => Self::trunc(Slot(x0).f64(), -9_223_372_036_854_777_856.0_f64, 9_223_372_036_854_775_808.0_f64, |t| (t as i64) as u64)?,
             Op::I64UConvertF64 => Self::trunc(Slot(x0).f64(), -1.0_f64, 18_446_744_073_709_551_616.0_f64, |t| t as u64)?,
-            Op::I32SConvertSatF32 => { let x = Slot(x0).f32(); i32s(x as i32) }
-            Op::I32UConvertSatF32 => { let x = Slot(x0).f32(); u32s(x as u32) }
-            Op::I32SConvertSatF64 => { let x = Slot(x0).f64(); i32s(x as i32) }
-            Op::I32UConvertSatF64 => { let x = Slot(x0).f64(); u32s(x as u32) }
-            Op::I64SConvertSatF32 => { let x = Slot(x0).f32(); (x as i64) as u64 }
-            Op::I64UConvertSatF32 => { let x = Slot(x0).f32(); x as u64 }
-            Op::I64SConvertSatF64 => { let x = Slot(x0).f64(); (x as i64) as u64 }
-            Op::I64UConvertSatF64 => { let x = Slot(x0).f64(); x as u64 }
-            Op::ExtendI32S => { let x = Slot(x0).i32(); i64::from(x) as u64 }
-            Op::ExtendI32U => { let x = Slot(x0).u32(); u64::from(x) }
-            Op::F32SConvertI32 => { let x = Slot(x0).i32(); f32s(x as f32) }
-            Op::F32UConvertI32 => { let x = Slot(x0).u32(); f32s(x as f32) }
-            Op::F32SConvertI64 => { let x = Slot(x0).i64(); f32s(x as f32) }
-            Op::F32UConvertI64 => { let x = Slot(x0).u64(); f32s(x as f32) }
-            Op::F32ConvertF64 => { let x = Slot(x0).f64(); f32s(x as f32) }
-            Op::F64SConvertI32 => { let x = Slot(x0).i32(); f64s(f64::from(x)) }
-            Op::F64UConvertI32 => { let x = Slot(x0).u32(); f64s(f64::from(x)) }
-            Op::F64SConvertI64 => { let x = Slot(x0).i64(); f64s(x as f64) }
-            Op::F64UConvertI64 => { let x = Slot(x0).u64(); f64s(x as f64) }
-            Op::F64ConvertF32 => { let x = Slot(x0).f32(); f64s(f64::from(x)) }
-            Op::I32ReinterpretF32 | Op::F32ReinterpretI32 => { let x = Slot(x0).u32(); u32s(x) }
+            Op::I32SConvertSatF32 => {
+                let x = Slot(x0).f32();
+                i32s(x as i32)
+            }
+            Op::I32UConvertSatF32 => {
+                let x = Slot(x0).f32();
+                u32s(x as u32)
+            }
+            Op::I32SConvertSatF64 => {
+                let x = Slot(x0).f64();
+                i32s(x as i32)
+            }
+            Op::I32UConvertSatF64 => {
+                let x = Slot(x0).f64();
+                u32s(x as u32)
+            }
+            Op::I64SConvertSatF32 => {
+                let x = Slot(x0).f32();
+                (x as i64) as u64
+            }
+            Op::I64UConvertSatF32 => {
+                let x = Slot(x0).f32();
+                x as u64
+            }
+            Op::I64SConvertSatF64 => {
+                let x = Slot(x0).f64();
+                (x as i64) as u64
+            }
+            Op::I64UConvertSatF64 => {
+                let x = Slot(x0).f64();
+                x as u64
+            }
+            Op::ExtendI32S => {
+                let x = Slot(x0).i32();
+                i64::from(x) as u64
+            }
+            Op::ExtendI32U => {
+                let x = Slot(x0).u32();
+                u64::from(x)
+            }
+            Op::F32SConvertI32 => {
+                let x = Slot(x0).i32();
+                f32s(x as f32)
+            }
+            Op::F32UConvertI32 => {
+                let x = Slot(x0).u32();
+                f32s(x as f32)
+            }
+            Op::F32SConvertI64 => {
+                let x = Slot(x0).i64();
+                f32s(x as f32)
+            }
+            Op::F32UConvertI64 => {
+                let x = Slot(x0).u64();
+                f32s(x as f32)
+            }
+            Op::F32ConvertF64 => {
+                let x = Slot(x0).f64();
+                f32s(x as f32)
+            }
+            Op::F64SConvertI32 => {
+                let x = Slot(x0).i32();
+                f64s(f64::from(x))
+            }
+            Op::F64UConvertI32 => {
+                let x = Slot(x0).u32();
+                f64s(f64::from(x))
+            }
+            Op::F64SConvertI64 => {
+                let x = Slot(x0).i64();
+                f64s(x as f64)
+            }
+            Op::F64UConvertI64 => {
+                let x = Slot(x0).u64();
+                f64s(x as f64)
+            }
+            Op::F64ConvertF32 => {
+                let x = Slot(x0).f32();
+                f64s(f64::from(x))
+            }
+            Op::I32ReinterpretF32 | Op::F32ReinterpretI32 => {
+                let x = Slot(x0).u32();
+                u32s(x)
+            }
             Op::I64ReinterpretF64 | Op::F64ReinterpretI64 => Slot(x0).u64(),
-            Op::Sext8 => { let x = Slot(x0).u32(); i32s(i32::from(x as u8 as i8)) }
-            Op::Sext16 => { let x = Slot(x0).u32(); i32s(i32::from(x as u16 as i16)) }
-            Op::Sext8To64 => { let x = Slot(x0).u64(); i64::from(x as u8 as i8) as u64 }
-            Op::Sext16To64 => { let x = Slot(x0).u64(); i64::from(x as u16 as i16) as u64 }
-            Op::Sext32To64 => { let x = Slot(x0).u64(); i64::from(x as u32 as i32) as u64 }
+            Op::Sext8 => {
+                let x = Slot(x0).u32();
+                i32s(i32::from(x as u8 as i8))
+            }
+            Op::Sext16 => {
+                let x = Slot(x0).u32();
+                i32s(i32::from(x as u16 as i16))
+            }
+            Op::Sext8To64 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u8 as i8) as u64
+            }
+            Op::Sext16To64 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u16 as i16) as u64
+            }
+            Op::Sext32To64 => {
+                let x = Slot(x0).u64();
+                i64::from(x as u32 as i32) as u64
+            }
             _ => return Ok(None),
         }))
     }

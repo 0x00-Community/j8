@@ -1,11 +1,11 @@
 //! Statements, control flow and the top level of scripts and modules.
 
-use oxc_ast::ast::{BindingPattern, BlockStatement, CatchClause, ForStatementInit, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
-use oxc_span::{GetSpan, Span};
 use j8bytecode::{CatchPrediction, Constant, Context, ContextVariable, EvalDeclaration, GlobalDeclaration, Op, Runtime, ScopeInfo, ScopeType, Tier, VariableMode, VariableRole};
 use j8framework::Error;
+use oxc_ast::ast::{BindingPattern, BlockStatement, CatchClause, ForStatementInit, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
+use oxc_span::{GetSpan, Span};
 
-use super::{Binding, Bound, Compiler, Control, DebugInfo, Exit, Finally, Frame, Jump, Level, Route, COMPLETION_NORMAL, COMPLETION_RETURN, COMPLETION_ROUTE, COMPLETION_THROW};
+use super::{Binding, Bound, COMPLETION_NORMAL, COMPLETION_RETURN, COMPLETION_ROUTE, COMPLETION_THROW, Compiler, Control, DebugInfo, Exit, Finally, Frame, Jump, Level, Route};
 use crate::completion::Rewriter;
 use crate::emit::{Label, LoopHeader, Reg};
 use crate::eval::EvalCaller;
@@ -213,7 +213,11 @@ impl<'a> Compiler<'a, '_> {
         }
         for s in &program.body {
             match s {
-                Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) | Statement::FunctionDeclaration(_) | Statement::ExportNamedDeclaration(_) | Statement::ExportFromDeclaration(_) => {}
+                Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_) => {}
                 Statement::ExportDeclaration(e) => match &e.declaration {
                     Declaration::VariableDeclaration(d) => self.declaration(d)?,
                     Declaration::ClassDeclaration(c) => {
@@ -393,7 +397,15 @@ impl<'a> Compiler<'a, '_> {
             }
             Statement::LabeledStatement(l) => {
                 let name = l.label.name.as_str();
-                if matches!(l.body, Statement::WhileStatement(_) | Statement::DoWhileStatement(_) | Statement::ForStatement(_) | Statement::ForOfStatement(_) | Statement::ForInStatement(_) | Statement::SwitchStatement(_)) {
+                if matches!(
+                    l.body,
+                    Statement::WhileStatement(_)
+                        | Statement::DoWhileStatement(_)
+                        | Statement::ForStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::SwitchStatement(_)
+                ) {
                     self.frame().label = Some(name);
                     self.statement(&l.body)?;
                 } else {
@@ -612,7 +624,11 @@ impl<'a> Compiler<'a, '_> {
                 let mut l = core::mem::take(if cont { &mut j.continues } else { &mut j.breaks });
                 f.e.jump(&mut l);
                 let Control::Jump(j) = &mut f.controls[i] else { unreachable!("a jump target") };
-                if cont { j.continues = l } else { j.breaks = l }
+                if cont {
+                    j.continues = l
+                } else {
+                    j.breaks = l
+                }
                 Ok(())
             }
             Exit::Finally(i) => {
@@ -698,7 +714,12 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `try body finally finalizer`: every way out of `body` goes through `finalizer` and then continues.
-    pub(super) fn try_finally(&mut self, prediction: CatchPrediction, body: impl FnOnce(&mut Self) -> Result<(), Error>, finalizer: impl FnOnce(&mut Self, Reg) -> Result<(), Error>) -> Result<(), Error> {
+    pub(super) fn try_finally(
+        &mut self,
+        prediction: CatchPrediction,
+        body: impl FnOnce(&mut Self) -> Result<(), Error>,
+        finalizer: impl FnOnce(&mut Self, Reg) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let token = self.temp();
         let value = self.temp();
         self.frame().controls.push(Control::Finally(Finally { token, value, entry: Label::default(), routes: Vec::new() }));
@@ -743,7 +764,8 @@ impl<'a> Compiler<'a, '_> {
         };
         let func = self.frames.len() - 1;
         let mark = self.mark();
-        let info = ScopeInfo { scope_type: Some(ScopeType::CatchScope), variables: vec![ContextVariable { name: name.into(), mode: VariableMode::Var, role: VariableRole::Local }], has_extension: false };
+        let info =
+            ScopeInfo { scope_type: Some(ScopeType::CatchScope), variables: vec![ContextVariable { name: name.into(), mode: VariableMode::Var, role: VariableRole::Local }], has_extension: false };
         let k = self.constant(Constant::Scope(info));
         let ctx = self.temp();
         let parent = self.context();

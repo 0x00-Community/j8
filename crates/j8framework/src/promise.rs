@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::ScopeLocal;
 
-use crate::{Scope, Capability, Error, ErrorKind, HostReaction, Job, JsObject, ObjectData, ObjectKind, Reaction, Request, Resume, Settled, Static, Step, Value};
+use crate::{Capability, Error, ErrorKind, HostReaction, Job, JsObject, ObjectData, ObjectKind, Reaction, Request, Resume, Scope, Settled, Static, Step, Value};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn new_promise(&self) -> JsObject<'scope> {

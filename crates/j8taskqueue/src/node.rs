@@ -56,14 +56,7 @@ unsafe impl Sync for Node<'_> {}
 
 impl<'a> Node<'a> {
     pub(crate) fn new(task: Task<'a>, seq: usize) -> Self {
-        Self {
-            seq,
-            task: UnsafeCell::new(Some(task)),
-            wait: AtomicUsize::new(1),
-            succ: PushList::default(),
-            parent: AtomicPtr::new(ptr::null_mut()),
-            cancelled: AtomicBool::new(false),
-        }
+        Self { seq, task: UnsafeCell::new(Some(task)), wait: AtomicUsize::new(1), succ: PushList::default(), parent: AtomicPtr::new(ptr::null_mut()), cancelled: AtomicBool::new(false) }
     }
 
     pub(crate) unsafe fn depend(&self) -> &[TaskId<'a>] {

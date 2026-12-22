@@ -5,8 +5,8 @@ mod completion;
 mod emit;
 mod eval;
 mod flavor;
-mod layout;
 mod js;
+mod layout;
 mod scope;
 mod wasm;
 

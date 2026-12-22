@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
-use j8framework::{Scope, AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
+use j8framework::{AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, Scope, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
 use j8lockfree::{Fifo, Oneshot, Sender};
 
 use crate::convert::Ffi;
@@ -26,7 +26,9 @@ impl<T> Raw<T> {
 impl Env<'_> {
     fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing, charge: j8framework::ExternalCharge) -> j8framework::JsObject<'scope> {
         let len = bytes.len();
-        let buffer = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false, charge))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        let buffer =
+            ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false, charge))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }
+                .alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
         let view = ViewData { buffer, offset: 0, length: Some(len) };
         ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc)

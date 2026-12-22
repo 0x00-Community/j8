@@ -1,10 +1,10 @@
 use alloc::sync::Arc;
-use core::num::NonZeroUsize;
 use core::cell::{Cell, RefCell};
+use core::num::NonZeroUsize;
 
 use j8lockfree::Fifo;
 
-use crate::{AsyncJob, Heap, Scope, IsolateHandle, Mutation, Platform, Profiler, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
+use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 use crate::{Erased, ScopeLocal, erase};
 

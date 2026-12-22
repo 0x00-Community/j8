@@ -1,4 +1,4 @@
-use j8framework::{Scope, Error, ErrorKind, Key, ObjectKind, Property, Slot, Value};
+use j8framework::{Error, ErrorKind, Key, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::helpers::Helpers;
 use crate::{Args, Installer};

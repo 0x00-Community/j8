@@ -109,11 +109,8 @@ impl Plurals {
 impl Settings {
     fn resolved<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let o = a.object();
-        let mut fields: Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", a.string(&self.locale).into()),
-            ("type", a.string(self.kind.name()).into()),
-            ("notation", a.string(self.notation.name()).into()),
-        ];
+        let mut fields: Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", a.string(&self.locale).into()), ("type", a.string(self.kind.name()).into()), ("notation", a.string(self.notation.name()).into()),];
         if let Some(c) = self.compact_display {
             fields.push(("compactDisplay", a.string(c.name()).into()));
         }
@@ -173,5 +170,4 @@ impl PluralRulesBuiltins {
         let settings = Self::with(a, this, "Intl.PluralRules.prototype.resolvedOptions", |p| p.settings.clone())?;
         settings.resolved(a)
     }
-
 }

@@ -2,7 +2,7 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use core::ffi::c_char;
 
-use j8framework::{Scope, JsObject, JsString, Key, PropertyKey, Value, ValueKind};
+use j8framework::{JsObject, JsString, Key, PropertyKey, Scope, Value, ValueKind};
 
 use crate::{AUTO_LENGTH, Env, Handle, Status};
 

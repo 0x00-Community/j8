@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use j8framework::{Scope, BufferData, Collect, ElementKind, Error, ErrorKind, HostReaction, ObjectData, ObjectKind, ScopeGlobal, Value, ValueBrand, ViewData};
+use j8framework::{BufferData, Collect, ElementKind, Error, ErrorKind, HostReaction, ObjectData, ObjectKind, Scope, ScopeGlobal, Value, ValueBrand, ViewData};
 
 use crate::{FromJs, IntoJs};
 

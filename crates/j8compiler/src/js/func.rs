@@ -1,11 +1,11 @@
 //! Functions: the prologue, the body, returning, and suspending generators and async functions.
 
-use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction};
-use oxc_span::{GetSpan, Span};
 use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, Tier, VariableMode, VariableRole};
 use j8framework::Error;
+use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction};
+use oxc_span::{GetSpan, Span};
 
-use super::{Compiler, Control, Exit, Frame, Place, COMPLETION_RETURN, RESUME_NEXT, RESUME_RETURN, RESUME_THROW};
+use super::{COMPLETION_RETURN, Compiler, Control, Exit, Frame, Place, RESUME_NEXT, RESUME_RETURN, RESUME_THROW};
 use crate::emit::{Label, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::{Body, Flavor, Kind};
@@ -13,7 +13,15 @@ use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, THIS};
 
 impl<'a> Compiler<'a, '_> {
     #[expect(clippy::too_many_lines, reason = "function prologue follows V8's GenerateBytecodeBody step by step")]
-    pub(super) fn function(&mut self, name: &str, flavor: Flavor, this: Option<Key>, self_name: Option<&'a BindingIdentifier<'a>>, params: Option<&'a FormalParameters<'a>>, body: Body<'a>) -> Result<u32, Error> {
+    pub(super) fn function(
+        &mut self,
+        name: &str,
+        flavor: Flavor,
+        this: Option<Key>,
+        self_name: Option<&'a BindingIdentifier<'a>>,
+        params: Option<&'a FormalParameters<'a>>,
+        body: Body<'a>,
+    ) -> Result<u32, Error> {
         let count = params.map_or(0, |p| p.items.len());
         let n = u16::try_from(count).map_err(|_| self.unsupported(params.map_or(Span::default(), |p| p.span), "more than 65535 parameters"))?;
         let index = self.open_function();

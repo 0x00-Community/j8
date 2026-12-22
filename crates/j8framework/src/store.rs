@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Collect, Erased, ScopeLocal, GcSlot, IsoCell, Mutation, Value, ValueCell, erase};
+use crate::{Collect, Erased, GcSlot, IsoCell, Mutation, ScopeLocal, Value, ValueCell, erase};
 
 pub(crate) static INDEXED_STAMP: AtomicU64 = AtomicU64::new(1);
 
@@ -603,67 +603,67 @@ mod tests {
         let fresh = ValueArray::default();
         assert_eq!(gc_word(&fresh.root), 0, "an empty root slot is a zero word");
         Heap::new(NonZeroUsize::MIN, |mut heap| {
-        let rooted = heap.scope(|m| {
-            let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
-            let g = mc.alloc(ValueArray::default());
-            let a = g.get();
-            push_to(&mc, a, 100);
-            expect_filled(a, 100);
-            let run = a.run(0).expect("a cursor over the first leaf");
-            assert_eq!(run.get(a, 0).and_then(Value::as_number), Some(0.0), "the cursor sees the element it snapped");
-            push_to(&mc, a, 128);
-            assert_eq!(run.get(a, 100), None, "a cursor does not observe pushes past the length it snapped");
-            assert_eq!(run.get(a, 0).and_then(Value::as_number), Some(0.0), "growth inside the leaf keeps the cursor");
-            push_to(&mc, a, 129);
-            assert_eq!(run.get(a, 0), None, "a new root invalidates the cursor");
-            expect_filled(a, 129);
-            across_boundary(&mc, a, 126, 129);
-            a.truncate(&mc, 50);
-            push_to(&mc, a, 200);
-            expect_filled(a, 200);
-            a.replace(&mc, &[Value::Number(1.0), Value::Number(2.0)]);
-            a.push(&mc, Value::Number(3.0));
-            assert_eq!(a.len(), 3, "push after replace");
-            assert_eq!(number_at(a, 2), 3.0, "the element written after replace");
-            a.truncate(&mc, 0);
-            push_to(&mc, a, 4);
-            a.insert(&mc, 1, Value::Number(9.0));
-            assert_eq!(number_at(a, 1), 9.0, "insert shifts the tail");
-            assert_eq!(a.remove(&mc, 1).as_number(), Some(9.0), "remove returns the element");
-            expect_filled(a, 4);
-            a.fill(&mc, 0, 130, Value::Number(7.0));
-            assert_eq!(number_at(a, 129), 7.0, "fill grows into the next leaf");
-            a.truncate(&mc, 0);
-            a.replace(&mc, &[Value::Number(0.0), Value::Number(1.0), Value::Number(2.0)]);
-            push_to(&mc, a, 10);
-            expect_filled(a, 10);
-            a.truncate(&mc, 0);
-            push_to(&mc, a, 16385);
-            expect_filled(a, 16385);
-            mc.stash::<ArrayBrand>(g)
-        });
-        heap.collect();
-        heap.scope(|m| {
-            let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 1) };
-            let a = mc.fetch(&rooted).get();
-            expect_filled(a, 16385);
-            a.truncate(&mc, 16380);
-            push_to(&mc, a, 16390);
-            expect_filled(a, 16390);
-            a.truncate(&mc, 0);
-            push_to(&mc, a, 2_097_153);
-            expect_filled(a, 2_097_153);
-        });
-        heap.collect();
-        heap.scope(|m| {
-            let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 2) };
-            let a = mc.fetch(&rooted).get();
-            expect_filled(a, 2_097_153);
-            across_boundary(&mc, a, 2_097_150, 2_097_153);
-            let run = a.run(2_097_152).expect("a cursor on the newest level");
-            a.push(&mc, Value::Number(a.len() as f64));
-            assert_eq!(run.get(a, 2_097_152).and_then(Value::as_number), Some(2_097_152.0), "a push past the snapped run stays invisible to it");
-        });
+            let rooted = heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let g = mc.alloc(ValueArray::default());
+                let a = g.get();
+                push_to(&mc, a, 100);
+                expect_filled(a, 100);
+                let run = a.run(0).expect("a cursor over the first leaf");
+                assert_eq!(run.get(a, 0).and_then(Value::as_number), Some(0.0), "the cursor sees the element it snapped");
+                push_to(&mc, a, 128);
+                assert_eq!(run.get(a, 100), None, "a cursor does not observe pushes past the length it snapped");
+                assert_eq!(run.get(a, 0).and_then(Value::as_number), Some(0.0), "growth inside the leaf keeps the cursor");
+                push_to(&mc, a, 129);
+                assert_eq!(run.get(a, 0), None, "a new root invalidates the cursor");
+                expect_filled(a, 129);
+                across_boundary(&mc, a, 126, 129);
+                a.truncate(&mc, 50);
+                push_to(&mc, a, 200);
+                expect_filled(a, 200);
+                a.replace(&mc, &[Value::Number(1.0), Value::Number(2.0)]);
+                a.push(&mc, Value::Number(3.0));
+                assert_eq!(a.len(), 3, "push after replace");
+                assert_eq!(number_at(a, 2), 3.0, "the element written after replace");
+                a.truncate(&mc, 0);
+                push_to(&mc, a, 4);
+                a.insert(&mc, 1, Value::Number(9.0));
+                assert_eq!(number_at(a, 1), 9.0, "insert shifts the tail");
+                assert_eq!(a.remove(&mc, 1).as_number(), Some(9.0), "remove returns the element");
+                expect_filled(a, 4);
+                a.fill(&mc, 0, 130, Value::Number(7.0));
+                assert_eq!(number_at(a, 129), 7.0, "fill grows into the next leaf");
+                a.truncate(&mc, 0);
+                a.replace(&mc, &[Value::Number(0.0), Value::Number(1.0), Value::Number(2.0)]);
+                push_to(&mc, a, 10);
+                expect_filled(a, 10);
+                a.truncate(&mc, 0);
+                push_to(&mc, a, 16385);
+                expect_filled(a, 16385);
+                mc.stash::<ArrayBrand>(g)
+            });
+            heap.collect();
+            heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 1) };
+                let a = mc.fetch(&rooted).get();
+                expect_filled(a, 16385);
+                a.truncate(&mc, 16380);
+                push_to(&mc, a, 16390);
+                expect_filled(a, 16390);
+                a.truncate(&mc, 0);
+                push_to(&mc, a, 2_097_153);
+                expect_filled(a, 2_097_153);
+            });
+            heap.collect();
+            heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 2) };
+                let a = mc.fetch(&rooted).get();
+                expect_filled(a, 2_097_153);
+                across_boundary(&mc, a, 2_097_150, 2_097_153);
+                let run = a.run(2_097_152).expect("a cursor on the newest level");
+                a.push(&mc, Value::Number(a.len() as f64));
+                assert_eq!(run.get(a, 2_097_152).and_then(Value::as_number), Some(2_097_152.0), "a push past the snapped run stays invisible to it");
+            });
         });
     }
 }

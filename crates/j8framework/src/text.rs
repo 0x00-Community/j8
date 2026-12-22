@@ -1,12 +1,12 @@
-use alloc::sync::Arc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
-use crate::{Collect, ScopeLocal, Mutation};
+use crate::{Collect, Mutation, ScopeLocal};
 
 const INLINE: usize = 22;
 
@@ -324,11 +324,7 @@ impl<'scope> JsStr<'scope> {
     }
 
     pub fn source_text(&self) -> String {
-        if self.lone_surrogates() {
-            HiddenSurrogates::hide(self.encode_utf16())
-        } else {
-            String::from(self.as_str())
-        }
+        if self.lone_surrogates() { HiddenSurrogates::hide(self.encode_utf16()) } else { String::from(self.as_str()) }
     }
 
     pub fn encode_utf16(&self) -> impl Iterator<Item = u16> + Clone + '_ {
@@ -505,11 +501,7 @@ impl<'scope> JsStr<'scope> {
             let at = Self::write_units(wide, a.units().iter());
             Self::write_units(&mut wide[at..], b.units().iter());
         };
-        if ascii && total >= EXTEND_MIN {
-            Self::own_with_room(mc, total, units, fill)
-        } else {
-            Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill)
-        }
+        if ascii && total >= EXTEND_MIN { Self::own_with_room(mc, total, units, fill) } else { Self::try_own(mc, total, units, total, false, MAX_STRING_LENGTH, fill) }
     }
 
     /// A string that `+` may extend in place later: with room past its text ([`EXTEND_SLACK_MAX`] at most), or without when the heap cannot hold the room.
@@ -549,11 +541,7 @@ impl<'scope> JsStr<'scope> {
             let at = Self::write(bytes, first);
             Self::write(&mut bytes[at..], second);
         };
-        if !extra_first && total >= EXTEND_MIN {
-            Self::own_with_room(mc, total, total, fill)
-        } else {
-            Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill)
-        }
+        if !extra_first && total >= EXTEND_MIN { Self::own_with_room(mc, total, total, fill) } else { Self::try_own(mc, total, total, total, false, MAX_STRING_LENGTH, fill) }
     }
 
     #[cold]

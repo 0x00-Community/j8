@@ -9,8 +9,8 @@ use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
 use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
-use super::{WasmMachine, WasmTrap};
 use super::types::Types;
+use super::{WasmMachine, WasmTrap};
 
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
 const TAG_MASK: u64 = 0xFFFF << 48;

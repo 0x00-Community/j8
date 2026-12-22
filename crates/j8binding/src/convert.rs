@@ -1,8 +1,8 @@
-use j8framework::ValueKind;
 use alloc::string::String;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Error, ErrorKind, JsObject, JsString, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsString, Scope, Value};
 
 pub trait FromJs<'scope>: Sized {
     fn from_js(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Self, Error>;

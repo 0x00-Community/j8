@@ -1,9 +1,9 @@
-use j8framework::ValueKind;
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Error, ErrorKind, JsObject, JsString, ObjectData, Property, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsString, ObjectData, Property, Scope, ShapeRef, Slot, SmallStr, Value};
 
 use crate::{Args, Installer};
 
@@ -115,10 +115,7 @@ fn unescaped_words(bytes: &[u8]) -> usize {
     let (words, tail) = bytes.as_chunks::<8>();
     for (i, word) in words.iter().enumerate() {
         let word = u64::from_ne_bytes(*word);
-        if has_zero_byte(word & u64::from_ne_bytes([0xe0; 8]))
-            || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8]))
-            || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8]))
-        {
+        if has_zero_byte(word & u64::from_ne_bytes([0xe0; 8])) || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8])) || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8])) {
             let start = i * 8;
             return start + bytes[start..start + 8].iter().position(special).expect("a special byte in this word");
         }
@@ -601,7 +598,11 @@ impl<'scope> Writer<'scope> {
                 if !self.stack.enter(o) {
                     return Err(a.throw(ErrorKind::Type, "Converting circular structure to JSON"));
                 }
-                if a.is_array(o.into())? { self.array(a, o, out)? } else { self.object(a, o, out)? }
+                if a.is_array(o.into())? {
+                    self.array(a, o, out)?
+                } else {
+                    self.object(a, o, out)?
+                }
                 self.stack.leave();
             }
             _ => return Ok(false),

@@ -5,9 +5,9 @@ use core::cmp::Ordering;
 use icu_casemap::CaseMapper;
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
 use icu_collator::{CollatorBorrowed, CollatorPreferences};
-use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::{CollationCaseFirst, CollationNumericOrdering, CollationType};
+use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value};
 use writeable::Writeable;
@@ -139,7 +139,6 @@ impl Collation<'_> {
             Ordering::Greater => 1.0,
         }
     }
-
 }
 
 impl Settings {
@@ -194,7 +193,6 @@ impl Collators {
         let settings = Self::with(a, this, "Intl.Collator.prototype.resolvedOptions", |c| c.settings.clone())?;
         settings.resolved(a)
     }
-
 
     pub(crate) fn locale_compare<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if this.is_nullish() {

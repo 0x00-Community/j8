@@ -260,9 +260,9 @@ impl Executor<'_> {
             }
         };
         let functions = (from..to).filter_map(|f| Some((FuncId(f), self.live_function(FuncId(f))?))).filter_map(|(f, l)| Some((f, l, target(l)?)));
-        let (source, f, i) = functions.flat_map(|(f, l, at)| {
-            l.func.code.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, p.offset as usize))
-        }).min_by_key(|&(source, f, i)| (source, f.0, i))?;
+        let (source, f, i) = functions
+            .flat_map(|(f, l, at)| l.func.code.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, p.offset as usize)))
+            .min_by_key(|&(source, f, i)| (source, f.0, i))?;
         r.site = Some((f, i));
         self.arm((f, i));
         let loaded = self.live_function(f)?;
@@ -342,10 +342,15 @@ impl Executor<'_> {
 
     fn locals<'scope>(st: &State<'scope>, f: &Frame, loaded: &Loaded) -> Vec<(Box<str>, Value<'scope>)> {
         let at = u32::try_from(f.insn).unwrap_or(u32::MAX);
-        loaded.func.code.locals_at(at).filter_map(|l| {
-            let v = *st.regs.get(f.base + usize::try_from(l.register).ok()?)?;
-            Some((l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v }))
-        }).collect()
+        loaded
+            .func
+            .code
+            .locals_at(at)
+            .filter_map(|l| {
+                let v = *st.regs.get(f.base + usize::try_from(l.register).ok()?)?;
+                Some((l.name.clone(), if matches!(v.kind(), ValueKind::Uninit) { Value::Undefined } else { v }))
+            })
+            .collect()
     }
 
     /// The scope chain a debugger shows for a frame: the one its function was created in.

@@ -852,7 +852,16 @@ impl<'a, 'm> Body<'a, 'm> {
         match op {
             O::I8x16ReplaceLane | O::I16x8ReplaceLane | O::I32x4ReplaceLane | O::I64x2ReplaceLane | O::F32x4ReplaceLane | O::F64x2ReplaceLane | O::TableGrow => Reads::First,
             _ if Self::stores(op) => Reads::Last,
-            O::S128Select | O::F32x4Qfma | O::F32x4Qfms | O::F64x2Qfma | O::F64x2Qfms | O::I8x16RelaxedLaneSelect | O::I16x8RelaxedLaneSelect | O::I32x4RelaxedLaneSelect | O::I64x2RelaxedLaneSelect | O::I32x4DotI8x16I7x16AddS => Reads::Last,
+            O::S128Select
+            | O::F32x4Qfma
+            | O::F32x4Qfms
+            | O::F64x2Qfma
+            | O::F64x2Qfms
+            | O::I8x16RelaxedLaneSelect
+            | O::I16x8RelaxedLaneSelect
+            | O::I32x4RelaxedLaneSelect
+            | O::I64x2RelaxedLaneSelect
+            | O::I32x4DotI8x16I7x16AddS => Reads::Last,
             O::S128Load8Lane | O::S128Load16Lane | O::S128Load32Lane | O::S128Load64Lane | O::I8x16Shuffle | O::Select => Reads::Last,
             _ => Reads::No,
         }
@@ -863,8 +872,25 @@ impl<'a, 'm> Body<'a, 'm> {
         use Op as O;
         matches!(
             op,
-            O::I32Store | O::I64Store | O::F32Store | O::F64Store | O::I32Store8 | O::I32Store16 | O::I64Store8 | O::I64Store16 | O::I64Store32 | O::MemStore | O::S128StoreMem
-                | O::S128Store8Lane | O::S128Store16Lane | O::S128Store32Lane | O::S128Store64Lane | O::TableSet | O::GlobalSet | O::StructSet | O::ArraySet
+            O::I32Store
+                | O::I64Store
+                | O::F32Store
+                | O::F64Store
+                | O::I32Store8
+                | O::I32Store16
+                | O::I64Store8
+                | O::I64Store16
+                | O::I64Store32
+                | O::MemStore
+                | O::S128StoreMem
+                | O::S128Store8Lane
+                | O::S128Store16Lane
+                | O::S128Store32Lane
+                | O::S128Store64Lane
+                | O::TableSet
+                | O::GlobalSet
+                | O::StructSet
+                | O::ArraySet
         )
     }
 
@@ -872,10 +898,43 @@ impl<'a, 'm> Body<'a, 'm> {
     fn memory_access(op: Op) -> Option<bool> {
         use Op as O;
         match op {
-            O::I32Load | O::I64Load | O::F32Load | O::F64Load | O::I32Load8S | O::I32Load8U | O::I32Load16S | O::I32Load16U | O::I64Load8S | O::I64Load8U | O::I64Load16S | O::I64Load16U | O::I64Load32S | O::I64Load32U
-            | O::I32Store | O::I64Store | O::F32Store | O::F64Store | O::I32Store8 | O::I32Store16 | O::I64Store8 | O::I64Store16 | O::I64Store32
-            | O::S128LoadMem | O::S128Load8x8S | O::S128Load8x8U | O::S128Load16x4S | O::S128Load16x4U | O::S128Load32x2S | O::S128Load32x2U | O::S128Load8Splat | O::S128Load16Splat | O::S128Load32Splat | O::S128Load64Splat
-            | O::S128StoreMem | O::S128Load32Zero | O::S128Load64Zero => Some(false),
+            O::I32Load
+            | O::I64Load
+            | O::F32Load
+            | O::F64Load
+            | O::I32Load8S
+            | O::I32Load8U
+            | O::I32Load16S
+            | O::I32Load16U
+            | O::I64Load8S
+            | O::I64Load8U
+            | O::I64Load16S
+            | O::I64Load16U
+            | O::I64Load32S
+            | O::I64Load32U
+            | O::I32Store
+            | O::I64Store
+            | O::F32Store
+            | O::F64Store
+            | O::I32Store8
+            | O::I32Store16
+            | O::I64Store8
+            | O::I64Store16
+            | O::I64Store32
+            | O::S128LoadMem
+            | O::S128Load8x8S
+            | O::S128Load8x8U
+            | O::S128Load16x4S
+            | O::S128Load16x4U
+            | O::S128Load32x2S
+            | O::S128Load32x2U
+            | O::S128Load8Splat
+            | O::S128Load16Splat
+            | O::S128Load32Splat
+            | O::S128Load64Splat
+            | O::S128StoreMem
+            | O::S128Load32Zero
+            | O::S128Load64Zero => Some(false),
             _ if lane_access(op) => Some(true),
             _ => None,
         }
@@ -886,8 +945,20 @@ impl<'a, 'm> Body<'a, 'm> {
         use Op as O;
         matches!(
             op,
-            O::I8x16ExtractLaneS | O::I8x16ExtractLaneU | O::I16x8ExtractLaneS | O::I16x8ExtractLaneU | O::I32x4ExtractLane | O::I64x2ExtractLane | O::F32x4ExtractLane | O::F64x2ExtractLane
-                | O::I8x16ReplaceLane | O::I16x8ReplaceLane | O::I32x4ReplaceLane | O::I64x2ReplaceLane | O::F32x4ReplaceLane | O::F64x2ReplaceLane
+            O::I8x16ExtractLaneS
+                | O::I8x16ExtractLaneU
+                | O::I16x8ExtractLaneS
+                | O::I16x8ExtractLaneU
+                | O::I32x4ExtractLane
+                | O::I64x2ExtractLane
+                | O::F32x4ExtractLane
+                | O::F64x2ExtractLane
+                | O::I8x16ReplaceLane
+                | O::I16x8ReplaceLane
+                | O::I32x4ReplaceLane
+                | O::I64x2ReplaceLane
+                | O::F32x4ReplaceLane
+                | O::F64x2ReplaceLane
         )
     }
 

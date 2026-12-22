@@ -5,9 +5,9 @@ use core::fmt;
 
 use core::ops::{Deref, DerefMut};
 
-use crate::{CellMut, CellRef, Collect, ScopeLocal, GcCell, GcSlot, Mutation, ValueCell};
+use crate::{CellMut, CellRef, Collect, GcCell, GcSlot, Mutation, ScopeLocal, ValueCell};
 
-use crate::{Scope, Backing, Error, FuncId, Key, Value};
+use crate::{Backing, Error, FuncId, Key, Scope, Value};
 
 pub type JsString<'scope> = ScopeLocal<'scope, crate::text::JsStr<'scope>>;
 
@@ -449,8 +449,16 @@ pub struct Capability<'scope> {
 #[derive(Clone, Copy, Debug, Collect)]
 #[collect(no_drop)]
 pub enum Job<'scope> {
-    Reaction { reaction: Reaction<'scope>, value: Value<'scope>, rejected: bool },
-    Thenable { promise: JsObject<'scope>, thenable: Value<'scope>, then: Value<'scope> },
+    Reaction {
+        reaction: Reaction<'scope>,
+        value: Value<'scope>,
+        rejected: bool,
+    },
+    Thenable {
+        promise: JsObject<'scope>,
+        thenable: Value<'scope>,
+        then: Value<'scope>,
+    },
     Import {
         #[collect(require_static)]
         module: u32,
@@ -963,8 +971,16 @@ pub enum ObjectKind<'scope> {
     Bound(Box<Bound<'scope>>),
     Iterator(IteratorState<'scope>),
     Coroutine(Box<Coroutine<'scope>>),
-    Promise { state: Settled<'scope>, reactions: Vec<Reaction<'scope>>, handled: bool },
-    Resolver { promise: JsObject<'scope>, reject: bool, done: ScopeLocal<'scope, core::sync::atomic::AtomicBool> },
+    Promise {
+        state: Settled<'scope>,
+        reactions: Vec<Reaction<'scope>>,
+        handled: bool,
+    },
+    Resolver {
+        promise: JsObject<'scope>,
+        reject: bool,
+        done: ScopeLocal<'scope, core::sync::atomic::AtomicBool>,
+    },
     RegExp(RegExpData<'scope>),
     Primitive(Value<'scope>),
     Map(Box<Collection<'scope>>),
@@ -986,15 +1002,27 @@ pub enum ObjectKind<'scope> {
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
     WrappedIterator(crate::IterRecord<'scope>),
-    AccessorPair { get: Option<JsObject<'scope>>, set: Option<JsObject<'scope>> },
+    AccessorPair {
+        get: Option<JsObject<'scope>>,
+        set: Option<JsObject<'scope>>,
+    },
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
     Host(HostData<'scope>),
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
     WeakRef(crate::WeakTarget<'scope>),
-    FinalizationRegistry { cleanup: Value<'scope>, cells: Vec<crate::RegistryCell<'scope>> },
-    RegExpStringIterator { matcher: JsObject<'scope>, string: JsString<'scope>, global: bool, unicode: bool, done: bool },
+    FinalizationRegistry {
+        cleanup: Value<'scope>,
+        cells: Vec<crate::RegistryCell<'scope>>,
+    },
+    RegExpStringIterator {
+        matcher: JsObject<'scope>,
+        string: JsString<'scope>,
+        global: bool,
+        unicode: bool,
+        done: bool,
+    },
     TypedArray(ElementKind, ViewData<'scope>),
     DataView(ViewData<'scope>),
 }
@@ -1006,7 +1034,10 @@ impl ObjectKind<'_> {
     }
 
     pub fn is_callable(&self) -> bool {
-        matches!(self, ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) | ObjectKind::Proxy(ProxyData { callable: true, .. }))
+        matches!(
+            self,
+            ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) | ObjectKind::Proxy(ProxyData { callable: true, .. })
+        )
     }
 }
 
@@ -1141,7 +1172,6 @@ impl<'scope> ObjectState<'scope> {
             None => self.symbols.push((key, prop)),
         }
     }
-
 }
 
 impl fmt::Debug for ObjectState<'_> {

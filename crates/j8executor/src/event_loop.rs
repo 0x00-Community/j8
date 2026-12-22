@@ -1,22 +1,25 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use core::time::Duration;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::task::Wake;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::future::Future;
 use core::num::NonZeroUsize;
-use core::cell::UnsafeCell;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 use std::thread::Thread;
 
 use j8lockfree::{AtomicRefCell, Fifo, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
-use j8framework::{Scope, AsyncJob, TimerRequest, CreateParams, Error, ErrorKind, Intrinsics, Isolate, IsolateHandle, HeapRoomCallback, HeapLimitCallback, Platform, Quota, ContextBrand, ScopeGlobal, ScriptKind, Settle, Source, Value, ValueBrand};
+use j8framework::{
+    AsyncJob, ContextBrand, CreateParams, Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source,
+    TimerRequest, Value, ValueBrand,
+};
 
 use crate::interrupt::Interrupts;
 use crate::{Executor, Interrupter, Job};
@@ -861,7 +864,13 @@ impl<'p> LoopState<'p> {
         let them = self.set.doors.get(busiest);
         let waiting = them.queued.load(Ordering::Relaxed);
         let (theirs, mine) = (them.lanes.load(Ordering::Relaxed), self.door().lanes.load(Ordering::Relaxed));
-        let want = if waiting >= PULL_GAP { waiting / 2 } else if theirs >= mine + PULL_GAP { (theirs - mine) / 2 } else { 0 };
+        let want = if waiting >= PULL_GAP {
+            waiting / 2
+        } else if theirs >= mine + PULL_GAP {
+            (theirs - mine) / 2
+        } else {
+            0
+        };
         if want > 0 && !them.asked.swap(true, Ordering::AcqRel) {
             self.set.give(busiest, self.me, want);
         }
@@ -989,7 +998,13 @@ impl<'p> EventLoop<'p> {
     pub fn set_heap_limit(&self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>) {
         let interrupter = self.interrupter();
         self.set.call(&self.bell, move |l| {
-            let interrupt = move || interrupter.interrupt(|exe, a| if exe.is_running() { a.check_heap_limit() });
+            let interrupt = move || {
+                interrupter.interrupt(|exe, a| {
+                    if exe.is_running() {
+                        a.check_heap_limit()
+                    }
+                })
+            };
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
     }

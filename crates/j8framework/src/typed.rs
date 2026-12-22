@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use crate::{Scope, ElementKind, Error, ErrorKind, JsObject, Key, ObjectKind, Value, ViewData};
+use crate::{ElementKind, Error, ErrorKind, JsObject, Key, ObjectKind, Scope, Value, ViewData};
 
 const TWO_32: f64 = 4_294_967_296.0;
 

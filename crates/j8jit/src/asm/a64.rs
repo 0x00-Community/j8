@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
 
 #[cfg(windows)]
+use super::R11;
+#[cfg(windows)]
 use super::RSP;
 use super::{Alu, Cc, Label, R, RAX, RBP, RDX, SAVED, SAVED_END};
-#[cfg(windows)]
-use super::R11;
 
 type H = u32;
 
@@ -353,5 +353,4 @@ impl Asm {
         self.mov(RET1, hw(RDX));
         self.put(0xD65F_03C0);
     }
-
 }

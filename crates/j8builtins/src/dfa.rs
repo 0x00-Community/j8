@@ -67,7 +67,16 @@ impl Dfa {
         if flags.contains('v') || !source.is_ascii() || (flags.contains('u') && source.contains("\\u{")) {
             return None;
         }
-        let mut t = Translate { src: source.as_bytes(), at: 0, out: String::with_capacity(source.len() * 2), open: alloc::vec![Open::new(false)], groups: 0, atom: false, multiline: flags.contains('m'), dot_all: flags.contains('s') };
+        let mut t = Translate {
+            src: source.as_bytes(),
+            at: 0,
+            out: String::with_capacity(source.len() * 2),
+            open: alloc::vec![Open::new(false)],
+            groups: 0,
+            atom: false,
+            multiline: flags.contains('m'),
+            dot_all: flags.contains('s'),
+        };
         t.pattern()?;
         let re = regex::bytes::RegexBuilder::new(&t.out).unicode(false).case_insensitive(flags.contains('i')).build().ok()?;
         (re.captures_len() == t.groups + 1).then_some(Self { re, groups: t.groups })

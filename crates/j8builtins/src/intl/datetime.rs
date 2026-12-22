@@ -42,9 +42,8 @@ const KEY_CALENDAR: usize = 0;
 const KEY_CYCLE: usize = 1;
 const KEY_NUMBERING: usize = 2;
 const FRACTION_MAX: u32 = 3;
-const CALENDARS: [&str; 16] = [
-    "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc",
-];
+const CALENDARS: [&str; 16] =
+    ["buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Required {
@@ -439,12 +438,8 @@ impl Settings {
     fn resolved<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let o = a.object();
         let text = |a: &mut Scope<'scope, '_>, s: &str| -> Value<'scope> { a.string(s).into() };
-        let mut fields: Vec<(&str, Value<'scope>)> = alloc::vec![
-            ("locale", text(a, &self.locale)),
-            ("calendar", text(a, &self.calendar)),
-            ("numberingSystem", text(a, &self.numbering_system)),
-            ("timeZone", text(a, &self.time_zone)),
-        ];
+        let mut fields: Vec<(&str, Value<'scope>)> =
+            alloc::vec![("locale", text(a, &self.locale)), ("calendar", text(a, &self.calendar)), ("numberingSystem", text(a, &self.numbering_system)), ("timeZone", text(a, &self.time_zone)),];
         if let Some(c) = self.cycle {
             fields.push(("hourCycle", text(a, c.name())));
             fields.push(("hour12", matches!(c, Cycle::H11 | Cycle::H12).into()));
@@ -540,7 +535,6 @@ impl DateTimeFormats {
         let settings = Self::with(a, this, "Intl.DateTimeFormat.prototype.resolvedOptions", |d| d.settings.clone())?;
         settings.resolved(a)
     }
-
 
     fn this_time<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<f64, Error> {
         match this.as_object().map(|o| match o.borrow().kind {

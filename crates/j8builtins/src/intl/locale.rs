@@ -118,13 +118,8 @@ impl<'scope> Options<'scope> {
 
 const FALLBACK_LOCALE: &str = "en-US";
 
-const KEYWORD_ALIASES: [(&str, &str, &str); 5] = [
-    ("ca", "ethiopic-amete-alem", "ethioaa"),
-    ("ca", "islamicc", "islamic-civil"),
-    ("ks", "primary", "level1"),
-    ("ks", "tertiary", "level3"),
-    ("ms", "imperial", "uksystem"),
-];
+const KEYWORD_ALIASES: [(&str, &str, &str); 5] =
+    [("ca", "ethiopic-amete-alem", "ethioaa"), ("ca", "islamicc", "islamic-civil"), ("ks", "primary", "level1"), ("ks", "tertiary", "level3"), ("ms", "imperial", "uksystem")];
 
 const BOOLEAN_KEYS: [&str; 5] = ["kb", "kc", "kh", "kk", "kn"];
 

@@ -1,6 +1,6 @@
 use crate::ValueKind;
 
-use crate::{Scope, Error, ErrorKind, JsObject, Key, PropertyKey, Value};
+use crate::{Error, ErrorKind, JsObject, Key, PropertyKey, Scope, Value};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn class_heritage(&mut self, superclass: Value<'scope>) -> Result<(Option<JsObject<'scope>>, JsObject<'scope>), Error> {

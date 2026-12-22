@@ -2,8 +2,14 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use j8bytecode::{WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmStorageType, WasmSubType, WasmGlobal, WasmGlobalType, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmTable, WasmTableType, WasmValType};
-use wasmparser::{AbstractHeapType, BinaryReaderError, CompositeInnerType, StorageType, DataKind, ElementItems, ElementKind, ExternalKind, FuncToValidate, HeapType, MemoryType, Parser, Payload, RefType, TableInit, TableType, TypeRef, ValType, ValidPayload, Validator, WasmFeatures};
+use j8bytecode::{
+    WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmGlobal, WasmGlobalType, WasmHeapType, WasmImport, WasmImportKind,
+    WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
+};
+use wasmparser::{
+    AbstractHeapType, BinaryReaderError, CompositeInnerType, DataKind, ElementItems, ElementKind, ExternalKind, FuncToValidate, HeapType, MemoryType, Parser, Payload, RefType, StorageType, TableInit,
+    TableType, TypeRef, ValType, ValidPayload, Validator, WasmFeatures,
+};
 
 use body::Body;
 
@@ -179,7 +185,8 @@ impl ModuleBuilder<'_> {
             let ty = self.functions.get(index as usize).copied().unwrap_or(0);
             let sig = self.module.func_type(ty);
             let (params, results) = (u32::try_from(sig.params.len()).unwrap_or(0), u32::try_from(sig.results.len()).unwrap_or(0));
-            let validator = || FuncToValidate { resources: func.resources.clone(), index: func.index, ty: func.ty, features: func.features }.into_validator(wasmparser::FuncValidatorAllocations::default());
+            let validator =
+                || FuncToValidate { resources: func.resources.clone(), index: func.index, ty: func.ty, features: func.features }.into_validator(wasmparser::FuncValidatorAllocations::default());
             let f = match Body::new(self.bytes, validator(), body.clone()).compile(ty, params, results, false) {
                 Err(e) if Body::too_long(&e) => Body::new(self.bytes, validator(), body).compile(ty, params, results, true)?,
                 r => r?,

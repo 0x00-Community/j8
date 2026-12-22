@@ -1,8 +1,8 @@
 #![cfg(target_arch = "x86_64")]
 
-use j8jit::{sysv, X86_64Code, X86_64Emit};
+use j8jit::{X86_64Code, X86_64Emit, sysv};
 use mliruno::context::Context;
-use mliruno::format::{dialect, Dialects};
+use mliruno::format::{Dialects, dialect};
 
 struct Mapped {
     at: *mut u8,

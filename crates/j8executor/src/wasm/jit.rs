@@ -10,7 +10,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-
 use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
 use super::{Activation, WasmStore, WasmTrap};
 

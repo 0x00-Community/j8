@@ -4,8 +4,8 @@ use std::string::String;
 use std::vec::Vec;
 
 use mliruno::context::{Attribute, BlockId, FloatKind, OpId, Type, ValueId};
-use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::format::SsaCfg;
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 
 use crate::compile::Error;
 use crate::live::{Attrs, Interval, Predicate, Template};

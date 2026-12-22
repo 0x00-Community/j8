@@ -8,7 +8,7 @@ use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
-use crate::ir::{Cond, FloatOp, Frame, FrameState, Graph, Helper, IntOp, Op, Rep, Slot, Store, VirtualObject, B, Fs, V};
+use crate::ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
 use crate::runtime::Ctx;
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
@@ -225,7 +225,26 @@ impl<'e, 'p> Builder<'e, 'p> {
             if log && round > 0 {
                 std::eprintln!("j8jit: restart {round}");
             }
-            let mut b = Builder { exe, hints, g: Graph::default(), targets: Vec::new(), shapes: Vec::new(), keep: Vec::new(), codes: Vec::new(), cfgs: BTreeMap::new(), widen: widen.clone(), instances: 0, cur: None, undef: 0, restart: false, kind, root, paths, directs, log };
+            let mut b = Builder {
+                exe,
+                hints,
+                g: Graph::default(),
+                targets: Vec::new(),
+                shapes: Vec::new(),
+                keep: Vec::new(),
+                codes: Vec::new(),
+                cfgs: BTreeMap::new(),
+                widen: widen.clone(),
+                instances: 0,
+                cur: None,
+                undef: 0,
+                restart: false,
+                kind,
+                root,
+                paths,
+                directs,
+                log,
+            };
             if let Err(e) = b.run() {
                 if log {
                     std::eprintln!("j8jit: rejected {e:?}");
@@ -641,10 +660,16 @@ impl<'e, 'p> Builder<'e, 'p> {
                         }
                         rep = Rep::Word;
                     }
-                    let inputs: Vec<V> = edges.iter().map(|(p, s)| {
-                        let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
-                        (*p, x)
-                    }).collect::<Vec<_>>().into_iter().map(|(p, x)| self.convert_at(p, x, rep)).collect();
+                    let inputs: Vec<V> = edges
+                        .iter()
+                        .map(|(p, s)| {
+                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
+                            (*p, x)
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|(p, x)| self.convert_at(p, x, rep))
+                        .collect();
                     let phi = self.g.push_phi(b, inputs, rep);
                     if header {
                         hmem.push((rekey(m.ctx), m.idx, phi));
@@ -678,15 +703,18 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
             let sub = |v: V| into.iter().find(|(x, _)| *x == v).map_or(v, |(_, phi)| *phi);
-            let extra: Vec<Fact> = known.iter().filter_map(|f| {
-                let g = match f {
-                    Fact::Load(k, b, o, v) => Fact::Load(*k, sub(*b), *o, *v),
-                    Fact::Object(w, p) => Fact::Object(sub(*w), *p),
-                    Fact::Env(w, c) => Fact::Env(sub(*w), *c),
-                    f => f.map(sub),
-                };
-                (g != *f).then_some(g)
-            }).collect();
+            let extra: Vec<Fact> = known
+                .iter()
+                .filter_map(|f| {
+                    let g = match f {
+                        Fact::Load(k, b, o, v) => Fact::Load(*k, sub(*b), *o, *v),
+                        Fact::Object(w, p) => Fact::Object(sub(*w), *p),
+                        Fact::Env(w, c) => Fact::Env(sub(*w), *c),
+                        f => f.map(sub),
+                    };
+                    (g != *f).then_some(g)
+                })
+                .collect();
             known.extend(extra);
             known.retain(|f| !self.widen.bad.iter().any(|(k, b)| *k == hk && b == f));
         }
@@ -956,7 +984,9 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {
         let Some(h) = act.headers.get(&(ri, tb)) else {
-            if self.log { std::eprintln!("j8jit: restart: no header"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: no header");
+            }
             self.restart = true;
             return;
         };
@@ -994,18 +1024,19 @@ impl<'e, 'p> Builder<'e, 'p> {
                         fail = true;
                     }
                 },
-                None => {
-                    if Self::is_virtual(&st, bv) {
-                    }
-                }
+                None => if Self::is_virtual(&st, bv) {},
             }
         }
         // A context slot is keyed by the context's value: at the header a register's phi, on the back edge what the
         // register holds there (each iteration may make a new context).
-        let reg_back: Vec<(V, V)> = h.phis.iter().filter_map(|(k, p)| match k {
-            Key::Reg(i) => Some((*p, st.r[*i])),
-            Key::Mem(_) => None,
-        }).collect();
+        let reg_back: Vec<(V, V)> = h
+            .phis
+            .iter()
+            .filter_map(|(k, p)| match k {
+                Key::Reg(i) => Some((*p, st.r[*i])),
+                Key::Mem(_) => None,
+            })
+            .collect();
         let cb = |c: V| reg_back.iter().find(|(p, _)| *p == c).map_or(c, |(_, v)| *v);
         for (mi, hm) in hst.heap.mem.iter().enumerate() {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
@@ -1034,17 +1065,21 @@ impl<'e, 'p> Builder<'e, 'p> {
                 if !matches!(self.g.op(p), Op::Phi(_)) {
                     return None;
                 }
-                h.phis.iter().find(|(_, x)| *x == p).map(|(k, _)| match k {
-                    Key::Reg(i) => st.r[*i],
-                    Key::Mem(_) => p,
-                }).or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == cb(*c) && m.idx == *i).map(|m| m.val)))
-                .or_else(|| {
-                    let (hid, phis) = h.objs.iter().find(|(_, ph)| ph.contains(&p))?;
-                    let j = phis.iter().position(|x| *x == p)?;
-                    let (_, bid) = map.iter().find(|(x, _)| x == hid)?;
-                    let bo = Self::vobj(&st, *bid)?;
-                    Some(if j == 0 { bo.proto } else { *bo.fields.get(j - 1)? })
-                })
+                h.phis
+                    .iter()
+                    .find(|(_, x)| *x == p)
+                    .map(|(k, _)| match k {
+                        Key::Reg(i) => st.r[*i],
+                        Key::Mem(_) => p,
+                    })
+                    .or_else(|| h.mem.iter().find(|(_, _, x)| *x == p).and_then(|(c, i, _)| st.heap.mem.iter().find(|m| m.ctx == cb(*c) && m.idx == *i).map(|m| m.val)))
+                    .or_else(|| {
+                        let (hid, phis) = h.objs.iter().find(|(_, ph)| ph.contains(&p))?;
+                        let j = phis.iter().position(|x| *x == p)?;
+                        let (_, bid) = map.iter().find(|(x, _)| x == hid)?;
+                        let bo = Self::vobj(&st, *bid)?;
+                        Some(if j == 0 { bo.proto } else { *bo.fields.get(j - 1)? })
+                    })
             };
             phi_in(v).unwrap_or(v)
         };
@@ -1087,7 +1122,9 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
         }
         if fail {
-            if self.log { std::eprintln!("j8jit: restart: virtual/mem mismatch"); }
+            if self.log {
+                std::eprintln!("j8jit: restart: virtual/mem mismatch");
+            }
             self.restart = true;
             return;
         }
@@ -1155,7 +1192,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let k = slots.iter().find(|(_, p)| p == phi).map(|(k, _)| *k).or_else(|| hm.iter().position(|(_, _, p)| p == phi).map(Key::Mem));
                 if let Some(k) = k {
                     self.widen.word.insert(key(k), Self::join(want, have));
-                    if self.log { std::eprintln!("j8jit: restart: rep widen"); }
+                    if self.log {
+                        std::eprintln!("j8jit: restart: rep widen");
+                    }
                     self.restart = true;
                     return;
                 }
@@ -1164,7 +1203,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                         self.widen.real.insert(key(k), ());
                     }
                 }
-                if self.log { std::eprintln!("j8jit: restart: field rep"); }
+                if self.log {
+                    std::eprintln!("j8jit: restart: field rep");
+                }
                 self.restart = true;
                 return;
             }
@@ -1540,11 +1581,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn prop_cell(&mut self, o: V, slot: usize) -> V {
-        if slot < Layout::INLINE_PROPS {
-            o
-        } else {
-            self.emit(Op::StoreCellAddr(o, u32::try_from(slot).unwrap_or(0)), Rep::Ptr)
-        }
+        if slot < Layout::INLINE_PROPS { o } else { self.emit(Op::StoreCellAddr(o, u32::try_from(slot).unwrap_or(0)), Rep::Ptr) }
     }
 
     fn prop_off(slot: usize) -> i32 {
@@ -1765,7 +1802,16 @@ impl<'e, 'p> Builder<'e, 'p> {
             std::eprintln!("j8jit: generic set {} at {:?}@{pc} (virtual {})", act.f.name(name), act.id, Self::is_virtual(st, obj));
             if let Some(fb) = act.f.property(pc) {
                 let vo = Self::vobj(st, obj);
-                std::eprintln!("   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}", fb.shape.map(ShapeKey::id), fb.slot, fb.depth, fb.chain.len(), fb.to.map(ShapeKey::id), vo.map(|o| o.shape.map(ShapeKey::id)), vo.map(|o| o.fields.len()));
+                std::eprintln!(
+                    "   fb shape {:?} slot {} depth {} chain {} to {:?}; virtual shape {:?} fields {:?}",
+                    fb.shape.map(ShapeKey::id),
+                    fb.slot,
+                    fb.depth,
+                    fb.chain.len(),
+                    fb.to.map(ShapeKey::id),
+                    vo.map(|o| o.shape.map(ShapeKey::id)),
+                    vo.map(|o| o.fields.len())
+                );
             }
         }
         let o = self.real(st, obj);
@@ -1790,7 +1836,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         {
             let tf = self.exe.jit_function(t);
             self.codes.push(t);
-            if tf.plain() && !tf.class_constructor()
+            if tf.plain()
+                && !tf.class_constructor()
                 && let Some(this) = self.receiver(st, tf, this)
             {
                 let p = self.checked_callee(act, st, callee, t, pc);
@@ -1936,7 +1983,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         if dest >= st.r.len() {
             return Err(Reject::Unsupported);
         }
-        let caller = Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), argc: act.argc, base: st.base, len: st.r.len() - st.base, construct: act.construct, parent: act.caller.clone() });
+        let caller =
+            Rc::new(Caller { func: act.id, pc: u32::try_from(pc + 1).unwrap_or(0), argc: act.argc, base: st.base, len: st.r.len() - st.base, construct: act.construct, parent: act.caller.clone() });
         let outer = st.r.len();
         let mut regs = st.r.clone();
         if let Some((nt, this)) = construct {
@@ -1972,13 +2020,16 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         self.g.blocks[join as usize].preds = rets.iter().map(|(b, _, _)| *b).collect();
         // Back in the caller: its window (which the callee may have changed by materializing) with the result.
-        let mut edges: Vec<(B, St)> = rets.iter().map(|(b, v, s)| {
-            let mut s = s.clone();
-            s.r.truncate(outer);
-            s.base = st.base;
-            s.r[dest] = *v;
-            (*b, s)
-        }).collect();
+        let mut edges: Vec<(B, St)> = rets
+            .iter()
+            .map(|(b, v, s)| {
+                let mut s = s.clone();
+                s.r.truncate(outer);
+                s.base = st.base;
+                s.r[dest] = *v;
+                (*b, s)
+            })
+            .collect();
         if edges.len() == 1 {
             let (_, s) = edges.pop().expect("one edge");
             self.cur = Some(join);
@@ -2065,7 +2116,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         {
             let tf = self.exe.jit_function(t);
             self.codes.push(t);
-            if (tf.constructs() || tf.class_constructor()) && !tf.derived() && tf.registers_only() && self.inlinable(act, tf, pc)
+            if (tf.constructs() || tf.class_constructor())
+                && !tf.derived()
+                && tf.registers_only()
+                && self.inlinable(act, tf, pc)
                 && let Some(pfb) = tf.prototype()
                 && pfb.depth == 0
                 && pfb.to.is_none()
@@ -2269,14 +2323,38 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let v = self.comparison(act, st, cmp, negate, l, r, pc)?;
                 Self::set_reg(st, d, v)?;
             }
-            Bc::JumpIfEq | Bc::JumpIfNe | Bc::JumpIfLt | Bc::JumpIfLe | Bc::JumpIfGt | Bc::JumpIfGe | Bc::JumpIfFEq | Bc::JumpIfFNe | Bc::JumpIfFLt | Bc::JumpIfFLe | Bc::JumpIfFGt | Bc::JumpIfFGe | Bc::JumpIfNotLt | Bc::JumpIfNotLe | Bc::JumpIfNotGt | Bc::JumpIfNotGe => {
+            Bc::JumpIfEq
+            | Bc::JumpIfNe
+            | Bc::JumpIfLt
+            | Bc::JumpIfLe
+            | Bc::JumpIfGt
+            | Bc::JumpIfGe
+            | Bc::JumpIfFEq
+            | Bc::JumpIfFNe
+            | Bc::JumpIfFLt
+            | Bc::JumpIfFLe
+            | Bc::JumpIfFGt
+            | Bc::JumpIfFGe
+            | Bc::JumpIfNotLt
+            | Bc::JumpIfNotLe
+            | Bc::JumpIfNotGt
+            | Bc::JumpIfNotGe => {
                 let (l, r) = (Self::reg(st, a)?, Self::reg(st, b)?);
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
                 // A negated compare branches on the compare being false: no `not`.
                 let flag = self.comparison(act, st, cmp, false, l, r, pc)?;
                 return Ok(Flow::Branch(flag, branch_to, !negate));
             }
-            Bc::JumpIfEqImm | Bc::JumpIfNeImm | Bc::JumpIfLtImm | Bc::JumpIfLeImm | Bc::JumpIfGtImm | Bc::JumpIfGeImm | Bc::JumpIfNotLtImm | Bc::JumpIfNotLeImm | Bc::JumpIfNotGtImm | Bc::JumpIfNotGeImm => {
+            Bc::JumpIfEqImm
+            | Bc::JumpIfNeImm
+            | Bc::JumpIfLtImm
+            | Bc::JumpIfLeImm
+            | Bc::JumpIfGtImm
+            | Bc::JumpIfGeImm
+            | Bc::JumpIfNotLtImm
+            | Bc::JumpIfNotLeImm
+            | Bc::JumpIfNotGtImm
+            | Bc::JumpIfNotGeImm => {
                 let l = Self::reg(st, a)?;
                 let r = self.int(i32::from(b.cast_signed()));
                 let (cmp, negate) = Self::compare_op(op).ok_or(Reject::Unsupported)?;
@@ -2503,11 +2581,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
                 let args = (0..argc).map(|i| Self::reg(st, base + 2 + u16::try_from(i).unwrap_or(0))).collect::<R<Vec<V>>>()?;
                 let (callee, this) = (Self::reg(st, base)?, Self::reg(st, base + 1)?);
-                let v = if op == Bc::Construct {
-                    self.construct(act, st, callee, this, args, pc, dest)?
-                } else {
-                    self.call(act, st, callee, this, args, pc, dest)?
-                };
+                let v = if op == Bc::Construct { self.construct(act, st, callee, this, args, pc, dest)? } else { self.call(act, st, callee, this, args, pc, dest)? };
                 if self.cur.is_none() {
                     return Ok(Flow::End);
                 }
@@ -2603,14 +2677,18 @@ impl<'e, 'p> Builder<'e, 'p> {
     fn object_literal(&mut self, act: &Act<'e>, st: &mut St, k: usize) -> R<V> {
         let Some(Constant::Object(b)) = act.f.constant(k) else { return Err(Reject::Unsupported) };
         let shape = act.f.literal_shape(k);
-        let consts: Option<Vec<u64>> = b.properties.iter().map(|(_, v)| match v {
-            None => Some(ValueBits::UNDEFINED),
-            Some(LiteralValue::Number(x)) => Some(if x.is_nan() { ValueBits::CANONICAL_NAN } else { x.to_bits() }),
-            Some(LiteralValue::Bool(b)) => Some(if *b { ValueBits::TRUE } else { ValueBits::FALSE }),
-            Some(LiteralValue::Null) => Some(ValueBits::NULL),
-            Some(LiteralValue::Undefined) => Some(ValueBits::UNDEFINED),
-            _ => None,
-        }).collect();
+        let consts: Option<Vec<u64>> = b
+            .properties
+            .iter()
+            .map(|(_, v)| match v {
+                None => Some(ValueBits::UNDEFINED),
+                Some(LiteralValue::Number(x)) => Some(if x.is_nan() { ValueBits::CANONICAL_NAN } else { x.to_bits() }),
+                Some(LiteralValue::Bool(b)) => Some(if *b { ValueBits::TRUE } else { ValueBits::FALSE }),
+                Some(LiteralValue::Null) => Some(ValueBits::NULL),
+                Some(LiteralValue::Undefined) => Some(ValueBits::UNDEFINED),
+                _ => None,
+            })
+            .collect();
         if let Some(consts) = consts
             && (b.properties.is_empty() || shape.is_some())
         {

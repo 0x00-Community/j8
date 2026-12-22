@@ -3,10 +3,10 @@
 //! A call evaluates straight into its window: the callee in `w`, the receiver (or new.target) in `w + 1`, the arguments
 //! from `w + 2`. The window is allocated last, so it is the topmost live registers when the call runs.
 
-use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression, TaggedTemplateExpression};
-use oxc_span::{GetSpan, Span};
 use j8bytecode::{Constant, NativeContextIndex, Op, Runtime, TemplateObject};
 use j8framework::Error;
+use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression, TaggedTemplateExpression};
+use oxc_span::{GetSpan, Span};
 
 use super::expr::Element;
 use super::{Compiler, Place};

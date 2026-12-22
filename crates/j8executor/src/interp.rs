@@ -9,7 +9,7 @@ use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime, Tier};
 use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
-use crate::{ic, Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State};
+use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic};
 
 /// The kinds `istype` tests, by its immediate.
 const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
@@ -20,7 +20,15 @@ impl Executor<'_> {
     /// spec is a constant. `RECORD`: the instruction records its type history (any tier but raw).
     #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     #[inline(always)]
-    fn step_op<'scope, const OP: u16, const RECORD: bool>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+    fn step_op<'scope, const OP: u16, const RECORD: bool>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Flow<'scope>, Error> {
         let op = const { Self::op_of(OP) };
         let f = *st.f();
         let base = f.base;
@@ -727,7 +735,16 @@ pub(crate) type Handler = for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'
 /// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
 /// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-fn handler<'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool>(exe: &Executor<'p>, a: &mut Scope<'scope, 'x>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'b>, generation: u64) -> Result<Flow<'scope>, Error> {
+fn handler<'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool>(
+    exe: &Executor<'p>,
+    a: &mut Scope<'scope, 'x>,
+    st: &mut State<'scope>,
+    loaded: &Loaded,
+    prepared: &ExecutionData,
+    w: Insn,
+    budget: &mut Budget<'b>,
+    generation: u64,
+) -> Result<Flow<'scope>, Error> {
     let flow = exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?;
     #[cfg(tail_calls)]
     if matches!(flow, Flow::Next) && a.mc.generation() == generation {

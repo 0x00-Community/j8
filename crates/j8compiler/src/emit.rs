@@ -107,7 +107,27 @@ impl Emitter {
     /// `params` declared parameters followed by `locals` local registers.
     pub fn new(params: u16, locals: u16, long: bool) -> Self {
         let first = 2 + u32::from(params) + u32::from(locals);
-        Self { insns: Vec::new(), constants: Vec::new(), shared: HashMap::default(), handlers: Vec::new(), positions: Vec::new(), latent: None, statements: Vec::new(), latent_statement: None, latent_is_statement: false, variables: Vec::new(), params, locals: first, next: first, max: first, unbound: 0, dead: false, joined: 0, long, overflow: None }
+        Self {
+            insns: Vec::new(),
+            constants: Vec::new(),
+            shared: HashMap::default(),
+            handlers: Vec::new(),
+            positions: Vec::new(),
+            latent: None,
+            statements: Vec::new(),
+            latent_statement: None,
+            latent_is_statement: false,
+            variables: Vec::new(),
+            params,
+            locals: first,
+            next: first,
+            max: first,
+            unbound: 0,
+            dead: false,
+            joined: 0,
+            long,
+            overflow: None,
+        }
     }
 
     /// The finished code, or why it has to be compiled again.
@@ -146,7 +166,22 @@ impl Emitter {
         self.latent_is_statement = false;
         self.insns.push(w);
         let op = w.op().expect("emitted from Op");
-        self.dead = matches!(op, Op::Jump | Op::JumpLong | Op::Return | Op::ReturnN | Op::Throw | Op::ReThrow | Op::ThrowTag | Op::ThrowRef | Op::Unreachable | Op::Abort | Op::ReturnCall | Op::ReturnCallIndirect | Op::ReturnCallRef);
+        self.dead = matches!(
+            op,
+            Op::Jump
+                | Op::JumpLong
+                | Op::Return
+                | Op::ReturnN
+                | Op::Throw
+                | Op::ReThrow
+                | Op::ThrowTag
+                | Op::ThrowRef
+                | Op::Unreachable
+                | Op::Abort
+                | Op::ReturnCall
+                | Op::ReturnCallIndirect
+                | Op::ReturnCallRef
+        );
         pc
     }
 
@@ -247,16 +282,78 @@ impl Emitter {
     fn pure_output(op: Op) -> bool {
         matches!(
             op,
-            Op::Mov | Op::LoadInt | Op::LoadConst | Op::LoadUndefined | Op::LoadNull | Op::LoadTrue | Op::LoadFalse | Op::LoadHole
-                | Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Sar | Op::Shr
-                | Op::AddImm | Op::AndImm | Op::OrImm | Op::XorImm | Op::ShlImm | Op::SarImm | Op::ShrImm | Op::Neg | Op::Not
-                | Op::Seq | Op::Sne | Op::Slt | Op::Sle | Op::Sgt | Op::Sge | Op::Div | Op::Mod | Op::Exp | Op::LooseEq
-                | Op::TypeOf | Op::TestTypeOf | Op::TestNull | Op::TestUndefined | Op::TestUndetectable
-                | Op::ToBoolean | Op::LogicalNot | Op::ToNumber | Op::ToNumeric | Op::ToString | Op::ToName | Op::ToObject
-                | Op::GetNamed | Op::GetKeyed | Op::LoadGlobal | Op::LoadGlobalTypeof | Op::LoadLookup | Op::LoadLookupTypeof | Op::LoadModule | Op::LoadContext
-                | Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewRegExp | Op::GetTemplateObject
-                | Op::In | Op::InstanceOf | Op::Call | Op::Construct | Op::CallSpread | Op::ConstructSpread
-                | Op::DeleteStrict | Op::DeleteSloppy | Op::DeleteLookup
+            Op::Mov
+                | Op::LoadInt
+                | Op::LoadConst
+                | Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadTrue
+                | Op::LoadFalse
+                | Op::LoadHole
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Shl
+                | Op::Sar
+                | Op::Shr
+                | Op::AddImm
+                | Op::AndImm
+                | Op::OrImm
+                | Op::XorImm
+                | Op::ShlImm
+                | Op::SarImm
+                | Op::ShrImm
+                | Op::Neg
+                | Op::Not
+                | Op::Seq
+                | Op::Sne
+                | Op::Slt
+                | Op::Sle
+                | Op::Sgt
+                | Op::Sge
+                | Op::Div
+                | Op::Mod
+                | Op::Exp
+                | Op::LooseEq
+                | Op::TypeOf
+                | Op::TestTypeOf
+                | Op::TestNull
+                | Op::TestUndefined
+                | Op::TestUndetectable
+                | Op::ToBoolean
+                | Op::LogicalNot
+                | Op::ToNumber
+                | Op::ToNumeric
+                | Op::ToString
+                | Op::ToName
+                | Op::ToObject
+                | Op::GetNamed
+                | Op::GetKeyed
+                | Op::LoadGlobal
+                | Op::LoadGlobalTypeof
+                | Op::LoadLookup
+                | Op::LoadLookupTypeof
+                | Op::LoadModule
+                | Op::LoadContext
+                | Op::NewClosure
+                | Op::NewObject
+                | Op::NewObjectEmpty
+                | Op::NewArray
+                | Op::NewArrayEmpty
+                | Op::NewRegExp
+                | Op::GetTemplateObject
+                | Op::In
+                | Op::InstanceOf
+                | Op::Call
+                | Op::Construct
+                | Op::CallSpread
+                | Op::ConstructSpread
+                | Op::DeleteStrict
+                | Op::DeleteSloppy
+                | Op::DeleteLookup
         )
     }
 

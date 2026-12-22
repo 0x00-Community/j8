@@ -20,13 +20,13 @@ mod stmt;
 
 use std::collections::{HashMap, HashSet};
 
+use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
+use j8framework::{CodeKind, Error, ModuleInfo, Source};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{SourceType, Span};
-use j8bytecode::{Code, Constant, Context, ContextVariable, FunctionKind, Function, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
-use j8framework::{CodeKind, Error, ModuleInfo, Source};
 
 use crate::class_info::ClassInfo;
 use crate::emit::{Emitter, JumpTable, Label, Overflow, Reg};
@@ -121,7 +121,10 @@ impl Resolved<'_> {
 enum Place<'a> {
     Reg(Reg),
     /// Slot `slot` of the context `depth` hops out from the innermost one.
-    Context { depth: u32, slot: u32 },
+    Context {
+        depth: u32,
+        slot: u32,
+    },
     Global(&'a str),
     Import(i32),
     Lookup(&'a str),
@@ -409,7 +412,9 @@ impl Compiler<'_, '_> {
         let bound = names
             .iter()
             .map(|&(name, n)| match n {
-                ModuleName::Slot { slot, lexical, constant } => Bound { name, binding: Binding::Context(Context::MIN_SLOTS + u32::from(slot)), constant, ready: lexical.then_some(u32::MAX), self_name: false },
+                ModuleName::Slot { slot, lexical, constant } => {
+                    Bound { name, binding: Binding::Context(Context::MIN_SLOTS + u32::from(slot)), constant, ready: lexical.then_some(u32::MAX), self_name: false }
+                }
                 ModuleName::Import(i) => Bound { name, binding: Binding::Import(-1 - i32::from(i)), constant: true, ready: None, self_name: false },
             })
             .collect();
@@ -419,7 +424,13 @@ impl Compiler<'_, '_> {
             .iter()
             .filter_map(|&(name, binding)| match binding {
                 ModuleName::Slot { lexical, constant, .. } => {
-                    let mode = if constant { VariableMode::Const } else if lexical { VariableMode::Let } else { VariableMode::Var };
+                    let mode = if constant {
+                        VariableMode::Const
+                    } else if lexical {
+                        VariableMode::Let
+                    } else {
+                        VariableMode::Var
+                    };
                     Some(ContextVariable { name: name.into(), mode, role: VariableRole::Local })
                 }
                 ModuleName::Import(_) => None,

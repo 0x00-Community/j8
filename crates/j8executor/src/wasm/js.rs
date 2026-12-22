@@ -8,14 +8,17 @@ use core::ptr::NonNull;
 
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8compiler::{CompileWasm, WasmError};
-use j8framework::{Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Tracer, Trace, Value, ValueCell, ValueKind, WordSlot};
+use j8framework::{
+    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace,
+    Tracer, Value, ValueCell, ValueKind, WordSlot,
+};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
 use super::types::Hierarchy;
-use super::{WasmTier, WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes};
+use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
 
 type Tier = Arc<dyn WasmTier + Send + Sync>;
 
@@ -335,7 +338,8 @@ natives! {
 
 impl<'scope> Api<'_, 'scope> {
     fn closure(&self, f: j8framework::ClosureFn, realm: Value<'scope>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
+        let o =
+            ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![realm], constructor }), proto: Some(self.cx.function_proto), ..ObjectData::default() }.alloc(self.mc);
         self.cx.name_function(self.mc, o, name, Some(length));
         o
     }
@@ -700,7 +704,12 @@ impl Js {
             Ok(Self::module_object(a, realm, m).into())
         })();
         let compiled = Self::settle(a, r)?;
-        let later = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let later = ObjectData {
+            kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::instantiate_later, slots: alloc::vec![realm.object.into(), imports], constructor: false }),
+            proto: Some(a.context.function_proto),
+            ..ObjectData::default()
+        }
+        .alloc(a.mc);
         if Self::seen(source, Kind::Module).is_some() {
             return Ok(compiled);
         }
@@ -768,7 +777,8 @@ impl Js {
 
     fn module_imports<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let m = Self::module_arg(a, Self::arg(args, 0))?;
-        let rows: Vec<(Option<&str>, &str, WasmExternKind)> = m.code.module.imports.iter().filter(|i| !m.options.hidden(i)).map(|i| (Some(&*i.module), &*i.name, WasmExternKind::from(&i.kind))).collect();
+        let rows: Vec<(Option<&str>, &str, WasmExternKind)> =
+            m.code.module.imports.iter().filter(|i| !m.options.hidden(i)).map(|i| (Some(&*i.module), &*i.name, WasmExternKind::from(&i.kind))).collect();
         Ok(Self::descriptors(a, &rows))
     }
 
@@ -930,7 +940,12 @@ impl Js {
         let name = format!("{}", f.get().index);
         Self::cached(a, &f.get().js, || {
             let target = Self::wrap(mc, Kind::Func, Ptr::of(f), None, &[], None);
-            let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false }), proto: Some(cx.function_proto), ..ObjectData::default() }.alloc(mc);
+            let o = ObjectData {
+                kind: ObjectKind::NativeClosure(NativeClosure { f: Natives::exported, slots: alloc::vec![realm.object.into(), target.into()], constructor: false }),
+                proto: Some(cx.function_proto),
+                ..ObjectData::default()
+            }
+            .alloc(mc);
             cx.name_function(mc, o, &name, Some(u32::try_from(params).unwrap_or(0)));
             o
         })

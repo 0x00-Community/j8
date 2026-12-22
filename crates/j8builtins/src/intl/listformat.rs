@@ -142,5 +142,4 @@ impl ListFormats {
         }
         Ok(o.into())
     }
-
 }

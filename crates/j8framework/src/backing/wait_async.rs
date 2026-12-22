@@ -151,14 +151,7 @@ impl<'scope> Scope<'scope, '_> {
         result.map(|()| count)
     }
 
-    pub fn wait_async(
-        &mut self,
-        memory: Arc<SharedMemory>,
-        at: usize,
-        size: usize,
-        expected: u64,
-        timeout: Option<Duration>,
-    ) -> Result<Value<'scope>, Error> {
+    pub fn wait_async(&mut self, memory: Arc<SharedMemory>, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<Value<'scope>, Error> {
         let id = self.async_waits.next.get();
         self.async_waits.next.set(id.checked_add(1).expect("async waiter IDs are not reused"));
         let key = WaitKey { inbox: Arc::clone(&self.async_waits.inbox), id };
@@ -174,22 +167,21 @@ impl<'scope> Scope<'scope, '_> {
         let timer = if let Some(delay) = timeout {
             let (timer_promise, timer_id) = self.after(delay, false)?;
             let ticket = pending.ticket.clone();
-            self.on_settled(timer_promise.into(), HostReaction::new(move |scope, _, _| {
-                if let Some(entry) = ticket.take() {
-                    entry.ready.send(());
-                    scope.settle_wait(ticket.key.id, WaitResult::TimedOut)?;
-                }
-                Ok(())
-            }))?;
+            self.on_settled(
+                timer_promise.into(),
+                HostReaction::new(move |scope, _, _| {
+                    if let Some(entry) = ticket.take() {
+                        entry.ready.send(());
+                        scope.settle_wait(ticket.key.id, WaitResult::TimedOut)?;
+                    }
+                    Ok(())
+                }),
+            )?;
             Some(timer_id)
         } else {
             None
         };
-        self.async_waits.roots.borrow_mut().insert(id, WaitRoot {
-            realm: self.mc.stash::<ContextBrand>(self.context),
-            resolve: self.global(resolve.into()),
-            timer,
-        });
+        self.async_waits.roots.borrow_mut().insert(id, WaitRoot { realm: self.mc.stash::<ContextBrand>(self.context), resolve: self.global(resolve.into()), timer });
         pending.backing = Some(memory);
         let future = Box::pin(async move {
             pending.ready().await;

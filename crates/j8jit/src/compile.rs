@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use mliruno::context::Context;
-use mliruno::format::{dialect, Dialects, ParseError, SsaCfg};
+use mliruno::format::{Dialects, ParseError, SsaCfg, dialect};
 use mliruno::pass::{Canonicalize, CommonSubexpressionElimination, PassCx, PassError, PassManager};
 
 use crate::stencil::{StencilEmit, Stencils};

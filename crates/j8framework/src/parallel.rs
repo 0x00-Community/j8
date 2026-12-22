@@ -27,11 +27,7 @@ impl Par<'_> {
             return out;
         }
         let size = self.chunk(input.len());
-        let jobs: Vec<Job<'_>> = out
-            .chunks_mut(size)
-            .zip(input.chunks(size))
-            .map(|(o, i)| Box::new(move || o.iter_mut().zip(i).for_each(|(o, x)| *o = f(x))) as Job<'_>)
-            .collect();
+        let jobs: Vec<Job<'_>> = out.chunks_mut(size).zip(input.chunks(size)).map(|(o, i)| Box::new(move || o.iter_mut().zip(i).for_each(|(o, x)| *o = f(x))) as Job<'_>).collect();
         self.0.run(jobs);
         out
     }

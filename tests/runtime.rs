@@ -42,10 +42,19 @@ fn typed_slice_preserves_offsets_bits_and_species_effects() {
         let checks = [
             ("const a = new Uint8Array([11, 22, 33, 44]); const copy = new Uint8Array(a.buffer, 1, 3).slice(1); copy[0] = 99; [copy.join(), a.join()].join('|')", "99,44|11,22,33,44"),
             ("const a = new Int16Array([257, -1]); a.constructor = {[Symbol.species]: Uint8Array}; a.slice().join()", "1,255"),
-            ("const a = new Uint8Array([1, 2, 3, 4]); a.constructor = {[Symbol.species]: function() {return new Uint8Array(a.buffer, 1, 3)}}; [a.slice(0, 3).join(), a.join()].join('|')", "1,1,1|1,1,1,1"),
-            ("const b = new ArrayBuffer(12, {maxByteLength: 24}); const a = new Uint8Array(b).fill(5); a.constructor = {[Symbol.species]: function(n) {b.resize(5); return new Uint8Array(n).fill(7)}}; a.slice(0, 8).join()", "5,5,5,5,5,7,7,7"),
+            (
+                "const a = new Uint8Array([1, 2, 3, 4]); a.constructor = {[Symbol.species]: function() {return new Uint8Array(a.buffer, 1, 3)}}; [a.slice(0, 3).join(), a.join()].join('|')",
+                "1,1,1|1,1,1,1",
+            ),
+            (
+                "const b = new ArrayBuffer(12, {maxByteLength: 24}); const a = new Uint8Array(b).fill(5); a.constructor = {[Symbol.species]: function(n) {b.resize(5); return new Uint8Array(n).fill(7)}}; a.slice(0, 8).join()",
+                "5,5,5,5,5,7,7,7",
+            ),
             ("const a = new Uint8Array([1, 2, 3]); a.constructor = {[Symbol.species]: function(n) {a.buffer.transfer(); return new Uint8Array(n)}}; try {a.slice();} catch (e) {e.name;}", "TypeError"),
-            ("const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(bits.buffer).slice(); new BigUint64Array(copy.buffer).join()", "9221120237041091332,9223372036854775808"),
+            (
+                "const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(bits.buffer).slice(); new BigUint64Array(copy.buffer).join()",
+                "9221120237041091332,9223372036854775808",
+            ),
         ];
         for (text, expected) in checks {
             let text = format!("{{ {text} }}");
@@ -60,7 +69,9 @@ fn immutable_arraybuffer_preserves_reads_and_rejects_writes() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        let result = rt.eval(r#"
+        let result = rt
+            .eval(
+                r#"
             const fail = (fn, kind = TypeError) => {
                 try { fn(); } catch (e) { if (e instanceof kind) return; throw e; }
                 throw new Error("missing exception");
@@ -108,7 +119,10 @@ fn immutable_arraybuffer_preserves_reads_and_rejects_writes() {
             if (wasm.detached || memory.grow(1) !== 1 || !wasm.detached)
                 throw new Error("Wasm detach key");
             values.join(",")
-        "#, "immutable-buffer.js").unwrap_or_else(|error| panic!("{error:?}: {}", rt.exception_text()));
+        "#,
+                "immutable-buffer.js",
+            )
+            .unwrap_or_else(|error| panic!("{error:?}: {}", rt.exception_text()));
         assert_eq!(rt.text(&result), "1234,-56,0");
     });
 }
@@ -122,11 +136,20 @@ fn typed_set_preserves_snapshot_and_conversion_order() {
             ("const a = new Uint8Array([1, 2, 3, 4, 5]); new Uint8Array(a.buffer, 1, 4).set(a.subarray(0, 3), 1); a.join()", "1,2,1,2,3"),
             ("const a = new Uint8Array([1, 2, 3, 4, 5]); a.set(a.subarray(1, 4), 0); a.join()", "2,3,4,4,5"),
             ("const a = new Uint8Array(4); a.set(new Int16Array([257, -1]), 1); a.join()", "0,1,255,0"),
-            ("const a = new Uint8Array(2); const log = []; a.set({ get length(){ log.push('length');return 2; }, get 0(){ log.push('first');return 4; }, get 1(){ log.push(a[0]);return 8; } }); [a.join(),log.join()].join('|')", "4,8|length,first,4"),
+            (
+                "const a = new Uint8Array(2); const log = []; a.set({ get length(){ log.push('length');return 2; }, get 0(){ log.push('first');return 4; }, get 1(){ log.push(a[0]);return 8; } }); [a.join(),log.join()].join('|')",
+                "4,8|length,first,4",
+            ),
             ("const a = new Uint8Array(2); const b = new Uint8Array(1); try { a.set(b, { valueOf(){ a.buffer.transfer();return 0; } }); } catch (e) { e.name; }", "TypeError"),
-            ("const backing = new ArrayBuffer(8, {maxByteLength:16}); const a = new Uint8Array(backing); try { a.set(new Uint8Array(2), { valueOf(){ backing.resize(2);return 1; } }); } catch (e) {e.name;}", "RangeError"),
+            (
+                "const backing = new ArrayBuffer(8, {maxByteLength:16}); const a = new Uint8Array(backing); try { a.set(new Uint8Array(2), { valueOf(){ backing.resize(2);return 1; } }); } catch (e) {e.name;}",
+                "RangeError",
+            ),
             ("const a = new Uint8Array(new SharedArrayBuffer(3)); a.set(new Uint8Array([7, 9]), 1); a.join()", "0,7,9"),
-            ("const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(2); copy.set(new Float64Array(bits.buffer)); new BigUint64Array(copy.buffer).join()", "9221120237041091332,9223372036854775808"),
+            (
+                "const bits = new BigUint64Array([0x7ff8000000000304n, 0x8000000000000000n]); const copy = new Float64Array(2); copy.set(new Float64Array(bits.buffer)); new BigUint64Array(copy.buffer).join()",
+                "9221120237041091332,9223372036854775808",
+            ),
         ];
         for (text, expected) in cases {
             let text = format!("{{ {text} }}");
@@ -152,7 +175,11 @@ fn a_native_module_is_bound_from_rust_and_its_source_reads_nothing() {
     let platform = Child::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Child::runtime(set, Executor::default()).expect("runtime");
-        rt.eval_module("import * as ns from 'demo:calc'; import calc from 'calc'; globalThis.shape = [Object.keys(ns).join(), ns.default === calc, ns.add === calc.add, ns.add(2, 3)].join('|');", "shape.mjs").expect("module runs");
+        rt.eval_module(
+            "import * as ns from 'demo:calc'; import calc from 'calc'; globalThis.shape = [Object.keys(ns).join(), ns.default === calc, ns.add === calc.add, ns.add(2, 3)].join('|');",
+            "shape.mjs",
+        )
+        .expect("module runs");
         assert_eq!(rt.text(&rt.eval("shape", "shape.js").expect("read")), "add,default|true|true|5");
         rt.eval("import('demo:calc').then((ns) => { globalThis.dynamic = [ns.add(1, 1), Reflect.set(ns, 'add', 0)].join('|') })", "dynamic.js").expect("import");
         rt.run_until_idle().expect("settles");
@@ -307,7 +334,9 @@ fn sealed_tables_have_no_prototype_and_cannot_change() {
             a.set_named(natives.into(), "table", table.into()).expect("table");
             j8::Glue::seal(a, natives).expect("sealed");
         });
-        let r = rt.boot_module(r#"
+        let r = rt
+            .boot_module(
+                r#"
             export default function (native) {
                 Object.defineProperty(Object.prototype, 'planted', { get() { return 'leak' }, configurable: true });
                 let replaced;
@@ -316,7 +345,10 @@ fn sealed_tables_have_no_prototype_and_cannot_change() {
                     Object.getPrototypeOf(native.table.inner) === null, native.planted === undefined, native.table.planted === undefined,
                     replaced, typeof native.greeter.hello].join('|')
             }
-        "#, "seal.mjs").unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
+        "#,
+                "seal.mjs",
+            )
+            .unwrap_or_else(|e| panic!("{e:?}: {}", rt.exception_text()));
         assert_eq!(rt.text(&r), "true|true|true|true|true|true|threw|function");
     });
 }
@@ -332,7 +364,9 @@ fn the_registry_survives_collections_between_install_and_use() {
     let before = isolate.gc_cycles();
     executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "for (let i = 0; i < 20000; i++) globalThis.junk = [{ i }, 'x'.repeat(64)];", file: "junk.js" }).expect("garbage");
     assert!(isolate.gc_cycles() > before, "a collection ran");
-    executor.eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { add } from 'demo:calc'; globalThis.added = add(20, 22);", file: "after_gc.mjs" }).expect("the native module loads after a collection");
+    executor
+        .eval_module(&mut isolate, &cx, &j8::frame::Source { text: "import { add } from 'demo:calc'; globalThis.added = add(20, 22);", file: "after_gc.mjs" })
+        .expect("the native module loads after a collection");
     let got = isolate.enter(&cx, &executor, |a| {
         let natives = j8::Glue::natives(a);
         let greeter = a.get_named(natives.into(), "greeter").expect("greeter");
@@ -418,7 +452,9 @@ fn module_direct_eval_uses_the_callers_lexical_environment() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
         rt.eval("let n = 100; globalThis.classic = () => { let n = 1; n++; return eval('n += 2'); };", "classic.js").expect("classic script runs");
-        assert!(rt.eval_module(r"
+        assert!(
+            rt.eval_module(
+                r"
             let n = 1;
             const fixed = 7;
             globalThis.esm = () => { n++; return eval('n += 2'); };
@@ -436,7 +472,13 @@ fn module_direct_eval_uses_the_callers_lexical_environment() {
             globalThis.moduleThis = eval('this') === undefined;
             try { eval('typeof later'); } catch (e) { globalThis.moduleTdz = e.name; }
             let later;
-        ", "eval.mjs").is_ok(), "{}", rt.exception_text());
+        ",
+                "eval.mjs"
+            )
+            .is_ok(),
+            "{}",
+            rt.exception_text()
+        );
         let r = rt.eval("esm()", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
         assert_eq!(rt.text(&r), "4");
         let r = rt.eval("[esm(), check(), classic(), shadow(20), check(), indirect(), moduleThis, moduleTdz].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
@@ -570,13 +612,21 @@ fn module_direct_eval_resolves_live_imports() {
     let platform = Base::platform(Refusing(DefaultPlatform::default()));
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        assert!(rt.eval_module(r"
+        assert!(
+            rt.eval_module(
+                r"
             import { count as current, inc } from './live.mjs';
             import * as ns from './live.mjs';
             globalThis.readImports = () => eval('[current, ns.count].join()');
             globalThis.increment = inc;
             globalThis.writeImport = () => eval('current = 10');
-        ", "imports.mjs").is_ok(), "{}", rt.exception_text());
+        ",
+                "imports.mjs"
+            )
+            .is_ok(),
+            "{}",
+            rt.exception_text()
+        );
         let r = rt.eval("[readImports(), increment(), readImports()].join('|')", "check.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
         assert_eq!(rt.text(&r), "1,1||2,2");
         assert!(rt.eval("writeImport()", "check.js").is_err());
@@ -591,7 +641,11 @@ fn a_failed_module_load_throws_the_hosts_error() {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
         assert!(rt.eval_module("import './refused.mjs';", "main.mjs").is_err(), "a refused static import fails the module");
         assert!(rt.exception_text().starts_with("RangeError: main.mjs may not import ./refused.mjs"), "{}", rt.exception_text());
-        rt.eval("globalThis.seen = []; for (const s of ['./refused.mjs', './missing.mjs', './ok.mjs']) import(s).then((m) => seen.push(m.ok), (e) => seen.push(`${e.name}: ${e.message}`));", "dynamic.js").expect("script runs");
+        rt.eval(
+            "globalThis.seen = []; for (const s of ['./refused.mjs', './missing.mjs', './ok.mjs']) import(s).then((m) => seen.push(m.ok), (e) => seen.push(`${e.name}: ${e.message}`));",
+            "dynamic.js",
+        )
+        .expect("script runs");
         rt.run_until_idle().expect("loop runs");
         let r = rt.eval("seen.join('|')", "check.js").expect("script runs");
         assert_eq!(rt.text(&r), "RangeError: dynamic.js may not import ./refused.mjs|TypeError: Cannot find module './missing.mjs' imported from 'dynamic.js'|1");
@@ -638,9 +692,7 @@ fn require_module_evaluates_sync_and_rejects_tla() {
             assert!(j8::frame::ScopeLocal::ptr_eq(ns, ns2));
 
             // Transitive TLA rejects before running any sync sibling in the graph.
-            let err = a
-                .require_module("tla_entry.mjs", "import './side.mjs'; import './async_tla.mjs'; export const x = 1;")
-                .expect_err("transitive TLA fails sync require");
+            let err = a.require_module("tla_entry.mjs", "import './side.mjs'; import './async_tla.mjs'; export const x = 1;").expect_err("transitive TLA fails sync require");
             assert!(matches!(err, j8::frame::Error::Exception));
             let ex = a.take_exception();
             let text = String::from(&**a.to_string(ex).expect("ToString"));
@@ -822,13 +874,7 @@ impl j8::frame::Platform for CachedPlatform {
         self.inner.print(line);
     }
 
-    fn load_module_with_cache(
-        &self,
-        scope: &mut j8::frame::Scope<'_, '_>,
-        referrer: &str,
-        specifier: &str,
-        cached: &j8::frame::ModuleLookup<'_>,
-    ) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+    fn load_module_with_cache(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, cached: &j8::frame::ModuleLookup<'_>) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
         let fp1 = [1u8; 32];
         let fp2 = [2u8; 32];
         let fp_tla = [3u8; 32];
@@ -864,11 +910,7 @@ impl j8::frame::Platform for CachedPlatform {
                     return Ok(j8::frame::ModuleLoad::Cached(id));
                 }
                 self.transforms.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(j8::frame::ModuleLoad::Source {
-                    path: String::from("tla_leaf.mjs"),
-                    text: String::from("await Promise.resolve(1); export const t = 5;"),
-                    fingerprint: Some(fp_tla),
-                })
+                Ok(j8::frame::ModuleLoad::Source { path: String::from("tla_leaf.mjs"), text: String::from("await Promise.resolve(1); export const t = 5;"), fingerprint: Some(fp_tla) })
             }
             "./cycle_a.mjs" => {
                 if let Some(id) = cached("cycle_a.mjs", &fp_cyc_a) {
@@ -967,13 +1009,8 @@ fn module_load_with_cache_reuses_hits_and_rejects_invalid_cached_ids() {
         assert_eq!(rt.text(&mm), "41");
 
         // Forged, post-miss, and mismatched Cached(id) responses fail cleanly and roll back outer state.
-        for (idx, (entry, spec)) in [
-            ("fail_forged.mjs", "./forged_without_lookup.mjs"),
-            ("fail_after_miss.mjs", "./cached_after_miss.mjs"),
-            ("fail_wrong_id.mjs", "./cached_wrong_id.mjs"),
-        ]
-        .into_iter()
-        .enumerate()
+        for (idx, (entry, spec)) in
+            [("fail_forged.mjs", "./forged_without_lookup.mjs"), ("fail_after_miss.mjs", "./cached_after_miss.mjs"), ("fail_wrong_id.mjs", "./cached_wrong_id.mjs")].into_iter().enumerate()
         {
             let err = rt.eval_module(&format!("import '{spec}';"), entry).err().expect("invalid Cached(id) must be rejected");
             assert!(matches!(err, j8::frame::Error::Exception));
@@ -1033,15 +1070,13 @@ fn module_load_with_cache_handles_safepoints_realm_switches_and_slot_replacement
 
     // Dynamic import with an owned specifier across a moving GC safepoint + invalid Cached(id)
     // must keep the specifier intact when constructing the rejection error message.
-    executor.eval_module(
-        &mut isolate,
-        &cx,
-        &j8::frame::Source {
-            text: "const spec = './dyn_' + 'safepoint_invalid.mjs'; import(spec).catch(e => { globalThis.dynSpErr = e.name + ':' + e.message; });",
-            file: "dyn_sp.mjs",
-        },
-    )
-    .expect("dyn_sp module runs");
+    executor
+        .eval_module(
+            &mut isolate,
+            &cx,
+            &j8::frame::Source { text: "const spec = './dyn_' + 'safepoint_invalid.mjs'; import(spec).catch(e => { globalThis.dynSpErr = e.name + ':' + e.message; });", file: "dyn_sp.mjs" },
+        )
+        .expect("dyn_sp module runs");
 
     let sp = executor.eval(&mut isolate, &cx, &j8::frame::Source { text: "[spBoth, spPre, dynSpErr].join('|')", file: "check_sp.js" }).expect("check sp");
     isolate.enter(&cx, &executor, |a| {
@@ -1058,11 +1093,7 @@ fn module_load_with_cache_handles_safepoints_realm_switches_and_slot_replacement
 
         // Switching realms during resolver fails across Source, Cached, and Err outcomes,
         // restores the request realm, and rolls back the original realm's in-flight module.
-        for (entry, spec) in [
-            ("switch_src_entry.mjs", "./switch_source.mjs"),
-            ("switch_cached_entry.mjs", "./switch_cached.mjs"),
-            ("switch_err_entry.mjs", "./switch_err.mjs"),
-        ] {
+        for (entry, spec) in [("switch_src_entry.mjs", "./switch_source.mjs"), ("switch_cached_entry.mjs", "./switch_cached.mjs"), ("switch_err_entry.mjs", "./switch_err.mjs")] {
             let realm_before = rt.enter(|a| a.mc.stash::<j8::frame::ContextBrand>(a.context));
             let err = rt.eval_module(&format!("import '{spec}';"), entry).err().expect("realm switch must fail");
             assert!(matches!(err, j8::frame::Error::Exception));
@@ -1141,8 +1172,9 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        let result = rt.eval(
-            r"
+        let result = rt
+            .eval(
+                r"
             const shared = new Uint8Array(new SharedArrayBuffer(6));
             shared.fill(255);
             const view = shared.subarray(1, 5);
@@ -1156,8 +1188,9 @@ fn uint8array_base64_handles_shared_and_resized_backing() {
             } catch (e) { error = e.name; }
             [read, written, shared.join(), encoded, error].join('|')
             ",
-            "base64.js",
-        ).expect("base64 methods run");
+                "base64.js",
+            )
+            .expect("base64 methods run");
         assert_eq!(rt.text(&result), "5|3|255,102,111,111,255,255|Zm9v|TypeError");
     });
 }
@@ -1167,7 +1200,8 @@ fn direct_eval_inherits_constructor_and_method_context() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        rt.eval(r#"
+        rt.eval(
+            r#"
             function Ordinary(value = (eval)("new.target")) { return (() => eval("eval('new.target') === value && value"))() || undefined; }
             const home = {
                 __proto__: { get value() { return this.n; }, set value(n) { this.n = n; }, add(n) { return this.n + n; } },
@@ -1197,8 +1231,13 @@ fn direct_eval_inherits_constructor_and_method_context() {
                 }
             }
             function* generator() { yield eval("new.target"); }
-        "#, "eval-context.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
-        let result = rt.eval(r#"
+        "#,
+            "eval-context.js",
+        )
+        .unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        let result = rt
+            .eval(
+                r#"
             const d = new Derived();
             const receiver = {n: 0};
             home.read.call(receiver, "super.value = 40");
@@ -1210,7 +1249,10 @@ fn direct_eval_inherits_constructor_and_method_context() {
                 d.total, d.valueFromField, d.duplicate, Derived.label,
                 new InDefault().value, generator().next().value === undefined,
             ].join("|")
-        "#, "eval-context-check.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        "#,
+                "eval-context-check.js",
+            )
+            .unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
         assert_eq!(rt.text(&result), "true|true|true|42|true|42|true|ReferenceError|Derived|5|true");
     });
 }
@@ -1220,7 +1262,9 @@ fn direct_eval_context_stops_at_ordinary_and_indirect_calls() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        let r = rt.eval(r#"
+        let r = rt
+            .eval(
+                r#"
             const fails = fn => { try { fn(); return false; } catch (e) { return e instanceof SyntaxError; } };
             const top = () => eval("new.target");
             const obj = {
@@ -1236,7 +1280,10 @@ fn direct_eval_context_stops_at_ordinary_and_indirect_calls() {
                 },
             };
             [fails(top), ...obj.method()].every(Boolean)
-        "#, "eval-context-errors.js").unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
+        "#,
+                "eval-context-errors.js",
+            )
+            .unwrap_or_else(|err| panic!("{err:?}: {}", rt.exception_text()));
         assert_eq!(rt.text(&r), "true");
     });
 }
@@ -1246,7 +1293,8 @@ fn direct_eval_cannot_redeclare_parameters_during_initialization() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        rt.eval(r#"
+        rt.eval(
+            r#"
             globalThis.results = [];
             const checks = [
                 async (a = eval('var a = 42')) => a,
@@ -1261,7 +1309,10 @@ fn direct_eval_cannot_redeclare_parameters_during_initialization() {
                 async (a = 1) => { eval('var a = 42'); return a; },
             ];
             Promise.all(checks.map(f => f().catch(e => e.name))).then(values => { results = values; });
-        "#, "eval-params.js").expect("script runs");
+        "#,
+            "eval-params.js",
+        )
+        .expect("script runs");
         rt.run_until_idle().expect("promises settle");
         let r = rt.eval("results.join('|')", "check.js").expect("script runs");
         assert_eq!(rt.text(&r), "SyntaxError|SyntaxError|SyntaxError|SyntaxError|42|42|42|42|42|42");
@@ -1273,7 +1324,8 @@ fn suspended_destructuring_closes_the_inner_iterator() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
-        rt.eval(r"
+        rt.eval(
+            r"
             globalThis.results = [];
             async function check(closeResult, injectedThrow) {
                 let closes = 0;
@@ -1301,7 +1353,10 @@ fn suspended_destructuring_closes_the_inner_iterator() {
                 return [started.done, closes, body, completion].join(':');
             }
             Promise.all([check(null, false), check({}, false), check(null, true)]).then(values => { results = values; });
-        ", "iterator-close.js").expect("script runs");
+        ",
+            "iterator-close.js",
+        )
+        .expect("script runs");
         rt.run_until_idle().expect("promises settle");
         let r = rt.eval("results.join('|')", "check.js").expect("script runs");
         assert_eq!(rt.text(&r), "false:1:0:TypeError|false:1:0:true:42|false:1:0:original");
@@ -1344,11 +1399,13 @@ mod atomics_wait {
         let (waiting, start) = mpsc::channel();
         thread::scope(|scope| {
             let backing = shared.clone();
-            let worker = scope.spawn(move || with_agent(backing, true, |eval| {
-                assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
-                waiting.send(()).unwrap();
-                assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
-            }));
+            let worker = scope.spawn(move || {
+                with_agent(backing, true, |eval| {
+                    assert_eq!(eval("Atomics.store(new Int32Array(shared, 8), 0, 17)"), "17");
+                    waiting.send(()).unwrap();
+                    assert_eq!(eval("Atomics.wait(new BigInt64Array(shared, 8), 0, 17n, 1500)"), "ok");
+                })
+            });
             start.recv_timeout(Duration::from_secs(2)).unwrap();
             with_agent(other, false, |eval| assert_eq!(eval("Atomics.notify(new Int32Array(shared), 2)"), "0"));
             with_agent(shared, false, |eval| {
@@ -1374,22 +1431,42 @@ mod atomics_wait {
     fn wait_checks_agent_permission_after_coercions() {
         let shared = Shared(SharedMemory::new(16, None).unwrap());
         with_agent(shared, false, |eval| {
-            assert_eq!(eval(r#"{
+            assert_eq!(
+                eval(
+                    r#"{
                 const ta = new Int32Array(shared);
                 const order = [];
                 const item = (name, value) => ({valueOf() {order.push(name); return value;}});
                 try { Atomics.wait(ta, item('index', 0), item('value', 1), item('timeout', 0)); }
                 catch (e) { [e.name, ...order].join(','); }
-            }"#), "TypeError,index,value,timeout");
-            assert_eq!(eval(r#"try {
+            }"#
+                ),
+                "TypeError,index,value,timeout"
+            );
+            assert_eq!(
+                eval(
+                    r#"try {
                 Atomics.wait(new Int32Array(1), {valueOf() { throw new Error('index'); }}, 0, 0);
-            } catch (e) { e.name; }"#), "TypeError");
-            assert_eq!(eval(r#"try {
+            } catch (e) { e.name; }"#
+                ),
+                "TypeError"
+            );
+            assert_eq!(
+                eval(
+                    r#"try {
                 Atomics.notify(new Int32Array(1), 1, {valueOf() { throw new Error('count'); }});
-            } catch (e) { e.name; }"#), "RangeError");
-            assert_eq!(eval(r#"try {
+            } catch (e) { e.name; }"#
+                ),
+                "RangeError"
+            );
+            assert_eq!(
+                eval(
+                    r#"try {
                 Atomics.notify(new Int32Array(1), 0, {valueOf() { throw new SyntaxError('count'); }});
-            } catch (e) { e.name; }"#), "SyntaxError");
+            } catch (e) { e.name; }"#
+                ),
+                "SyntaxError"
+            );
             assert_eq!(eval("Atomics.notify(new BigInt64Array(1), 0, Infinity)"), "0");
         });
     }

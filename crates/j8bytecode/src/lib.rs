@@ -10,9 +10,15 @@ mod v8;
 mod wasm_module;
 
 pub use asm::{Asm, AsmError};
+pub use code::{Code, Function, Kind, KindMap, Unit};
+pub use function::{
+    ArrayBoilerplate, CatchPrediction, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, ContinuationToken, DebugTable, EvalDeclaration, GlobalDeclaration, HandlerEntry,
+    LiteralValue, LocalVariable, MemberKind, ObjectBoilerplate, ScopeInfo, SourcePosition, TemplateObject, VariableRole, WasmMemArg,
+};
 pub use insn::{Arg, Ext, FeedbackKind, Fmt, Insn, InsnError, OpSpec, Tier, Tiers};
 pub use isa::Op;
-pub use code::{Code, Function, Kind, KindMap, Unit};
 pub use v8::{FunctionKind, Intrinsic, NativeContextIndex, Runtime, ScopeType, VariableMode};
-pub use function::{ArrayBoilerplate, CatchPrediction, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, EvalDeclaration, VariableRole, ContinuationToken, DebugTable, GlobalDeclaration, HandlerEntry, WasmMemArg, LiteralValue, LocalVariable, MemberKind, ObjectBoilerplate, ScopeInfo, SourcePosition, TemplateObject};
-pub use wasm_module::{WasmData, WasmElement, WasmExport, WasmExternKind, WasmFuncType, WasmFunction, WasmGlobal, WasmGlobalType, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmTable, WasmTableType, WasmValType, WasmCatch, WasmCatchKind, WasmCompositeType, WasmFieldType, WasmHandler, WasmStorageType, WasmSubType, WasmCustom};
+pub use wasm_module::{
+    WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler,
+    WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
+};

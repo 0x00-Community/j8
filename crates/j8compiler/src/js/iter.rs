@@ -2,12 +2,12 @@
 //!
 //! An iterator record is three consecutive registers: the iterator, its `next` method, and whether it is done.
 
-use oxc_ast::ast::{ForInStatement, ForOfStatement, ForStatementLeft};
-use oxc_span::GetSpan;
 use j8bytecode::{CatchPrediction, Constant, Op, Runtime};
 use j8framework::Error;
+use oxc_ast::ast::{ForInStatement, ForOfStatement, ForStatementLeft};
+use oxc_span::GetSpan;
 
-use super::{Compiler, Control, COMPLETION_THROW};
+use super::{COMPLETION_THROW, Compiler, Control};
 use crate::emit::{Label, Reg};
 use crate::scope::Decls;
 

@@ -43,8 +43,16 @@ const CASES: &[Case] = &[
         text: "function nm(f) { return f.name; } const a = function first() {}; nm(a); let s = 0; for (let i = 0; i < 5000; i++) s += nm(i & 1 ? a : function second() {}).length; s",
         want: "27500",
     },
-    Case { what: "a constructor's name through `constructor`", text: "function cn(x) { return x.constructor.name; } let s = 0; for (let i = 0; i < 5000; i++) { class K {} s += cn(new K()).length; } s", want: "5000" },
-    Case { what: "the name lives on the prototype", text: "function nm(o) { return o.name; } let s = 0; for (let i = 0; i < 5000; i++) s += nm(Object.create(function inner() {})).length; s", want: "25000" },
+    Case {
+        what: "a constructor's name through `constructor`",
+        text: "function cn(x) { return x.constructor.name; } let s = 0; for (let i = 0; i < 5000; i++) { class K {} s += cn(new K()).length; } s",
+        want: "5000",
+    },
+    Case {
+        what: "the name lives on the prototype",
+        text: "function nm(o) { return o.name; } let s = 0; for (let i = 0; i < 5000; i++) s += nm(Object.create(function inner() {})).length; s",
+        want: "25000",
+    },
     Case { what: "an ordinary object's own `name` is a plain value", text: "function nm(o) { return o.name; } let s = 0; for (let i = 0; i < 5000; i++) s += nm({ name: i }); s", want: "12497500" },
     Case { what: "an arrow function's inferred name", text: "let s = 0; for (let i = 0; i < 5000; i++) { const g = () => i; s += g.name.length; } s", want: "5000" },
 ];

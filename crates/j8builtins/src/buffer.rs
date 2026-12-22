@@ -1,9 +1,9 @@
-use j8framework::ValueKind;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::time::Duration;
+use j8framework::ValueKind;
 
-use j8framework::{Scope, Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Slot, Value, ViewData};
+use j8framework::{Backing, BufferData, ElementKind, Error, ErrorKind, JsObject, ObjectKind, Property, Scope, Slot, Value, ViewData};
 
 use crate::{Args, Installer};
 
@@ -595,11 +595,7 @@ impl Buffers {
     fn load<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Read)?;
         Self::revalidate(a, buffer, at, kind)?;
-        let x = if Scope::buffer_is_immutable(buffer) {
-            u64::from_le_bytes(Self::read(buffer, at, kind.size()))
-        } else {
-            Self::update(a, buffer, at, kind.size(), |_| None)
-        };
+        let x = if Scope::buffer_is_immutable(buffer) { u64::from_le_bytes(Self::read(buffer, at, kind.size())) } else { Self::update(a, buffer, at, kind.size(), |_| None) };
         Ok(a.element_value(kind.decode(&x.to_le_bytes()[..kind.size()])))
     }
 
@@ -625,21 +621,13 @@ impl Buffers {
         let memory = match &view.buffer.borrow().kind {
             ObjectKind::ArrayBuffer(b) if b.shared => b.bytes().and_then(Backing::shared).map(Arc::clone),
             _ => None,
-        }.ok_or_else(|| a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"))?;
+        }
+        .ok_or_else(|| a.throw(ErrorKind::Type, "Atomics.wait requires a shared TypedArray"))?;
         let at = Self::atomic_offset(a, kind, &view, len, args.at(1))?;
-        let v = if kind.is_bigint() {
-            j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true))
-        } else {
-            j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?))
-        };
+        let v = if kind.is_bigint() { j8framework::Element::BigInt(Scope::wrap_bigint(&a.to_bigint(args.at(2))?, 64, true)) } else { j8framework::Element::Number(f64::from(a.to_int32(args.at(2))?)) };
         let timeout = a.to_number(args.at(3))?;
-        let delay = if timeout.is_nan() {
-            None
-        } else {
-            Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok().map(|delay| {
-                if timeout > 0.0 { delay.max(Duration::from_nanos(1)) } else { delay }
-            })
-        };
+        let delay =
+            if timeout.is_nan() { None } else { Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok().map(|delay| if timeout > 0.0 { delay.max(Duration::from_nanos(1)) } else { delay }) };
         let expected = Self::raw(&kind.encode(&v));
         if ASYNC {
             return a.wait_async(memory, at, kind.size(), expected, delay);

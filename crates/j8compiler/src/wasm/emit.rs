@@ -105,7 +105,11 @@ impl Emitter {
 
     /// Puts back a definition taken out by `take_definition`, writing `d`.
     pub(super) fn redefine(&mut self, w: Insn, d: u32) {
-        let w = if w.op().is_some_and(|op| op.spec().fmt() == j8bytecode::Fmt::U) { Insn::wide(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.imm32()) } else { Insn::dab(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.a(), w.b()) };
+        let w = if w.op().is_some_and(|op| op.spec().fmt() == j8bytecode::Fmt::U) {
+            Insn::wide(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.imm32())
+        } else {
+            Insn::dab(w.op().unwrap_or(Op::Mov), w.tier(), Self::field(d), w.a(), w.b())
+        };
         self.push(w);
     }
 

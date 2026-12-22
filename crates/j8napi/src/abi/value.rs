@@ -72,15 +72,7 @@ impl Env<'_> {
         Ok(a.string_units(units).into())
     }
 
-    fn create_external_string(
-        &self,
-        v: Value<'_>,
-        data: *mut c_void,
-        finalize_callback: Finalize,
-        finalize_hint: *mut c_void,
-        result: *mut Handle,
-        copied: *mut bool,
-    ) -> Result<(), Status> {
+    fn create_external_string(&self, v: Value<'_>, data: *mut c_void, finalize_callback: Finalize, finalize_hint: *mut c_void, result: *mut Handle, copied: *mut bool) -> Result<(), Status> {
         self.out(result, v)?;
         Ffi::put_opt(copied, true);
         if let Some(cb) = finalize_callback {

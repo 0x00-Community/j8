@@ -170,10 +170,30 @@ impl Cfg {
         let mut u = UseDef::default();
         match op {
             // Results into `d` only.
-            Op::LoadInt | Op::LoadConst | Op::LoadUndefined | Op::LoadNull | Op::LoadTrue | Op::LoadFalse | Op::LoadHole | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::GetTemplateObject | Op::NewUnmappedArguments | Op::NewRestParameter | Op::LoadGlobal | Op::LoadGlobalTypeof | Op::LoadModule | Op::LoadNewTarget | Op::NewRegExp => u.defs.push(d),
+            Op::LoadInt
+            | Op::LoadConst
+            | Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadTrue
+            | Op::LoadFalse
+            | Op::LoadHole
+            | Op::NewObject
+            | Op::NewObjectEmpty
+            | Op::NewArray
+            | Op::NewArrayEmpty
+            | Op::GetTemplateObject
+            | Op::NewUnmappedArguments
+            | Op::NewRestParameter
+            | Op::LoadGlobal
+            | Op::LoadGlobalTypeof
+            | Op::LoadModule
+            | Op::LoadNewTarget
+            | Op::NewRegExp => u.defs.push(d),
             // `d` is read.
             Op::StoreGlobal | Op::StoreGlobalSloppy | Op::StoreModule | Op::CheckHole | Op::CheckSuperCalled | Op::CheckSuperNotCalled | Op::CheckSuperConstructor => u.uses.push(d),
-            Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::StoreContext | Op::StoreLookupStrict | Op::StoreLookupSloppy | Op::StoreLookupHoisting | Op::InitializeLookupThis => u.uses.extend([d, a]),
+            Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::StoreContext | Op::StoreLookupStrict | Op::StoreLookupSloppy | Op::StoreLookupHoisting | Op::InitializeLookupThis => {
+                u.uses.extend([d, a])
+            }
             Op::SetKeyed | Op::SetKeyedSloppy | Op::DefineKeyed | Op::DefineInLiteral | Op::DefineInLiteralNamed | Op::SetInArrayLiteral | Op::DefineKeyedNamed => u.uses.extend([d, a, b]),
             Op::GetNamedSuper | Op::NewCatchContext | Op::NewWithContext => {
                 u.uses.extend([d, a]);

@@ -41,8 +41,8 @@ mod text;
 mod typed;
 mod weak;
 
-use j8framework::{Mutation};
-use j8framework::{Error, Intrinsics, JsObject, Context, Scope, Value};
+use j8framework::Mutation;
+use j8framework::{Context, Error, Intrinsics, JsObject, Scope, Value};
 
 #[cfg(feature = "intl")]
 const LOCALE_ARGS: usize = 2;

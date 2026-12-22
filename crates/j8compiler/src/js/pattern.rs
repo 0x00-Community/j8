@@ -1,9 +1,11 @@
 //! Binding patterns, assignment targets and destructuring.
 
-use oxc_ast::ast::{ArrayAssignmentTarget, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget};
-use oxc_span::GetSpan;
 use j8bytecode::{Op, Runtime};
 use j8framework::Error;
+use oxc_ast::ast::{
+    ArrayAssignmentTarget, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget,
+};
+use oxc_span::GetSpan;
 
 use super::Compiler;
 use crate::emit::{Label, Reg};

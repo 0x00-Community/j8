@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use j8framework::ValueKind;
-use j8framework::{Scope, Capability, Error, ErrorKind, IterRecord, JsObject, NativeClosure, ObjectData, ObjectKind, Reaction, Resume, Value};
+use j8framework::{Capability, Error, ErrorKind, IterRecord, JsObject, NativeClosure, ObjectData, ObjectKind, Reaction, Resume, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -92,7 +92,14 @@ impl AsyncFromSync {
         Err(a.throw_value(reason))
     }
 
-    fn continuation<'scope>(a: &mut Scope<'scope, '_>, result: Value<'scope>, p: JsObject<'scope>, cap: Capability<'scope>, rec: IterRecord<'scope>, close_on_rejection: bool) -> Result<Value<'scope>, Error> {
+    fn continuation<'scope>(
+        a: &mut Scope<'scope, '_>,
+        result: Value<'scope>,
+        p: JsObject<'scope>,
+        cap: Capability<'scope>,
+        rec: IterRecord<'scope>,
+        close_on_rejection: bool,
+    ) -> Result<Value<'scope>, Error> {
         let done = match a.get_named(result, "done") {
             Ok(d) => a.to_boolean(d),
             Err(e) => return Self::rejected(a, p, e),

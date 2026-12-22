@@ -3,11 +3,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{ScopeLocal};
+use crate::ScopeLocal;
 
 use num_traits::Zero;
 
-use crate::{Scope, Descriptor, Error, Key, Numeric, IterKind, IteratorState, JsObject, JsString, JsSymbol, ObjectData, ObjectKind, Property, PropertyKey, Slot, Value};
+use crate::{Descriptor, Error, IterKind, IteratorState, JsObject, JsString, JsSymbol, Key, Numeric, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -671,7 +671,9 @@ impl<'scope> Scope<'scope, '_> {
                 let n = self.to_number(other)?;
                 Self::cmp_bigint_number(&x.0, n) == Some(core::cmp::Ordering::Equal)
             }
-            (ValueKind::Number(_), ValueKind::String(_)) | (ValueKind::String(_), ValueKind::Number(_)) | (ValueKind::Bool(_), _) | (_, ValueKind::Bool(_)) => self.to_number(a)? == self.to_number(b)?,
+            (ValueKind::Number(_), ValueKind::String(_)) | (ValueKind::String(_), ValueKind::Number(_)) | (ValueKind::Bool(_), _) | (_, ValueKind::Bool(_)) => {
+                self.to_number(a)? == self.to_number(b)?
+            }
             _ => a == b,
         })
     }
@@ -1131,7 +1133,11 @@ impl<'scope> Scope<'scope, '_> {
             Some(Slot::Accessor { get, set }) => (get, set),
             _ => (None, None),
         };
-        if setter { set = Some(f) } else { get = Some(f) }
+        if setter {
+            set = Some(f)
+        } else {
+            get = Some(f)
+        }
         o.borrow_mut(self.mc).store(key, Property { slot: Slot::Accessor { get, set }, enumerable, writable: true, configurable: true });
     }
 
@@ -1311,11 +1317,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn delete_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<(), Error> {
         self.awake_for_index()?;
         let k = Self::index_key(i);
-        if self.delete_property(o, Key::Str(&k))? {
-            Ok(())
-        } else {
-            Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{k}' of {}", "[object Array]")))
-        }
+        if self.delete_property(o, Key::Str(&k))? { Ok(()) } else { Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{k}' of {}", "[object Array]"))) }
     }
 
     pub fn create_index(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
@@ -1448,7 +1450,13 @@ impl<'scope> Scope<'scope, '_> {
                 ObjectKind::Iterator(IteratorState::String { .. }) => (false, true),
                 _ => (false, false),
             };
-            let builtin = if is_array { array } else if is_string { string } else { None };
+            let builtin = if is_array {
+                array
+            } else if is_string {
+                string
+            } else {
+                None
+            };
             if builtin.is_some_and(|k| ScopeLocal::ptr_eq(k, n)) {
                 return if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) };
             }

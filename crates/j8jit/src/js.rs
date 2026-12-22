@@ -11,11 +11,11 @@ use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
 use crate::arena::{Arena, Trampolines};
-use crate::build::{self, Builder, Hints, Kind, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE};
-use crate::codegen::{self, Reason, RETURNED, THREW};
+use crate::build::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Kind};
+use crate::codegen::{self, RETURNED, Reason, THREW};
 use crate::ir::{self, FrameState, Helper, Op, Rep, V};
 use crate::runtime::{self, Ctx};
-use crate::{stitch, Compiler, WasmJit};
+use crate::{Compiler, WasmJit, stitch};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Src {
@@ -109,7 +109,18 @@ impl Default for Jit {
 
 impl From<u32> for Jit {
     fn from(threshold: u32) -> Self {
-        Self { threshold, debug: Debug::from_env(), ctx: core::cell::Cell::new(None), ctxs: RefCell::new(Vec::new()), floor: core::cell::Cell::new(0), epoch: core::cell::Cell::new(1), entries: core::cell::Cell::new(0), st: RefCell::new(State::default()), stencils: core::cell::OnceCell::new(), wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))) }
+        Self {
+            threshold,
+            debug: Debug::from_env(),
+            ctx: core::cell::Cell::new(None),
+            ctxs: RefCell::new(Vec::new()),
+            floor: core::cell::Cell::new(0),
+            epoch: core::cell::Cell::new(1),
+            entries: core::cell::Cell::new(0),
+            st: RefCell::new(State::default()),
+            stencils: core::cell::OnceCell::new(),
+            wasm: alloc::sync::Arc::new(WasmJit::from(threshold.min(WasmJit::THRESHOLD))),
+        }
     }
 }
 
@@ -394,17 +405,27 @@ impl Jit {
             st.calls.push((h, arity[i]));
         }
         let native = matches!(kind, Kind::Native(_));
-        let consts = built.graph.insts.iter().map(|i| match &i.op {
-            Op::I32(x) if i.rep == Rep::Bool => Some(u64::from(*x != 0)),
-            Op::I32(x) => Some(f64::from(*x).to_bits()),
-            Op::F64(x) => Some(x.to_bits()),
-            Op::Word(w) => Some(*w),
-            _ => None,
-        }).collect();
-        let reps = built.graph.insts.iter().map(|i| match i.op {
-            Op::I32(_) | Op::F64(_) if i.rep != Rep::Bool => Rep::Word,
-            _ => i.rep,
-        }).collect();
+        let consts = built
+            .graph
+            .insts
+            .iter()
+            .map(|i| match &i.op {
+                Op::I32(x) if i.rep == Rep::Bool => Some(u64::from(*x != 0)),
+                Op::I32(x) => Some(f64::from(*x).to_bits()),
+                Op::F64(x) => Some(x.to_bits()),
+                Op::Word(w) => Some(*w),
+                _ => None,
+            })
+            .collect();
+        let reps = built
+            .graph
+            .insts
+            .iter()
+            .map(|i| match i.op {
+                Op::I32(_) | Op::F64(_) if i.rep != Rep::Bool => Rep::Word,
+                _ => i.rep,
+            })
+            .collect();
         let hints: Vec<Option<(FuncId, u32)>> = lowered.exits.iter().map(|e| e.hint.and_then(|h| built.graph.states[h as usize].frames.last().map(|fr| (fr.func, fr.pc)))).collect();
         let meta = Rc::new(Meta { states: core::mem::take(&mut built.graph.states), reps, consts });
         let values = lowered.values;

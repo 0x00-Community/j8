@@ -63,7 +63,9 @@ const TOO_LONG: &str = "RangeError: Invalid string length";
 
 fn eval(js: &EventLoop<'_>, text: &str) -> String {
     let wrapped = format!("globalThis.result = (() => {{ try {{ return String((() => {{ {text} }})()) }} catch (e) {{ return e.name + ': ' + e.message }} }})()");
-    if let Err(e) = js.eval(&Source { text: &wrapped, file: "main.js" }, ScriptKind::Classic) { panic!("{text}: {e:?}") }
+    if let Err(e) = js.eval(&Source { text: &wrapped, file: "main.js" }, ScriptKind::Classic) {
+        panic!("{text}: {e:?}")
+    }
     let v = js.eval(&Source { text: "var r = globalThis.result; globalThis.result = undefined; r", file: "check.js" }, ScriptKind::Classic).expect("the result is there");
     js.enter(|a| {
         let v = a.local(&v);
@@ -191,7 +193,13 @@ fn a_replace_all_at_every_place_is_refused_at_the_heap_limit() {
 
 #[test]
 fn a_split_into_more_pieces_than_the_heap_holds_is_refused() {
-    listed(64 * MIB, "'a'.repeat(2 ** 20)", "return s.split(/(?:)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/).length", TOO_MANY, 64 * MIB);
+    listed(
+        64 * MIB,
+        "'a'.repeat(2 ** 20)",
+        "return s.split(/(?:)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/).length",
+        TOO_MANY,
+        64 * MIB,
+    );
 }
 
 #[test]
@@ -207,7 +215,10 @@ fn text_under_the_limit_is_still_made() {
         assert_eq!(eval(js, "return '\\u00df'.repeat(1000).toUpperCase().length"), "2000");
         assert_eq!(eval(js, "return '\\ufdfa'.normalize('NFKD').length"), "18");
         assert_eq!(eval(js, "return new Intl.ListFormat('en').format(['a', 'b', 'c'])"), "a, b, and c");
-        assert_eq!(eval(js, "return new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(new Set(['x', 'y'])).map((p) => p.type + ':' + p.value).join('|')"), "element:x|literal: or |element:y");
+        assert_eq!(
+            eval(js, "return new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(new Set(['x', 'y'])).map((p) => p.type + ':' + p.value).join('|')"),
+            "element:x|literal: or |element:y"
+        );
         assert_eq!(eval(js, "return new Intl.DurationFormat('en', { style: 'long' }).format({ hours: 1, minutes: 2 })"), "1 hour, 2 minutes");
         assert_eq!(eval(js, r"return 'xaby'.replace(/(a)(b)/, '[$2$1|$&|$$|$`|$\'|$3|$<n>]')"), "x[ba|ab|$|x|y|$3|$<n>]y");
         assert_eq!(eval(js, r"return '2026-12'.replace(/(?<y>\d+)-(?<m>\d+)/, '$<m>/$<y>$<z>')"), "12/2026");

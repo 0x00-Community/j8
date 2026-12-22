@@ -1,7 +1,7 @@
 //! A module's variables: one slot each in the module context, imports as cells.
 
-use oxc_ast::ast::{Program, Statement, VariableDeclaration, VariableDeclarationKind};
 use j8framework::{ImportEntry, ImportName, ModuleInfo};
+use oxc_ast::ast::{Program, Statement, VariableDeclaration, VariableDeclarationKind};
 
 use crate::scope::{DeclKind, Decls, THIS};
 
@@ -67,14 +67,22 @@ impl<'a> Layout<'a> {
         use oxc_ast::ast::Declaration;
         match d {
             Declaration::VariableDeclaration(v) => self.variables(v),
-            Declaration::FunctionDeclaration(f) => f.id.iter().map(|id| {
-                self.declare(id.name.as_str(), false, false);
-                id.name.as_str()
-            }).collect(),
-            Declaration::ClassDeclaration(c) => c.id.iter().map(|id| {
-                self.declare(id.name.as_str(), true, false);
-                id.name.as_str()
-            }).collect(),
+            Declaration::FunctionDeclaration(f) => {
+                f.id.iter()
+                    .map(|id| {
+                        self.declare(id.name.as_str(), false, false);
+                        id.name.as_str()
+                    })
+                    .collect()
+            }
+            Declaration::ClassDeclaration(c) => {
+                c.id.iter()
+                    .map(|id| {
+                        self.declare(id.name.as_str(), true, false);
+                        id.name.as_str()
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -94,7 +102,8 @@ impl<'a> Layout<'a> {
 
     pub(crate) fn of(program: &'a Program<'a>) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
         use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
-        let mut l = Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
+        let mut l =
+            Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {

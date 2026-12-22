@@ -84,8 +84,17 @@ pub struct Vector<'a, 'b, 'scope> {
 }
 
 impl Vector<'_, '_, '_> {
-    #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::float_cmp, clippy::cast_lossless, reason = "one arm per SIMD bytecode, lane-wise with WebAssembly's wrapping semantics")]
-/// `o`: the operands in the order of the WebAssembly operator's fields (registers relative to `fp`, then
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        clippy::cast_lossless,
+        reason = "one arm per SIMD bytecode, lane-wise with WebAssembly's wrapping semantics"
+    )]
+    /// `o`: the operands in the order of the WebAssembly operator's fields (registers relative to `fp`, then
     /// immediates); `k` the constant of `v128.const` / `i8x16.shuffle`.
     pub fn run(self, op: Op, o: [u64; 6], k: u128) -> Result<(), WasmTrap> {
         let (fp, instance) = (self.fp, self.instance);

@@ -157,7 +157,13 @@ impl RelativeTimes {
         let d = Decimal::try_from_f64(x, FloatPrecision::RoundTrip).ok()?;
         let (mut rounded, _) = self.rounding.rounded(&d);
         let named_zero = x == 0.0 && self.numeric == RelNumeric::Auto;
-        rounded.sign = if named_zero { Sign::None } else if x.is_sign_negative() { Sign::Negative } else { rounded.sign };
+        rounded.sign = if named_zero {
+            Sign::None
+        } else if x.is_sign_negative() {
+            Sign::Negative
+        } else {
+            rounded.sign
+        };
         Some(rounded)
     }
 
@@ -227,16 +233,11 @@ impl RelativeTimeFormats {
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (locale, style, numeric, nu) = Self::with(a, this, "Intl.RelativeTimeFormat.prototype.resolvedOptions", |r| (r.locale.clone(), r.style, r.numeric, r.numbering_system.clone()))?;
         let o = a.object();
-        let fields: [(&str, Value<'scope>); 4] = [
-            ("locale", a.string(&locale).into()),
-            ("style", a.string(style.name()).into()),
-            ("numeric", a.string(numeric.name()).into()),
-            ("numberingSystem", a.string(&nu).into()),
-        ];
+        let fields: [(&str, Value<'scope>); 4] =
+            [("locale", a.string(&locale).into()), ("style", a.string(style.name()).into()), ("numeric", a.string(numeric.name()).into()), ("numberingSystem", a.string(&nu).into())];
         for (k, v) in fields {
             Tags::put(a, o, k, v)?;
         }
         Ok(o.into())
     }
-
 }
