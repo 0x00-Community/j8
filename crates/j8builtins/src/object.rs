@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Bound, Descriptor, Error, ErrorKind, Integrity, IterKind, JsObject, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use j8framework::{Bound, BoundName, Descriptor, Error, ErrorKind, Integrity, IterKind, JsObject, Key, Lazy, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
@@ -470,8 +470,6 @@ impl Objects {
         }
         let pre = args.get(1..).unwrap_or(&[]).to_vec();
         let proto = a.get_prototype_of(target)?;
-        let bound = Bound { target: this, this: args.at(0), args: pre.clone() };
-        let f = ObjectData { kind: ObjectKind::Bound(Box::new(bound)), proto, ..ObjectData::default() }.alloc(a.mc);
         let mut length = 0.0;
         if a.has_own_property(target, Key::Str("length"))?
             && let ValueKind::Number(n) = (a.get_named(this, "length")?).kind()
@@ -489,16 +487,15 @@ impl Objects {
                 length = (n - k).max(0.0);
             }
         }
-        let name = match (a.get_named(this, "name")?).kind() {
-            ValueKind::String(s) => alloc::format!("bound {}", &**s),
-            _ => alloc::string::String::from("bound "),
+        let name = match BoundName::unread(target) {
+            Some(name) => name,
+            None => BoundName::new(a.get_named(this, "name")?.as_string()),
         };
+        let bound = Bound { target: this, this: args.at(0), args: pre, name };
+        let f = ObjectData { kind: ObjectKind::Bound(Box::new(bound)), proto, ..ObjectData::default() }.alloc(a.mc);
         let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
-        let n = a.string(&name);
-        let d = f.borrow_mut(a.mc);
         f.define(a.mc, "length", prop(length.into()));
-        f.define(a.mc, "name", prop(n.into()));
-        drop(d);
+        f.define(a.mc, "name", prop(Value::lazy(Lazy::BoundName)));
         Ok(f.into())
     }
 

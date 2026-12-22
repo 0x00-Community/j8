@@ -3,7 +3,7 @@
 use super::env::JsEnv;
 use super::object::JsObject;
 use crate::Collect;
-use crate::{Error, FuncId, Scope, SmallStr, Value};
+use crate::{Error, FuncId, JsStr, JsString, Lazy, Mutation, ObjectKind, Scope, Slot, SmallStr, Value};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -110,6 +110,40 @@ pub struct Bound<'scope> {
     pub target: Value<'scope>,
     pub this: Value<'scope>,
     pub args: Vec<Value<'scope>>,
+    pub name: BoundName<'scope>,
+}
+
+/// The name of a bound function, made when it is read: made at once, the names of functions bound over and over would take the square of their number.
+#[derive(Clone, Copy, Debug, Collect)]
+#[collect(no_drop)]
+pub struct BoundName<'scope> {
+    of: Option<JsString<'scope>>,
+    binds: usize,
+}
+
+impl<'scope> BoundName<'scope> {
+    const PREFIX: &'static str = "bound ";
+
+    /// For a function bound to one of this name.
+    pub fn new(of: Option<JsString<'scope>>) -> Self {
+        Self { of, binds: 1 }
+    }
+
+    /// For a function bound to `target`, when that is a bound one whose name nobody read or changed.
+    pub fn unread(target: JsObject<'scope>) -> Option<Self> {
+        let (_, p) = target.props().lookup("name")?;
+        let Slot::Data(v) = p.slot else { return None };
+        match &target.borrow().kind {
+            ObjectKind::Bound(b) if v.as_lazy() == Some(Lazy::BoundName) => Some(Self { binds: b.name.binds + 1, ..b.name }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text(self, mc: &Mutation<'scope>) -> JsString<'scope> {
+        let mut text = Self::PREFIX.repeat(self.binds);
+        text.push_str(self.of.as_deref().map_or("", |of| of));
+        JsStr::alloc(mc, &text)
+    }
 }
 
 pub type ClosureFn = for<'scope, 'x> fn(&mut Scope<'scope, 'x>, JsObject<'scope>, Value<'scope>, &[Value<'scope>]) -> Result<Value<'scope>, Error>;
