@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -183,7 +183,7 @@ fn one_quota_by_weight() {
 struct Delayed {
     after: Duration,
     started: Option<Arc<AtomicBool>>,
-    ready_at: Arc<OnceLock<Instant>>,
+    ready_at: std::sync::mpsc::Sender<Instant>,
 }
 
 impl Future for Delayed {
@@ -192,7 +192,7 @@ impl Future for Delayed {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &self.started {
             Some(done) if done.load(Ordering::Acquire) => {
-                let _ = self.ready_at.set(Instant::now());
+                let _ = self.ready_at.send(Instant::now());
                 Poll::Ready(Box::new(|_| Ok(j8framework::Value::from(7.0))))
             }
             Some(_) => Poll::Pending,
@@ -221,8 +221,8 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         let measured = Instant::now();
         lp.eval(&Source { text: &format!("{{ {} }}", long(0)), file: "measure.js" }, ScriptKind::Classic).expect("runs");
         let after = measured.elapsed() / 5;
-        let ready_at = Arc::new(OnceLock::new());
-        let delayed = Delayed { after, started: None, ready_at: Arc::clone(&ready_at) };
+        let (ready_at, ready) = std::sync::mpsc::channel();
+        let delayed = Delayed { after, started: None, ready_at };
         lp.enter(move |a| {
             let promise = a.new_promise();
             let (resolve, reject) = a.promise_resolvers(promise);
@@ -238,7 +238,7 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         let g = lp.wait(t).expect("runs");
         let finished = Instant::now();
         assert_eq!(text(&lp, &g), long_value(0));
-        let ready = *ready_at.get().expect("the future was polled ready");
+        let ready = ready.try_recv().expect("the future was polled ready");
         assert!(ready < finished && finished - ready > (finished - started) / 4, "polled at {:?} of a {:?} script", ready - started, finished - started);
         lp.run().expect("settles");
         let log = lp.eval(&Source { text: "log.join(' | ')", file: "b.js" }, ScriptKind::Classic).expect("runs");

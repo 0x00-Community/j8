@@ -1,15 +1,16 @@
 //! Compute units: the host is asked when they run low and when they run out, and decides what becomes of the code.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use j8::{EventLoop, EventLoopSet, Meter, Usage, Verdict};
 use j8executor::{Executor, WebAssembly};
 use j8framework::{Error, ScriptKind, Source};
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
-type Asked = Arc<Mutex<Vec<Usage>>>;
+type Asked = Arc<Chain<Usage>>;
 
 struct Host<F> {
     asked: Asked,
@@ -18,7 +19,7 @@ struct Host<F> {
 
 impl<F: FnMut(&Usage) -> Verdict> Meter for Host<F> {
     fn reached(&mut self, usage: &Usage) -> Verdict {
-        self.asked.lock().unwrap().push(*usage);
+        self.asked.push(*usage);
         (self.say)(usage)
     }
 }
@@ -88,7 +89,7 @@ fn enough_units_ask_nobody() {
         |_| Verdict::Terminate,
         |rt, asked| {
             assert_eq!(eval(rt, LOOP).unwrap(), 500_000.0);
-            assert!(asked.lock().unwrap().is_empty());
+            assert!(asked.is_empty());
             let left = rt.purse().left();
             assert!((900..999).contains(&left), "{left} left");
         },
@@ -114,7 +115,7 @@ fn whatever_runs_on_is_terminated_when_the_host_says_so() {
                 let began = Instant::now();
                 assert!(matches!(eval(rt, text), Err(Error::Terminated)), "{what}");
                 assert!(began.elapsed() < Duration::from_secs(5), "{what}: {:?}", began.elapsed());
-                let first = asked.lock().unwrap()[0];
+                let first = *asked.iter().last().expect("the host was asked");
                 assert!((-1..=0).contains(&first.cu), "{what}: {first:?}");
                 assert!(first.su.total > 0, "{what}: {first:?}");
                 rt.purse().add(1000);
@@ -148,7 +149,7 @@ fn code_waits_for_units_and_goes_on_where_it_was() {
                 assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
                 assert!(waits >= 3, "waited {waits} times");
             });
-            assert!(asked.lock().unwrap().iter().all(|u| u.pausable));
+            assert!(asked.iter().all(|u| u.pausable));
         },
     );
 }
@@ -183,39 +184,37 @@ fn a_call_from_native_code_cannot_pause_and_says_so() {
         |u| if u.pausable || u.cu > -4 { Verdict::Continue } else { Verdict::Terminate },
         |rt, asked| {
             assert!(matches!(eval(rt, "[1].forEach(() => { for (;;); })"), Err(Error::Terminated)));
-            let asked = asked.lock().unwrap();
             assert!(asked.iter().all(|u| !u.pausable), "{asked:?}");
             let cu: Vec<i64> = asked.iter().map(|u| u.cu).collect();
-            assert_eq!(cu, [-1, -2, -3, -4], "asked again after every further unit");
+            assert_eq!(cu, [-4, -3, -2, -1], "the last first: asked again after every further unit");
         },
     );
 }
 
 #[test]
 fn the_host_hears_of_a_low_account_once_and_can_add_units_when_asked() {
-    let purse = Arc::new(Mutex::new(None::<j8::Purse>));
-    let give = Arc::clone(&purse);
+    let (give, given) = std::sync::mpsc::channel::<j8::Purse>();
+    let mut purse = None;
     metered(
         6,
         move |u| {
             if u.cu <= 0 {
-                give.lock().unwrap().as_ref().unwrap().add(50);
+                purse.get_or_insert_with(|| given.try_recv().expect("the purse was handed over")).add(50);
             }
             Verdict::Pause
         },
         |rt, asked| {
             rt.purse().set_low(3);
-            *purse.lock().unwrap() = Some(rt.purse());
+            give.send(rt.purse()).expect("the host is there");
             std::thread::scope(|s| {
                 let done = s.spawn(|| eval(rt, LONG));
                 while !rt.purse().is_paused() {
                     std::thread::yield_now();
                 }
-                assert_eq!(asked.lock().unwrap().iter().map(|u| u.cu).collect::<Vec<_>>(), [2], "low, not out");
+                assert_eq!(asked.iter().map(|u| u.cu).collect::<Vec<_>>(), [2], "low, not out");
                 rt.purse().add(0);
                 assert_eq!(done.join().unwrap().unwrap(), 2_000_000.0);
             });
-            *purse.lock().unwrap() = None;
         },
     );
 }

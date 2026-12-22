@@ -307,17 +307,17 @@ mod tests {
     fn timeout_and_notify_claim_a_waiter_only_once() {
         let memory = SharedMemory::new(8, None).unwrap();
         for i in 0..48 {
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let shared = &memory;
-                let start = &start;
+                let ready = &ready;
                 // A thread joining after the notifier is legal. A notification that removes
                 // an actual waiter must be paired with exactly one successful wait.
                 let join = scope.spawn(move || {
-                    start.wait();
+                    ready.send(()).unwrap();
                     shared.wait(0, 4, 0, Some(Duration::from_millis(2)), &Termination::default()).unwrap()
                 });
-                start.wait();
+                start.recv().unwrap();
                 if i % 2 == 0 {
                     thread::sleep(Duration::from_millis(2));
                 } else {
@@ -350,13 +350,13 @@ mod tests {
         const ROUNDS: usize = if cfg!(miri) { 20 } else { 2_000 };
         for _ in 0..ROUNDS {
             let memory = SharedMemory::new(8, None).unwrap();
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
-                    start.wait();
+                    ready.send(()).unwrap();
                     memory.wait(0, 4, 0, Some(Duration::from_secs(10)), &Termination::default()).unwrap()
                 });
-                start.wait();
+                start.recv().unwrap();
                 memory.update(0, 4, |_| Some(1));
                 let count = memory.notify(0, usize::MAX);
                 let outcome = waiter.join().unwrap();
@@ -396,13 +396,13 @@ mod tests {
         let memory = SharedMemory::new(8, None).unwrap();
         for _ in 0..ROUNDS {
             let stop = Termination::default();
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
-                    start.wait();
+                    ready.send(()).unwrap();
                     memory.wait(0, 4, 0, Some(Duration::from_secs(10)), &stop)
                 });
-                start.wait();
+                start.recv().unwrap();
                 stop.request();
                 assert!(matches!(waiter.join().unwrap(), Err(Error::Terminated)));
             });

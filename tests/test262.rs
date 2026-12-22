@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoopSet, Executor};
 use j8framework::{Error, Isolate, Platform, Scope, ScriptKind, Source, Task, Value};
+use j8lockfree::Chain;
 use serde::Deserialize;
 
 #[path = "test262_agent.rs"]
@@ -172,12 +172,19 @@ impl TryFrom<i32> for Outcome {
 
 struct Capture {
     start: Instant,
-    lines: Mutex<Vec<String>>,
+    lines: Chain<String>,
 }
 
 impl Capture {
+    /// What was printed, in order.
+    fn lines(&self) -> Vec<&str> {
+        let mut lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        lines.reverse();
+        lines
+    }
+
     fn failure(&self) -> Option<String> {
-        self.lines.lock().expect("an unpoisoned log").iter().find(|line| line.starts_with(ASYNC_FAILURE) || line.starts_with(UNHANDLED)).cloned()
+        self.lines().into_iter().find(|line| line.starts_with(ASYNC_FAILURE) || line.starts_with(UNHANDLED)).map(str::to_owned)
     }
 }
 
@@ -210,7 +217,7 @@ impl Platform for Capture {
     }
 
     fn print(&self, line: &str) {
-        self.lines.lock().expect("an unpoisoned log").push(line.into());
+        self.lines.push(line.into());
     }
 
     fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: j8framework::JsObject<'scope>, reason: Value<'scope>) {
@@ -268,7 +275,7 @@ impl Case {
     }
 
     fn run_mode(&self, strict: bool) -> (Outcome, String) {
-        let platform = Capture { start: Instant::now(), lines: Mutex::default() };
+        let platform = Capture { start: Instant::now(), lines: Chain::default() };
         let uses_agents = self.text.contains("$262.agent.") || self.meta.includes.iter().any(|file| file == "atomicsHelper.js");
         let allow_atomics_wait = !self.has(Flag::CanBlockIsFalse) && (self.has(Flag::CanBlockIsTrue) || uses_agents);
         if self.has(Flag::Async) && self.path.components().any(|part| part.as_os_str() == "Atomics") {
@@ -342,8 +349,8 @@ impl Case {
             return (Outcome::Fail, why);
         }
         if outcome == Outcome::Pass && self.has(Flag::Async) {
-            let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
-            if !lines.iter().any(|line| line == ASYNC_DONE) || lines.iter().any(|line| line.starts_with(ASYNC_FAILURE)) {
+            let lines = platform.lines();
+            if !lines.contains(&ASYNC_DONE) || lines.iter().any(|line| line.starts_with(ASYNC_FAILURE)) {
                 return (Outcome::Fail, format!("async: {}", lines.join(" | ")));
             }
         }
@@ -373,8 +380,8 @@ impl Case {
                 if let Some(failure) = platform.failure() {
                     return Err(failure);
                 }
-                let lines = platform.lines.lock().expect("an unpoisoned log");
-                if lines.iter().filter(|line| line.as_str() == ASYNC_DONE).count() != 1 {
+                let lines = platform.lines();
+                if lines.iter().filter(|&&line| line == ASYNC_DONE).count() != 1 {
                     return Err(format!("expected exactly one successful $DONE: {}", lines.join(" | ")));
                 }
                 Ok(())
@@ -490,18 +497,11 @@ impl Suite {
     fn run(&self) -> Vec<Ran> {
         let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let next = AtomicUsize::new(0);
-        let done = Mutex::new(Vec::with_capacity(self.cases.len()));
-        std::thread::scope(|s| {
-            for _ in 0..jobs {
-                s.spawn(|| {
-                    while let Some(rel) = self.cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let r = self.run_one(rel);
-                        done.lock().expect("an unpoisoned result list").push(r);
-                    }
-                });
-            }
+        let run = || std::iter::from_fn(|| self.cases.get(next.fetch_add(1, Ordering::Relaxed))).map(|rel| self.run_one(rel)).collect::<Vec<_>>();
+        let mut done: Vec<Ran> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..jobs).map(|_| s.spawn(run)).collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker's results")).collect()
         });
-        let mut done = done.into_inner().expect("an unpoisoned result list");
         done.sort_by(|a, b| a.rel.cmp(&b.rel));
         done
     }

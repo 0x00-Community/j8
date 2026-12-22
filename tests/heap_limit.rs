@@ -1,9 +1,10 @@
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor};
 use j8framework::{CodeKind, Error, HeapLimitCallback, ScriptKind, Source, Value};
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 const LIMIT: usize = 32 << 20;
@@ -119,25 +120,24 @@ fn garbage_made_outside_js_does_not_stop_the_next_task() {
 
 #[test]
 fn the_callback_raises_the_limit_and_it_goes_on() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Chain::default());
     let seen = Arc::clone(&calls);
     let callback: HeapLimitCallback<'static> = Box::new(move |current, initial| {
-        let mut calls = seen.lock().unwrap();
-        calls.push((current, initial));
-        if calls.len() == 1 { current * 2 } else { current }
+        seen.push((current, initial));
+        if current == initial { current * 2 } else { current }
     });
     limited(false, Some(callback), |js| {
         let r = run(js, "globalThis.keep = []; for (let i = 0; i < 65536; i++) keep.push(new Array(1000).fill(0))", ScriptKind::Module);
         assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
         assert!(js.heap_used() > LIMIT * 2, "it ran on past the first limit: {}", js.heap_used());
     });
-    assert_eq!(*calls.lock().unwrap(), vec![(LIMIT, LIMIT), (LIMIT * 2, LIMIT)]);
+    assert_eq!(calls.iter().collect::<Vec<_>>(), [&(LIMIT * 2, LIMIT), &(LIMIT, LIMIT)], "the last call first");
 }
 
-fn raising_by_a_little(cap: usize, calls: &Arc<Mutex<Vec<usize>>>) -> HeapLimitCallback<'static> {
+fn raising_by_a_little(cap: usize, calls: &Arc<Chain<usize>>) -> HeapLimitCallback<'static> {
     let seen = Arc::clone(calls);
     Box::new(move |current, _initial| {
-        seen.lock().unwrap().push(current);
+        seen.push(current);
         if current < cap { current + (1 << 20) } else { current }
     })
 }
@@ -145,21 +145,20 @@ fn raising_by_a_little(cap: usize, calls: &Arc<Mutex<Vec<usize>>>) -> HeapLimitC
 #[test]
 fn the_callback_is_asked_again_while_it_raises_and_the_heap_is_still_over() {
     let big = "globalThis.big = new Array(8 << 20).fill(0); for (let i = 0; i < 1e6; i++) globalThis.n = i";
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Chain::default());
     limited(false, Some(raising_by_a_little(LIMIT * 8, &calls)), |js| {
         let r = run(js, big, ScriptKind::Module);
         assert!(r.is_ok(), "{:?}", r.err());
     });
-    let asked = calls.lock().unwrap().len();
+    let asked = calls.iter().count();
     assert!(asked > 1, "one jump past the limit asks until the limit holds the heap: asked {asked} times");
 
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Chain::default());
     limited(false, Some(raising_by_a_little(LIMIT + (4 << 20), &calls)), |js| {
         let r = run(js, big, ScriptKind::Module);
         assert!(matches!(r, Err(Error::Terminated)), "{:?}", r.as_ref().err());
     });
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.last(), Some(&(LIMIT + (4 << 20))), "the callback saw the call it declined: {calls:?}");
+    assert_eq!(calls.iter().next(), Some(&(LIMIT + (4 << 20))), "the callback saw the call it declined: {calls:?}");
 }
 
 #[test]

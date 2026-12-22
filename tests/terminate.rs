@@ -101,16 +101,17 @@ fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
             let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
             let cx = isolate.create_context(&Builtins);
             let handle = isolate.handle();
-            let asked = std::sync::Mutex::new(None);
-            let r = std::thread::scope(|s| {
-                s.spawn(|| {
+            let (r, asked) = std::thread::scope(|s| {
+                let stop = s.spawn(|| {
                     std::thread::sleep(SPIN);
-                    *asked.lock().expect("the clock") = Some(std::time::Instant::now());
+                    let asked = std::time::Instant::now();
                     handle.terminate();
+                    asked
                 });
-                executor.eval(&mut isolate, &cx, &Source { text: &text, file: "regexp.js" })
+                let r = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "regexp.js" });
+                (r, stop.join().expect("termination was asked"))
             });
-            let late = asked.lock().expect("the clock").map(|t| t.elapsed());
+            let late = asked.elapsed();
             let after = executor.eval(&mut isolate, &cx, &Source { text: "`${typeof caught} ${1 + 1}`", file: "after.js" }).map(|v| {
                 isolate.enter(&cx, &executor, |a| {
                     let v = a.local(&v);
@@ -123,7 +124,6 @@ fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
             failed.push(format!("{what}: still running {patience:?} after it started"));
             continue;
         };
-        let late = late.expect("termination was asked");
         eprintln!("{} {what}: stopped {late:?} after termination was asked", if jit { "compiled" } else { "interpreted" });
         if error != "Some(Terminated)" || late >= Duration::from_millis(500) || after != "Ok(\"undefined 2\")" {
             failed.push(format!("{what}: {error}, stopped {late:?} after termination was asked, then {after}"));

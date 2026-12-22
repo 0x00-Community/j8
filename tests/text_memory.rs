@@ -4,7 +4,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use j8builtins::Builtins;
@@ -28,8 +27,6 @@ fn grow(bytes: usize) {
         std::process::abort();
     }
 }
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -85,7 +82,6 @@ fn measured(js: &EventLoop<'_>, setup: &str, make: &str) -> (String, usize) {
 }
 
 fn with_loop<R>(limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
-    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let js = set.spawn(Executor::default(), &Builtins);
@@ -103,37 +99,30 @@ fn refused(limit: usize, setup: &str, make: &str) {
     });
 }
 
-#[test]
 fn json_of_many_short_strings_past_the_limit_is_refused() {
     refused(256 * MIB, "new Array(1e6).fill('x'.repeat(1024))", "return JSON.stringify(s)");
 }
 
-#[test]
 fn json_of_three_long_strings_past_the_limit_is_refused() {
     refused(1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify([s, s, s])");
 }
 
-#[test]
 fn json_of_one_long_string_many_times_is_refused() {
     refused(1024 * MIB, "'a'.repeat(2 ** 28)", "return JSON.stringify(new Array(20000).fill(s))");
 }
 
-#[test]
 fn upper_case_past_the_limit_is_refused() {
     refused(2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toUpperCase()");
 }
 
-#[test]
 fn locale_upper_case_past_the_limit_is_refused() {
     refused(2048 * MIB, "'\\u00df'.repeat(2 ** 28)", "return s.toLocaleUpperCase('de')");
 }
 
-#[test]
 fn normalizing_past_the_limit_is_refused() {
     refused(2048 * MIB, "'\\ufdfa'.repeat(2 ** 25)", "return s.normalize('NFKD')");
 }
 
-#[test]
 fn a_list_past_the_limit_is_refused() {
     with_loop(1024 * MIB, |js| {
         let (result, grown) = measured(js, "'a'.repeat(2 ** 24)", "return new Intl.ListFormat('en').format(new Array(64).fill(s))");
@@ -142,27 +131,22 @@ fn a_list_past_the_limit_is_refused() {
     });
 }
 
-#[test]
 fn a_replacement_repeating_the_match_past_the_limit_is_refused() {
     refused(1024 * MIB, "'a'.repeat(2 ** 19)", "return s.replace(/.+/, '$&'.repeat(1100))");
 }
 
-#[test]
 fn a_global_replace_past_the_limit_is_refused() {
     refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 16)", "return s.replace(/\\u00e9/g, 'b'.repeat(9000))");
 }
 
-#[test]
 fn a_replace_all_of_a_string_past_the_limit_is_refused() {
     refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 19)", "return s.replaceAll('\\u00e9', '$&'.repeat(1100))");
 }
 
-#[test]
 fn a_replacement_repeating_the_rest_past_the_limit_is_refused() {
     refused(1024 * MIB, "'\\u00e9'.repeat(2 ** 19)", r#"return s.replace('\u00e9', "$'".repeat(1100))"#);
 }
 
-#[test]
 fn a_replacement_repeating_a_named_group_past_the_limit_is_refused() {
     refused(1024 * MIB, "'a'.repeat(2 ** 19)", "return s.replace(/(?<x>.+)/, '$<x>'.repeat(1100))");
 }
@@ -181,17 +165,14 @@ fn listed(limit: usize, setup: &str, make: &str, error: &str, bound: usize) {
 
 const TOO_MANY: &str = "RangeError: Invalid array length";
 
-#[test]
 fn a_global_replace_with_a_match_at_every_place_is_refused_at_the_heap_limit() {
     listed(1100 * MIB, "'\\u00e9'.repeat(2 ** 28)", "return s.replace(/(?:)/g, '')", TOO_LONG, 128 * MIB);
 }
 
-#[test]
 fn a_replace_all_at_every_place_is_refused_at_the_heap_limit() {
     listed(320 * MIB, "'\\u00e9'.repeat(2 ** 26)", "return s.replaceAll('', '$&')", TOO_LONG, 224 * MIB);
 }
 
-#[test]
 fn a_split_into_more_pieces_than_the_heap_holds_is_refused() {
     listed(
         64 * MIB,
@@ -202,12 +183,10 @@ fn a_split_into_more_pieces_than_the_heap_holds_is_refused() {
     );
 }
 
-#[test]
 fn a_global_match_with_more_matches_than_the_heap_holds_is_refused() {
     listed(224 * MIB, "'a'.repeat(2 ** 27)", "return s.match(/a/g).length", TOO_MANY, 96 * MIB);
 }
 
-#[test]
 fn text_under_the_limit_is_still_made() {
     with_loop(1024 * MIB, |js| {
         assert_eq!(eval(js, "return JSON.stringify(new Array(1e5).fill('ab')).length"), "500001");
@@ -229,4 +208,30 @@ fn text_under_the_limit_is_still_made() {
         assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).split(/(?:)/).length + 'a,b'.split(',').length + 'ab'.split('').length"), "65540");
         assert_eq!(eval(js, "return 'a'.repeat(2 ** 16).match(/a/g).length + '\\u00e9'.repeat(1000).replaceAll('', '-').length"), "67537");
     });
+}
+
+/// The cases one after the other: each counts what the whole process allocates.
+#[test]
+fn text_past_the_limit_is_refused_before_it_is_built() {
+    let cases: [(&str, fn()); 17] = [
+        ("json_of_many_short_strings_past_the_limit_is_refused", json_of_many_short_strings_past_the_limit_is_refused),
+        ("json_of_three_long_strings_past_the_limit_is_refused", json_of_three_long_strings_past_the_limit_is_refused),
+        ("json_of_one_long_string_many_times_is_refused", json_of_one_long_string_many_times_is_refused),
+        ("upper_case_past_the_limit_is_refused", upper_case_past_the_limit_is_refused),
+        ("locale_upper_case_past_the_limit_is_refused", locale_upper_case_past_the_limit_is_refused),
+        ("normalizing_past_the_limit_is_refused", normalizing_past_the_limit_is_refused),
+        ("a_list_past_the_limit_is_refused", a_list_past_the_limit_is_refused),
+        ("a_replacement_repeating_the_match_past_the_limit_is_refused", a_replacement_repeating_the_match_past_the_limit_is_refused),
+        ("a_global_replace_past_the_limit_is_refused", a_global_replace_past_the_limit_is_refused),
+        ("a_replace_all_of_a_string_past_the_limit_is_refused", a_replace_all_of_a_string_past_the_limit_is_refused),
+        ("a_replacement_repeating_the_rest_past_the_limit_is_refused", a_replacement_repeating_the_rest_past_the_limit_is_refused),
+        ("a_replacement_repeating_a_named_group_past_the_limit_is_refused", a_replacement_repeating_a_named_group_past_the_limit_is_refused),
+        ("a_global_replace_with_a_match_at_every_place_is_refused_at_the_heap_limit", a_global_replace_with_a_match_at_every_place_is_refused_at_the_heap_limit),
+        ("a_replace_all_at_every_place_is_refused_at_the_heap_limit", a_replace_all_at_every_place_is_refused_at_the_heap_limit),
+        ("a_split_into_more_pieces_than_the_heap_holds_is_refused", a_split_into_more_pieces_than_the_heap_holds_is_refused),
+        ("a_global_match_with_more_matches_than_the_heap_holds_is_refused", a_global_match_with_more_matches_than_the_heap_holds_is_refused),
+        ("text_under_the_limit_is_still_made", text_under_the_limit_is_still_made),
+    ];
+    let failed: Vec<&str> = cases.iter().filter(|(_, case)| std::panic::catch_unwind(case).is_err()).map(|(name, _)| *name).collect();
+    assert!(failed.is_empty(), "failed: {failed:?}");
 }

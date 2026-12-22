@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{Executor, WebAssembly};
 use j8framework::{CreateParams, Error, Isolate, Platform, Source, Task};
+use j8lockfree::Chain;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm-jsapi");
 
@@ -35,7 +35,7 @@ const ENDED: &str = "[ended]";
 struct Capture {
     rel: String,
     start: Instant,
-    lines: Mutex<Vec<String>>,
+    lines: Chain<String>,
 }
 
 impl j8framework::Pool for Capture {
@@ -63,7 +63,7 @@ impl Platform for Capture {
         if let Some(c) = Case::console(&self.rel, line) {
             println!("{}", c.line());
         }
-        self.lines.lock().expect("an unpoisoned log").push(line.into());
+        self.lines.push(line.into());
     }
 }
 
@@ -184,7 +184,7 @@ impl File {
             Ok(s) => s,
             Err(e) => return load(e),
         };
-        let platform = Capture { rel: self.rel.clone(), start: Instant::now(), lines: Mutex::default() };
+        let platform = Capture { rel: self.rel.clone(), start: Instant::now(), lines: Chain::default() };
         let mut isolate = Isolate::new(&platform, CreateParams::default());
         let executor = match std::env::var(JIT_ENV).ok().and_then(|n| n.parse::<u32>().ok()) {
             Some(threshold) => Executor::default().with_tier(j8jit::Jit::from(threshold)),
@@ -201,11 +201,10 @@ impl File {
             }
             Err(e) => Some(format!("{e:?}")),
         });
-        let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
         let mut out = Vec::new();
         if let Some(e) = error {
             out.extend(load(e));
-        } else if !lines.iter().any(|l| l == DONE) {
+        } else if !platform.lines.iter().any(|l| l == DONE) {
             out.extend(load(String::from("promise tests did not finish")));
         }
         out
@@ -245,20 +244,11 @@ fn main() -> ExitCode {
     let verbose = std::env::var_os(VERBOSE_ENV).is_some();
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Mutex<Vec<Case>> = Mutex::default();
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(f) = files.get(i) else { break };
-                    let c = f.spawn(&exe);
-                    results.lock().expect("an unpoisoned result list").extend(c);
-                }
-            });
-        }
+    let run = || std::iter::from_fn(|| files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).flat_map(|f| f.spawn(&exe)).collect::<Vec<_>>();
+    let cases: Vec<Case> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..workers).map(|_| s.spawn(run)).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a worker's results")).collect()
     });
-    let cases = results.into_inner().unwrap_or_default();
     let mut per: BTreeMap<String, [usize; 2]> = BTreeMap::new();
     for c in &cases {
         let file = c.id.split('\t').next().unwrap_or_default().to_owned();

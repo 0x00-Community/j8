@@ -1,10 +1,11 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
 use j8framework::{Error, HeapRoomCallback, ScriptKind, Source, Value};
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 const MIB: usize = 1 << 20;
@@ -127,10 +128,10 @@ fn a_drop_loop_under_the_limit_does_not_throw() {
 
 #[test]
 fn the_room_callback_grants_room_for_buffers() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Chain::default());
     let seen = Arc::clone(&calls);
     let rooms: HeapRoomCallback<'static> = Box::new(move |room, want| {
-        seen.lock().unwrap().push((room, want));
+        seen.push((room, want));
         if want <= 512 * MIB { want } else { room }
     });
     with_loop(false, Some(64 * MIB), |js| {
@@ -141,9 +142,9 @@ fn the_room_callback_grants_room_for_buffers() {
         let kept: usize = read(js, "keep.length").parse().expect("a count");
         assert_eq!(kept, 10, "ten buffers of 50 MiB in 512 MiB of room, beside the 64 MiB limit");
     });
-    let calls = calls.lock().unwrap();
+    let calls: Vec<_> = calls.iter().copied().collect();
     assert!(calls.len() >= 10, "{calls:?}");
-    let (back, asked) = calls.split_last().expect("calls");
+    let (back, asked) = calls.split_first().expect("calls");
     assert!(asked.iter().all(|&(room, want)| want > room), "{calls:?}");
     assert_eq!(*back, (500 * MIB, 0), "dropping the isolate gives the room back");
 }

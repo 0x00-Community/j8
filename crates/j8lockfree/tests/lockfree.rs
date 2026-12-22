@@ -1,6 +1,5 @@
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, Thread};
 
 use std::sync::Arc;
 
@@ -15,6 +14,30 @@ const THREADS: usize = 4;
 
 fn tag(producer: usize, i: usize) -> usize {
     producer * N + i
+}
+
+/// Lets `left` threads go together: they sleep until the last of them is here.
+struct Start {
+    left: AtomicUsize,
+    here: Chain<Thread>,
+}
+
+impl Start {
+    fn new(threads: usize) -> Self {
+        Self { left: AtomicUsize::new(threads), here: Chain::default() }
+    }
+
+    fn wait(&self) {
+        self.here.push(thread::current());
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            for thread in self.here.iter() {
+                thread.unpark();
+            }
+        }
+        while self.left.load(Ordering::Acquire) != 0 {
+            thread::park();
+        }
+    }
 }
 
 fn exactly_once(seen: &[AtomicUsize]) {
@@ -214,7 +237,7 @@ fn pushlist_push_and_take() {
 fn pushlist_seal() {
     let list = PushList::default();
     let seen = counters(THREADS * N);
-    let start = Barrier::new(THREADS + 1);
+    let start = Start::new(THREADS + 1);
     let sealed = AtomicBool::new(false);
     thread::scope(|s| {
         for p in 0..THREADS {
@@ -325,7 +348,7 @@ fn chain_concurrent_push() {
 #[test]
 fn prefix_one_extends_in_place() {
     let base = Prefix::new((0..3).collect::<Vec<usize>>());
-    let start = Barrier::new(THREADS);
+    let start = Start::new(THREADS);
     let grown: Vec<Arc<Prefix<usize>>> = thread::scope(|s| {
         let handles: Vec<_> = (0..THREADS)
             .map(|p| {
@@ -422,7 +445,7 @@ fn roster_keeps_the_order_and_prunes_only_what_is_over() {
 fn roster_guests_leave_exactly_once_under_pushes_walks_and_prunes() {
     let r = Roster::default();
     let seen = counters(N * THREADS);
-    let start = Barrier::new(THREADS * 2);
+    let start = Start::new(THREADS * 2);
     let pushing = AtomicUsize::new(THREADS);
     thread::scope(|s| {
         for p in 0..THREADS {

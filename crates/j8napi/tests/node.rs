@@ -2,8 +2,7 @@ use core::ffi::{c_char, c_void};
 use core::num::NonZeroUsize;
 use core::ptr::{null, null_mut};
 use core::time::Duration;
-use std::sync::Barrier;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc;
 
 use j8builtins::Builtins;
@@ -146,35 +145,30 @@ unsafe fn bounded(env: *mut Env, callback: Handle, threads: usize) -> *mut c_voi
 
 unsafe extern "C" fn race_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
     let callback = unsafe { first(env, info) };
-    let function = AtomicPtr::new(null_mut());
-    let start = Barrier::new(CAPACITY_CALLERS + 1);
-    let done = Barrier::new(CAPACITY_CALLERS + 1);
-    let accepted = AtomicUsize::new(0);
     let mut excess: u32 = 0;
-    std::thread::scope(|scope| {
-        for _ in 0..CAPACITY_CALLERS {
-            scope.spawn(|| {
-                for _ in 0..CAPACITY_TRIALS {
-                    start.wait();
-                    let t = function.load(Ordering::Acquire);
-                    let status = unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) };
-                    if status == Status::Ok {
-                        accepted.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        assert_eq!(status, Status::QueueFull);
-                    }
-                    assert_eq!(unsafe { napi_release_threadsafe_function(t, 0) }, Status::Ok);
-                    done.wait();
-                }
-            });
-        }
-        for _ in 0..CAPACITY_TRIALS {
-            function.store(unsafe { bounded(env, callback, CAPACITY_CALLERS) }, Ordering::Release);
-            start.wait();
-            done.wait();
-            excess += u32::try_from(accepted.swap(0, Ordering::Relaxed).saturating_sub(1)).unwrap();
-        }
-    });
+    for _ in 0..CAPACITY_TRIALS {
+        let function = AtomicPtr::new(unsafe { bounded(env, callback, CAPACITY_CALLERS) });
+        let go = AtomicBool::new(false);
+        let call = || {
+            while !go.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            let t = function.load(Ordering::Acquire);
+            let status = unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) };
+            assert!(matches!(status, Status::Ok | Status::QueueFull));
+            assert_eq!(unsafe { napi_release_threadsafe_function(t, 0) }, Status::Ok);
+            u32::from(status == Status::Ok)
+        };
+        let accepted: u32 = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CAPACITY_CALLERS).map(|_| scope.spawn(call)).collect();
+            go.store(true, Ordering::Release);
+            for caller in &callers {
+                caller.thread().unpark();
+            }
+            callers.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        excess += accepted.saturating_sub(1);
+    }
     let mut result = Handle::default();
     assert_eq!(unsafe { napi_create_double(env, f64::from(excess), &raw mut result) }, Status::Ok);
     result
