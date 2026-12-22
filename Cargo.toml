@@ -255,6 +255,9 @@ j8bytecode = { version = "=0.7.0", path = "crates/j8bytecode" }
 j8executor = { version = "=0.7.0", path = "crates/j8executor" }
 j8compiler = { version = "=0.7.0", path = "crates/j8compiler" }
 j8jit = { version = "=0.7.0", path = "crates/j8jit" }
+j8ir = { version = "=0.7.0", path = "crates/j8ir" }
+j8graph = { version = "=0.7.0", path = "crates/j8graph" }
+j8codegen = { version = "=0.7.0", path = "crates/j8codegen" }
 mliruno = { version = "=0.3.17", default-features = false }
 libc = "0.2"
 region = "3"

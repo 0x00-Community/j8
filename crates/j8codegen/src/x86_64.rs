@@ -993,12 +993,6 @@ impl<'b, 'a> Lower<'b, 'a> {
     }
 }
 
-impl From<X86_64Code> for crate::MachineCode {
-    fn from(c: X86_64Code) -> Self {
-        crate::MachineCode { name: c.name, bytes: c.bytes, relocs: c.relocs.into_iter().map(|r| (r.offset, r.symbol)).collect() }
-    }
-}
-
 impl StencilEmit for X86_64Emit {
     fn stencils(&self, body: &SsaCfg<'_>) -> Result<Vec<Stencil>, Error> {
         let mut out = Vec::new();
@@ -1009,11 +1003,5 @@ impl StencilEmit for X86_64Emit {
             out.push(Stencil { name, code: lower.asm.bytes, holes });
         }
         Ok(out)
-    }
-}
-
-impl crate::Backend for X86_64Emit {
-    fn emit(&self, body: &SsaCfg<'_>) -> Result<Vec<crate::MachineCode>, Error> {
-        X86_64Emit::emit(self, body).map(|codes| codes.into_iter().map(Into::into).collect())
     }
 }

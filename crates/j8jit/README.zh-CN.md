@@ -3,11 +3,11 @@
 [English](README.md) · **简体中文**
 
 [j8](https://github.com/0x00-Community/j8) 的 JIT（x86-64 Unix 和 Windows、AArch64 Linux）。负责字节码 ⇒ 机器码与 JIT 调度本身：实现执行器的 `Tier`，
-热函数与热循环先建成推测式 SSA 图（`build.rs`），再由 mliruno 编好的片段拼成机器码，装进可执行内存，代替解释执行。
+热函数与热循环先建成推测式 SSA 图（`j8graph`、`j8ir`），再由 mliruno 编好的片段拼成机器码，装进可执行内存，代替解释执行。
 
 ```text
-j8bytecode::Function ─ build ─▶ 图 ─ stitch.rs：拷贝片段、填空位 ─▶ 机器码（x86-64、AArch64）
-模板（图里每种指令一个）─ mliruno 管线 + x86_64.rs / aarch64.rs，每个进程一次 ─▶ 片段
+j8bytecode::Function ─ build ─▶ 图 ─ j8codegen：拷贝片段、填空位 ─▶ 机器码（x86-64、AArch64）
+模板（图里每种指令一个）─ mliruno 管线加编码器，每个进程一次 ─▶ 片段
 ```
 
 这就是 [mliruno](https://crates.io/crates/mliruno) 的快路径（`Stencils`）：每个模板在进程第一次用 JIT 时由 mliruno 解析，走一遍

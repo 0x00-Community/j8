@@ -1,5 +1,4 @@
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use mliruno::context::Context;
 use mliruno::format::{Dialects, ParseError, SsaCfg, dialect};
@@ -10,16 +9,6 @@ use crate::stencil::{StencilEmit, Stencils};
 /// A backend's complaint about the IR it was given.
 #[derive(Clone, Debug)]
 pub struct Error(pub String);
-
-pub struct MachineCode {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    pub relocs: Vec<(usize, String)>,
-}
-
-pub trait Backend: Sync {
-    fn emit(&self, ssa: &SsaCfg<'_>) -> Result<Vec<MachineCode>, Error>;
-}
 
 #[derive(Clone, Debug)]
 pub enum CompileError {
@@ -69,11 +58,6 @@ impl Compiler {
         let mut ssa = self.dialects.parse(&self.ctx, mlir, &moremath::ThreadSingle)?;
         self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &moremath::ThreadSingle)?;
         Ok(ssa)
-    }
-
-    pub fn emit(&self, mlir: &str, backend: &dyn Backend) -> Result<Vec<MachineCode>, CompileError> {
-        let ssa = self.prepare(mlir)?;
-        Ok(backend.emit(&ssa)?)
     }
 
     pub(crate) fn stencils(&self, templates: &str, emit: &dyn StencilEmit) -> Result<Stencils, CompileError> {

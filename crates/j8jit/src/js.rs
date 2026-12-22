@@ -6,16 +6,19 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use j8codegen::sysv;
 
 use j8executor::{Entry, Tier, Tiered};
 use j8framework::{FuncId, ShapeKey, Value};
 
-use crate::arena::{Arena, Trampolines};
-use crate::build::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, Kind};
-use crate::codegen::{self, RETURNED, Reason, THREW};
-use crate::ir::{self, FrameState, Helper, Op, Rep, V};
+use crate::WasmJit;
 use crate::runtime::{self, Ctx};
-use crate::{Compiler, WasmJit, stitch};
+use j8codegen::Compiler;
+use j8codegen::{self, RETURNED, Reason, THREW};
+use j8codegen::{Arena, Trampolines};
+use j8graph::{self, Builder, HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints};
+use j8ir::Kind;
+use j8ir::{self, FrameState, Helper, Op, Rep, V};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Src {
@@ -97,7 +100,7 @@ pub struct Jit {
     epoch: core::cell::Cell<u64>,
     entries: core::cell::Cell<u64>,
     st: RefCell<State>,
-    stencils: core::cell::OnceCell<Option<stitch::Table>>,
+    stencils: core::cell::OnceCell<Option<j8codegen::Table>>,
     wasm: alloc::sync::Arc<WasmJit>,
 }
 
@@ -331,7 +334,7 @@ impl Jit {
         let hints = &st.hints;
         let (global, scope) = (a.context.global, a.context.script_scope);
         let paths = move |g: bool, i: usize| if g { global.get().props().store_path(i) } else { scope.get().props().store_path(i) };
-        let directs = build::directs_from(a);
+        let directs = j8graph::directs_from(a);
         let built = Builder::build(exe, hints, f, kind, &paths, &directs, self.debug.log).ok();
         drop(st);
         let built = built?;
@@ -364,7 +367,7 @@ impl Jit {
         };
         let mut all_addrs = alloc::vec![0u64; site_base as usize];
         all_addrs.extend(addrs);
-        let mut built = build::Built { graph, ..built };
+        let mut built = j8graph::Built { graph, ..built };
         let generated = self.stitched(&built.graph, kind, deopt_base, helper_base, &all_addrs)?;
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} insts, {} bytes, build {t_build:?} total {:?}", built.graph.insts.len(), generated.bytes.len(), t0.elapsed());
@@ -379,12 +382,12 @@ impl Jit {
         for t in &built.targets {
             targets.push(Self::stub(&mut st, *t));
         }
-        let sym = |s: codegen::Sym| -> usize {
+        let sym = |s: j8codegen::Sym| -> usize {
             match s {
-                codegen::Sym::Deopt => runtime::j8_deopt as *const () as usize,
-                codegen::Sym::Poll => runtime::j8_poll as *const () as usize,
-                codegen::Sym::Helper => runtime::j8_helper as *const () as usize,
-                codegen::Sym::Target(k) => targets[k as usize],
+                j8codegen::Sym::Deopt => runtime::j8_deopt as *const () as usize,
+                j8codegen::Sym::Poll => runtime::j8_poll as *const () as usize,
+                j8codegen::Sym::Helper => runtime::j8_helper as *const () as usize,
+                j8codegen::Sym::Target(k) => targets[k as usize],
             }
         };
         let addr = st.code.place(&generated.bytes, |buf, _| {
@@ -438,15 +441,15 @@ impl Jit {
         Some(addr)
     }
 
-    fn stitched(&self, g: &ir::Graph, kind: Kind, deopt_base: u32, helper_base: u32, globals: &[u64]) -> Option<codegen::Generated> {
-        let table = self.stencils.get_or_init(|| match stitch::Table::compile(&Compiler::default()) {
+    fn stitched(&self, g: &j8ir::Graph, kind: Kind, deopt_base: u32, helper_base: u32, globals: &[u64]) -> Option<j8codegen::Generated> {
+        let table = self.stencils.get_or_init(|| match j8codegen::Table::compile(&Compiler::default()) {
             Ok(t) => Some(t),
             Err(e) => {
                 std::eprintln!("j8jit: the stencils did not compile: {e:?}");
                 None
             }
         });
-        match stitch::Stitch::stitch(g, kind, deopt_base, helper_base, globals, table.as_ref()?) {
+        match j8codegen::Stitch::stitch(g, kind, deopt_base, helper_base, globals, table.as_ref()?) {
             Ok(g) => Some(g),
             Err(e) => {
                 if self.debug.log {

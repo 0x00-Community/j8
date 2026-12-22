@@ -41,7 +41,7 @@ Script and eval top-level code runs once: it isn't compiled on entry, only its h
 
 ## build: bytecode ⇒ speculative graph
 
-`build.rs` is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the IR value it
+`j8graph` is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the IR value it
 holds, speculating on what the inline caches saw.
 
 - **Numbers start as int32**, guarded; a failed guard records a hint, and the next compilation uses doubles there;
@@ -87,7 +87,7 @@ Every guard carries a `FrameState`: which instruction, and which register conten
 - `opt.rs`: phis that pick one value go away, and so does whatever nothing needs;
 - loop-invariant code motion, path facts across loops, constant modulus as multiplication and so on happen while
   building and optimizing;
-- `stitch.rs`: **graph ⇒ machine code by stitching stencils**. Every kind of graph instruction has a template: an
+- `j8codegen/src/stitch.rs`: **graph ⇒ machine code by stitching stencils**. Every kind of graph instruction has a template: an
   `llvm.func @…(%ctx, %fp) attributes {stencil}` in the `llvm` dialect whose unknowns are calls to `@hole.k` (a constant),
   `@slot.k` (a frame slot's offset) and `@jump.k` (a deoptimization exit). Once per process the templates are parsed by
   [mliruno](https://crates.io/crates/mliruno), go through `builtin.module(llvm.func(canonicalize, cse))` and j8jit's

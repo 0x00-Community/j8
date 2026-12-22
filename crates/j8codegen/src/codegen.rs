@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ir::{Fs, Helper, V};
+use j8ir::{Fs, Helper, V};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {

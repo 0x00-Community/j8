@@ -1,18 +1,15 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use j8codegen::sysv;
 
 use j8executor::{DeoptFrame, Entry, Executor};
 use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
-use crate::build::{CONTEXT_TAG, OBJECT_TAG};
-use crate::codegen::{RESUMED, Reason, THREW};
-use crate::ir::{Helper, Rep, Slot, Store};
 use crate::js::{Deopt, Jit, Src};
-
-pub const BUF_WORDS: usize = 2048;
-
-pub const ARGS_WORDS: usize = 16;
+use j8codegen::{RESUMED, Reason, THREW};
+use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, OBJECT_TAG, Ret, Shared};
+use j8ir::{Helper, Rep, Slot, Store};
 
 pub const BUDGET_CHUNK: i64 = 1024;
 
@@ -25,26 +22,8 @@ pub(crate) const STACK_MARGIN: u64 = NATIVE_STACK / 4;
 
 #[repr(C)]
 pub struct Ctx {
-    pub budget: i64,
-    pub pending: u64,
-    pub global: u64,
-    pub script_scope: u64,
-    pub object_proto: u64,
-    pub ret: u64,
-    pub ret_pc: u64,
-    pub acc: u64,
-    pub depth: u64,
-    pub limit: u64,
-    pub epoch: u64,
-    pub miss: u64,
-    pub stack_floor: u64,
-    pub array_proto: u64,
-    pub indexed_cache: u64,
-    pub string_proto: u64,
-    pub chars: u64,
-    pub empty: u64,
-    pub args: [u64; ARGS_WORDS],
-    pub buf: [u64; BUF_WORDS],
+    /// What machine code reads and writes, at the offsets it names.
+    shared: Shared,
     pub entry: *mut core::ffi::c_void,
     pub exe: *const core::ffi::c_void,
     pub scope: *mut core::ffi::c_void,
@@ -56,22 +35,6 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub const BUDGET: i32 = 0;
-    pub const PENDING: i32 = 8;
-    pub const GLOBAL: i32 = 16;
-    pub const SCRIPT_SCOPE: i32 = 24;
-    pub const OBJECT_PROTO: i32 = 32;
-    pub const RET: i32 = 40;
-    pub const RET_PC: i32 = 48;
-    pub const EPOCH: i32 = 80;
-    pub const MISS: i32 = 88;
-    pub const STACK_FLOOR: i32 = 96;
-    pub const STRING_PROTO: i32 = 120;
-    pub const CHARS: i32 = 128;
-    pub const EMPTY: i32 = 136;
-    pub const ARGS: i32 = 144;
-    pub const BUF: i32 = 272;
-
     pub fn new(e: &mut Entry<'_, '_, '_, '_, '_>, jit: &Jit) -> Box<Ctx> {
         let entry: *mut core::ffi::c_void = core::ptr::from_mut(e).cast();
         let exe = e.executor();
@@ -99,26 +62,28 @@ impl Ctx {
             return c;
         }
         let mut c = Box::new(Ctx {
-            budget: BUDGET_CHUNK,
-            pending: 0,
-            global: 0,
-            script_scope: 0,
-            object_proto: 0,
-            ret: 0,
-            ret_pc: 0,
-            acc: ValueBits::UNDEFINED,
-            depth: 0,
-            limit: DEPTH_LIMIT,
-            epoch: jit.bump(),
-            miss: 0,
-            stack_floor: jit.stack_floor(),
-            array_proto: 0,
-            indexed_cache: 0,
-            string_proto: 0,
-            chars: 0,
-            empty: 0,
-            args: [0; ARGS_WORDS],
-            buf: [0; BUF_WORDS],
+            shared: Shared {
+                budget: BUDGET_CHUNK,
+                pending: 0,
+                global: 0,
+                script_scope: 0,
+                object_proto: 0,
+                ret: 0,
+                ret_pc: 0,
+                acc: ValueBits::UNDEFINED,
+                depth: 0,
+                limit: DEPTH_LIMIT,
+                epoch: jit.bump(),
+                miss: 0,
+                stack_floor: jit.stack_floor(),
+                array_proto: 0,
+                indexed_cache: 0,
+                string_proto: 0,
+                chars: 0,
+                empty: 0,
+                args: [0; ARGS_WORDS],
+                buf: [0; BUF_WORDS],
+            },
             entry: core::ptr::null_mut(),
             exe,
             scope: agent,
@@ -161,14 +126,19 @@ impl Ctx {
     }
 }
 
-const _: () = assert!(core::mem::offset_of!(Ctx, args) == 144);
-const _: () = assert!(core::mem::offset_of!(Ctx, buf) == 272);
-const _: () = assert!(core::mem::offset_of!(Ctx, array_proto) == 104);
-const _: () = assert!(core::mem::offset_of!(Ctx, indexed_cache) == 112);
-const _: () = assert!(core::mem::offset_of!(Ctx, string_proto) == 120);
-const _: () = assert!(core::mem::offset_of!(Ctx, chars) == 128);
-const _: () = assert!(core::mem::offset_of!(Ctx, empty) == 136);
-const _: () = assert!(Ctx::ARGS == 144 && Ctx::BUF == 272 && Ctx::STRING_PROTO == 120 && Ctx::CHARS == 128 && Ctx::EMPTY == 136);
+impl core::ops::Deref for Ctx {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+impl core::ops::DerefMut for Ctx {
+    fn deref_mut(&mut self) -> &mut Shared {
+        &mut self.shared
+    }
+}
 
 unsafe fn val<'scope>(w: u64) -> Value<'scope> {
     unsafe { Value::from_bits(w) }
@@ -397,16 +367,6 @@ sysv! {
     pub fn j8_deopt(ctx: *mut Ctx, id: u64, fp: u64) -> Ret {
         Ret { value: deopt(ctx, id, fp), int: 0 }
     }
-}
-
-#[repr(C)]
-pub struct Ret {
-    pub value: u64,
-    pub int: u64,
-}
-
-impl Ret {
-    pub const INT: u64 = 1 << 32;
 }
 
 fn deopt(ctx: *mut Ctx, id: u64, fp: u64) -> u64 {

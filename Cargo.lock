@@ -828,6 +828,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "j8codegen"
+version = "0.7.0"
+dependencies = [
+ "clear-cache",
+ "j8framework",
+ "j8ir",
+ "libc",
+ "mliruno",
+ "moremath",
+ "region",
+]
+
+[[package]]
 name = "j8compiler"
 version = "0.7.0"
 dependencies = [
@@ -880,18 +893,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "j8jit"
+name = "j8graph"
 version = "0.7.0"
 dependencies = [
- "clear-cache",
  "j8bytecode",
  "j8executor",
  "j8framework",
+ "j8ir",
+]
+
+[[package]]
+name = "j8ir"
+version = "0.7.0"
+dependencies = [
+ "j8framework",
+]
+
+[[package]]
+name = "j8jit"
+version = "0.7.0"
+dependencies = [
+ "j8bytecode",
+ "j8codegen",
+ "j8executor",
+ "j8framework",
+ "j8graph",
+ "j8ir",
  "j8lockfree",
- "libc",
- "mliruno",
- "moremath",
- "region",
 ]
 
 [[package]]

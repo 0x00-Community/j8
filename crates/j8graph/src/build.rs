@@ -8,8 +8,8 @@ use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
-use crate::ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
-use crate::runtime::Ctx;
+use j8ir::{ARGS_WORDS, CONTEXT_TAG, Kind, OBJECT_TAG, STRING_TAG, Shared as Ctx};
+use j8ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
 
@@ -18,10 +18,6 @@ pub const HINT_FLOAT: u8 = 1;
 pub const HINT_GENERIC: u8 = 2;
 
 pub const HINT_NO_INLINE: u8 = 4;
-
-pub const OBJECT_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::OBJECT as u64 + 1) << 48);
-pub const CONTEXT_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::CONTEXT as u64 + 1) << 48);
-pub const STRING_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::STRING as u64 + 1) << 48);
 
 const INLINE_DEPTH: usize = 4;
 
@@ -35,13 +31,6 @@ const RECURSIVE_INLINE: usize = 2;
 
 const RESTARTS: usize = 12;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Enter,
-    Osr(usize),
-    Native(usize),
-}
-
 pub struct Built {
     pub graph: Graph,
     pub targets: Vec<FuncId>,
@@ -51,7 +40,7 @@ pub struct Built {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Direct {
+pub struct Direct {
     native: u64,
     index: u32,
     arity: u8,
@@ -59,7 +48,7 @@ pub(crate) struct Direct {
     inline_push: bool,
 }
 
-pub(crate) fn directs_from(a: &j8framework::Scope<'_, '_>) -> Vec<Direct> {
+pub fn directs_from(a: &j8framework::Scope<'_, '_>) -> Vec<Direct> {
     a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline_push: e.inline_push }).collect()
 }
 
@@ -252,7 +241,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return Err(e);
             }
             if !b.restart {
-                crate::opt::simplify(&mut b.g);
+                j8ir::simplify(&mut b.g);
                 return Ok(Built { graph: b.g, targets: b.targets, shapes: b.shapes, keep: b.keep, codes: b.codes });
             }
             widen = b.widen;
@@ -304,7 +293,7 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn emit_before_end(&mut self, b: B, op: Op, rep: Rep) -> V {
         let v = u32::try_from(self.g.insts.len()).unwrap_or(u32::MAX);
-        self.g.insts.push(crate::ir::Inst { op, rep, block: b });
+        self.g.insts.push(j8ir::Inst { op, rep, block: b });
         let blk = &mut self.g.blocks[b as usize];
         let at = blk.insts.len().saturating_sub(1);
         blk.insts.insert(at, v);
@@ -1856,7 +1845,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
         }
-        if args.len() + 2 > crate::runtime::ARGS_WORDS {
+        if args.len() + 2 > ARGS_WORDS {
             return Err(Reject::Unsupported);
         }
         let cw = self.real(st, callee);
@@ -2130,7 +2119,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return self.inline(act, st, p, tf, id, args, Some((ntw, id)), pc, dest);
             }
         }
-        if args.len() + 2 > crate::runtime::ARGS_WORDS {
+        if args.len() + 2 > ARGS_WORDS {
             return Err(Reject::Unsupported);
         }
         let cw = self.real(st, callee);

@@ -4,12 +4,12 @@
 
 The JIT of [j8](https://github.com/0x00-Community/j8) (x86-64 Unix and Windows, AArch64 Linux). It owns bytecode ⇒ machine code and the JIT
 scheduling itself: it implements the executor's `Tier`; hot functions and hot loops are built into a speculative SSA graph
-(`build.rs`), which becomes machine code by stitching stencils mliruno compiled, is loaded into executable memory and runs in place
+(`j8graph`, `j8ir`), which becomes machine code by stitching stencils mliruno compiled, is loaded into executable memory and runs in place
 of interpretation.
 
 ```text
-j8bytecode::Function ─ build ─▶ graph ─ stitch.rs: copy stencils, patch holes ─▶ machine code (x86-64, AArch64)
-templates (one per graph instruction) ─ mliruno pipeline + x86_64.rs / aarch64.rs, once per process ─▶ stencils
+j8bytecode::Function ─ build ─▶ graph ─ j8codegen: copy stencils, patch holes ─▶ machine code (x86-64, AArch64)
+templates (one per graph instruction) ─ mliruno pipeline and an encoder, once per process ─▶ stencils
 ```
 
 This is the [mliruno](https://crates.io/crates/mliruno) fast path (`Stencils`): every template is parsed by mliruno, goes

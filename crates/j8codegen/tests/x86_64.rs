@@ -1,6 +1,6 @@
 #![cfg(target_arch = "x86_64")]
 
-use j8jit::{X86_64Code, X86_64Emit, sysv};
+use j8codegen::{X86_64Code, X86_64Emit, sysv};
 use mliruno::context::Context;
 use mliruno::format::{Dialects, dialect};
 

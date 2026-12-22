@@ -8,11 +8,11 @@ use crate::stencil::{HoleKind, Stencil, Stencils};
 use j8framework::{Layout, Value, ValueBits};
 
 use crate::asm::{Asm, Label, R8, R9, R15, RAX, RBP, RCX, RDI, RDX, RSI};
-use crate::build::{Kind, OBJECT_TAG, STRING_TAG};
 use crate::codegen::{Exit, Generated, RETURNED, Reason, Sym};
-use crate::ir::{B, Cond, FloatOp, Fs, Graph, Helper, IntOp, Op, Rep, Slot, V};
 use crate::live::Template;
-use crate::runtime::{Ctx, Ret};
+use j8ir::{B, Cond, FloatOp, Fs, Graph, Helper, IntOp, Op, Rep, Slot, V};
+use j8ir::{Kind, OBJECT_TAG, STRING_TAG};
+use j8ir::{Ret, Shared as Ctx};
 
 #[derive(Debug)]
 pub struct Unsupported(pub String);
@@ -714,7 +714,7 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn compile(compiler: &crate::Compiler) -> Result<Table, crate::CompileError> {
+    pub fn compile(compiler: &crate::Compiler) -> Result<Table, crate::compile::CompileError> {
         let all = St::all();
         let mut text = String::from("module {\n");
         for st in &all {
@@ -728,8 +728,8 @@ impl Table {
         let stencils: Stencils = compiler.stencils(&text, &emit)?;
         let mut pieces = Vec::with_capacity(all.len());
         for st in all {
-            let s = stencils.get(&st.name()).ok_or_else(|| crate::CompileError::Backend(format!("no stencil {}", st.name())))?;
-            pieces.push((st, Piece::try_from(s).map_err(|e| crate::CompileError::Backend(e.0))?));
+            let s = stencils.get(&st.name()).ok_or_else(|| crate::compile::CompileError::Backend(format!("no stencil {}", st.name())))?;
+            pieces.push((st, Piece::try_from(s).map_err(|e| crate::compile::CompileError::Backend(e.0))?));
         }
         Ok(Table { pieces })
     }

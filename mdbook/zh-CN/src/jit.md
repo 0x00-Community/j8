@@ -36,7 +36,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 
 ## build：字节码 ⇒ 推测图
 
-`build.rs` 对字节码做**抽象解释**：为每个解释器寄存器记下它当前对应的 IR 值，同时依据内联缓存看到的东西推测。
+`j8graph` 对字节码做**抽象解释**：为每个解释器寄存器记下它当前对应的 IR 值，同时依据内联缓存看到的东西推测。
 
 - **数先当 int32**，带守卫；守卫失败会留下提示，下次编译那里用 double；
 - **内联小函数**：已知的小函数调用直接内联（深度上限 4，函数体不超过 80 条指令，递归最多展开 2 层），
@@ -78,7 +78,7 @@ FrameState { func, pc, slots…, parent }  守卫处每个解释器寄存器存�
 
 - `opt.rs`：只选一个值的 phi 去掉，没人用的指令去掉；
 - 循环不变量外提（LICM）、跨循环的路径事实、常数取模变乘法等在构建与优化中完成；
-- `stitch.rs`：**图 ⇒ 片段拼接出的机器码**。图里每种指令有一个模板：`llvm` 方言的 `llvm.func @…(%ctx, %fp) attributes {stencil}`，
+- `j8codegen/src/stitch.rs`：**图 ⇒ 片段拼接出的机器码**。图里每种指令有一个模板：`llvm` 方言的 `llvm.func @…(%ctx, %fp) attributes {stencil}`，
   不知道的东西写成对 `@hole.k`（常量）、`@slot.k`（帧槽偏移）、`@jump.k`（去优化出口）的调用。每个进程一次：模板由
   [mliruno](https://crates.io/crates/mliruno) 解析，走 `builtin.module(llvm.func(canonicalize, cse))`，再经 j8jit 的 x86-64
   （`x86_64.rs`）或 AArch64（`aarch64.rs`）后端：在每个模板里分配寄存器（`live.rs`），记下空位在哪（`stencil.rs`）。之后编一个

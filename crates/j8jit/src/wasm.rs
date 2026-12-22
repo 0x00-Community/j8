@@ -30,8 +30,8 @@ use j8bytecode::{Arg, Constant, Fmt, Insn, Op, WasmValType};
 use j8executor::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
-use crate::arena::Arena;
-use crate::native::Backend;
+use j8codegen::Arena;
+use j8codegen::NativeBackend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Ty {
@@ -1766,7 +1766,7 @@ unsafe impl Send for Code {}
 unsafe impl Sync for Code {}
 
 /// mliruno's backend, used by one compilation at a time.
-struct Shared(AtomicRefCell<Backend>);
+struct Shared(AtomicRefCell<NativeBackend>);
 
 // SAFETY: the backend is only reached through the `AtomicRefCell`, so by one thread at a time.
 unsafe impl Send for Shared {}
@@ -1784,7 +1784,7 @@ impl WasmJit {
     pub const THRESHOLD: u32 = 16;
 
     fn backend(&self) -> Option<&Shared> {
-        self.backend.get_or_init(|| Backend::host().map(|b| Shared(AtomicRefCell::new(b)))).as_ref()
+        self.backend.get_or_init(|| NativeBackend::host().map(|b| Shared(AtomicRefCell::new(b)))).as_ref()
     }
 
     pub fn ready(&self) -> bool {
