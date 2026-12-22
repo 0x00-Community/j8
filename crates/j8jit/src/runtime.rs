@@ -489,10 +489,11 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let d = jit.deopt(ctx.exit);
-    jit.learn(&d, ctx.budget != BUDGET_CHUNK);
+    let progress = ctx.budget != BUDGET_CHUNK;
     // An instruction that threw has run; one that machine code leaves at runs again and is charged then.
     ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
+    jit.learn(exe, &d, progress);
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
     let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };

@@ -155,7 +155,16 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
         let spec = Executor::op_of(OP).spec();
         (matches!(spec.fmt(), Fmt::B), RECORD && matches!(spec.feedback(), FeedbackKind::TypeHistory))
     };
-    let types = if history { Some(prepared.types.get(feedback()?)?) } else { None };
+    let types = if history {
+        let t = prepared.types.get(feedback()?)?;
+        if t.settled() {
+            // The operation's own handler sees to it
+            return None;
+        }
+        Some(t)
+    } else {
+        None
+    };
 
     let number = |r: u16| get(r).as_number();
     let imm = f64::from(w.imm16());

@@ -494,7 +494,11 @@ impl GlobalIc {
 /// The types an arithmetic or compare instruction has seen (Discussion #153, 6a): its operands and, for an
 /// arithmetic one, its result.
 #[derive(Default)]
-pub struct TypeHistory(Cell<u8>);
+pub struct TypeHistory {
+    seen: Cell<u8>,
+    /// How often in a row it recorded nothing new.
+    same: Cell<u16>,
+}
 
 impl TypeHistory {
     /// A number that is an int32 (not `-0`).
@@ -507,6 +511,8 @@ impl TypeHistory {
     pub const OTHER: u8 = 16;
     /// An int32 operation whose result was not an int32.
     pub const OVERFLOW: u8 = 32;
+    /// After as many times nothing new is expected: about as many as it takes to be compiled.
+    const SETTLED: u16 = 1000;
 
     pub fn of(v: Value<'_>) -> u8 {
         match v.kind() {
@@ -531,14 +537,28 @@ impl TypeHistory {
 
     #[inline]
     pub fn record(&self, seen: u8) {
-        let old = self.0.get();
-        if old | seen != old {
-            self.0.set(old | seen);
+        let old = self.seen.get();
+        if old | seen == old {
+            self.same.set(self.same.get().saturating_add(1));
+        } else {
+            self.seen.set(old | seen);
+            self.same.set(0);
         }
     }
 
     pub fn seen(&self) -> u8 {
-        self.0.get()
+        self.seen.get()
+    }
+
+    /// Something else than it recorded is to be expected.
+    pub(crate) fn unsettle(&self) {
+        self.same.set(0);
+    }
+
+    /// Whether recording more is not worth the time.
+    #[inline]
+    pub(crate) fn settled(&self) -> bool {
+        self.same.get() >= Self::SETTLED
     }
 }
 

@@ -54,6 +54,8 @@ pub enum Compiled<T> {
 /// What the tier did with a frame.
 #[derive(Debug)]
 pub enum Tiered {
+    /// Not ready: the interpreter goes on and asks again after `Executor::PATIENCE` calls and rounds.
+    Later,
     /// Nothing: the interpreter goes on.
     Interpret,
     /// It ran: the frames to continue are on the stack (see `Entry::returned` and `Entry::resume`).
@@ -123,6 +125,13 @@ impl<'e> Function<'e> {
         let op = self.0.func.code.insns.get(pc)?.op()?;
         let i = *p.feedback.get(pc)?;
         (ops.contains(&op) && i != NO_IC).then_some(i as usize)
+    }
+
+    /// Machine code met what it did not expect: the interpreter records again what the function's instructions see.
+    pub fn relearn(self) {
+        if let Some(p) = self.0.prepared.get() {
+            p.relearn();
+        }
     }
 
     const PROPERTY: [Op; 5] = [Op::GetNamed, Op::SetNamed, Op::SetNamedSloppy, Op::DefineNamed, Op::CallNamed];
@@ -530,6 +539,9 @@ impl Executor<'_> {
 }
 
 impl Executor<'_> {
+    /// How many calls and rounds of loops go by before the tier is asked again for what was not ready: asking costs more than a round.
+    pub const PATIENCE: u32 = 32;
+
     /// The running frame was just entered: lets the tier run it once its function is hot.
     #[inline(never)]
     pub(crate) fn tier_enter<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<bool, Error> {
@@ -552,6 +564,10 @@ impl Executor<'_> {
         budget.poll_soon();
         match r {
             Tiered::Interpret => Ok(false),
+            Tiered::Later => {
+                l.calls.set(n.saturating_sub(Self::PATIENCE));
+                Ok(false)
+            }
             Tiered::Resumed => Ok(true),
             Tiered::Threw(e) => Err(e),
         }
@@ -574,6 +590,11 @@ impl Executor<'_> {
                 // Asking costs as much as a round: once more only after as many as it took to ask first
                 let l: &Loaded = unsafe { st.f().loaded.get() };
                 l.prepared().loop_counter(at).set(0);
+                Ok(false)
+            }
+            Tiered::Later => {
+                let l: &Loaded = unsafe { st.f().loaded.get() };
+                l.prepared().loop_counter(at).set(count.saturating_sub(Self::PATIENCE));
                 Ok(false)
             }
             Tiered::Resumed => Ok(true),

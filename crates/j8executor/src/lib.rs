@@ -174,6 +174,12 @@ impl ExecutionData {
         }
     }
 
+    /// Has every instruction record again what it sees.
+    fn relearn(&self) {
+        self.types.iter().for_each(ic::TypeHistory::unsettle);
+        interp::Step::set_mode(&self.steps, self.registers, self.mode.get());
+    }
+
     /// The step at `at`, which is below `steps.len()`; the others can be reached from it.
     #[inline]
     fn step(&self, at: usize) -> *const interp::Step {

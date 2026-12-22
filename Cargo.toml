@@ -265,6 +265,11 @@ path = "tests/jit_regexp.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_retype"
+path = "tests/jit_retype.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "string_fast"
 path = "tests/string_fast.rs"
 

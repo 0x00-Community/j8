@@ -370,7 +370,7 @@ impl Jit {
     }
 
     /// Takes note of why `d` left; `progress`: it had gone round a loop.
-    pub(crate) fn learn(&self, d: &Deopt, progress: bool) {
+    pub(crate) fn learn(&self, exe: &j8executor::Executor, d: &Deopt, progress: bool) {
         let Some(fr) = d.state().frames.last() else { return };
         if self.debug.log {
             std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, d.reason, d.op);
@@ -405,6 +405,7 @@ impl Jit {
                 }
             }
         };
+        d.state().frames.iter().for_each(|f| exe.jit_function(f.func).relearn());
         let mut st = self.st.borrow_mut();
         *st.hints.entry(key).or_default() |= bits;
         let native_stub;
@@ -759,7 +760,7 @@ impl Tier for Jit {
                 Some(t) => Some(t.code),
                 None if self.may_be_native(id) => match self.native(e.executor(), e.scope(), id, formals) {
                     Compiled::Ready(a) => Some(a),
-                    Compiled::Later => return Tiered::Interpret,
+                    Compiled::Later => return Tiered::Later,
                     Compiled::Never => None,
                 },
                 None => None,
@@ -781,7 +782,7 @@ impl Tier for Jit {
         let addr = match code {
             Some(a) => a,
             None => match self.obtain(e.executor(), e.scope(), id, Kind::Enter) {
-                Compiled::Later => return Tiered::Interpret,
+                Compiled::Later => return Tiered::Later,
                 Compiled::Ready(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).enter = Some(a);
                     a
@@ -813,7 +814,7 @@ impl Tier for Jit {
         let addr = match code {
             Some(a) => a,
             None => match self.obtain(e.executor(), e.scope(), id, Kind::Osr(at)) {
-                Compiled::Later => return Tiered::Interpret,
+                Compiled::Later => return Tiered::Later,
                 Compiled::Ready(a) => {
                     Self::func(&mut self.st.borrow_mut(), id).loops.entry(at).or_default().code = Some(a);
                     a

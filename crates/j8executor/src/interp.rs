@@ -37,9 +37,13 @@ impl Executor<'_> {
     ) -> Result<Flow<'scope>, Error> {
         let history = RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory) };
         let before = if history { Some(Self::record_operands::<OP>(st, prepared, w)) } else { None };
+        let at = st.f().insn;
         if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::Element) } {
             let f = st.f();
-            prepared.type_history(f.insn).record(ic::Elements::of(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]));
+            prepared.type_history(at).record(ic::Elements::of(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]));
+        }
+        if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory | FeedbackKind::Element) } && prepared.type_history(at).settled() {
+            Step::settle(prepared, at, self.debug.is_none());
         }
         let flow = if let Some(flow) = self.step_value::<OP>(a, st, loaded, w)? {
             flow
@@ -926,6 +930,14 @@ impl Step {
 
     pub(crate) fn handler(&self) -> Handler {
         self.handler.get()
+    }
+
+    /// Has step `at` of `prepared` record no more; what goes round a loop still asks the tier.
+    #[cold]
+    #[inline(never)]
+    fn settle(prepared: &ExecutionData, at: usize, quick: bool) {
+        let s = &prepared.steps[at];
+        s.handler.set(Self::choose(s.insn, at, prepared.steps.len() - 1, prepared.registers, Mode { record: false, quick }));
     }
 
     /// Notes in the running frame that `step` runs, the one after it next.
