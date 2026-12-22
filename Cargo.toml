@@ -95,6 +95,10 @@ name = "wasmjsapi"
 path = "tests/wasmjsapi.rs"
 harness = false
 
+[[test]]
+name = "long_work"
+path = "tests/long_work.rs"
+
 # every j8 crate at the workspace version, required exactly (`=X.Y.Z`) by the others
 [[test]]
 name = "versions"

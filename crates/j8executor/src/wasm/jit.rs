@@ -78,6 +78,8 @@ impl WasmCtx<'_, '_> {
     const CHUNK: i64 = 8192;
     /// The bytes an instruction on a stretch of memory moves for the price of one more instruction.
     pub(super) const BYTES: usize = 16;
+    /// The bytes such an instruction moves between two looks at what was used.
+    pub(super) const STRETCH: usize = 1 << 20;
     const INLINE_IO: usize = 16;
 }
 

@@ -80,7 +80,7 @@ const NATIVE_LOOPS: [(&str, &str); 5] = [
     ("includes on an array-like", "Array.prototype.includes.call({ length: 2 ** 53 - 1 }, 1)"),
     ("indexOf on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.indexOf(1)"),
     ("lastIndexOf on an array-like", "Array.prototype.lastIndexOf.call({ length: 2 ** 53 - 1 }, 1)"),
-    ("join on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.join('')"),
+    ("join on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a[4e9] = 1; a.join('')"),
     ("reverse on an array-like", "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })"),
 ];
 

@@ -745,6 +745,11 @@ impl<'scope> Object<'scope> {
         !self.non_extensible() && !self.length_readonly() && (self.sparse_length() <= i || !self.digit_keys()) && self.no_indexed_protos()
     }
 
+    /// Whether every index past the elements reads as undefined: nothing is there, neither here nor on a prototype.
+    pub fn reads_nothing_past_elements(&self) -> bool {
+        self.is_array() && !self.digit_keys() && self.no_indexed_protos()
+    }
+
     pub fn no_indexed_protos(&self) -> bool {
         let mut cur = self.proto();
         while let Some(p) = cur {

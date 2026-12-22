@@ -196,6 +196,12 @@ impl<'scope> Scope<'scope, '_> {
     /// Pays for work of a native worth `units` bytecode instructions, before doing it: fails when the isolate is terminating.
     pub fn work(&self, units: usize) -> Result<(), Error> {
         self.invoke.spend(self, units);
+        self.check_stop()
+    }
+
+    /// Fails when the isolate is terminating: for the steps of work that was paid for as a whole.
+    #[inline]
+    pub fn check_stop(&self) -> Result<(), Error> {
         if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
     }
 

@@ -45,7 +45,8 @@ fn a_termination_ends_webassembly() {
             EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
                 let js = set.spawn(executor, &WebAssembly::from(Builtins));
                 let handle = js.handle();
-                let text = format!("{} globalThis.after = ''; try {{ {call}; after += 'returned'; }} catch (e) {{ after += 'caught'; }} finally {{ after += 'finally'; }}", exports(module));
+                js.eval(&Source { text: &exports(module), file: "setup.js" }, ScriptKind::Classic).expect("the module");
+                let text = format!("globalThis.after = ''; try {{ {call}; after += 'returned'; }} catch (e) {{ after += 'caught'; }} finally {{ after += 'finally'; }}");
                 let start = Instant::now();
                 let r = std::thread::scope(|s| {
                     s.spawn(|| {

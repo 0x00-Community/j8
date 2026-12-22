@@ -1176,12 +1176,17 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let m = f.instance.memory(usize::from(w.d()));
                     let (dd, v, n) = (m.index(self.stack[b]), self.stack[b + 1] as u8, m.index(self.stack[b + 2]));
                     let (dd, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    let mem = m.data();
-                    if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
-                        return Err(WasmTrap::OutOfBoundsMemory);
+                    let Some(end) = dd.checked_add(n).filter(|&e| e <= m.data().len()) else { return Err(WasmTrap::OutOfBoundsMemory) };
+                    let mut at = dd;
+                    while end - at > WasmCtx::STRETCH {
+                        m.data()[at..at + WasmCtx::STRETCH].fill(v);
+                        at += WasmCtx::STRETCH;
+                        self.ctx.work(WasmCtx::STRETCH / WasmCtx::BYTES);
+                        // An interrupt may move the memory; it does not shrink
+                        self.poll()?;
                     }
-                    self.ctx.work(n / WasmCtx::BYTES);
-                    mem[dd..dd + n].fill(v);
+                    self.ctx.work((end - at) / WasmCtx::BYTES);
+                    m.data()[at..end].fill(v);
                 }
                 Op::MemorySize => self.stack[d] = f.instance.memory(w.imm32() as usize).pages(),
                 Op::MemoryGrow => {

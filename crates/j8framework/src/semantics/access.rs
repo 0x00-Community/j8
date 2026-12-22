@@ -426,15 +426,15 @@ impl<'scope> Scope<'scope, '_> {
         String::from(&*number_text(i))
     }
 
-    /// A native loop over an array-like (indexOf, join, reverse and the like) runs no script, yet may walk up to
-    /// 2^53 − 1 indices. Every index access that misses the elements comes here first and is paid for: a terminating
-    /// isolate stops the loop.
+    /// A native loop over an array-like (indexOf, join, slice and the like) runs no script, yet may walk up to 2^53 − 1 indices. Every index access
+    /// looks for a termination, and one that misses the elements comes here first and is paid for.
     #[inline]
     fn awake_for_index(&self) -> Result<(), Error> {
         self.work(1)
     }
 
     pub fn get_index(&mut self, o: Value<'scope>, i: f64) -> Result<Value<'scope>, Error> {
+        self.check_stop()?;
         if let Some(x) = o.as_object()
             && matches!(x.borrow().kind, ObjectKind::TypedArray(..))
         {
@@ -452,6 +452,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn set_index(&mut self, o: Value<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
+        self.check_stop()?;
         if let (ValueKind::Object(x), Some(n)) = (o.kind(), index_of_number(i))
             && x.write_index(self.mc, n, v)
         {
@@ -462,6 +463,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn has_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<bool, Error> {
+        self.check_stop()?;
         if o.is_array()
             && let Some(n) = index_of_number(i)
             && (n as usize) < o.elements().len()
@@ -473,6 +475,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn present_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<Option<Value<'scope>>, Error> {
+        self.check_stop()?;
         if o.is_array()
             && let Some(n) = index_of_number(i)
             && let Some(v) = o.elements().get(n as usize)
@@ -489,6 +492,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn create_index(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
+        self.check_stop()?;
         if let Some(n) = index_of_number(i) {
             let append = !o.non_extensible() && !o.length_readonly() && (o.sparse_length() <= n || !o.digit_keys());
             if o.is_array() {

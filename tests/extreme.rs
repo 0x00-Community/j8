@@ -166,15 +166,21 @@ fn all(cases: &[(&str, Run<'_>)], wrong: impl Fn(&Ended) -> Option<&'static str>
     assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), cases.len(), bad.join("\n"));
 }
 
+/// Makes `x` an array of `n` elements. Only the first few thousand are computed: computing them all took longer than a script may run.
+fn doubled(element: &str, n: usize) -> String {
+    format!("globalThis.x = Array.from({{ length: 3000 }}, (_, i) => {element}); while (x.length < {n}) x = x.concat(x); x.length = {n};")
+}
+
 /// A script that is terminated ends soon, whatever builtin it is in.
 #[test]
 fn a_termination_is_seen_in_time() {
     terminated_in_time(&[
         ("a loop", "", "for (;;) {}"),
-        ("sort", "globalThis.x = Array.from({ length: 6e6 }, (_, i) => String((i * 7919) % 1000003));", "x.sort()"),
-        ("sort with a comparator", "globalThis.x = Array.from({ length: 3e6 }, (_, i) => (i * 7919) % 1000003);", "for (;;) x.slice().sort((a, b) => a - b)"),
+        ("sort", &doubled("String((i * 7919) % 1000003)", 6_000_000), "x.sort()"),
+        ("sort with a comparator", &doubled("(i * 7919) % 1000003", 3_000_000), "for (;;) x.slice().sort((a, b) => a - b)"),
+        ("slice", &doubled("i", 3_000_000), "for (;;) x.slice()"),
         ("JSON.parse", "globalThis.x = '[' + '{\"a\":[1,2,3]},'.repeat(6e6) + '1]';", "JSON.parse(x)"),
-        ("JSON.stringify", "globalThis.x = Array.from({ length: 3e6 }, (_, i) => ({ a: i, b: [i] }));", "JSON.stringify(x)"),
+        ("JSON.stringify", &doubled("({ a: i, b: [i] })", 3_000_000), "JSON.stringify(x)"),
         ("BigInt powers", "", "for (;;) 3n ** 600000n"),
         ("a BigInt as text", "globalThis.x = (1n << 1048575n) - 1n;", "for (;;) x.toString()"),
         ("indexOf over a huge length", "", "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1)"),

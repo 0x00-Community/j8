@@ -168,6 +168,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     }
 
     fn value(&mut self) -> Result<Value<'scope>, Error> {
+        self.a.check_stop()?;
         self.skip_ws();
         let v = match self.peek() {
             Some(b'{') => self.object()?,
@@ -585,6 +586,7 @@ impl<'scope> Writer<'scope> {
     }
 
     fn write_value(&mut self, a: &mut Scope<'scope, '_>, v: Value<'scope>, out: &mut String) -> Result<bool, Error> {
+        a.check_stop()?;
         match v.kind() {
             ValueKind::Null => out.push_str("null"),
             ValueKind::Number(x) if !x.is_finite() => out.push_str("null"),

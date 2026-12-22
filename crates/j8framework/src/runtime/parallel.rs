@@ -90,24 +90,37 @@ impl Par<'_> {
         found.into_iter().flatten().min()
     }
 
-    pub fn sort_by<T: Copy + Send + Sync>(self, v: &mut [T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync)) {
+    /// Sorts `v`, which keeps its order among equals. Once `stop` holds the pieces not begun are left out, and `v` is in no order.
+    pub fn sort_by<T: Copy + Send + Sync>(self, v: &mut [T], cmp: &(dyn Fn(&T, &T) -> Ordering + Sync), stop: &(dyn Fn() -> bool + Sync)) {
         if !self.worth(v.len()) {
             v.sort_by(cmp);
             return;
         }
         let size = self.chunk(v.len());
-        let jobs: Vec<Job<'_>> = v.chunks_mut(size).map(|c| Box::new(move || c.sort_by(cmp)) as Job<'_>).collect();
+        let jobs: Vec<Job<'_>> = v
+            .chunks_mut(size)
+            .map(|c| {
+                Box::new(move || {
+                    if !stop() {
+                        c.sort_by(cmp);
+                    }
+                }) as Job<'_>
+            })
+            .collect();
         self.0.run(jobs);
         let mut buf = v.to_vec();
         let (mut src, mut dst): (&mut [T], &mut [T]) = (v, &mut buf);
         let mut width = size;
         let mut in_buf = false;
-        while width < src.len() {
+        while width < src.len() && !stop() {
             let jobs: Vec<Job<'_>> = src
                 .chunks(2 * width)
                 .zip(dst.chunks_mut(2 * width))
                 .map(|(s, d)| {
                     Box::new(move || {
+                        if stop() {
+                            return;
+                        }
                         let (l, r) = s.split_at(width.min(s.len()));
                         Self::merge(l, r, d, cmp);
                     }) as Job<'_>
