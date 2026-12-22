@@ -266,3 +266,22 @@ fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
         assert!(matches!(r, Err(Error::Terminated)), "{r:?}");
     });
 }
+
+/// Functions a script makes from text stop it at the limit by what their code takes, called or not; those it drops do not.
+#[test]
+fn making_functions_stops_at_the_limit() {
+    let make = |rest: &str| format!("globalThis.made = 0; {{ const keep = []; for (; made < 10000; made++) {{ const f = new Function('a', 'return ' + 'a+'.repeat(500) + made); {rest} }} }}");
+    let made = |rest: &str| {
+        limited(false, None, |js| {
+            let r = run(js, &make(rest), ScriptKind::Module);
+            let made = js.eval(&Source { text: "globalThis.made", file: "check.js" }, ScriptKind::Classic).expect("the loop stays usable");
+            (r.is_ok(), js.enter(|a| a.local(&made).as_number()).expect("a count"))
+        })
+    };
+    // The text of one is a thousand bytes, and its instructions four thousand
+    let (went_on, kept) = made("keep.push(f);");
+    assert!(!went_on && kept < 7_000.0, "{kept} functions in 32 MiB");
+    let (went_on, called) = made("f(1); keep.push(f);");
+    assert!(!went_on && called < kept / 2.0, "{called} functions that were called, {kept} that were not");
+    assert_eq!(made("f(1);"), (true, 10_000.0), "functions that are dropped");
+}

@@ -13,8 +13,8 @@ use core::ptr::NonNull;
 use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{
-    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property, Resume, Scope,
-    ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
+    Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
 };
 use j8lockfree::SegVec;
 
@@ -154,6 +154,12 @@ impl ExecutionData {
         }
     }
 
+    /// The bytes of its tables.
+    fn bytes(&self) -> usize {
+        let feedback = size_of_val(&*self.feedback) + size_of_val(&*self.ics) + size_of_val(&*self.globals) + size_of_val(&*self.types) + size_of_val(&*self.loops) + size_of_val(&*self.calls);
+        feedback + size_of_val(&*self.literals) + size_of_val(&*self.armed) + size_of_val(&*self.steps)
+    }
+
     /// The registers of a frame of `code`: at least the callee, the receiver and the parameters.
     fn registers(code: &j8bytecode::Code) -> usize {
         usize::from(code.registers).max(2 + usize::from(code.params))
@@ -239,6 +245,8 @@ struct Loaded {
     /// Shapes and code the tier's code for the function relies on.
     jit_shapes: RefCell<Vec<ShapeKey>>,
     jit_codes: RefCell<Vec<Code>>,
+    /// What the function takes outside the heap counts in its use: a script can make functions without end.
+    charge: RefCell<ExternalCharge>,
 }
 
 impl Loaded {
@@ -254,7 +262,7 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>) -> Self {
+    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>, charge: ExternalCharge) -> Self {
         let shapes = func
             .code
             .constants
@@ -314,13 +322,21 @@ impl Loaded {
             tier: Cell::new(0),
             jit_shapes: RefCell::new(Vec::new()),
             jit_codes: RefCell::new(Vec::new()),
+            charge: RefCell::new(charge),
             func,
         }
     }
 
+    #[cold]
+    fn prepare(&self) -> ExecutionData {
+        let data = ExecutionData::new(&self.func.code);
+        self.charge.borrow_mut().grow(data.bytes());
+        data
+    }
+
     #[inline]
     fn prepared(&self) -> &ExecutionData {
-        self.prepared.get_or_init(|| ExecutionData::new(&self.func.code))
+        self.prepared.get_or_init(|| self.prepare())
     }
 
     #[inline]
@@ -881,7 +897,10 @@ impl Executor<'_> {
         let mut codes = Vec::with_capacity(unit.functions.len());
         for func in unit.functions {
             let id = FuncId(u32::try_from(self.code.len()).expect("fewer than 2^32 functions"));
-            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes));
+            // The first is there as long as any of them, and so is the text
+            let text = if codes.is_empty() { text.len() } else { 0 };
+            let charge = m.charge_held(text + func.code.bytes());
+            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes, charge));
             h.this.set(h.id());
             codes.push(Code::new(h));
             self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));

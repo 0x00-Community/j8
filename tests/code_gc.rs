@@ -44,3 +44,30 @@ fn interpreted_code_moves_and_dies() {
 fn compiled_code_moves_and_dies() {
     moves_and_frees_code(true);
 }
+
+/// Code counts in the use of the heap while a function of it is live, with its text, and no longer.
+#[test]
+fn code_counts_in_the_heap_until_it_dies() {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&Builtins);
+    let mut run = |text: &str| {
+        executor.eval(&mut isolate, &cx, &Source { text, file: "code_gc.js" }).expect("runs");
+        isolate.collect();
+        isolate.heap_used()
+    };
+    run("globalThis.keep = [];");
+    let before = run("keep.length = 0;");
+    // As many functions with the same code, but for the text of each: a comment of 1000 letters
+    let short = run("for (let i = 0; i < 200; i++) keep.push(new Function('return ' + i));");
+    let dropped = run("keep.length = 0;");
+    let long = run("for (let i = 0; i < 200; i++) keep.push(new Function('return ' + i + '/*' + 'a'.repeat(1000) + '*/'));");
+    assert!(short > before, "{short} after {before}");
+    assert!(dropped < before + (short - before) / 4, "dropped functions give back what they took: {dropped}, {short} before, {before} at first");
+    assert!(long >= short + 200 * 1000 && long < short + 200 * 1200, "{long} with a text of 1000 letters more than {short}");
+    // And its instructions: eight bytes and more each
+    run("keep.length = 0;");
+    let many = run("for (let i = 0; i < 200; i++) keep.push(new Function('a', 'return ' + 'a+'.repeat(500) + i));");
+    assert!(many > short + 200 * 4000, "{many} with 500 additions each, {short} without");
+}
