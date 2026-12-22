@@ -12,6 +12,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::builder::{Builder, JumpTable, Label, RegisterList};
 use crate::eval::EvalCaller;
+use crate::names::{Named, Names};
 use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, NEW_TARGET, Resolver, THIS};
 use j8bytecode::{
     Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, CreateClosureFlags, EvalDeclaration, FunctionKind, GlobalDeclaration, MemberKind, Module, Register, Runtime,
@@ -41,11 +42,17 @@ struct Bound<'a> {
     self_name: bool,
 }
 
+impl<'a> Named<'a> for Bound<'a> {
+    fn name(&self) -> &'a str {
+        self.name
+    }
+}
+
 const DEFAULT_BINDING: &str = "*default*";
 
 struct Level<'a> {
     func: usize,
-    names: Vec<Bound<'a>>,
+    names: Names<'a, Bound<'a>>,
     context: Option<Register>,
     scope: Option<usize>,
     cells: bool,
@@ -481,11 +488,11 @@ enum ModuleName {
 }
 
 struct Layout<'a> {
-    names: Vec<(&'a str, ModuleName)>,
+    names: Names<'a, (&'a str, ModuleName)>,
     info: ModuleInfo,
     slots: u16,
     local_exports: Vec<(&'a str, &'a str)>,
-    imports: Vec<(&'a str, usize)>,
+    imports: Names<'a, (&'a str, usize)>,
 }
 
 impl<'a> Layout<'a> {
@@ -509,7 +516,7 @@ impl<'a> Layout<'a> {
     }
 
     fn declare(&mut self, name: &'a str, lexical: bool, constant: bool) {
-        if self.names.iter().any(|(n, _)| *n == name) {
+        if self.names.get(name).is_some() {
             return;
         }
         self.names.push((name, ModuleName::Slot { slot: self.slots, lexical, constant }));
@@ -554,12 +561,12 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn finish(mut self) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
+    fn finish(mut self) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
         for (exported, local) in core::mem::take(&mut self.local_exports) {
-            if let Some(&(_, idx)) = self.imports.iter().find(|(n, _)| *n == local) {
+            if let Some(&(_, idx)) = self.imports.get(local) {
                 let e = self.info.imports[idx].clone();
                 self.info.indirect_exports.push((exported.into(), e.request, e.name));
-            } else if let Some(&(_, ModuleName::Slot { slot, .. })) = self.names.iter().find(|(n, _)| *n == local) {
+            } else if let Some(&(_, ModuleName::Slot { slot, .. })) = self.names.get(local) {
                 self.info.local_exports.push((exported.into(), slot));
             }
         }
@@ -641,10 +648,15 @@ impl Compiler<'_, '_> {
         Ok((Module { functions: c.module }, ModuleInfo { top_level_await: suspend_count > 0, ..info }))
     }
 
-    fn module_layout<'a>(program: &'a Program<'a>) -> (Vec<(&'a str, ModuleName)>, ModuleInfo) {
+    fn module_layout<'a>(program: &'a Program<'a>) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
         use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
-        let mut l =
-            Layout { names: alloc::vec![(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })], info: ModuleInfo::default(), slots: 1, local_exports: Vec::new(), imports: Vec::new() };
+        let mut l = Layout {
+            names: Names::from([(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })]),
+            info: ModuleInfo::default(),
+            slots: 1,
+            local_exports: Vec::new(),
+            imports: Names::default(),
+        };
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {
@@ -744,7 +756,7 @@ impl<'a> Compiler<'a, '_> {
                 let mut depth = 0;
                 for (i, l) in self.levels.iter().enumerate().rev() {
                     if i <= level
-                        && let Some(n) = l.names.iter().find(|n| n.name == name)
+                        && let Some(n) = l.names.get(name)
                     {
                         match n.binding {
                             Binding::Reg(r) => self.b().star(r),
@@ -771,7 +783,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn is_self_name(&self, name: &str) -> bool {
-        self.levels.iter().rev().find_map(|l| l.names.iter().find(|n| n.name == name)).is_some_and(|n| n.self_name)
+        self.levels.iter().rev().find_map(|l| l.names.get(name)).is_some_and(|n| n.self_name)
     }
 
     pub fn strict_here(&self) -> bool {
@@ -832,7 +844,7 @@ impl<'a> Compiler<'a, '_> {
         let func = self.frames.len() - 1;
         let mark = self.b().mark();
         let mut slots = 0u32;
-        let mut names = Vec::with_capacity(decls.0.len());
+        let mut names = Names::default();
         let mut variables = Vec::new();
         for d in &decls.0 {
             if matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) && !self.used.contains(&d.key) {
@@ -973,7 +985,7 @@ impl<'a> Compiler<'a, '_> {
         let cur = self.frames.len() - 1;
         let mut depth = 0;
         for l in self.levels.iter().rev() {
-            if let Some(n) = l.names.iter().find(|n| n.name == name) {
+            if let Some(n) = l.names.get(name) {
                 let (place, in_context) = match n.binding {
                     Binding::Reg(_) if l.func != cur && name == THIS && l.func == 0 && self.frames.first().is_some_and(|f| !f.eval) => (Place::Global(THIS), false),
                     Binding::Reg(r) => {
@@ -1250,7 +1262,7 @@ impl<'a> Compiler<'a, '_> {
             self.frame().annexb = Decls::annexb_functions(stmts, params).iter().map(|f| f.span.start).collect();
         }
         if flavor.kind == (Kind::Constructor { derived: true })
-            && let Some(t) = self.levels.last_mut().and_then(|l| l.names.iter_mut().find(|n| n.name == THIS))
+            && let Some(t) = self.levels.last_mut().and_then(|l| l.names.get_mut(THIS))
         {
             t.ready = Some(u32::MAX);
         }
@@ -2870,7 +2882,7 @@ impl<'a> Compiler<'a, '_> {
             if !eval {
                 self.captured.remove(&Decls::this_key(program.span));
             }
-            self.enter(&Decls(vec![Decl { name: THIS, key: Decls::this_key(program.span), kind: DeclKind::This, ready: None }]), ScopeType::ScriptScope)?;
+            self.enter(&Decls(Names::from([Decl { name: THIS, key: Decls::this_key(program.span), kind: DeclKind::This, ready: None }])), ScopeType::ScriptScope)?;
         }
         let mut globals = Decls::default();
         if !(eval && strict) {
@@ -2935,7 +2947,7 @@ impl<'a> Compiler<'a, '_> {
         } else {
             let mut declarations = Vec::new();
             let mut variables = Vec::new();
-            let mut lexical = Vec::new();
+            let mut lexical = Names::default();
             for d in &globals.0 {
                 match d.kind {
                     DeclKind::Var => declarations.push(GlobalDeclaration { name: d.name.into(), function: None }),
@@ -3284,7 +3296,7 @@ impl<'a> Compiler<'a, '_> {
         let saved = self.temp();
         self.b().push_context(saved);
         self.frame().contexts.push(saved);
-        let names = alloc::vec![Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }];
+        let names = Names::from([Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }]);
         self.levels.push(Level { func, names, context: Some(saved), scope: Some(k), dynamic: false, mark, switch: false, cells: false, locals: usize::MAX });
         if matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
             self.block(&c.body)?;
@@ -3458,7 +3470,7 @@ impl<'a> Compiler<'a, '_> {
                 self.frame().contexts.push(saved);
                 let mark = self.b().mark();
                 let func = self.frames.len() - 1;
-                self.levels.push(Level { func, names: Vec::new(), context: Some(saved), scope: None, dynamic: true, mark, switch: false, cells: false, locals: usize::MAX });
+                self.levels.push(Level { func, names: Names::default(), context: Some(saved), scope: None, dynamic: true, mark, switch: false, cells: false, locals: usize::MAX });
                 self.statement(&w.body)?;
                 self.leave();
                 self.release(object);

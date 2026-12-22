@@ -8,6 +8,8 @@ use oxc_ast::ast::{
 };
 use oxc_span::Span;
 
+use crate::names::{Named, Names};
+
 pub(crate) type Key = u64;
 
 const THIS_KEY: Key = 1 << 32;
@@ -51,8 +53,14 @@ pub(crate) struct Decl<'a> {
     pub ready: Option<u32>,
 }
 
+impl<'a> Named<'a> for Decl<'a> {
+    fn name(&self) -> &'a str {
+        self.name
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Decls<'a>(pub Vec<Decl<'a>>);
+pub(crate) struct Decls<'a>(pub Names<'a, Decl<'a>>);
 
 impl<'a> Decls<'a> {
     pub fn key(span: Span) -> Key {
@@ -64,7 +72,7 @@ impl<'a> Decls<'a> {
     }
 
     fn add(&mut self, d: Decl<'a>) {
-        match self.0.iter_mut().find(|e| e.name == d.name) {
+        match self.0.get_mut(d.name) {
             Some(e) if matches!(d.kind, DeclKind::Function(_)) => e.kind = d.kind,
             Some(_) => {}
             None => self.0.push(d),
@@ -318,7 +326,7 @@ impl<'a> Decls<'a> {
     }
 
     pub fn with_scope(name: &'a str, span: Span) -> Self {
-        Self(alloc::vec![Decl { name, key: Self::key(span), kind: DeclKind::Let, ready: None }])
+        Self(Names::from([Decl { name, key: Self::key(span), kind: DeclKind::Let, ready: None }]))
     }
 
     pub fn block(stmts: impl IntoIterator<Item = &'a [Statement<'a>]>) -> Self {
@@ -396,7 +404,7 @@ impl<'a> Decls<'a> {
     pub fn eval_lexical(stmts: &'a [Statement<'a>]) -> Self {
         let mut d = Self::default();
         d.lexical(stmts);
-        d.0.retain(|x| matches!(x.kind, DeclKind::Let | DeclKind::Const));
+        d.0 = d.0.iter().filter(|x| matches!(x.kind, DeclKind::Let | DeclKind::Const)).copied().collect();
         d
     }
 
@@ -492,7 +500,11 @@ impl Hidden {
 
 struct Level<'a> {
     func: u32,
-    names: Vec<(&'a str, Key)>,
+    names: Names<'a, (&'a str, Key)>,
+    /// `this` as code at this level sees it: its own, else the one of the level around it
+    this: Option<Key>,
+    /// every name is in `captured` and `used`; the levels around it are then marked too
+    captured: bool,
 }
 
 pub(crate) struct Resolver<'a> {
@@ -542,10 +554,10 @@ impl<'a> Resolver<'a> {
                 n += 1;
                 (name, OUTER_KEY | n)
             });
-            r.levels.push(Level { func: u32::MAX, names: names.collect() });
+            r.level(u32::MAX, names.collect());
         }
         if outer.is_none() {
-            r.levels.push(Level { func: 0, names: vec![(THIS, this)] });
+            r.level(0, Names::from([(THIS, this)]));
         }
         if let Some(d) = local {
             r.push(d);
@@ -569,13 +581,19 @@ impl<'a> Resolver<'a> {
     }
 
     fn push(&mut self, d: &Decls<'a>) {
-        self.levels.push(Level { func: self.func, names: d.0.iter().map(|d| (d.name, d.key)).collect() });
+        self.level(self.func, d.0.iter().map(|d| (d.name, d.key)).collect());
+    }
+
+    fn level(&mut self, func: u32, names: Names<'a, (&'a str, Key)>) {
+        let own = names.get(THIS).map(|&(_, key)| key);
+        let this = own.or_else(|| self.levels.last().and_then(|l| l.this));
+        self.levels.push(Level { func, names, this, captured: false });
     }
 
     fn reference(&mut self, name: &str) {
         let mut dynamic = false;
         for l in self.levels.iter().rev() {
-            if let Some(&(_, key)) = l.names.iter().find(|(n, _)| *n == name) {
+            if let Some(&(_, key)) = l.names.get(name) {
                 if dynamic || l.func != self.func {
                     self.captured.insert(key);
                 }
@@ -595,14 +613,16 @@ impl<'a> Resolver<'a> {
     }
 
     fn capture_eval_context(&mut self) {
-        if let Some(&(_, key)) = self.levels.iter().rev().flat_map(|level| &level.names).find(|(name, _)| *name == THIS) {
+        if let Some(key) = self.levels.last().and_then(|l| l.this) {
             self.eval_this.insert(key);
         }
         self.capture_all();
     }
 
+    /// Each level is walked once: a file with `eval` in every function would else pay functions × names.
     fn capture_all(&mut self) {
-        for l in &self.levels {
+        for l in self.levels.iter_mut().rev().take_while(|l| !l.captured) {
+            l.captured = true;
             for &(_, key) in &l.names {
                 self.captured.insert(key);
                 self.used.insert(key);

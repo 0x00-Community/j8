@@ -4,6 +4,7 @@ mod builder;
 mod compiler;
 mod eval;
 mod expr;
+mod names;
 mod scope;
 mod wasm;
 
