@@ -188,7 +188,7 @@ unsafe fn val<'scope>(w: u64) -> Value<'scope> {
 
 #[expect(clippy::cast_possible_truncation, reason = "an i32 sign-extended to 64 bits")]
 unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
-    match rep {
+    let v = match rep {
         Rep::I32 => Value::Number(f64::from(bits as i64 as i32)),
         Rep::F64 => Value::Number(f64::from_bits(bits)),
         Rep::Bool => Value::Bool(bits & 1 != 0),
@@ -199,7 +199,9 @@ unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
         Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
         Rep::Word | Rep::None => unsafe { val(bits) },
         Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
-    }
+    };
+    debug_assert!(!v.is_pointer() || v.bits() & ValueBits::PAYLOAD != 0, "a tagged null: {rep:?} {bits:#x}");
+    v
 }
 
 sysv! {

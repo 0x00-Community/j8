@@ -475,9 +475,16 @@ impl<'g, 'c> Lower<'g, 'c> {
                 self.define(v, w);
             }
             Op::BoxPtr(x, tag) => {
+                let context = self.g.rep(*x) == Rep::Ctx;
                 let x = self.word(*x)?;
                 let tag = self.int(Rep::I64, *tag);
-                let w = self.unit.binary(Binary::Or, x, tag);
+                let mut w = self.unit.binary(Binary::Or, x, tag);
+                if context {
+                    // A script has none, which is undefined for the interpreter; the collector would follow a tagged null
+                    let none = self.icmp64(ICmpPredicate::Eq, x, 0);
+                    let undefined = self.int(Rep::I64, ValueBits::UNDEFINED);
+                    w = self.unit.select(none, undefined, w);
+                }
                 self.define(v, w);
             }
             Op::Untag(x) => {
