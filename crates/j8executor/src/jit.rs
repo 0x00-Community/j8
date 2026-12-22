@@ -491,6 +491,10 @@ impl Executor<'_> {
         if count < t.threshold() {
             return Ok(false);
         }
+        let l: &Loaded = unsafe { st.f().loaded.get() };
+        if l.id.0 == l.base + j8bytecode::Unit::MAIN {
+            return Ok(false);
+        }
         let raw = self.raw_frame(a.stop);
         let r = t.osr(&mut Entry { exe: self, a, st, budget }, at);
         drop(raw);

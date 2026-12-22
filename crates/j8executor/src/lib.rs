@@ -613,6 +613,11 @@ impl<'s> Budget<'s> {
             self.interrupted = !self.terminated;
             return true;
         }
+        self.grant()
+    }
+
+    /// Take the next steps from the budget whatever the stop flags say; true when none are left.
+    fn grant(&mut self) -> bool {
         let take = match &mut self.left {
             Some(0) => return true,
             Some(l) => {
@@ -626,11 +631,12 @@ impl<'s> Budget<'s> {
         false
     }
 
-    /// Check the stop flags at the next poll instead of after the steps left in this slice, when they are set: a native call that made a big buffer may have
-    /// made a collection due, and the next allocation may need it. The steps left go back to the budget.
+    /// Check the stop flags at the next poll instead of after the steps left in this slice, when a collection or a
+    /// termination waits (`is_urgent`): a native call that made a big buffer may have made a collection due, and the
+    /// next allocation may need it. The steps left go back to the budget.
     #[inline]
     fn poll_soon(&mut self) -> bool {
-        if !self.stop.is_set() {
+        if !self.stop.is_urgent() {
             return false;
         }
         if let Some(l) = &mut self.left {
@@ -1602,15 +1608,18 @@ impl Executor<'_> {
 
     #[inline]
     fn halts(&self, a: &mut Scope<'_, '_>, budget: &mut Budget<'_>) -> Halt {
-        let mut collected = false;
         while budget.interrupted || budget.spent() {
             if !core::mem::take(&mut budget.interrupted) {
                 return Halt::Pause;
             }
             self.serve_interrupts(a);
-            collected |= self.serve_collect(a);
+            // A collection takes blocks of its own, which under a small threshold makes the next one due at once: run on before serving that one,
+            // unless the heap is still over its limit, which stops the code here
+            if self.serve_collect(a) && !a.stop.is_terminating() {
+                return if budget.grant() { Halt::Pause } else { Halt::Collected };
+            }
         }
-        if collected { Halt::Collected } else { Halt::Go }
+        Halt::Go
     }
 
     fn raw_frame<'e>(&'e self, stop: &'e j8framework::Termination) -> RawFrame<'e> {

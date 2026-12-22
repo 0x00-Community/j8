@@ -124,6 +124,12 @@ impl Termination {
         self.state.load(Ordering::Relaxed) & TERMINATE != 0
     }
 
+    /// A collection or a termination is waiting: what a native call may have made due. An interrupt is not: it is
+    /// served at the next back edge or call, as it would be without the native call.
+    pub fn is_urgent(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & !(RECLAIM | INTERRUPT) != 0
+    }
+
     pub fn observe(&self) -> bool {
         if !self.is_set() {
             return false;
