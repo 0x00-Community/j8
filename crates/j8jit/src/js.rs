@@ -9,9 +9,10 @@ use core::cell::RefCell;
 use j8codegen::sysv;
 
 use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
-use j8framework::{FuncId, ShapeKey, Value};
+use j8framework::{Callback, FuncId, ShapeKey, Value};
 
 use crate::background::{Answer, Background, Worker};
+use crate::callback::NativeCallback;
 use crate::runtime::{self, Ctx};
 use crate::wasm;
 use j8codegen::{Arena, Generated, Host, NativeBackend, RETURNED, Reason, THREW, Trampolines};
@@ -164,7 +165,8 @@ pub struct Jit {
     ctxs: RefCell<Vec<Box<Ctx>>>,
     floor: core::cell::Cell<u64>,
     epoch: core::cell::Cell<u64>,
-    entries: core::cell::Cell<u64>,
+    /// How often native code was installed or given up.
+    installs: core::cell::Cell<u64>,
     st: RefCell<State>,
     /// Compiles on this thread, while the script waits.
     here: RefCell<Worker>,
@@ -190,7 +192,7 @@ impl From<u32> for Jit {
             ctxs: RefCell::new(Vec::new()),
             floor: core::cell::Cell::new(0),
             epoch: core::cell::Cell::new(1),
-            entries: core::cell::Cell::new(0),
+            installs: core::cell::Cell::new(0),
             st: RefCell::new(State::default()),
             here: RefCell::default(),
             background: None,
@@ -268,7 +270,7 @@ impl Jit {
         self.floor.get()
     }
 
-    fn stack_room(&self) -> bool {
+    pub(crate) fn stack_room(&self) -> bool {
         let here = 0u8;
         let at = core::ptr::from_ref(&here) as u64;
         at > self.stack_floor() + runtime::NATIVE_STACK / 4
@@ -284,6 +286,22 @@ impl Jit {
         let e = self.epoch.get() + 1;
         self.epoch.set(e);
         e
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    pub(crate) fn installs(&self) -> u64 {
+        self.installs.get()
+    }
+
+    pub(crate) fn native_code(&self, f: FuncId) -> Option<usize> {
+        self.st.borrow().funcs.get(f.0 as usize)?.native
+    }
+
+    pub(crate) fn may_be_native(&self, f: FuncId) -> bool {
+        self.st.borrow().funcs.get(f.0 as usize).is_none_or(|f| !f.native_never)
     }
 
     pub(crate) fn site(&self, k: u32) -> (FuncId, u32, u32, Option<FuncId>) {
@@ -363,6 +381,7 @@ impl Jit {
                 Kind::Native(_) => {
                     f.native = None;
                     f.native_calls = 0;
+                    self.installs.set(self.installs.get() + 1);
                 }
             }
             native_stub = (matches!(d.kind, Kind::Native(_)), f.stub);
@@ -419,6 +438,7 @@ impl Jit {
         match r {
             Compiled::Ready(addr) => {
                 Self::func(&mut st, f).native = Some(addr);
+                self.installs.set(self.installs.get() + 1);
                 let stub = Self::stub(&mut st, f);
                 Self::point(&st, stub, addr);
             }
@@ -658,6 +678,10 @@ impl Tier for Jit {
         self.threshold
     }
 
+    fn callback<'scope>(&self, exe: &j8executor::Executor<'_>, a: &mut j8framework::Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> Option<Callback<'scope>> {
+        NativeCallback::prepare(self, exe, a, callee, this)
+    }
+
     fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
         self.wasm_code(f)
     }
@@ -666,7 +690,6 @@ impl Tier for Jit {
         let f = e.function();
         let id = f.id();
         f.tier_word().set(1);
-        self.entries.set(self.entries.get().wrapping_add(1));
         if !self.stack_room() || e.function().code().insns.is_empty() {
             return Tiered::Interpret;
         }

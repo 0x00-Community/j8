@@ -95,17 +95,18 @@ pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callba
 pub struct Callback<'scope> {
     pub callee: Value<'scope>,
     pub this: Value<'scope>,
+    /// Runs it another way than `Invoke::call`, or declines this time.
     pub run: Option<CallbackRun>,
-    pub code: usize,
     pub arity: usize,
     pub env: *mut (),
     pub release: Option<unsafe fn(*mut ())>,
+    /// Nothing but this callback has run since it last returned.
     pub quiet: core::cell::Cell<bool>,
 }
 
 impl<'scope> From<(Value<'scope>, Value<'scope>)> for Callback<'scope> {
     fn from((callee, this): (Value<'scope>, Value<'scope>)) -> Self {
-        Self { callee, this, run: None, code: 0, arity: 0, env: core::ptr::null_mut(), release: None, quiet: core::cell::Cell::new(false) }
+        Self { callee, this, run: None, arity: 0, env: core::ptr::null_mut(), release: None, quiet: core::cell::Cell::new(false) }
     }
 }
 

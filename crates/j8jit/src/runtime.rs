@@ -120,6 +120,14 @@ impl Ctx {
         c
     }
 
+    /// Readies the context for one more call from a native, in `a`.
+    pub fn again(&mut self, a: &mut Scope<'_, '_>) {
+        self.scope = core::ptr::from_mut(a).cast();
+        self.grant();
+        self.pending = 0;
+        self.miss = 0;
+    }
+
     /// Has the next native function to be entered noted as the outermost one: no frame is above this floor, so its
     /// stack check asks `j8_enter`.
     pub fn expect_outermost(&mut self) {

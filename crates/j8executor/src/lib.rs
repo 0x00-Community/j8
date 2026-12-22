@@ -2477,8 +2477,10 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         self.run_frame(a, st, level)
     }
 
-    fn callback(&self, _: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        j8framework::Callback::from((callee, this))
+    fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
+        // A debugger looks at frames of the interpreter
+        let tier = self.tier.as_ref().filter(|_| self.debug.is_none());
+        tier.and_then(|t| t.callback(self, a, callee, this)).unwrap_or_else(|| j8framework::Callback::from((callee, this)))
     }
 
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {

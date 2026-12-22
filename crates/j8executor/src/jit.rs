@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
+use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
 
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
 use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
@@ -27,6 +27,12 @@ pub trait Tier {
     /// The running frame took the back edge of the loop instruction `at` and the loop is hot: continue it in
     /// compiled code from the loop's header, or decline.
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered;
+
+    /// `callee`, which a native will call again and again with `this`, ready to be run as machine code without a frame of the
+    /// interpreter; `None` when it never is.
+    fn callback<'scope>(&self, _exe: &Executor<'_>, _a: &mut Scope<'scope, '_>, _callee: Value<'scope>, _this: Value<'scope>) -> Option<Callback<'scope>> {
+        None
+    }
 
     /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
     /// be.
@@ -406,6 +412,17 @@ impl Executor<'_> {
     pub fn jit_raw<R>(&self, stop: &j8framework::Termination, f: impl FnOnce() -> R) -> R {
         let _raw = self.raw_frame(stop);
         f()
+    }
+
+    /// Runs machine code of `f` that a native calls: one call deeper, and as a raw frame (`jit_raw`).
+    #[inline]
+    pub fn jit_call<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, f: FuncId, run: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> Result<R, Error> {
+        let level = self.deeper(a)?;
+        a.check_stack()?;
+        a.profiler.enter(f);
+        let _depth = self.at_depth(level);
+        let _raw = self.raw_frame(a.stop);
+        Ok(run(a))
     }
 
     pub fn jit_function(&self, f: FuncId) -> Function<'_> {

@@ -30,6 +30,36 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        what: "a compiled callback leaves machine code when its operands change, and goes on",
+        text: "const a = []; for (let i = 0; i < 20000; i++) a.push(i < 15000 ? i : i % 2 ? 'x' : 0.5); let s = ''; let n = 0; a.forEach((x) => { const y = x + 1; if (typeof y === 'string') s += y.length; else n += y; }); n + ':' + s.length",
+        want: "112511250:2500",
+    },
+    Case {
+        what: "what a comparator throws leaves the sort, and a sort after it works",
+        text: "const a = []; for (let i = 0; i < 20000; i++) a.push((i * 7919) % 20011); let n = 0; let r = ''; try { a.slice().sort((x, y) => { if (++n === 150000) null.x; return x - y; }); } catch (e) { r = e.name; } const b = a.sort((x, y) => y - x); r + ':' + n + ':' + (b[0] > b[1])",
+        want: "TypeError:150000:true",
+    },
+    Case {
+        what: "a callback sees globals another callback, the native and the callback itself store",
+        text: "var g = 0; const a = []; for (let i = 0; i < 20000; i++) a.push(1); a.forEach(() => { g = g + 1; }); let seen = 0; a.forEach((x, i) => { if (i % 5000 === 0) globalThis['g'] = 5; seen += g; }); const o = { valueOf() { g = 7; return 1; } }; let after = 0; const s = [3, 2, 1].concat(a).sort(() => { after = g; return o; }); g + ':' + seen + ':' + after",
+        want: "7:100000:7",
+    },
+    Case {
+        what: "a sloppy callback gets the global object, a wrapped primitive and an object as this",
+        text: "const a = []; for (let i = 0; i < 20000; i++) a.push(i); const f = new Function('return typeof this + (this === globalThis)'); const all = (t) => Array.from(new Set(a.map(f, t))).join(); all() + ' ' + all(null) + ' ' + all('s') + ' ' + all({})",
+        want: "objecttrue objecttrue objectfalse objectfalse",
+    },
+    Case {
+        what: "a callback that allocates much while the array and its results are held",
+        text: "const a = []; for (let i = 0; i < 60000; i++) a.push({ v: i }); const m = a.map((o) => ({ v: o.v, w: [o.v, o.v + 1, o.v + 2] })); let s = 0; for (const o of m) s += o.w[2] - o.v; s + ':' + m.length",
+        want: "120000:60000",
+    },
+    Case {
+        what: "a callback that recurses through the native until the stack ends",
+        text: "let depth = 0; const f = (x) => { depth++; return [x].map(f); }; let r = ''; for (let i = 0; i < 3; i++) { depth = 0; try { f(1); } catch (e) { r += e.name + (depth > 100) + ' '; } } r",
+        want: "RangeErrortrue RangeErrortrue RangeErrortrue ",
+    },
+    Case {
         what: "a site warmed with arrays reads through a null prototype",
         text: "function f(o) { return o.push ? 1 : 2; } const a = []; let n = 0; for (let i = 0; i < 5000; i++) n += f(a); n += f(Object.create(null)); n",
         want: "5002",
