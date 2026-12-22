@@ -114,7 +114,7 @@ cargo test --release --test wasmspec -- simd_ i32            # files starting wi
 J8_WASMSPEC_VERBOSE=1 cargo test --release --test wasmspec   # list failing directives
 J8_WASMSPEC_UPDATE=1  cargo test --release --test wasmspec   # write results back to the baseline
 J8_WASMSPEC_COLLECT=1 cargo test --release --test wasmspec   # a full collection after every directive (checks GC roots)
-J8_WASMSPEC_JIT=1     cargo test --release --test wasmspec   # every function through the wasm JIT on its first call
+J8_WASM_JIT=1         cargo test --release --test wasmspec   # every function through the wasm JIT on its first call
 ```
 
 The `WebAssembly` JavaScript API is checked against `tests/wasm-jsapi`, the JS API tests of

@@ -10,7 +10,7 @@
 //! computed them; where paths meet, constants and words from outside (`soft`) take the type of the others, and values
 //! of different types meet as words.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmValType};
@@ -25,6 +25,9 @@ const DIVIDE_BY_ZERO: u64 = 1;
 const OVERFLOW: u64 = 2;
 const INVALID_CONVERSION: u64 = 3;
 const NULL_REFERENCE: u64 = 9;
+
+/// The most runs of a jump table compared one by one whatever its targets.
+const SEARCHED: usize = 16;
 
 /// The bounds checks remembered on a path.
 const CHECKS: usize = 32;
@@ -379,25 +382,65 @@ impl<'e> Builder<'e, '_> {
         self.leave_if(bad, out).map(|_| ())
     }
 
-    /// The edges of a jump table: the last run that starts at or below `x` (unsigned) says where to go.
+    /// The edges of a jump table: the last run that starts at or below `x` (unsigned) says where to go. Each target has
+    /// one edge, however many runs go there.
     pub(super) fn wasm_switch(&mut self, act: &mut Act<'e>, ri: usize, reg: &Region, pc: usize, x: V, runs: &[(u32, usize)], st: &St) -> R<()> {
-        match runs {
-            [] => Err(Reject::Unsupported),
-            [(_, t)] => {
-                self.edge(act, ri, reg, pc, *t, st.clone(), *t <= pc);
-                Ok(())
-            }
-            _ => {
-                let (low, high) = runs.split_at(runs.len() / 2);
-                let k = self.bits(Rep::I32, u64::from(high[0].0));
-                let below = self.scalar(Bc::SltU, x, Some(k))?;
-                let (yes, no) = self.fork(below)?;
-                self.cur = Some(yes);
-                self.wasm_switch(act, ri, reg, pc, x, low, st)?;
-                self.cur = Some(no);
-                self.wasm_switch(act, ri, reg, pc, x, high, st)
-            }
+        let mut leaves: BTreeMap<usize, B> = BTreeMap::new();
+        for &(_, t) in runs {
+            leaves.entry(t).or_insert_with(|| self.g.add_block());
         }
+        let from = self.cur.ok_or(Reject::Unsupported)?;
+        let first = self.search(x, runs, &leaves)?;
+        self.g.push(from, Op::Jump(first), Rep::None);
+        self.g.blocks[first as usize].preds.push(from);
+        for (t, leaf) in leaves {
+            self.cur = Some(leaf);
+            self.edge(act, ri, reg, pc, t, st.clone(), t <= pc);
+        }
+        Ok(())
+    }
+
+    /// A jump on `x` through the table `cases`, whose `runs` of equal targets end with what is past it: by comparing `x`
+    /// with the runs, or, when they are many for few targets, by loading its entry and comparing that.
+    fn table(&mut self, x: V, cases: &[u32], runs: Vec<(u32, usize)>, pc: usize) -> R<Flow> {
+        let entries: BTreeSet<u32> = cases.iter().copied().chain([u32::MAX]).collect();
+        if runs.len() <= SEARCHED.max(2 * entries.len()) {
+            return Ok(Flow::Switch(x, runs));
+        }
+        let len = self.bits(Rep::I32, cases.len() as u64);
+        let inside = self.scalar(Bc::SltU, x, Some(len))?;
+        let zero = self.bits(Rep::I32, 0);
+        let i = self.emit(Op::Select(inside, x, zero), Rep::I32);
+        let i = self.as_rep(i, Rep::I64);
+        let two = self.bits(Rep::I64, 2);
+        let off = self.scalar(Bc::Shl64, i, Some(two))?;
+        // The code owns the table and outlives the machine code made from it.
+        let base = self.bits(Rep::I64, cases.as_ptr() as usize as u64);
+        let at = self.scalar(Bc::Add64, base, Some(off))?;
+        let entry = self.load_at(Access::whole(Rep::I32), at, 0);
+        let past = self.bits(Rep::I32, u64::from(u32::MAX));
+        let key = self.emit(Op::Select(inside, entry, past), Rep::I32);
+        let runs = entries.into_iter().map(|o| (o, if o == u32::MAX { pc + 1 } else { Cfg::at(pc, i64::from(o)) })).collect();
+        Ok(Flow::Switch(key, runs))
+    }
+
+    /// The block that finds the run of `x` among `runs` by halves.
+    fn search(&mut self, x: V, runs: &[(u32, usize)], leaves: &BTreeMap<usize, B>) -> R<B> {
+        if let [(_, t)] = runs {
+            return leaves.get(t).copied().ok_or(Reject::Unsupported);
+        }
+        let (low, high) = runs.split_at(runs.len() / 2);
+        let from = high.first().ok_or(Reject::Unsupported)?.0;
+        let b = self.g.add_block();
+        let sides = [self.search(x, low, leaves)?, self.search(x, high, leaves)?];
+        self.cur = Some(b);
+        let k = self.bits(Rep::I32, u64::from(from));
+        let below = self.scalar(Bc::SltU, x, Some(k))?;
+        self.g.push(b, Op::Branch(below, sides[0], sides[1]), Rep::None);
+        for side in sides {
+            self.g.blocks[side as usize].preds.push(b);
+        }
+        Ok(b)
     }
 
     // ---- entries ----
@@ -549,7 +592,7 @@ impl<'e> Builder<'e, '_> {
                         runs.push((u32::try_from(k).map_err(|_| Reject::Unsupported)?, t));
                     }
                 }
-                return Ok(Flow::Switch(x, runs));
+                return self.table(x, cases, runs, pc);
             }
             Bc::ReturnN => {
                 for i in 0..b {
