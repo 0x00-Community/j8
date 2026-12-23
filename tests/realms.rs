@@ -268,6 +268,16 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "true",
     ),
     (
+        "new.target is a proxy revoked while its prototype is read",
+        &[
+            "function made(k, realm, result) { var { proxy, revoke } = Proxy.revocable(new realm.Function(), { get(t, p) { if (p === 'prototype') { revoke(); return result } return t[p] } }); try { return Object.getPrototypeOf(Reflect.construct(Intl[k], [], proxy)) } catch (e) { return e } }
+             var r = createRealm(), kinds = ['Collator', 'NumberFormat', 'PluralRules'], p = {}; 0",
+            "var all = kinds.every(k => [globalThis, r].every(realm => made(k, realm, null) instanceof TypeError && made(k, realm, 1) instanceof TypeError && made(k, realm, p) === p && made(k, realm, Object.prototype) === Object.prototype)); 0",
+            "var after = [all]; try { null.x } catch (e) { after.push(e instanceof TypeError) } made('Collator', r, p); after.push([3, 1].sort().join('') === '13', new Intl.Collator().compare('a', 'b') === -1); var last = made('Collator', r, p) === p; after.concat(last).join()",
+        ],
+        "true,true,true,true,true",
+    ),
+    (
         "the caller of a function is found from a native",
         &["function post() { return caller() } var r = createRealm(); var fromChild = r.eval('(function (p) { return p() })')(post); [fromChild, post(), (() => post())()].join()"],
         "1,0,0",

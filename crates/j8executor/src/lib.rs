@@ -1090,7 +1090,7 @@ impl Executor<'_> {
     }
 
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let proto = a.proto_from_ctor(new_target, |c| c.object_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.closure_proto(f))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
         let outer = core::mem::replace(&mut a.new_target, new_target);
         let r = f(a, o, this, args);

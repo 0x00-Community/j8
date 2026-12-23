@@ -168,7 +168,7 @@ pub struct Context<'scope> {
     pub zones: Cow<'scope, crate::Static<Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
-    /// The constructors of `Intl`.
+    /// The constructors of `Intl`: the first slot of each is its prototype.
     pub services: Cow<'scope, Vec<JsObject<'scope>>>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
     pub host: Cow<'scope, Option<JsObject<'scope>>>,
@@ -417,6 +417,15 @@ impl<'scope> Context<'scope> {
 
     pub fn native(&self, mc: &Mutation<'scope>, f: NativeFn) -> JsObject<'scope> {
         ObjectData { kind: ObjectKind::Native(Native::function(f).of_realm(self.realm)), proto: Some(self.function_proto), ..ObjectData::default() }.alloc(mc)
+    }
+
+    /// The prototype of what the constructor `f` makes when `new.target` has none: for a service of `Intl`, that of this realm's.
+    pub fn closure_proto(&self, f: crate::ClosureFn) -> JsObject<'scope> {
+        let of = |o: &JsObject<'scope>| match &o.borrow().kind {
+            ObjectKind::NativeClosure(c) if core::ptr::fn_addr_eq(c.f, f) => c.slots.first()?.as_object(),
+            _ => None,
+        };
+        self.services.get().iter().find_map(of).unwrap_or(self.object_proto)
     }
 
     /// A native of this realm that keeps `slots`.
