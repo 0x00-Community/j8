@@ -1502,37 +1502,38 @@ impl Executor<'_> {
         a.context.global
     }
 
-    fn check_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Result<(), Error> {
+    /// What keeps an eval from declaring `name`, if anything does: the caller knows whether that is an error.
+    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Option<(ErrorKind, String)> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
                 let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
                 if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
-                    return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
+                    return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
-                    return Ok(());
+                    return None;
                 }
             }
             e = c.parent;
         }
         let target = self.var_scope(a, env);
         if !ScopeLocal::ptr_eq(target, a.context.global) {
-            return Ok(());
+            return None;
         }
         if self.script_slot(a, name).is_some() {
-            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
+            return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
         }
         let (existing, extensible) = {
             let g = target.borrow();
             (g.object().get_own(a.mc, name), !g.object().non_extensible())
         };
         match (existing, kind) {
-            (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
+            (None, _) if !extensible => Some((ErrorKind::Type, alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
             (Some(p), EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
-                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
+                Some((ErrorKind::Type, alloc::format!("Cannot redefine property: {name}")))
             }
-            _ => Ok(()),
+            _ => None,
         }
     }
 
@@ -2298,7 +2299,7 @@ impl Executor<'_> {
                 let env = arg(2).as_context();
                 match check {
                     Some(kind @ (EvalDeclaration::Hoisted | EvalDeclaration::HoistedGlobal)) => {
-                        let free = self.check_eval(a, env, &name, EvalDeclaration::Function).is_ok();
+                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function).is_none();
                         if free && kind == EvalDeclaration::Hoisted {
                             self.declare_eval(a, env, &name, None)?;
                         } else if free && a.context.global.get_own(a.mc, &name).is_none() {
@@ -2306,7 +2307,11 @@ impl Executor<'_> {
                         }
                         return Ok(free.into());
                     }
-                    Some(kind) => self.check_eval(a, env, &name, kind)?,
+                    Some(kind) => {
+                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind) {
+                            return Err(a.throw(kind, &message));
+                        }
+                    }
                     None => self.declare_eval(a, env, &name, None)?,
                 }
                 Ok(Value::Undefined)

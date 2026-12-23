@@ -299,3 +299,34 @@ fn a_function_of_a_block_stays_in_when_the_name_is_taken_around_it() {
     check(arguments.into_iter());
     check([("{ function f() { return 1 } { function f() { return 2 } } } return f()", "1"), ("{ function f() { return 1 } } { function f() { return 2 } } return f()", "2")].into_iter());
 }
+
+/// Whether it can be declared or not, what comes after a function of a block goes on, and an error after it is that error.
+#[test]
+fn a_function_of_a_block_that_cannot_be_declared_leaves_no_error_behind() {
+    let after = "try { null.x } catch (e) { r.push(e.name) } try { r.push(1) } finally { r.push(2) } r.join()";
+    let scripts = [
+        ("let taken = 1; var r = []; 'ready'".to_owned(), "ready"),
+        // One script after the other: the name is taken, then free
+        (format!("r = []; {{ function taken() {{}} }} r.push(typeof taken); {after}"), "number,TypeError,1,2"),
+        (format!("r = []; {{ function free() {{}} }} r.push(typeof free); {after}"), "function,TypeError,1,2"),
+        // The same in an eval
+        (format!("(() => {{ let own = 1, r = []; return eval(\"{{ function own() {{}} }} r.push(typeof own); {after}\") }})()"), "number,TypeError,1,2"),
+        (format!("(() => {{ let r = []; return eval(\"{{ function own() {{}} }} r.push(typeof own); {after}\") }})()"), "function,TypeError,1,2"),
+        // One that has to be declared still throws
+        ("try { (0, eval)('var taken') } catch (e) { e.name + (() => { try { return 3 } finally {} })() }".to_owned(), "SyntaxError3"),
+    ];
+    let platform = DefaultPlatform::default();
+    for jit in [false, true] {
+        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let cx = isolate.create_context(&Builtins);
+        for (text, want) in &scripts {
+            let g = executor.eval(&mut isolate, &cx, &Source { text, file: "script.js" }).expect("it runs");
+            let got = isolate.enter(&cx, &executor, |a| {
+                let v = a.local(&g);
+                String::from(&**a.to_string(v).expect("a string"))
+            });
+            assert_eq!(got, *want, "jit {jit}: {text}");
+        }
+    }
+}
