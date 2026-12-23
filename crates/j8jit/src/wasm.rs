@@ -7,7 +7,7 @@ use core::any::Any;
 
 use j8executor::{Compiled, WasmJitFunction, WasmMachine};
 
-use crate::background::Answer;
+use crate::background::{Answer, guarded};
 use crate::js::{Jit, Work};
 
 /// A function that is being compiled in the background.
@@ -32,7 +32,7 @@ impl Jit {
                 }
             },
             None => {
-                let Some(graphs) = j8graph::wasm_graphs(f, self.logs()) else { return Compiled::Never };
+                let Some(graphs) = guarded(|| j8graph::wasm_graphs(f, self.logs())).flatten() else { return Compiled::Never };
                 match self.work(move |backend| backend.wasm(&graphs)) {
                     Work::Done(made) => made,
                     Work::Later(answer) => {

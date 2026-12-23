@@ -918,6 +918,7 @@ name = "j8jit"
 version = "0.7.1"
 dependencies = [
  "functable",
+ "j8builtins",
  "j8bytecode",
  "j8codegen",
  "j8executor",
@@ -925,6 +926,7 @@ dependencies = [
  "j8graph",
  "j8ir",
  "j8lockfree",
+ "j8platform",
 ]
 
 [[package]]

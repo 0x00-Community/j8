@@ -11,7 +11,7 @@ use j8codegen::sysv;
 use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 
-use crate::background::{Answer, Background, Worker};
+use crate::background::{Answer, Background, Worker, guarded};
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Target};
 use crate::runtime::{self, Ctx};
@@ -218,7 +218,13 @@ pub struct Jit {
     here: RefCell<Worker>,
     /// Compiles on others, unless the script is to wait; `None` when they don't start.
     background: Option<core::cell::OnceCell<Option<Background>>>,
+    /// Told of every graph before it is built.
+    #[cfg(test)]
+    building: Option<Building>,
 }
+
+#[cfg(test)]
+type Building = Box<dyn Fn(FuncId, Kind)>;
 
 impl Default for Jit {
     /// Compiles in the background.
@@ -242,6 +248,8 @@ impl From<u32> for Jit {
             st: RefCell::new(State::default()),
             here: RefCell::default(),
             background: None,
+            #[cfg(test)]
+            building: None,
         }
     }
 }
@@ -528,7 +536,7 @@ impl Jit {
     pub(crate) fn work<T: Send + 'static>(&self, job: impl FnOnce(&NativeBackend) -> T + Send + 'static) -> Work<T> {
         match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
             Some(b) => b.submit(job).map_or(Work::Done(None), Work::Later),
-            None => Work::Done(Some(self.here.borrow_mut().run(job))),
+            None => Work::Done(self.here.borrow_mut().run(job)),
         }
     }
 
@@ -561,9 +569,14 @@ impl Jit {
         let paths = move |g: bool, i: usize| if g { global.get().props().store_path(i) } else { scope.get().props().store_path(i) };
         let directs = j8graph::directs_from(a);
         let realm = Realm { paths: &paths, directs: &directs, global: global.get().props().shape().map(ShapeKey::from) };
-        let built = Builder::build(exe, hints, f, kind, realm, self.debug.log).ok();
+        // It reads the state, and what it makes is its own until it is done.
+        let built = guarded(|| {
+            #[cfg(test)]
+            self.building.iter().for_each(|see| see(f, kind));
+            Builder::build(exe, hints, f, kind, realm, self.debug.log).ok()
+        });
         drop(st);
-        let built = built?;
+        let built = built??;
         let t_build = t0.elapsed();
         if self.debug.ir {
             std::eprintln!("== {f:?} {kind:?}\n{}", built.graph.dump());
@@ -829,3 +842,7 @@ impl Tier for Jit {
 }
 
 unsafe impl Send for Jit {}
+
+#[cfg(test)]
+#[path = "../tests/unit/js.rs"]
+mod tests;
