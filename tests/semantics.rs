@@ -155,6 +155,13 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          return [ended, ended, live, live, fixed, fixed, follows, follows, follows, bad, bad, len, len].map(next).join(); })()",
         "undefinedtrue,undefinedtrue,TypeError,undefinedtrue,TypeError,undefinedtrue,1false,2false,undefinedtrue,x,undefinedtrue,y,undefinedtrue",
     ),
+    // A direct eval in strict code has the early errors of strict code, and the completion value of its own text
+    (
+        "(() => { const name = (f) => { try { return String(f()); } catch (e) { return e.name; } }, texts = ['with ({}) {}', 'var public', '010', 'var x; delete x', 'function f(a, a) {}', 'arguments = 1', 'var x = 1', '1; var y', '\"a\"', '\"use strict\"']; \
+         const strict = (t) => { 'use strict'; return eval(t); }, sloppy = (t) => eval(t); \
+         return [texts.map((t) => name(() => strict(t))), texts.map((t) => name(() => sloppy(t))), name(() => (0, eval)(\"'use strict'; eval('var public')\")), name(() => { 'use strict'; return (0, eval)('var x = 010; x'); })].join('|'); })()",
+        "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,undefined,1,a,use strict|undefined,undefined,8,true,undefined,1,undefined,1,a,use strict|SyntaxError|8",
+    ),
     // The well-known symbols of `Symbol` cannot be replaced or removed; its other properties can
     (
         "(() => { 'use strict'; const names = Object.getOwnPropertyNames(Symbol).filter((k) => typeof Symbol[k] === 'symbol'), before = names.map((k) => Symbol[k]); \

@@ -139,7 +139,8 @@ impl<'a> Compiler<'a, '_> {
                 self.release(args);
             }
         }
-        for d in &program.directives {
+        // One that is not in the text has no span: see `script_once`
+        for d in program.directives.iter().filter(|d| !d.span.is_empty()) {
             let k = self.string_const(d.expression.value);
             self.load_const(completion, k);
         }

@@ -23,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
+use oxc_ast::ast::{Directive, Statement};
+use oxc_ast::builder::AstBuilder;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{SourceType, Span};
@@ -391,12 +392,17 @@ impl Compiler<'_, '_> {
         if let Some(d) = ret.diagnostics.iter().find(|d| ret.fatal_error || !caller.in_function() || d.message != "Unexpected new.target expression") {
             return Err(Error::Syntax(format!("{}: {d}", src.file)));
         }
-        let program = &ret.program;
+        let mut program = ret.program;
+        if kind == CodeKind::StrictEval {
+            // It inherits strictness, early errors included
+            program.directives.push(Directive::new_use_strict(&AstBuilder::new(&allocator)));
+        }
+        let program = &program;
         let checked = SemanticBuilder::new().with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
         caller.check(src.file, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
-        let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
+        let strict = Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
         let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
         r.written_once = Self::written_once(scoping);
