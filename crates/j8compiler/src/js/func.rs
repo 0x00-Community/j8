@@ -2,7 +2,7 @@
 
 use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
-use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction};
+use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction, Statement};
 use oxc_span::{GetSpan, Span};
 
 use super::{COMPLETION_RETURN, Compiler, Control, Exit, Frame, Place, RESUME_NEXT, RESUME_RETURN, RESUME_THROW};
@@ -27,7 +27,7 @@ impl<'a> Compiler<'a, '_> {
         let index = self.open_function();
         let length = u16::try_from(params.map_or(0, |p| p.items.iter().take_while(|i| i.initializer.is_none()).count())).unwrap_or(u16::MAX);
         let strict = flavor.strict || self.class_depth > 0 || self.frames.last().is_some_and(|f| f.strict);
-        let simple_params = params.is_some_and(|p| p.rest.is_none() && p.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_))));
+        let simple_params = params.is_some_and(Decls::simple);
         let next_home = self.next_home.take();
         let source = self.next_source.take();
         let home = if flavor.kind == Kind::Arrow { self.frames.last().and_then(|f| f.home) } else { next_home };
@@ -45,6 +45,7 @@ impl<'a> Compiler<'a, '_> {
         f.eval_caller = eval_caller;
         f.async_generator = flavor.generator && flavor.asynchronous;
         f.simple_params = simple_params;
+        f.dynamic = params.is_some_and(|p| !strict && self.eval_fns.contains(&p.span.start));
         self.frames.push(f);
         if flavor.generator || flavor.asynchronous {
             // A resumed generator finds its generator object where new.target would be.
@@ -62,10 +63,11 @@ impl<'a> Compiler<'a, '_> {
             Body::Statements(s) => s,
             _ => &[],
         };
-        let sloppy_eval = params.is_some_and(|p| !strict && self.eval_fns.contains(&p.span.start));
         // An arrow may declare nothing, and yet needs a context for the `var`s of an eval
-        let vars = params.filter(|_| sloppy_eval && this.is_none()).map(|p| Hidden::eval_vars(self.alloc, p));
-        let mut decls = Decls::function(this, self_name, params, stmts, !strict, vars);
+        let vars = params.filter(|_| self.frame().dynamic && this.is_none()).map(|p| Hidden::eval_vars(self.alloc, p));
+        let split = params.is_some_and(|p| self.split.contains(&p.span.start));
+        let depth = self.levels.len();
+        let mut decls = Decls::function(this, self_name, params, if split { &[] } else { stmts }, !strict, vars);
         if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.used.contains(&d.key)) {
             for d in &decls.0 {
                 if d.parameter().is_some() {
@@ -118,12 +120,6 @@ impl<'a> Compiler<'a, '_> {
         if derived && (super_in_arrow || can_eval) {
             self.store(Hidden::THIS_FUNCTION, true, Reg::CALLEE);
         }
-        if sloppy_eval && let Some(l) = self.levels.last_mut() {
-            l.dynamic = true;
-            if let Some(s) = self.frames.last_mut().and_then(|f| f.scope.as_mut()) {
-                s.has_extension = true;
-            }
-        }
         if !strict {
             self.frame().var_level = Some(self.levels.len() - 1);
             self.frame().annexb = Decls::annexb_functions(stmts, params, this.is_none()).iter().map(|f| f.span.start).collect();
@@ -142,7 +138,7 @@ impl<'a> Compiler<'a, '_> {
             && !async_function
         {
             self.frame().prologue = true;
-            self.prologue(p)?;
+            self.prologue(p, stmts)?;
             self.frame().prologue = false;
         }
         if flavor.generator {
@@ -191,7 +187,7 @@ impl<'a> Compiler<'a, '_> {
                 |c| {
                     if let Some(p) = params {
                         c.frame().prologue = true;
-                        c.prologue(p)?;
+                        c.prologue(p, stmts)?;
                         c.frame().prologue = false;
                     }
                     c.function_body(body)
@@ -204,7 +200,7 @@ impl<'a> Compiler<'a, '_> {
         } else {
             self.function_body(body)?;
         }
-        self.levels.pop();
+        self.levels.truncate(depth);
         self.close_function(source)
     }
 
@@ -256,7 +252,7 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    fn prologue(&mut self, params: &'a FormalParameters<'a>) -> Result<(), Error> {
+    fn prologue(&mut self, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>]) -> Result<(), Error> {
         if !self.frame().simple_params {
             let names: Vec<(&'a str, u16)> = params
                 .items
@@ -268,12 +264,10 @@ impl<'a> Compiler<'a, '_> {
                 })
                 .collect();
             self.frame().param_names = names;
-            if !self.strict_here() && self.eval_fns.contains(&params.span.start) {
+            if self.frame().dynamic {
                 // Sloppy eval in a default initializer declares vars outside the parameter bindings.
                 let this = (self.frame().flavor.kind != Kind::Arrow).then_some(0);
-                // The name of its own is there when no other is: an empty list is that of an eval in a body
-                let vars = Hidden::eval_vars(self.alloc, params);
-                let variables = Decls::function(this, None, Some(params), &[], false, Some(vars))
+                let variables = Decls::function(this, None, Some(params), &[], false, None)
                     .0
                     .into_iter()
                     .filter(|d| matches!(d.kind, DeclKind::Param(_) | DeclKind::Var | DeclKind::Arguments))
@@ -314,7 +308,39 @@ impl<'a> Compiler<'a, '_> {
             self.release(t);
         }
         self.frame().eval_parameter_scope = None;
+        if self.split.contains(&params.span.start) {
+            self.body_scope(params, stmts)?;
+        }
         self.body_functions()
+    }
+
+    /// The scope of a body that the parameters must not see into. A `var` starts as the parameter with its name.
+    fn body_scope(&mut self, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>]) -> Result<(), Error> {
+        let (sloppy, arrow) = (!self.strict_here(), self.frame().flavor.kind == Kind::Arrow);
+        let level = self.levels.len();
+        let mut decls = Decls::default();
+        if self.frame().dynamic {
+            decls.eval_vars(Hidden::eval_vars(self.alloc, params), params);
+        }
+        decls.body(Some(params), stmts, sloppy, arrow);
+        let mut starts = Vec::new();
+        for d in decls.0.iter().filter(|d| matches!(d.kind, DeclKind::Var)) {
+            if self.levels[level - 1].names.get(d.name).is_some_and(|n| !n.self_name) {
+                let v = self.temp();
+                self.load(d.name, v);
+                starts.push((d.name, v));
+            }
+        }
+        self.enter(&decls, ScopeType::FunctionScope)?;
+        for d in decls.0.iter().filter(|d| matches!(d.kind, DeclKind::Var)) {
+            if let Some(&(name, v)) = starts.iter().find(|s| s.0 == d.name) {
+                self.store(name, true, v);
+            } else if let Place::Reg(r) = self.lookup(d.name).0 {
+                self.undefined(r);
+            }
+        }
+        self.frame().var_level = sloppy.then_some(level);
+        Ok(())
     }
 
     pub(super) fn exit_plan(&self, target: Option<(Option<&'a str>, bool)>) -> Exit {

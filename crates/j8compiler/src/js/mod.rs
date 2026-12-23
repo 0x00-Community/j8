@@ -207,6 +207,8 @@ struct Frame<'a> {
     hoists: Vec<(&'a str, Reg)>,
     var_level: Option<usize>,
     eval: bool,
+    /// An eval in it declares its `var`s there
+    dynamic: bool,
     prologue: bool,
     eval_parameter_scope: Option<u16>,
     simple_params: bool,
@@ -244,6 +246,7 @@ impl Frame<'_> {
             hoists: Vec::new(),
             var_level: None,
             eval: false,
+            dynamic: false,
             prologue: false,
             eval_parameter_scope: None,
             simple_params: false,
@@ -277,6 +280,7 @@ pub(crate) struct Compiler<'a, 's> {
     /// The nullish exits of the optional chains being compiled.
     chains: Vec<Label>,
     eval_fns: HashSet<u32>,
+    split: HashSet<u32>,
     eval_this: HashSet<Key>,
     suspends: HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
@@ -302,7 +306,7 @@ fn pending() -> Function {
 
 impl<'a, 's> Compiler<'a, 's> {
     fn new(src: &'s Source<'s>, alloc: &'a Allocator, r: Resolver<'a>, hidden: bool, debug: DebugInfo, long: bool) -> Self {
-        let Resolver { captured, used, eval_fns, eval_this, suspends, written_once, .. } = r;
+        let Resolver { captured, used, eval_fns, eval_this, split, suspends, written_once, .. } = r;
         Self {
             src,
             alloc,
@@ -315,6 +319,7 @@ impl<'a, 's> Compiler<'a, 's> {
             chains: Vec::new(),
             eval_fns,
             eval_this,
+            split,
             suspends,
             completion_assign: HashSet::new(),
             completion_reset: HashSet::new(),

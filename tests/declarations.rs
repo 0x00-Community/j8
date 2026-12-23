@@ -350,3 +350,65 @@ fn an_eval_cannot_declare_what_the_body_declares_further_down() {
     ];
     check(cases.iter().map(|(body, want)| (body.as_str(), *want)));
 }
+
+/// What a parameter starts as is outside the body: the names the body declares are not there, nor what it gives them.
+#[test]
+fn the_expressions_of_parameters_do_not_see_into_the_body() {
+    let forms = |params: &str, body: &str, want: &'static str| {
+        let own = body.replace("return", "yield");
+        [
+            (format!("let x = 1; return (function({params}) {{ {body} }})()"), want),
+            (format!("let x = 1; return (({params}) => {{ {body} }})()"), want),
+            (format!("let x = 1; return ({{ m({params}) {{ {body} }} }}).m()"), want),
+            (format!("let x = 1; return (function*({params}) {{ {own} }})().next().value"), want),
+        ]
+    };
+    let cases = [
+        forms("q = x", "let x = 2; return q + x", "3"),
+        forms("q = () => x", "let x = 2; return q() + x", "3"),
+        forms("q = () => x", "var x = 2; return q() + x", "3"),
+        forms("q = () => x", "function x() {} return q() + typeof x", "1function"),
+        forms("{ p = () => x } = {}", "class x {} return p() + typeof x", "1function"),
+        forms("q = () => { x = 7 }", "var x = 2; q(); return x", "2"),
+        forms("q = () => { x = 7; return x }", "return q() + x", "14"),
+        forms("q = eval('() => x')", "let x = 2; return q() + x", "3"),
+        // Those of the body: a `var` starts as the parameter, and is another variable from then on
+        forms("a = 1, q = () => a", "var a; return [a, q()].join()", "1,1"),
+        forms("a = 1, q = () => a", "var a = 2; return [a, q()].join()", "2,1"),
+        forms("a = 1, q = () => { a = 5 }", "var a; q(); return a", "1"),
+        forms("a = 1, q = () => a", "function a() {} return typeof a + q()", "function1"),
+        forms("a = 1, q = () => a", "eval('var a = 2'); return [a, q()].join()", "2,1"),
+        forms("a, q = () => typeof z", "eval('var z = 2'); return q() + z", "undefined2"),
+        // The body gives the parameter itself something else
+        forms("a = 1, q = () => a", "a = 2; return [a, q()].join()", "2,2"),
+        forms("a = 1, q = () => { a = 5 }", "q(); return a", "5"),
+        forms("a = 1, b = a", "var a = 3; return [a, b].join()", "3,1"),
+    ];
+    check(cases.iter().flatten().map(|(code, want)| (code.as_str(), *want)));
+    let more = [
+        ("return (function g(q = g) { let g = 2; return typeof q + g })()", "function2"),
+        ("return (function f(q = () => f) { var f; return typeof q() + f })()", "functionundefined"),
+        ("return (function(q = arguments) { let arguments = 2; return typeof q + arguments })()", "object2"),
+        ("return (function(q = () => arguments) { var arguments; return q() === arguments })()", "true"),
+        ("return (function({ b } = { b: 5 }) { eval('var b'); return b })()", "undefined"),
+        ("return (function({ b }) { eval('var b'); return b })({ b: 5 })", "5"),
+        ("return (function(q = x) { let x = 2 })()", "ReferenceError"),
+        ("let x = 1, r; (async (q = () => x) => { var x = 2; r = q() + x })(); return r", "3"),
+        ("let x = 1; class A { constructor(q = () => x) { let x = 2; this.v = q() + x } } return new A().v", "3"),
+    ];
+    check(more.into_iter());
+}
+
+/// A function of the body is made before the eval runs, and sees what that declares all the same.
+#[test]
+fn a_function_of_the_body_sees_what_an_eval_declares() {
+    let cases = [
+        ("let b = 'B'; return (function() { eval('var b = 8'); function c() { return b } return c() })()", "8"),
+        ("let b = 'B'; return (() => { eval('var b = 8'); function c() { return () => b } return c()() })()", "8"),
+        ("let b = 'B'; return (function(q = 1) { eval('var b = 8'); function c() { return b } return c() })()", "8"),
+        ("let b = 'B'; return (function() { eval('var b = 8'); function c() { b = 3 } c(); return b })() + b", "3B"),
+        ("let b = 'B'; return (function() { eval('1'); function c() { return b } return c() })()", "B"),
+        ("let b = 'B'; return (function() { 'use strict'; eval('var b = 8'); function c() { return b } return c() })()", "B"),
+    ];
+    check(cases.into_iter());
+}

@@ -1503,12 +1503,11 @@ impl Executor<'_> {
     }
 
     /// What keeps an eval from declaring `name`, if anything does: the caller knows whether that is an error.
-    /// The names of a body, in the same context, are not in the way of an eval in its parameters.
-    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration, in_parameters: bool) -> Option<(ErrorKind, String)> {
+    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Option<(ErrorKind, String)> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                if !(in_parameters && s.kind == ContextKind::Function) && s.slot(name).is_some_and(|(_, n)| n.lexical) {
+                if s.slot(name).is_some_and(|(_, n)| n.lexical) {
                     return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
@@ -2291,10 +2290,10 @@ impl Executor<'_> {
                 let name = text(a, arg(0))?;
                 #[expect(clippy::cast_possible_truncation, reason = "a small integer the compiler wrote")]
                 let check = arg(1).as_number().and_then(|n| EvalDeclaration::try_from(n as i32).ok());
-                let (env, in_parameters) = (arg(2).as_context(), arg(3) == Value::Bool(true));
+                let env = arg(2).as_context();
                 match check {
                     Some(kind @ (EvalDeclaration::Hoisted | EvalDeclaration::HoistedGlobal)) => {
-                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function, in_parameters).is_none();
+                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function).is_none();
                         if free && kind == EvalDeclaration::Hoisted {
                             self.declare_eval(a, env, &name, None)?;
                         } else if free && a.context.global.get_own(a.mc, &name).is_none() {
@@ -2303,7 +2302,7 @@ impl Executor<'_> {
                         return Ok(free.into());
                     }
                     Some(kind) => {
-                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind, in_parameters) {
+                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind) {
                             return Err(a.throw(kind, &message));
                         }
                     }

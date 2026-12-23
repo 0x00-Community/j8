@@ -156,7 +156,7 @@ impl<'a> Compiler<'a, '_> {
 
     /// Declares `name`, or asks whether it can be when there is a `kind`. The answer is in the register.
     fn eval_var(&mut self, name: &str, kind: Option<EvalDeclaration>) -> Reg {
-        let args = self.temps(4);
+        let args = self.temps(3);
         self.string(args, name);
         match kind {
             Some(kind) => self.int(args.offset(1), kind.into()),
@@ -164,9 +164,7 @@ impl<'a> Compiler<'a, '_> {
         }
         let ctx = self.context();
         self.mov(args.offset(2), ctx);
-        let in_parameters = self.frame().eval_parameter_scope.is_some();
-        self.boolean(args.offset(3), in_parameters);
-        self.runtime(Runtime::DeclareEvalVar, args, 4);
+        self.runtime(Runtime::DeclareEvalVar, args, 3);
         args
     }
 

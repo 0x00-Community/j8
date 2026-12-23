@@ -13,6 +13,7 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn enter(&mut self, decls: &Decls<'a>, scope_type: ScopeType) -> Result<(), Error> {
         let func = self.frames.len() - 1;
         let mark = self.mark();
+        let dynamic = scope_type == ScopeType::FunctionScope && self.frame().dynamic;
         let mut slots = 0u32;
         let mut names = Names::default();
         let mut variables = Vec::new();
@@ -46,13 +47,15 @@ impl<'a> Compiler<'a, '_> {
         }
         let mut scope = None;
         let context = if slots > 0 {
-            let info = ScopeInfo { scope_type: Some(scope_type), variables, has_extension: false };
+            let info = ScopeInfo { scope_type: Some(scope_type), variables, has_extension: dynamic };
             let k = self.constant(Constant::Scope(info.clone()));
             scope = Some(k);
             let parent = self.context();
             let r = self.temp();
             if scope_type == ScopeType::FunctionScope {
-                self.frame().scope = Some(info);
+                if self.levels.last().is_none_or(|l| l.func != func) {
+                    self.frame().scope = Some(info);
+                }
                 self.op_n(Op::NewFunctionContext, r, parent, k);
             } else {
                 self.op_n(Op::NewBlockContext, r, parent, k);
@@ -63,7 +66,7 @@ impl<'a> Compiler<'a, '_> {
         };
         let bindings: Vec<Binding> = names.iter().map(|n| n.binding).collect();
         let locals = self.open_locals(&decls, &bindings);
-        self.levels.push(Level { func, names, context, scope, dynamic: false, mark, switch: false, locals });
+        self.levels.push(Level { func, names, context, scope, dynamic, mark, switch: false, locals });
         let hole = self.temp();
         let mut has_hole = false;
         for (d, &b) in decls.iter().zip(&bindings) {
