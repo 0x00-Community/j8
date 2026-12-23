@@ -501,6 +501,18 @@ fn the_room_callback_grants_room_for_wasm_memory() {
             assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
             assert_eq!(read(js, "result + ' ' + m.buffer.byteLength / 65536"), "RangeError 6400", "jit {jit}: 400 MiB of the 512, and not 200 more");
         });
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(Box::new(|room, want| if want <= 512 * MIB { want } else { room })));
+            let fill = wasm(
+                r#"(module (memory 1) (func (export "fill") (result i32)
+                    (loop $more (br_if $more (i32.and (i32.lt_u (memory.size) (i32.const 9600)) (i32.ne (memory.grow (i32.const 100)) (i32.const -1)))))
+                    (memory.size)))"#,
+            );
+            let text = format!("globalThis.pages = new WebAssembly.Instance(new WebAssembly.Module({fill})).exports.fill()");
+            assert!(run(js, &text).is_ok(), "jit {jit}");
+            let pages: usize = read(js, "String(pages)").parse().expect("a number");
+            assert!((400 * MIB..=512 * MIB).contains(&(pages << 16)), "jit {jit}: a module that grows its own memory gets the room too, and no more: {pages}");
+        });
     }
 }
 
