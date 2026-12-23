@@ -448,6 +448,11 @@ name = "collections"
 path = "tests/collections.rs"
 
 [[test]]
+name = "object_parts"
+path = "tests/object_parts.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "array_holes"
 path = "tests/array_holes.rs"
 

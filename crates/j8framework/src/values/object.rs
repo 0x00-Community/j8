@@ -9,7 +9,7 @@ use super::iterator::{IterKind, IteratorHelper, IteratorState};
 use super::primitive::{JsString, JsSymbol, RegExpData};
 use super::property::{Property, Slot};
 use crate::ValueKind;
-use crate::{CellMut, CellRef, Collect, GcCell, GcSlot, Mutation, ScopeLocal};
+use crate::{CellMut, CellRef, Collect, GcSlot, Held, Mutation, ScopeLocal};
 use crate::{Key, Value};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -178,16 +178,9 @@ impl<'scope> ObjectData<'scope> {
     pub fn ordinary(mc: &Mutation<'scope>, proto: Option<JsObject<'scope>>, capacity: usize) -> JsObject<'scope> {
         mc.alloc_shareable(Object {
             proto: GcSlot::from(proto),
-            call: GcSlot::default(),
-            props: crate::Props::with_capacity(mc, capacity),
-            elements: crate::ValueArray::default(),
-            class: crate::IsoCell::new(Class::ORDINARY | Class::PLAIN | Class::UNIT_ORDINARY),
-            non_extensible: crate::IsoCell::new(false),
-            length_readonly: crate::IsoCell::new(false),
-            flags: crate::IsoCell::new(0),
-            sparse_length: crate::IsoCell::new(0),
-            shape_root: crate::HandleSlot::default(),
-            data: GcCell::empty(),
+            extra: GcSlot::default(),
+            props: crate::Cells::with_capacity(mc, capacity),
+            elements: Object::marked(Class::ORDINARY | Class::PLAIN | Class::UNIT_ORDINARY),
         })
     }
 
@@ -196,20 +189,20 @@ impl<'scope> ObjectData<'scope> {
         let state = ObjectState { kind, symbols, privates };
         let unit = Class::unit(&state);
         let class = Class::of(&state.kind) | unit.unwrap_or(0) | if state.symbols.is_empty() { 0 } else { Class::SYMBOLS };
-        let call = Object::call_of(mc, &state.kind);
-        let o = mc.alloc_shareable(Object {
-            proto: GcSlot::from(proto),
-            call: GcSlot::from(call),
-            props: crate::Props::with_capacity(mc, capacity),
-            elements: crate::ValueArray::default(),
-            class: crate::IsoCell::new(class),
-            non_extensible: crate::IsoCell::new(non_extensible),
-            length_readonly: crate::IsoCell::new(length_readonly),
-            flags: crate::IsoCell::new(0),
-            sparse_length: crate::IsoCell::new(sparse_length),
-            shape_root: crate::HandleSlot::default(),
-            data: if unit.is_some() { GcCell::empty() } else { GcCell::new(mc, state) },
-        });
+        let fast = Fast::of(&state.kind);
+        let called = if matches!(fast, Fast::None) { 0 } else { Object::FLAG_FAST };
+        let (extra, flags) = match (unit, fast) {
+            (Some(_), Fast::None) => (None, 0),
+            (Some(_), fast) => (Some(Fast::bare(mc.alloc(fast))), called),
+            (None, fast) => (Some(fast.with(mc, Data { rare: GcSlot::default(), state: Held::new(mc, state) })), called | Object::FLAG_DATA),
+        };
+        let o = mc.alloc_shareable(Object { proto: GcSlot::from(proto), extra: GcSlot::from(extra), props: crate::Cells::with_capacity(mc, capacity), elements: Object::marked(class) });
+        o.elements.marks.non_extensible.set(non_extensible);
+        o.elements.marks.length_readonly.set(length_readonly);
+        o.mark(flags);
+        if sparse_length != 0 {
+            o.set_sparse_length(mc, sparse_length);
+        }
         if !elements.is_empty() {
             o.elements.replace(mc, &elements);
         }
@@ -270,13 +263,103 @@ impl fmt::Debug for ObjectState<'_> {
 #[collect(no_drop)]
 pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
 
-#[derive(Collect)]
+/// What machine code looks at to call an object, and the body of a regular expression.
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
 #[repr(C, u8)]
 enum Fast<'scope> {
     Closure(Closure<'scope>),
     Native(Native),
     RegExp(RegExpData<'scope>),
+    None,
 }
+
+impl<'scope> Fast<'scope> {
+    const NONE_TAG: u8 = 3;
+
+    /// Puts `rest` on the heap behind this, or behind the tag alone when it is `None`.
+    fn with<T: crate::Trace + 'scope>(self, mc: &Mutation<'scope>, rest: T) -> ScopeLocal<'scope, Bare> {
+        match self {
+            Self::None => Self::bare(mc.alloc(Side { fast: Bare(Self::NONE_TAG), rest })),
+            fast => Self::bare(mc.alloc(Side { fast, rest })),
+        }
+    }
+
+    fn bare<T>(p: ScopeLocal<'scope, T>) -> ScopeLocal<'scope, Bare> {
+        // SAFETY: what is asked of it starts with a tag, and the header before it says what is there
+        unsafe { crate::gc_from_raw(p.as_ptr().cast()) }
+    }
+
+    fn of(kind: &ObjectKind<'scope>) -> Self {
+        match kind {
+            ObjectKind::Function(c) => Self::Closure(*c),
+            ObjectKind::Native(n) => Self::Native(*n),
+            ObjectKind::RegExp(r) => Self::RegExp(*r),
+            _ => Self::None,
+        }
+    }
+}
+
+/// What `Object::extra` leads to when nothing is called: the tag of a [`Fast::None`] and no room for more.
+#[repr(C, align(8))]
+struct Bare(u8);
+
+// Written out so that `NO_EDGES` stays false: a slot of this type leads to more, which the collector is to look at
+unsafe impl crate::Trace for Bare {
+    fn trace(&self, _: &mut crate::Tracer<'_>) {}
+
+    fn relocate(&mut self, _: &mut crate::Tracer<'_>) {}
+}
+
+const _: () = assert!(!<Bare as crate::Trace>::NO_EDGES);
+
+/// What few objects have beside them. It starts with a [`Fast`] or, for less room, as one does, so that machine code reads all alike.
+#[repr(C)]
+struct Side<F, T> {
+    fast: F,
+    rest: T,
+}
+
+unsafe impl<F: crate::Trace, T: crate::Trace> crate::Trace for Side<F, T> {
+    fn trace(&self, t: &mut crate::Tracer<'_>) {
+        self.fast.trace(t);
+        self.rest.trace(t);
+    }
+
+    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        self.fast.relocate(t);
+        self.rest.relocate(t);
+    }
+}
+
+#[derive(Default, Collect)]
+#[collect(no_drop)]
+struct Rare<'scope> {
+    /// The shape that the objects whose prototype this is start from
+    shape_root: crate::HandleSlot<'scope, crate::Shape<'scope>>,
+    /// An array's length when its elements end before it, or how far indices go that are among the properties
+    sparse_length: crate::IsoCell<u32>,
+}
+
+impl Rare<'_> {
+    /// The same for another place.
+    fn again(&self) -> Self {
+        Self { shape_root: self.shape_root.get().into(), sparse_length: crate::IsoCell::new(self.sparse_length.get()) }
+    }
+}
+
+/// The state of an object of a kind that has one.
+#[derive(Collect)]
+struct Data<'scope> {
+    /// By itself, since the object may come to need it while its state is borrowed
+    rare: GcSlot<'scope, Side<Bare, Rare<'scope>>>,
+    state: Held<ObjectState<'scope>>,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Side<Bare, Rare<'static>>, rest) == size_of::<Bare>() && core::mem::offset_of!(Side<Fast<'static>, Rare<'static>>, rest) == size_of::<Fast<'static>>());
+    assert!(core::mem::offset_of!(Side<Bare, Data<'static>>, rest) == size_of::<Bare>() && core::mem::offset_of!(Side<Fast<'static>, Data<'static>>, rest) == size_of::<Fast<'static>>());
+};
 
 struct Class;
 
@@ -305,13 +388,13 @@ impl Class {
         }
     }
 
-    fn unit_state<'scope>(class: u8, fast: Option<&Fast<'scope>>) -> ObjectState<'scope> {
+    fn unit_state(class: u8, fast: Fast<'_>) -> ObjectState<'_> {
         let kind = match (class & Self::UNIT_MASK, fast) {
             (Self::UNIT_ERROR, _) => ObjectKind::Error(Vec::new()),
-            (Self::UNIT_DERIVED, Some(Fast::Closure(c))) => ObjectKind::Function(*c),
-            (Self::UNIT_DERIVED, Some(Fast::Native(n))) => ObjectKind::Native(*n),
-            (Self::UNIT_DERIVED, Some(Fast::RegExp(r))) => ObjectKind::RegExp(*r),
-            (Self::UNIT_DERIVED, None) => ObjectKind::Array,
+            (Self::UNIT_DERIVED, Fast::Closure(c)) => ObjectKind::Function(c),
+            (Self::UNIT_DERIVED, Fast::Native(n)) => ObjectKind::Native(n),
+            (Self::UNIT_DERIVED, Fast::RegExp(r)) => ObjectKind::RegExp(r),
+            (Self::UNIT_DERIVED, Fast::None) => ObjectKind::Array,
             _ => ObjectKind::Ordinary,
         };
         ObjectState { kind, ..ObjectState::default() }
@@ -331,20 +414,10 @@ impl Class {
 pub struct Object<'scope> {
     #[mutable(set = write_proto)]
     proto: Option<JsObject<'scope>>,
-    call: GcSlot<'scope, Fast<'scope>>,
-    props: crate::Props<'scope>,
+    /// A `Fast`, or a `Side` of a `Fast` (`FLAG_FAST`) or a `Bare` and a `Data` (`FLAG_DATA`) or a `Rare`
+    extra: GcSlot<'scope, Bare>,
+    props: crate::Cells<'scope>,
     elements: crate::ValueArray<'scope>,
-    shape_root: crate::HandleSlot<'scope, crate::Shape<'scope>>,
-    data: GcCell<'scope, ObjectState<'scope>>,
-    #[mutable]
-    sparse_length: u32,
-    class: crate::IsoCell<u8>,
-    #[mutable]
-    non_extensible: bool,
-    #[mutable]
-    length_readonly: bool,
-    #[mutable]
-    flags: u8,
 }
 
 // Everything on the heap leads back to an object, so this is where proving `Send` and `Sync` of any of it ends: left to the compiler, each proof walks
@@ -356,16 +429,14 @@ unsafe impl Sync for Object<'_> {}
 const _: () = {
     const fn shared<'scope, T: Send + Sync>(_: for<'o> fn(&'o Object<'scope>) -> &'o T) {}
     shared(|o| &o.proto);
-    shared(|o| &o.call);
+    shared(|o| &o.extra);
     shared(|o| &o.props);
     shared(|o| &o.elements);
-    shared(|o| &o.shape_root);
-    shared(|o| &o.data);
-    shared(|o| &o.sparse_length);
-    shared(|o| &o.class);
-    shared(|o| &o.non_extensible);
-    shared(|o| &o.length_readonly);
-    shared(|o| &o.flags);
+    const fn beside<'scope, T: Send + Sync>(_: for<'o> fn(&'o Rare<'scope>, &'o Data<'scope>) -> &'o T) {}
+    beside(|r, _| &r.shape_root);
+    beside(|r, _| &r.sparse_length);
+    beside(|_, d| &d.rare);
+    beside(|_, d| &d.state);
 };
 
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -380,46 +451,37 @@ unsafe impl paragc::Shared for Object<'_> {
     fn edges(map: &mut paragc::EdgeMap, at: u32) {
         use core::mem::offset_of;
         Self::field_edges(|o| &o.proto, map, at, offset_of!(Object<'static>, proto));
-        Self::field_edges(|o| &o.call, map, at, offset_of!(Object<'static>, call));
+        Self::field_edges(|o| &o.extra, map, at, offset_of!(Object<'static>, extra));
         Self::field_edges(|o| &o.props, map, at, offset_of!(Object<'static>, props));
         Self::field_edges(|o| &o.elements, map, at, offset_of!(Object<'static>, elements));
-        Self::field_edges(|o| &o.shape_root, map, at, offset_of!(Object<'static>, shape_root));
-        Self::field_edges(|o| &o.data, map, at, offset_of!(Object<'static>, data));
     }
 
     fn shareable(&self) -> bool {
-        let class = self.class.get();
+        let class = self.class();
         let unit = class & Class::UNIT_MASK;
         let plain = class & (Class::PLAIN | Class::CALLABLE | Class::SYMBOLS) == Class::PLAIN;
         let kind = (class & Class::ARRAY == 0 && unit == Class::UNIT_ORDINARY) || (class & Class::ARRAY != 0 && unit == Class::UNIT_DERIVED);
-        plain && kind && self.call.get().is_none() && !self.data.has_value() && !self.props.is_dict() && self.shape_root.get().is_none()
+        plain && kind && !self.in_dict() && self.extra.get().is_none()
     }
 }
 
 const _: () = assert!(!core::mem::needs_drop::<Object<'static>>(), "objects need no destructor: sweeping skips them");
 
-const _: () = assert!(core::mem::size_of::<Object<'static>>() == 200);
+const _: () = assert!(core::mem::size_of::<Object<'static>>() == 144);
 
 const _: () = assert!(core::mem::offset_of!(Object<'static>, proto) == 0);
 
-const _: () = assert!(core::mem::offset_of!(Object<'static>, elements) == 136);
+const _: () = assert!(core::mem::offset_of!(Object<'static>, elements) == 120);
 
-const _: () = assert!(core::mem::offset_of!(Object<'static>, sparse_length) == 192);
-
-const _: () = assert!(core::mem::offset_of!(Object<'static>, class) == 196);
-
-const _: () = assert!(core::mem::offset_of!(Object<'static>, non_extensible) == 197);
-
-const _: () = assert!(core::mem::offset_of!(Object<'static>, length_readonly) == 198);
-
-const _: () = assert!(core::mem::offset_of!(Object<'static>, flags) == 199);
-
-const _: () = assert!(Class::ARRAY == 1, "compiled code tests the array bit as bit 32 of the word at the sparse length");
+const _: () = assert!(Class::ARRAY == 1, "compiled code tests the array bit as bit 32 of the word at the length");
 
 impl fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.props.entries().into_iter().map(|(k, _)| k)).finish()?;
-        fmt::Debug::fmt(&self.data, f)
+        f.debug_list().entries(self.props().entries().into_iter().map(|(k, _)| k)).finish()?;
+        match self.try_borrow() {
+            Some(o) => fmt::Debug::fmt(&*o, f),
+            None => f.write_str("<borrowed>"),
+        }
     }
 }
 
@@ -437,7 +499,7 @@ impl<'scope> Deref for ObjRef<'_, 'scope> {
     type Target = ObjectState<'scope>;
 
     fn deref(&self) -> &ObjectState<'scope> {
-        match self.data.get_or_init(|| self.obj.state_ref()) {
+        match self.data.get_or_init(|| self.obj.state_ref().expect("object state already mutably borrowed")) {
             StateRef::Cell(c) => c,
             StateRef::Unit(u) => u,
         }
@@ -452,10 +514,7 @@ pub struct ObjMut<'a, 'scope> {
 
 impl<'scope> ObjMut<'_, 'scope> {
     fn cell(&self) -> &CellMut<'_, ObjectState<'scope>> {
-        self.data.get_or_init(|| {
-            let (class, fast) = (self.obj.class(), self.obj.fast());
-            self.obj.data.try_borrow_mut_or(self.mc, || Class::unit_state(class, fast)).expect("object state already borrowed")
-        })
+        self.data.get_or_init(|| self.obj.state_mut(self.mc).expect("object state already borrowed"))
     }
 }
 
@@ -479,15 +538,13 @@ impl Drop for ObjMut<'_, '_> {
         if let Some(d) = self.data.take() {
             let old = self.obj.class();
             let new = Class::of(&d.kind) | (old & Class::WIDE) | if d.symbols.is_empty() { 0 } else { Class::SYMBOLS };
-            self.obj.class.set(new);
+            self.obj.elements.marks.class.set(new);
             if (old ^ new) & !(Class::WIDE | Class::SYMBOLS) != 0 {
                 self.obj.bump_if_watched();
             }
-            let call = Object::call_of(self.mc, &d.kind);
+            let fast = Fast::of(&d.kind);
             drop(d);
-            if call.is_some() || self.obj.call.get().is_some() {
-                self.obj.call.set(self.mc.gc_scope(), call);
-            }
+            self.obj.set_fast(self.mc, fast);
         }
     }
 }
@@ -557,9 +614,8 @@ impl<'scope> ObjMut<'_, 'scope> {
 
 impl<'scope> Object<'scope> {
     pub(crate) const PROTO_OFFSET: usize = core::mem::offset_of!(Object<'static>, proto);
-    pub(crate) const CALL_OFFSET: usize = core::mem::offset_of!(Object<'static>, call);
+    pub(crate) const CALL_OFFSET: usize = core::mem::offset_of!(Object<'static>, extra);
     pub(crate) const PROPS_OFFSET: usize = core::mem::offset_of!(Object<'static>, props);
-    pub(crate) const CLASS_OFFSET: usize = core::mem::offset_of!(Object<'static>, class);
     pub(crate) const PLAIN_BIT: u8 = Class::PLAIN;
     pub(crate) const ARRAY_BIT: u8 = Class::ARRAY;
     pub const FAST_NATIVE_TAG: u8 = 1;
@@ -571,35 +627,103 @@ impl<'scope> Object<'scope> {
 
     pub fn try_borrow(&self) -> Option<ObjRef<'_, 'scope>> {
         let r = self.borrow();
-        let d = if self.data.has_value() { StateRef::Cell(self.data.try_borrow()?) } else { StateRef::Unit(core::mem::ManuallyDrop::new(Class::unit_state(self.class(), self.fast()))) };
-        let _ = r.data.set(d);
+        let _ = r.data.set(self.state_ref()?);
         Some(r)
     }
 
-    fn state_ref(&self) -> StateRef<'_, 'scope> {
-        if self.data.has_value() { StateRef::Cell(self.data.borrow()) } else { StateRef::Unit(core::mem::ManuallyDrop::new(Class::unit_state(self.class(), self.fast()))) }
+    fn state_ref(&self) -> Option<StateRef<'_, 'scope>> {
+        match self.data() {
+            Some(data) => data.state.try_borrow().map(StateRef::Cell),
+            None => Some(StateRef::Unit(core::mem::ManuallyDrop::new(Class::unit_state(self.class(), self.fast())))),
+        }
+    }
+
+    fn state_mut(&self, mc: &Mutation<'scope>) -> Option<CellMut<'_, ObjectState<'scope>>> {
+        let (state, rare) = match self.data() {
+            Some(data) if data.state.is_current(mc) => return data.state.try_borrow_mut(mc),
+            Some(data) => (data.state.renew(mc)?, data.rare.get()),
+            None => (Held::new(mc, Class::unit_state(self.class(), self.fast())), self.rare().map(|r| mc.alloc(Side { fast: Bare(Fast::NONE_TAG), rest: r.again() }))),
+        };
+        self.extra.set(mc.gc_scope(), Some(self.fast().with(mc, Data { rare: GcSlot::from(rare), state })));
+        self.mark(Self::FLAG_DATA);
+        self.data()?.state.try_borrow_mut(mc)
+    }
+
+    /// Makes `fast` what is called, once the state was written that says so.
+    fn set_fast(&self, mc: &Mutation<'scope>, fast: Fast<'scope>) {
+        let Some(p) = self.extra.get() else { return };
+        if self.flags() & Self::FLAG_FAST != 0 {
+            // SAFETY: the flag says that there is a `Fast`. It is of this generation as the state beside it is, so no collection looks at it, and nothing keeps a reference
+            unsafe { p.as_ptr().cast_mut().cast::<Fast<'scope>>().write(fast) };
+        } else if !matches!(fast, Fast::None)
+            && let Some(data) = self.data()
+            && let Some(state) = data.state.renew(mc)
+        {
+            self.extra.set(mc.gc_scope(), Some(fast.with(mc, Data { rare: GcSlot::from(data.rare.get()), state })));
+            self.mark(Self::FLAG_FAST);
+        }
+    }
+
+    /// What is behind the `Fast` or `Bare` at the start of `extra`.
+    ///
+    /// # Safety
+    /// There is a `T`.
+    #[inline]
+    unsafe fn beside<T>(&self) -> Option<&'scope T> {
+        let at = if self.flags() & Self::FLAG_FAST == 0 { size_of::<Bare>() } else { size_of::<Fast<'scope>>() };
+        self.extra.get().map(|p| unsafe { &*p.as_ptr().byte_add(at).cast::<T>() })
+    }
+
+    #[inline]
+    fn data(&self) -> Option<&'scope Data<'scope>> {
+        // SAFETY: the flag says so
+        if self.has_data() { unsafe { self.beside() } } else { None }
+    }
+
+    #[inline]
+    fn rare(&self) -> Option<&'scope Rare<'scope>> {
+        if self.flags() & Self::FLAG_RARE == 0 {
+            return None;
+        }
+        match self.data() {
+            Some(data) => data.rare.get().map(|r| &r.get().rest),
+            // SAFETY: the flag says so
+            None => unsafe { self.beside() },
+        }
+    }
+
+    fn rare_or_new(&self, mc: &Mutation<'scope>) -> &'scope Rare<'scope> {
+        if self.flags() & Self::FLAG_RARE == 0 {
+            match self.data() {
+                Some(data) => data.rare.set(mc.gc_scope(), Some(mc.alloc(Side { fast: Bare(Fast::NONE_TAG), rest: Rare::default() }))),
+                None => self.extra.set(mc.gc_scope(), Some(self.fast().with(mc, Rare::default()))),
+            }
+            self.mark(Self::FLAG_RARE);
+        }
+        self.rare().expect("just made")
     }
 
     pub fn borrow_mut<'a>(&'a self, mc: &'a Mutation<'scope>) -> ObjMut<'a, 'scope> {
         ObjMut { obj: self, mc, data: core::cell::OnceCell::new() }
     }
 
-    fn call_of(mc: &Mutation<'scope>, kind: &ObjectKind<'scope>) -> Option<ScopeLocal<'scope, Fast<'scope>>> {
-        match kind {
-            ObjectKind::Function(c) => Some(mc.alloc(Fast::Closure(*c))),
-            ObjectKind::Native(n) => Some(mc.alloc(Fast::Native(*n))),
-            ObjectKind::RegExp(r) => Some(mc.alloc(Fast::RegExp(*r))),
-            _ => None,
-        }
+    #[inline]
+    fn fast(&self) -> Fast<'scope> {
+        self.fast_ref().map_or(Fast::None, |f| *f)
     }
 
-    fn fast(&self) -> Option<&'scope Fast<'scope>> {
-        self.call.get().map(ScopeLocal::get)
+    #[inline]
+    fn fast_ref(&self) -> Option<&'scope Fast<'scope>> {
+        if self.flags() & Self::FLAG_FAST == 0 {
+            return None;
+        }
+        // SAFETY: the flag says so
+        self.extra.get().map(|p| unsafe { &*p.as_ptr().cast() })
     }
 
     #[inline]
     pub fn native(&self) -> Option<Native> {
-        match self.fast()? {
+        match self.fast_ref()? {
             Fast::Native(n) => Some(*n),
             _ => None,
         }
@@ -607,7 +731,7 @@ impl<'scope> Object<'scope> {
 
     #[inline]
     pub fn regexp(&self) -> Option<RegExpData<'scope>> {
-        match self.fast()? {
+        match self.fast_ref()? {
             Fast::RegExp(r) => Some(*r),
             _ => None,
         }
@@ -620,7 +744,7 @@ impl<'scope> Object<'scope> {
 
     #[inline]
     pub fn closure(&self) -> Option<Closure<'scope>> {
-        match self.fast()? {
+        match self.fast_ref()? {
             Fast::Closure(c) => Some(*c),
             _ => None,
         }
@@ -632,8 +756,22 @@ impl<'scope> Object<'scope> {
     }
 
     #[inline]
-    pub fn props(&self) -> &crate::Props<'scope> {
+    pub fn props(&self) -> crate::Props<'_, 'scope> {
+        crate::Props(self)
+    }
+
+    #[inline]
+    pub(crate) fn cells(&self) -> &crate::Cells<'scope> {
         &self.props
+    }
+
+    #[inline]
+    pub(crate) fn in_dict(&self) -> bool {
+        self.flags() & Self::FLAG_DICT != 0
+    }
+
+    pub(crate) fn enter_dict(&self) {
+        self.mark(Self::FLAG_DICT);
     }
 
     #[inline]
@@ -641,10 +779,63 @@ impl<'scope> Object<'scope> {
         &self.elements
     }
 
-    pub(crate) const FLAG_DIGIT: u8 = 1;
-    pub(crate) const FLAG_WATCHED: u8 = 2;
-    pub(crate) const SPARSE_OFFSET: usize = core::mem::offset_of!(Object<'static>, sparse_length);
+    const FLAG_DIGIT: u8 = 1;
+    const FLAG_WATCHED: u8 = 2;
+    const FLAG_FAST: u8 = 4;
+    const FLAG_DATA: u8 = 8;
+    pub(crate) const FLAG_DICT: u8 = 16;
+    const FLAG_SPARSE: u8 = 32;
+    const FLAG_RARE: u8 = 64;
     pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
+
+    fn marked(class: u8) -> crate::ValueArray<'scope> {
+        let elements = crate::ValueArray::default();
+        elements.marks.class.set(class);
+        elements
+    }
+
+    fn flags(&self) -> u8 {
+        self.elements.marks.flags.get()
+    }
+
+    fn mark(&self, flags: u8) {
+        self.elements.marks.flags.set(self.flags() | flags);
+    }
+
+    #[inline]
+    pub fn non_extensible(&self) -> bool {
+        self.elements.marks.non_extensible.get()
+    }
+
+    pub fn set_non_extensible(&self, v: bool) {
+        self.elements.marks.non_extensible.set(v);
+    }
+
+    #[inline]
+    pub fn length_readonly(&self) -> bool {
+        self.elements.marks.length_readonly.get()
+    }
+
+    pub fn set_length_readonly(&self, v: bool) {
+        self.elements.marks.length_readonly.set(v);
+    }
+
+    #[inline]
+    pub fn sparse_length(&self) -> u32 {
+        if self.flags() & Self::FLAG_SPARSE == 0 { 0 } else { self.rare().map_or(0, |r| r.sparse_length.get()) }
+    }
+
+    fn set_sparse_length(&self, mc: &Mutation<'scope>, n: u32) {
+        let old = self.sparse_length();
+        if n == old {
+            return;
+        }
+        self.rare_or_new(mc).sparse_length.set(n);
+        self.elements.marks.flags.set(self.flags() & !Self::FLAG_SPARSE | if n == 0 { 0 } else { Self::FLAG_SPARSE });
+        if (old == 0) != (n == 0) {
+            self.bump_if_watched();
+        }
+    }
 
     pub(crate) fn digit_keys(&self) -> bool {
         self.flags() & Self::FLAG_DIGIT != 0
@@ -655,12 +846,12 @@ impl<'scope> Object<'scope> {
     }
 
     pub(crate) fn mark_watched(&self) {
-        self.flags.set(self.flags() | Self::FLAG_WATCHED);
+        self.mark(Self::FLAG_WATCHED);
     }
 
     fn note_digit(&self) {
         if self.flags() & Self::FLAG_DIGIT == 0 {
-            self.flags.set(self.flags() | Self::FLAG_DIGIT);
+            self.mark(Self::FLAG_DIGIT);
             self.bump_if_watched();
         }
     }
@@ -677,7 +868,7 @@ impl<'scope> Object<'scope> {
     }
 
     fn class(&self) -> u8 {
-        self.class.get()
+        self.elements.marks.class.get()
     }
 
     #[inline]
@@ -704,17 +895,11 @@ impl<'scope> Object<'scope> {
     /// Whether it is of a kind that has data of its own, as one made of a primitive is.
     #[inline]
     pub(crate) fn has_data(&self) -> bool {
-        self.data.has_value()
+        self.flags() & Self::FLAG_DATA != 0
     }
 
-    fn raise_sparse_length(&self, n: u32) {
-        let old = self.sparse_length.get();
-        if n > old {
-            self.sparse_length.set(n);
-            if old == 0 {
-                self.bump_if_watched();
-            }
-        }
+    fn raise_sparse_length(&self, mc: &Mutation<'scope>, n: u32) {
+        self.set_sparse_length(mc, self.sparse_length().max(n));
     }
 
     pub fn array_length(&self) -> Option<u32> {
@@ -786,7 +971,7 @@ impl<'scope> Object<'scope> {
         for (i, v) in (from..).zip(moved) {
             self.push_prop(mc, &alloc::format!("{i}"), Property::data(v));
         }
-        self.raise_sparse_length(u32::try_from(n).unwrap_or(u32::MAX));
+        self.raise_sparse_length(mc, u32::try_from(n).unwrap_or(u32::MAX));
     }
 
     /// The indices from `n` on that may be stored as properties, when they are few: each is looked up and removed by itself.
@@ -799,8 +984,8 @@ impl<'scope> Object<'scope> {
     /// The highest index from `n` on whose property cannot be deleted.
     pub fn last_fixed_index(&self, n: u32) -> Option<u32> {
         match self.few_indices(n) {
-            Some(mut lost) => lost.rfind(|i| self.position(&alloc::format!("{i}")).is_some_and(|at| !self.props.attrs(at).configurable())),
-            None => self.props.entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| crate::index_of_str(&k)).filter(|&i| i >= n).max(),
+            Some(mut lost) => lost.rfind(|i| self.position(&alloc::format!("{i}")).is_some_and(|at| !self.props().attrs(at).configurable())),
+            None => self.props().entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| crate::index_of_str(&k)).filter(|&i| i >= n).max(),
         }
     }
 
@@ -811,22 +996,17 @@ impl<'scope> Object<'scope> {
         let len = n as usize;
         self.elements.truncate(mc, len);
         let dense = self.elements.len();
-        let prev = self.sparse_length();
         // Growing leaves every element where it is: only what a shorter array loses is looked for
         if let Some(lost) = self.few_indices(n) {
             for i in lost.rev() {
                 if let Some(at) = self.position(&alloc::format!("{i}")) {
-                    self.props.remove(mc, at, self.is_wide());
+                    self.props().remove(mc, at);
                 }
             }
         } else {
-            self.props.retain(mc, |k| crate::index_of_str(k).is_none_or(|i| i < n));
+            self.props().retain(mc, |k| crate::index_of_str(k).is_none_or(|i| i < n));
         }
-        let next = if len > dense { n } else { 0 };
-        self.sparse_length.set(next);
-        if (prev == 0) != (next == 0) {
-            self.bump_if_watched();
-        }
+        self.set_sparse_length(mc, if len > dense { n } else { 0 });
     }
 
     pub(crate) fn own_str(&self, mc: &Mutation<'scope>, k: &str) -> Option<Property<'scope>> {
@@ -848,10 +1028,10 @@ impl<'scope> Object<'scope> {
     }
 
     fn put_str(&self, mc: &Mutation<'scope>, k: &str, value: Value<'scope>) -> Option<bool> {
-        match self.props.position(k) {
-            Some(i) => match (self.props.attrs(i).writable(), self.props.slot(i)) {
+        match self.props().position(k) {
+            Some(i) => match (self.props().attrs(i).writable(), self.props().slot(i)) {
                 (true, Slot::Data(_)) => {
-                    self.props.set_slot(mc, i, Slot::Data(value));
+                    self.props().set_slot(mc, i, Slot::Data(value));
                     Some(true)
                 }
                 (false, Slot::Data(_)) => Some(false),
@@ -880,7 +1060,7 @@ impl<'scope> Object<'scope> {
         }
         self.define(mc, k, prop);
         if let Some(i) = index {
-            self.raise_sparse_length(i.saturating_add(1));
+            self.raise_sparse_length(mc, i.saturating_add(1));
         }
     }
 
@@ -892,7 +1072,7 @@ impl<'scope> Object<'scope> {
             self.spill(mc, i as usize);
         }
         if let Some(i) = self.position(k) {
-            self.props.remove(mc, i, self.is_wide());
+            self.props().remove(mc, i);
         }
     }
 
@@ -902,20 +1082,20 @@ impl<'scope> Object<'scope> {
             && let Some(l) = v.as_lazy()
         {
             let v = l.resolve(self, mc);
-            self.props.set_slot(mc, i, Slot::Data(v));
+            self.props().set_slot(mc, i, Slot::Data(v));
             p.slot = Slot::Data(v);
         }
         p
     }
 
     pub fn set_at(&self, mc: &Mutation<'scope>, at: usize, value: Value<'scope>) {
-        if at < self.props.len() {
-            self.props.set_slot(mc, at, Slot::Data(value));
+        if at < self.props().len() {
+            self.props().set_slot(mc, at, Slot::Data(value));
         }
     }
 
     pub fn position(&self, key: &str) -> Option<usize> {
-        self.props.position(key)
+        self.props().position(key)
     }
 
     fn push_prop(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>) {
@@ -923,24 +1103,25 @@ impl<'scope> Object<'scope> {
             self.note_digit();
         }
         let proto = self.proto();
-        self.props.push(mc, key, prop, self.is_wide(), || proto.map(|p| p.get().root_shape(mc)));
+        self.props().push(mc, key, prop, || proto.map(|p| p.get().root_shape(mc)));
     }
 
-    fn is_wide(&self) -> bool {
+    pub(crate) fn is_wide(&self) -> bool {
         self.class() & Class::WIDE != 0
     }
 
     /// The object keeps a shape however many properties it gets (up to `MAX_WIDE` when one is removed or redefined).
     pub fn widen(&self) {
-        self.class.set(self.class.get() | Class::WIDE);
+        self.elements.marks.class.set(self.class() | Class::WIDE);
     }
 
     pub(crate) fn root_shape(&self, mc: &Mutation<'scope>) -> crate::ShapeRef<'scope> {
-        match self.shape_root.get() {
+        let root = &self.rare_or_new(mc).shape_root;
+        match root.get() {
             Some(h) => h,
             None => {
                 let h = crate::Shape::empty(mc);
-                self.shape_root.set(Some(h));
+                root.set(Some(h));
                 h
             }
         }
@@ -950,14 +1131,14 @@ impl<'scope> Object<'scope> {
         if to.digit_keys() {
             self.note_digit();
         }
-        self.props.push_to(mc, to, slot);
+        self.props().push_to(mc, to, slot);
     }
 
     pub fn fill(&self, mc: &Mutation<'scope>, to: crate::ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
         if to.digit_keys() {
             self.note_digit();
         }
-        self.props.fill(mc, to, slots);
+        self.props().fill(mc, to, slots);
     }
 
     pub fn share_regexp(mc: &Mutation<'scope>, data: RegExpData<'scope>) -> RegExpShared<'scope> {
@@ -971,23 +1152,13 @@ impl<'scope> Object<'scope> {
         };
         let state = ObjectState { kind: ObjectKind::RegExp(data), ..ObjectState::default() };
         let class = Class::of(&state.kind) | Class::unit(&state).unwrap_or(0);
-        mc.alloc_shareable(Object {
-            proto: GcSlot::from(Some(proto)),
-            call: GcSlot::from(Some(shared.0)),
-            props: crate::Props::default(),
-            elements: crate::ValueArray::default(),
-            class: crate::IsoCell::new(class),
-            non_extensible: crate::IsoCell::new(false),
-            length_readonly: crate::IsoCell::new(false),
-            flags: crate::IsoCell::new(0),
-            sparse_length: crate::IsoCell::new(0),
-            shape_root: paragc::HandleSlot::default(),
-            data: GcCell::empty(),
-        })
+        let o = mc.alloc_shareable(Object { proto: GcSlot::from(Some(proto)), extra: GcSlot::from(Some(Fast::bare(shared.0))), props: crate::Cells::default(), elements: Object::marked(class) });
+        o.mark(Self::FLAG_FAST);
+        o
     }
 
     pub fn get_own(&self, mc: &Mutation<'scope>, key: &str) -> Option<Property<'scope>> {
-        self.props.lookup(key).map(|(i, p)| self.resolved(mc, i, p))
+        self.props().lookup(key).map(|(i, p)| self.resolved(mc, i, p))
     }
 
     pub fn own(&self, mc: &Mutation<'scope>, key: &str) -> Option<Value<'scope>> {
@@ -997,8 +1168,8 @@ impl<'scope> Object<'scope> {
     pub fn set(&self, mc: &Mutation<'scope>, key: &str, value: Value<'scope>) {
         match self.position(key) {
             Some(i) => {
-                if self.props.attrs(i).writable() {
-                    self.props.set_slot(mc, i, Slot::Data(value));
+                if self.props().attrs(i).writable() {
+                    self.props().set_slot(mc, i, Slot::Data(value));
                 }
             }
             None => self.push_prop(mc, key, Property::data(value)),
@@ -1007,15 +1178,15 @@ impl<'scope> Object<'scope> {
 
     pub fn define(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>) {
         match self.position(key) {
-            Some(i) => self.props.replace(mc, i, prop, self.is_wide()),
+            Some(i) => self.props().replace(mc, i, prop),
             None => self.push_prop(mc, key, prop),
         }
     }
 
     pub fn remove(&self, mc: &Mutation<'scope>, key: &str) -> bool {
         match self.position(key) {
-            Some(i) if self.props.attrs(i).configurable() => {
-                self.props.remove(mc, i, self.is_wide());
+            Some(i) if self.props().attrs(i).configurable() => {
+                self.props().remove(mc, i);
                 true
             }
             Some(_) => false,

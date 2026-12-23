@@ -905,7 +905,7 @@ impl Js {
             let v = Self::extern_value(a, realm, ext);
             o.define(a.mc, &e.name, Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
-        o.set_non_extensible(a.mc, true);
+        o.set_non_extensible(true);
         o
     }
 
@@ -1185,7 +1185,7 @@ impl Js {
                     let mc = a.mc;
                     Self::cached(a, o.js(), || {
                         let x = Self::wrap(mc, Kind::Object, w, None, &[], None);
-                        x.set_non_extensible(mc, true);
+                        x.set_non_extensible(true);
                         x
                     })
                 }

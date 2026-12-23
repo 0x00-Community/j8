@@ -547,8 +547,10 @@ impl<'g, 'c> Lower<'g, 'c> {
                 let exotic = self.icmp32(ICmpPredicate::Eq, plain, 0);
                 self.exit_if(exotic, *fs, Reason::Shape);
                 if shape.is_none() {
-                    let d = self.load(p, Layout::OBJECT_DICT, Ty::I64)?;
-                    let has = self.icmp64(ICmpPredicate::Ne, d, 0);
+                    let flags = self.byte(p, Layout::OBJECT_FLAGS)?;
+                    let bit = self.int(Rep::I32, Layout::OBJECT_DICT_BIT.into());
+                    let dict = self.unit.binary(Binary::And, flags, bit);
+                    let has = self.icmp32(ICmpPredicate::Ne, dict, 0);
                     self.exit_if(has, *fs, Reason::Shape);
                 }
             }
