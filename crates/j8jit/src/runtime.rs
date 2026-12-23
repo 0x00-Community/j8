@@ -514,7 +514,12 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
             Some(other) => return ctx.fail(other),
             None => None,
         };
-        return match exe.resume_frames(a, frames, thrown) {
+        let r = exe.resume_frames(a, frames, thrown);
+        if d.reason == Reason::Poll || a.stop.is_set() {
+            // What these frames could not serve is for the caller's next poll, which the budget granted here would put off
+            ctx.poll_soon();
+        }
+        return match r {
             Ok(v) => v.bits(),
             Err(err) => ctx.fail(err),
         };

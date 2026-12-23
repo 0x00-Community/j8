@@ -811,8 +811,10 @@ struct RawFrame<'e> {
 
 impl Drop for RawFrame<'_> {
     fn drop(&mut self) {
-        self.raw.set(self.raw.get() - 1);
-        if self.deferred.take() {
+        let left = self.raw.get() - 1;
+        self.raw.set(left);
+        // Only code that nothing else is raw around can leave for the collection: asked for any deeper, it would stop each call there in vain
+        if left <= 1 && self.deferred.take() {
             self.stop.request_collect();
         }
     }
