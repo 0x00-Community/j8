@@ -168,6 +168,8 @@ pub struct Context<'scope> {
     pub zones: Cow<'scope, crate::Static<Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
+    /// The constructors of `Intl`.
+    pub services: Cow<'scope, Vec<JsObject<'scope>>>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
     pub host: Cow<'scope, Option<JsObject<'scope>>>,
     /// The embedder's word (`Scope::realm_host`).
@@ -367,6 +369,7 @@ impl<'scope> Context<'scope> {
             zones: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             builtin_nexts: Cow::new(mc, [None, None]),
+            services: Cow::new(mc, Vec::new()),
             host: Cow::new(mc, None),
             host_word: AtomicU64::new(0),
             indexed_cache: AtomicU64::new(0),

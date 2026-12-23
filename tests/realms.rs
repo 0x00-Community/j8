@@ -263,6 +263,11 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "true",
     ),
     (
+        "a service of Intl takes its fallback prototype from the realm of new.target",
+        &["var r = createRealm(); var C = new r.Function(); C.prototype = null; ['Collator', 'NumberFormat', 'PluralRules'].every(k => { var o = Object.getPrototypeOf(Reflect.construct(Intl[k], [], C)); return o === r.Intl[k].prototype && Object.getPrototypeOf(new Intl[k]()) === Intl[k].prototype })"],
+        "true",
+    ),
+    (
         "the caller of a function is found from a native",
         &["function post() { return caller() } var r = createRealm(); var fromChild = r.eval('(function (p) { return p() })')(post); [fromChild, post(), (() => post())()].join()"],
         "1,0,0",

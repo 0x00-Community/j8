@@ -67,6 +67,9 @@ impl<'scope> Installer<'_, 'scope> {
         ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());
         self.set(intl, name, ctor.into());
+        let mut services = a.services.get().clone();
+        services.push(ctor);
+        a.services.set(self.mc, services);
         if let Some(supported) = supported {
             self.method(ctor, "supportedLocalesOf", supported, 1);
         }

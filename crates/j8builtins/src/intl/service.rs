@@ -78,12 +78,18 @@ impl<'scope> Hosted<'scope> {
     }
 
     pub(crate) fn proto(a: &Scope<'scope, '_>, ctor: JsObject<'scope>, this: Value<'scope>) -> JsObject<'scope> {
-        let intrinsic = Self::slot(ctor, PROTO_SLOT).and_then(Value::as_object).unwrap_or(a.context.object_proto);
-        let given = this.as_object().and_then(|o| o.proto());
-        let explicit = a.new_target.as_object().and_then(|t| t.own(a.mc, "prototype")).and_then(Value::as_object);
-        match given {
-            Some(p) if a.new_target.as_object().is_some() && (!ScopeLocal::ptr_eq(p, a.context.object_proto) || explicit.is_some()) => p,
-            _ => intrinsic,
+        let target = a.new_target.as_object();
+        let home = target.and_then(|t| a.function_realm(t).ok()).map_or(a.context, |realm| a.realm_or_running(realm));
+        let explicit = target.and_then(|t| t.own(a.mc, "prototype")).and_then(Value::as_object);
+        match this.as_object().and_then(|o| o.proto()) {
+            Some(p) if target.is_some() && (!ScopeLocal::ptr_eq(p, home.object_proto) || explicit.is_some()) => p,
+            _ => {
+                // The same constructor of the realm of `new.target`
+                let f =
+                    |o: JsObject<'scope>| matches!(&o.borrow().kind, ObjectKind::NativeClosure(c) if matches!(&ctor.borrow().kind, ObjectKind::NativeClosure(d) if core::ptr::fn_addr_eq(c.f, d.f)));
+                let same = home.services.get().iter().copied().find(|&o| f(o)).unwrap_or(ctor);
+                Self::slot(same, PROTO_SLOT).and_then(Value::as_object).unwrap_or(home.object_proto)
+            }
         }
     }
 
