@@ -80,6 +80,18 @@ impl Door {
     }
 }
 
+/// Held around what may panic on a door's thread. The frame it is in unwinds before those that hold the answers, so whoever hears that the thread
+/// has shut down finds the door marked.
+struct Serving<'a>(&'a Door);
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.gone.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Doors(SegVec<Arc<Door>>);
 
@@ -414,7 +426,9 @@ impl<'p> ITask<'p> for JsTask<'p> {
     fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, quota: &mut Quota) -> Flow {
         let js = Arc::clone(&self.js);
         let st = unsafe { js.state() };
-        if st.bell.stays_paused() || st.engine.has_to_wait(&st.isolate) {
+        let bell = Arc::clone(&st.bell);
+        let _serving = Serving(bell.door());
+        if bell.stays_paused() || st.engine.has_to_wait(&st.isolate) {
             quota.spend(quota.left());
             return Flow::Yield;
         }
@@ -468,6 +482,8 @@ impl<'p> ITask<'p> for PollTask<'p> {
 
     fn exec(&mut self, poll: &mut dyn ITaskPoll<'p>, _: &mut Quota) -> Flow {
         let st = unsafe { self.js.state() };
+        let bell = Arc::clone(&st.bell);
+        let _serving = Serving(bell.door());
         let Some(Some(p)) = st.pending.get_mut(self.job) else { return Flow::Done };
         let ready = p.future.as_mut().poll(&mut Context::from_waker(&p.waker));
         if let Poll::Ready(settle) = ready
@@ -701,7 +717,11 @@ impl<'p> Set<'p> {
         let (reply, rx) = Reply::new();
         let with: WithLane<'_, 'p> = Box::new(move |l| {
             // `f` borrows from who waits, and is gone before the answer also when this never runs: what is captured first is dropped first.
-            let r = f(l);
+            let bell = Arc::clone(&l.bell);
+            let r = {
+                let _serving = Serving(bell.door());
+                f(l)
+            };
             reply.send(r);
         });
         let with = unsafe { core::mem::transmute::<WithLane<'_, 'p>, WithLane<'p, 'p>>(with) };
@@ -1219,9 +1239,14 @@ impl<'p> EventLoopSet<'_, 'p> {
         let platform = self.set.platform;
         let interrupts = Arc::clone(&engine.interrupts);
         let make: OnThread<'_, 'p> = Box::new(move |s| {
-            let lane = Lane::new(platform, engine, intrinsics, &s.set.doors, s.me, params);
-            let submitted = Arc::clone(&lane.submitted);
-            reply.send((s.insert(lane), submitted));
+            let set = Arc::clone(&s.set);
+            let made = {
+                let _serving = Serving(set.doors.get(s.me));
+                let lane = Lane::new(platform, engine, intrinsics, &set.doors, s.me, params);
+                let submitted = Arc::clone(&lane.submitted);
+                (s.insert(lane), submitted)
+            };
+            reply.send(made);
         });
         let make = unsafe { core::mem::transmute::<OnThread<'_, 'p>, OnThread<'p, 'p>>(make) };
         self.set.port(home).send(Msg::Spawn(make));

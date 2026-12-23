@@ -647,21 +647,40 @@ fn nothing_waits_for_a_loop_whose_thread_panicked() {
     }
 }
 
-#[test]
-fn a_panic_leaves_the_loops_of_other_threads_alone() {
+/// Has something panic on the thread of a loop, and waits for it.
+type Break = fn(&EventLoop<'_>);
+
+/// Whether the other thread's loop and new ones answer once whoever waited knows that the first thread is gone.
+fn the_rest_after(name: &str, end: Break) {
     let platform = DefaultPlatform::default();
     let (tell, told) = std::sync::mpsc::channel();
-    let ended = std::panic::catch_unwind(|| {
+    // It has `tell`, so that nobody listens for good when it panics elsewhere
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         EventLoopSet::scope(&platform, NonZeroUsize::new(2).expect("two"), |set| {
             let loops: Vec<_> = (0..2).map(|_| set.spawn(Executor::default(), &Builtins)).collect();
             assert_ne!(loops[0].thread(), loops[1].thread());
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loops[0].enter(|_| panic!("on the first thread")))).expect_err("the panic is passed on");
-            let sum = |js: &EventLoop<'_>| js.eval(&Source { text: "let s = 0; for (let i = 0; i < 1000; i++) s += i; s", file: "sum.js" }, ScriptKind::Classic).is_ok();
+            loops[0].enter(<Host as j8::Host>::install);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(&loops[0]))).expect_err("the panic is passed on");
+            // At once: both threads have one loop, and it is the first one's turn
+            let next = set.spawn(Executor::default(), &Builtins);
             set.rebalance();
             let more = set.spawn(Executor::default(), &Builtins);
-            tell.send([sum(&loops[1]), sum(&more)]).expect("listened to");
+            let sum = |js: &EventLoop<'_>| js.eval(&Source { text: "let s = 0; for (let i = 0; i < 1000; i++) s += i; s", file: "sum.js" }, ScriptKind::Classic).is_ok();
+            tell.send([sum(&loops[1]), sum(&next), sum(&more)]).expect("listened to");
         });
-    });
-    assert_eq!(told.recv().expect("both answered"), [true, true]);
+    }));
+    assert_eq!(told.recv(), Ok([true; 3]), "{name}");
     ended.expect_err("the scope reports the panic");
+}
+
+#[test]
+fn a_panic_leaves_the_loops_of_other_threads_alone() {
+    let ends: [(&str, Break); 3] = [
+        ("enter", |js| js.enter(|_| panic!("on the first thread"))),
+        ("a script", |js| drop(js.eval(&Source { text: "later.boom()", file: "boom.js" }, ScriptKind::Classic))),
+        ("call", |js| drop(js.call(|_| panic!("on the first thread")))),
+    ];
+    for (name, end) in ends {
+        the_rest_after(name, end);
+    }
 }
