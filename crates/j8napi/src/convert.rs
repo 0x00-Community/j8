@@ -14,7 +14,7 @@ pub enum Name<'scope> {
 impl<'scope> Name<'scope> {
     pub fn key(&self) -> Key<'_, 'scope> {
         match self {
-            Self::Str(s) => Key::Str(s),
+            Self::Str(s) => Key::Str(s.name()),
             Self::Sym(s) => Key::Sym(*s),
         }
     }

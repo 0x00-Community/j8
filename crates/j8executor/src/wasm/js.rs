@@ -830,11 +830,11 @@ impl Js {
                 out.push(WasmExtern::Global(a.mc.alloc(WasmGlobal::new(WasmGlobalType { content: g.content.map(&canon), mutable: false }, (Value::from(s).bits(), 0)))));
                 continue;
             }
-            let o = a.get_named(imports, &imp.module)?;
+            let o = a.get_named(imports, &j8framework::HiddenSurrogates::name(&imp.module))?;
             if o.as_object().is_none() {
                 return Err(a.throw(ErrorKind::Type, &format!("import module {} is not an object", &*imp.module)));
             }
-            let v = a.get_named(o, &imp.name)?;
+            let v = a.get_named(o, &j8framework::HiddenSurrogates::name(&imp.name))?;
             let link = |a: &Scope<'scope, '_>| Self::error(a, realm, ERROR_LINK, &format!("import {}.{} is incompatible", &*imp.module, &*imp.name));
             let ext = match &imp.kind {
                 WasmImportKind::Func(t) => {
@@ -897,7 +897,7 @@ impl Js {
         for e in &inst.module.module.exports {
             let Some(ext) = WasmStore::export(inst, &e.name) else { continue };
             let v = Self::extern_value(a, realm, ext);
-            o.borrow_mut(a.mc).define(&e.name, Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
+            o.borrow_mut(a.mc).define(&j8framework::HiddenSurrogates::name(&e.name), Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
         o.borrow_mut(a.mc).set_non_extensible(true);
         o

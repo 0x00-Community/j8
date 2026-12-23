@@ -16,7 +16,7 @@ napi! {
         let a = env.scope()?;
         let cb = cb.ok_or(Status::InvalidArg)?;
         let name = Env::label(utf8name, length)?;
-        env.out(result, env.function(a, &name, cb, data, false).into())
+        env.out(result, env.function(a, &j8framework::HiddenSurrogates::name(&name), cb, data, false).into())
     }
 
     fn napi_define_class(
@@ -33,7 +33,7 @@ napi! {
         let a = env.scope()?;
         let cb = constructor.ok_or(Status::InvalidArg)?;
         let name = Env::label(utf8name, length)?;
-        let ctor = env.function(a, &name, cb, data, true);
+        let ctor = env.function(a, &j8framework::HiddenSurrogates::name(&name), cb, data, true);
         let proto = a.object();
         proto.borrow_mut(a.mc).define("constructor", Property::hidden(ctor.into()));
         let fixed = Descriptor { value: Some(proto.into()), writable: Some(false), enumerable: Some(false), configurable: Some(false), ..Descriptor::default() };

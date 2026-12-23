@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, ObjectData, Property, Scope, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, ObjectData, Property, Scope, ShapeRef, Slot, SmallStr, Value};
 
 use crate::{Args, Installer};
 
@@ -79,7 +79,7 @@ struct Parser<'s, 'a, 'scope, 'x> {
 
 impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     fn error(&self, what: &str) -> Error {
-        let found = self.text[self.pos..].chars().next().map_or_else(|| String::from("end of JSON input"), |c| alloc::format!("token '{c}'"));
+        let found = self.text[self.pos..].chars().next().map_or_else(|| String::from("end of JSON input"), |c| alloc::format!("token '{}'", HiddenSurrogates::shown(c.encode_utf8(&mut [0; 4]))));
         self.a.throw(ErrorKind::Syntax, &alloc::format!("Unexpected {found} in JSON at position {} ({what})", self.pos))
     }
 
@@ -216,6 +216,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         u16::from_str_radix(digits, 16).map_err(|_| self.error("bad \\u escape"))
     }
 
+    /// A property name of the text, which is read as [`j8framework::JsStr::name`] gives it, so names in it are names already.
     fn string(&mut self) -> Result<Cow<'s, str>, Error> {
         let start = self.pos + 1;
         let text: &'s str = self.text;
@@ -227,7 +228,8 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         self.pos = end;
         let mut out = String::from(&text[start..end]);
         self.escaped(&mut out)?;
-        Ok(Cow::Owned(out))
+        // an escaped half and one written out can make a pair
+        Ok(Cow::Owned(HiddenSurrogates::reveal(&out).map_or(out, |units| HiddenSurrogates::hide(units.iter().copied()))))
     }
 
     /// Like `string`, but makes the JS string directly: escaped text is
@@ -238,13 +240,13 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         let end = start + unescaped_prefix(&text.as_bytes()[start..]);
         if text.as_bytes().get(end) == Some(&b'"') {
             self.pos = end + 1;
-            return Ok(self.a.string(&text[start..end]).into());
+            return Ok(self.a.name_string(&text[start..end]).into());
         }
         self.pos = end;
         let mut out = core::mem::take(&mut self.scratch);
         out.clear();
         out.push_str(&text[start..end]);
-        let v = self.escaped(&mut out).map(|()| self.a.string(&out).into());
+        let v = self.escaped(&mut out).map(|()| self.a.name_string(&out).into());
         self.scratch = out;
         v
     }
@@ -254,7 +256,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         loop {
             let b = self.peek().ok_or_else(|| self.error("unterminated string"))?;
             if b != b'\\' && !units.is_empty() {
-                out.push_str(&String::from_utf16_lossy(&units));
+                out.push_str(&HiddenSurrogates::hide(units.iter().copied()));
                 units.clear();
             }
             match b {
@@ -285,7 +287,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                     match simple {
                         Some(ch) => {
                             if !units.is_empty() {
-                                out.push_str(&String::from_utf16_lossy(&units));
+                                out.push_str(&HiddenSurrogates::hide(units.iter().copied()));
                                 units.clear();
                             }
                             out.push(ch);
@@ -380,6 +382,13 @@ impl<'scope> Writer<'scope> {
         match s.wide().filter(|_| s.lone_surrogates()) {
             Some(units) => quote_units(out, units),
             None => Self::quote(out, s.as_str()),
+        }
+    }
+
+    fn quote_name(out: &mut String, name: &str) {
+        match HiddenSurrogates::reveal(name) {
+            Some(units) => quote_units(out, &units),
+            None => Self::quote(out, name),
         }
     }
 
@@ -514,13 +523,13 @@ impl<'scope> Writer<'scope> {
         if matches!(v.kind(), ValueKind::Object(_) | ValueKind::BigInt(_)) {
             let to_json = self.resolve_to_json(a, v)?;
             if a.is_callable(to_json) {
-                let k = a.string(key);
+                let k = a.name_string(key);
                 v = a.call(to_json, v, &[k.into()])?;
                 self.user_code();
             }
         }
         if let Some(r) = self.replacer {
-            let k = a.string(key);
+            let k = a.name_string(key);
             v = a.call(r, holder, &[k.into(), v])?;
             self.user_code();
         }
@@ -574,7 +583,7 @@ impl<'scope> Writer<'scope> {
             out.push(',');
         }
         self.newline(out);
-        Self::quote(out, key);
+        Self::quote_name(out, key);
         out.push(':');
         if !self.gap.is_empty() {
             out.push(' ');
@@ -590,7 +599,7 @@ impl<'scope> Writer<'scope> {
     fn object_allow(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
         let keys = self.allow.clone().unwrap_or_default();
         for k in keys {
-            let text = j8framework::SmallStr::from(k.as_str());
+            let text = j8framework::SmallStr::from(k.name());
             self.one(a, o.into(), &text, None, out, first)?;
         }
         Ok(())
@@ -624,7 +633,7 @@ impl<'scope> Writer<'scope> {
                 continue;
             }
             let start = self.quoted.len();
-            Self::quote(&mut self.quoted, shape.key(i));
+            Self::quote_name(&mut self.quoted, shape.key(i));
             self.cached_at.push(start);
             self.cached_len.push(self.quoted.len() - start);
         }
@@ -753,6 +762,7 @@ impl<'scope> Writer<'scope> {
         enum Part<'s> {
             Number(f64),
             Text(&'s str),
+            Units(&'s [u16]),
             Raw(&'static str),
         }
         let items = o.elements().to_vec();
@@ -763,7 +773,10 @@ impl<'scope> Writer<'scope> {
             .iter()
             .map(|v| match v.kind() {
                 ValueKind::Number(x) if x.is_finite() => Part::Number(x),
-                ValueKind::String(s) => Part::Text(j8framework::ScopeLocal::get(s).as_str()),
+                ValueKind::String(s) => match j8framework::ScopeLocal::get(s) {
+                    s if s.lone_surrogates() => Part::Units(s.wide().unwrap_or_default()),
+                    s => Part::Text(s.as_str()),
+                },
                 ValueKind::Bool(true) => Part::Raw("true"),
                 ValueKind::Bool(false) => Part::Raw("false"),
                 _ => Part::Raw("null"),
@@ -778,6 +791,7 @@ impl<'scope> Writer<'scope> {
                 match *p {
                     Part::Number(x) => push_number(&mut s, x),
                     Part::Text(t) => Writer::quote(&mut s, t),
+                    Part::Units(u) => quote_units(&mut s, u),
                     Part::Raw(r) => s.push_str(r),
                 }
             }
@@ -844,7 +858,8 @@ struct Json;
 impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
+        let text = text.name();
+        let mut p = Parser { a, text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
@@ -861,16 +876,16 @@ impl Json {
 
     fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>) -> Result<Value<'scope>, Error> {
         a.check_stack()?;
-        let v = a.get_named(holder, &key)?;
+        let v = a.get_named(holder, key.name())?;
         if let Some(o) = v.as_object() {
             let keys = Writer::keys(o);
-            for (k, _) in keys {
-                let k = a.string(&k);
+            for (name, _) in keys {
+                let k = a.name_string(&name);
                 let nv = Self::revive(a, v, k, reviver)?;
                 if nv == Value::Undefined {
-                    a.delete(v, &k)?;
+                    a.delete(v, &name)?;
                 } else {
-                    a.create_data_property(o, j8framework::Key::Str(&k), nv)?;
+                    a.create_data_property(o, j8framework::Key::Str(&name), nv)?;
                 }
             }
         }
@@ -890,7 +905,7 @@ impl Json {
                         _ => None,
                     };
                     if let Some(k) = k
-                        && !keys.iter().any(|e| ***e == **k)
+                        && !keys.iter().any(|e| **e == *k)
                     {
                         keys.push(k);
                     }

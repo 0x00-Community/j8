@@ -117,7 +117,7 @@ const CASES: &[Case] = &[
         expect: "[0,0,100000,0.00001,1e+21,0.1,123456789012,999999999999999,9007199254740991,9007199254740992,12345678901234567000]",
     },
     Case { script: r#"JSON.stringify(JSON.parse('"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\uD83D\\uDE00"'))"#, expect: "\"\\\"\\\\/\\b\\f\\n\\r\\tA😀\"" },
-    Case { script: r#"JSON.stringify(JSON.parse('"\\uD800"'))"#, expect: "\"\u{FFFD}\"" },
+    Case { script: r#"JSON.stringify(JSON.parse('"\\uD800"'))"#, expect: "\"\\ud800\"" },
     Case {
         script: "(() => { const o = JSON.parse('{\"a\":1,\"b\":2,\"c\":{\"d\":4,\"e\":5}}', function(k, v) { if (k === 'b') return undefined; if (k === 'd') return 9; if (k === 'e') return undefined; return v; }); return JSON.stringify(o) + '|' + Object.keys(o.c).join(','); })()",
         expect: "{\"a\":1,\"c\":{\"d\":9}}|d",
@@ -211,7 +211,7 @@ const CASES: &[Case] = &[
     },
     Case {
         script: r#"JSON.stringify(JSON.parse('["ab\\u0041cd\\uD83D\\uDE00ef\\ngh", "\\u00e9\\u00e9x", "\\uD83Dz", "\\uDE00\\u0041", "q\\u0041\\n\\u0042r"]'))"#,
-        expect: "[\"abAcd😀ef\\ngh\",\"ééx\",\"\u{FFFD}z\",\"\u{FFFD}A\",\"qA\\nBr\"]",
+        expect: "[\"abAcd😀ef\\ngh\",\"ééx\",\"\\ud83dz\",\"\\ude00A\",\"qA\\nBr\"]",
     },
     Case {
         script: r#"(() => { const o = JSON.parse('{"k\\ney":"v\\talue","plain":"p","k\\ney2":"long \\" value"}'); return Object.keys(o).join('|') + '/' + Object.values(o).join('|'); })()"#,

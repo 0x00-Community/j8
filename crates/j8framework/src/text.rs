@@ -182,19 +182,59 @@ const _: () = assert!(JsStr::UNITS_OFFSET == 12);
 
 type Tail<'a> = &'a mut [MaybeUninit<u8>];
 
+/// What [`JsStr::join_named`] puts together: a string's text, code units and name.
+struct Operand<'a> {
+    units: Units<'a>,
+    bytes: &'a [u8],
+    name: &'a [u8],
+    lone: bool,
+}
+
 impl<'scope> JsStr<'scope> {
     pub const UNITS_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, units);
 
+    /// Set in `cap_or_start` of a string that keeps a name of its own behind its units, see [`JsStr::name`].
+    const NAMED: u32 = 1 << 31;
+
+    /// Set in the length before that name when the string has lone surrogates.
     const LONE: u32 = 1 << 31;
+
+    const NAME_HEAD: usize = core::mem::size_of::<u32>();
 
     fn capacity(&self) -> usize {
         debug_assert!(self.buf.is_none());
-        (self.cap_or_start & !Self::LONE) as usize
+        (self.cap_or_start & !Self::NAMED) as usize
+    }
+
+    #[inline]
+    fn named(&self) -> bool {
+        self.cap_or_start & Self::NAMED != 0
     }
 
     #[inline]
     pub fn lone_surrogates(&self) -> bool {
-        self.buf.is_none() && self.cap_or_start & Self::LONE != 0
+        self.named() && self.name_head().0 & Self::LONE != 0
+    }
+
+    fn name_head(&self) -> (u32, *const u8) {
+        debug_assert!(self.named());
+        let at = self.tail().wrapping_add(self.capacity().next_multiple_of(2) + 2 * self.utf16_len());
+        (unsafe { at.cast::<u32>().read_unaligned() }, at.wrapping_add(Self::NAME_HEAD))
+    }
+
+    /// The text that stands for this string as a property name. [`JsStr::as_str`] shows every lone surrogate as U+FFFD, so
+    /// strings that differ can share it; no two strings share a name. It is the text itself for all but the strings
+    /// [`HiddenSurrogates`] rewrites, and [`crate::Scope::name_string`] leads back from it.
+    #[inline]
+    pub fn name(&self) -> &str {
+        if self.named() { self.stored_name() } else { self.as_str() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stored_name(&self) -> &str {
+        let (head, at) = self.name_head();
+        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(at, (head & !Self::LONE) as usize)) }
     }
 
     fn tail(&self) -> *const u8 {
@@ -272,24 +312,44 @@ impl<'scope> JsStr<'scope> {
         mc.gc_scope().alloc_tail(s, tail, fill)
     }
 
-    fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, lone: bool, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
-        let n = |x: usize| u32::try_from(x).ok().filter(|x| x & Self::LONE == 0).expect("a string is shorter than 2 GiB");
-        let wide = if len == units && !lone { 0 } else { 2 * units };
+    fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
+        let wide = if len == units { 0 } else { 2 * units };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
-        let mark = if lone { Self::LONE } else { 0 };
-        let s = Self {
-            buf: None,
-            len: n(len),
-            units: n(units),
-            #[cfg(all(target_os = "linux", feature = "crossheap"))]
-            start: 0,
-            cap_or_start: n(cap) | mark,
-            used: AtomicU32::new(n(len)),
-        };
-        Self::place(mc, s, head + wide, |t| {
+        Self::place(mc, Self::header(len, units, cap, 0), head + wide, |t| {
             let (bytes, rest) = t.split_at_mut(head);
             fill(&mut bytes[..len], &mut rest[..wide]);
         })
+    }
+
+    /// As [`JsStr::own`] for a string whose name is not its text: the name, after its length, is behind the code units.
+    fn own_named(mc: &Mutation<'scope>, len: usize, units: usize, name: [&[u8]; 2], lone: bool, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
+        let head = len.next_multiple_of(2);
+        let name_len = name[0].len() + name[1].len();
+        let name_head = Self::length(name_len) | if lone { Self::LONE } else { 0 };
+        Self::place(mc, Self::header(len, units, len, Self::NAMED), head + 2 * units + Self::NAME_HEAD + name_len, |t| {
+            let (bytes, rest) = t.split_at_mut(head);
+            let (wide, rest) = rest.split_at_mut(2 * units);
+            fill(&mut bytes[..len], wide);
+            let at = Self::write(rest, &name_head.to_ne_bytes());
+            let at = at + Self::write(&mut rest[at..], name[0]);
+            Self::write(&mut rest[at..], name[1]);
+        })
+    }
+
+    fn length(n: usize) -> u32 {
+        u32::try_from(n).ok().filter(|n| n & Self::NAMED == 0).expect("a string is shorter than 2 GiB")
+    }
+
+    fn header(len: usize, units: usize, cap: usize, mark: u32) -> Self {
+        Self {
+            buf: None,
+            len: Self::length(len),
+            units: Self::length(units),
+            #[cfg(all(target_os = "linux", feature = "crossheap"))]
+            start: 0,
+            cap_or_start: Self::length(cap) | mark,
+            used: AtomicU32::new(Self::length(len)),
+        }
     }
 
     fn write(to: Tail<'_>, from: &[u8]) -> usize {
@@ -310,13 +370,34 @@ impl<'scope> JsStr<'scope> {
         n
     }
 
+    fn copy_units(to: Tail<'_>, from: Units<'_>) -> usize {
+        match from {
+            Units::Ascii(_) => Self::write_units(to, from.iter()),
+            Units::Wide(w) => {
+                let bytes = 2 * w.len();
+                unsafe { core::ptr::copy_nonoverlapping(w.as_ptr().cast::<MaybeUninit<u8>>(), to[..bytes].as_mut_ptr(), bytes) };
+                bytes
+            }
+        }
+    }
+
     pub fn alloc(mc: &Mutation<'scope>, s: &str) -> ScopeLocal<'scope, Self> {
         Self::alloc_known(mc, s, s.is_ascii())
     }
 
     pub fn alloc_known(mc: &Mutation<'scope>, s: &str, ascii: bool) -> ScopeLocal<'scope, Self> {
-        let units = if ascii { s.len() } else { s.encode_utf16().count() };
-        Self::own(mc, s.len(), units, s.len(), false, |bytes, wide| {
+        if ascii {
+            return Self::own(mc, s.len(), s.len(), s.len(), |bytes, _| {
+                Self::write(bytes, s.as_bytes());
+            });
+        }
+        let (units, hidden) = HiddenSurrogates::scan(s);
+        if hidden { Self::alloc_units(mc, &s.encode_utf16().collect::<alloc::vec::Vec<u16>>()) } else { Self::plain(mc, s, units) }
+    }
+
+    /// Text of `units` code units that is not all ASCII and is its own name.
+    fn plain(mc: &Mutation<'scope>, s: &str, units: usize) -> ScopeLocal<'scope, Self> {
+        Self::own(mc, s.len(), units, s.len(), |bytes, wide| {
             Self::write(bytes, s.as_bytes());
             Self::write_units(wide, s.encode_utf16());
         })
@@ -324,24 +405,27 @@ impl<'scope> JsStr<'scope> {
 
     pub fn alloc_units(mc: &Mutation<'scope>, units: &[u16]) -> ScopeLocal<'scope, Self> {
         if units.iter().all(|&u| u < 0x80) {
-            return Self::own(mc, units.len(), units.len(), units.len(), false, |bytes, _| {
+            return Self::own(mc, units.len(), units.len(), units.len(), |bytes, _| {
                 for (byte, &u) in bytes.iter_mut().zip(units) {
                     byte.write(u.to_le_bytes()[0]);
                 }
             });
         }
         let mut len = 0;
-        let mut lone = false;
+        let (mut lone, mut named) = (false, false);
         for decoded in char::decode_utf16(units.iter().copied()) {
             match decoded {
-                Ok(c) => len += c.len_utf8(),
+                Ok(c) => {
+                    len += c.len_utf8();
+                    named |= HiddenSurrogates::hidden(c).is_some();
+                }
                 Err(_) => {
                     len += char::REPLACEMENT_CHARACTER.len_utf8();
                     lone = true;
                 }
             }
         }
-        Self::own(mc, len, units.len(), len, lone, |bytes, wide| {
+        let fill = |bytes: Tail<'_>, wide: Tail<'_>| {
             let mut at = 0;
             let mut buffer = [0; 4];
             for decoded in char::decode_utf16(units.iter().copied()) {
@@ -349,7 +433,20 @@ impl<'scope> JsStr<'scope> {
                 at += Self::write(&mut bytes[at..], c.encode_utf8(&mut buffer).as_bytes());
             }
             Self::write_units(wide, units.iter().copied());
-        })
+        };
+        if lone || named { Self::own_named(mc, len, units.len(), [HiddenSurrogates::hide(units.iter().copied()).as_bytes(), &[]], lone, fill) } else { Self::own(mc, len, units.len(), len, fill) }
+    }
+
+    /// The string whose name is `name`: the way back from [`JsStr::name`].
+    pub fn named_by(mc: &Mutation<'scope>, name: &str) -> ScopeLocal<'scope, Self> {
+        if name.is_ascii() {
+            return Self::alloc_known(mc, name, true);
+        }
+        let (units, hidden) = HiddenSurrogates::scan(name);
+        match hidden.then(|| HiddenSurrogates::reveal(name)).flatten() {
+            Some(units) => Self::alloc_units(mc, &units),
+            None => Self::plain(mc, name, units),
+        }
     }
 
     pub fn slice_units(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, r: core::ops::Range<usize>) -> ScopeLocal<'scope, Self> {
@@ -369,9 +466,8 @@ impl<'scope> JsStr<'scope> {
         if a.len == 0 {
             return b;
         }
-        if a.lone_surrogates() || b.lone_surrogates() {
-            let units: alloc::vec::Vec<u16> = a.encode_utf16().chain(b.encode_utf16()).collect();
-            return Self::alloc_units(mc, &units);
+        if a.named() || b.named() {
+            return Self::join_named(mc, &a.operand(), &b.operand());
         }
         let total = a.byte_len() + b.byte_len();
         let ascii = a.unit_ascii() && b.unit_ascii();
@@ -381,12 +477,31 @@ impl<'scope> JsStr<'scope> {
         {
             return s;
         }
-        let cap = if ascii && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, a.utf16_len() + b.utf16_len(), cap, false, |bytes, wide| {
+        let cap = if ascii && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::NAMED - 1) as usize) } else { total };
+        Self::own(mc, total, a.utf16_len() + b.utf16_len(), cap, |bytes, wide| {
             let at = Self::write(bytes, a.as_bytes());
             Self::write(&mut bytes[at..], b.as_bytes());
             let at = Self::write_units(wide, a.units().iter());
             Self::write_units(&mut wide[at..], b.units().iter());
+        })
+    }
+
+    fn operand(&self) -> Operand<'_> {
+        Operand { units: self.units(), bytes: self.as_bytes(), name: self.name().as_bytes(), lone: self.lone_surrogates() }
+    }
+
+    /// Two texts of which one has a name of its own. A high surrogate at the end of the first and a low one at the start of the second become one code
+    /// point: only then is the text encoded again.
+    fn join_named(mc: &Mutation<'scope>, a: &Operand<'_>, b: &Operand<'_>) -> ScopeLocal<'scope, Self> {
+        let ends = a.units.len().checked_sub(1).and_then(|last| a.units.get(last)).is_some_and(|u| (0xD800..0xDC00).contains(&u));
+        if ends && b.units.get(0).is_some_and(|u| (0xDC00..0xE000).contains(&u)) {
+            return Self::alloc_units(mc, &a.units.iter().chain(b.units.iter()).collect::<alloc::vec::Vec<u16>>());
+        }
+        Self::own_named(mc, a.bytes.len() + b.bytes.len(), a.units.len() + b.units.len(), [a.name, b.name], a.lone || b.lone, |bytes, wide| {
+            let at = Self::write(bytes, a.bytes);
+            Self::write(&mut bytes[at..], b.bytes);
+            let at = Self::copy_units(wide, a.units);
+            Self::copy_units(&mut wide[at..], b.units);
         })
     }
 
@@ -398,7 +513,7 @@ impl<'scope> JsStr<'scope> {
         if s.len == 0 {
             return Self::alloc_known(mc, core::str::from_utf8(extra).expect("appended text is ASCII"), true);
         }
-        if s.lone_surrogates() || !s.unit_ascii() {
+        if s.named() || !s.unit_ascii() {
             return Self::concat_wide(mc, s, extra, extra_first);
         }
         let total = s.byte_len() + extra.len();
@@ -408,8 +523,8 @@ impl<'scope> JsStr<'scope> {
         {
             return v;
         }
-        let cap = if !extra_first && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::LONE - 1) as usize) } else { total };
-        Self::own(mc, total, total, cap, false, |bytes, _| {
+        let cap = if !extra_first && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::NAMED - 1) as usize) } else { total };
+        Self::own(mc, total, total, cap, |bytes, _| {
             let (first, second) = if extra_first { (extra, s.as_bytes()) } else { (s.as_bytes(), extra) };
             let at = Self::write(bytes, first);
             Self::write(&mut bytes[at..], second);
@@ -419,20 +534,13 @@ impl<'scope> JsStr<'scope> {
     #[cold]
     #[inline(never)]
     fn concat_wide(mc: &Mutation<'scope>, s: ScopeLocal<'scope, Self>, extra: &[u8], extra_first: bool) -> ScopeLocal<'scope, Self> {
-        if s.lone_surrogates() {
-            let mut units = alloc::vec::Vec::with_capacity(s.utf16_len() + extra.len());
-            if extra_first {
-                units.extend(extra.iter().copied().map(u16::from));
-                units.extend(s.encode_utf16());
-            } else {
-                units.extend(s.encode_utf16());
-                units.extend(extra.iter().copied().map(u16::from));
-            }
-            return Self::alloc_units(mc, &units);
+        if s.named() {
+            let extra = Operand { units: Units::Ascii(extra), bytes: extra, name: extra, lone: false };
+            return if extra_first { Self::join_named(mc, &extra, &s.operand()) } else { Self::join_named(mc, &s.operand(), &extra) };
         }
         let total = s.byte_len() + extra.len();
         let units = s.utf16_len() + extra.len();
-        Self::own(mc, total, units, total, false, |bytes, wide| {
+        Self::own(mc, total, units, total, |bytes, wide| {
             if extra_first {
                 let at = Self::write(bytes, extra);
                 Self::write(&mut bytes[at..], s.as_bytes());
@@ -516,10 +624,7 @@ impl fmt::Debug for JsStr<'_> {
 
 impl PartialEq for JsStr<'_> {
     fn eq(&self, o: &Self) -> bool {
-        if self.lone_surrogates() || o.lone_surrogates() {
-            return self.lone_surrogates() == o.lone_surrogates() && self.wide() == o.wide();
-        }
-        self.len == o.len && self.as_str() == o.as_str()
+        self.len == o.len && if self.named() || o.named() { self.wide() == o.wide() } else { self.as_str() == o.as_str() }
     }
 }
 
@@ -542,13 +647,16 @@ impl Ord for JsStr<'_> {
 
 impl Hash for JsStr<'_> {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        match self.wide().filter(|_| self.lone_surrogates()) {
+        match self.wide().filter(|_| self.named()) {
             Some(w) => w.hash(h),
             None => self.as_str().hash(h),
         }
     }
 }
 
+/// Text for any string of UTF-16 units, one to one: a lone surrogate is written as a private-use character of the last 2048
+/// (U+10F800 to U+10FFFF), and one of those characters itself as the two that stand for its surrogate pair. All other text
+/// is written as it is. Property names are kept this way ([`JsStr::name`]), and source text with lone surrogates.
 pub struct HiddenSurrogates;
 
 impl HiddenSurrogates {
@@ -562,11 +670,50 @@ impl HiddenSurrogates {
     }
 
     pub fn hide(units: impl Iterator<Item = u16>) -> String {
-        char::decode_utf16(units).map(|c| c.unwrap_or_else(|e| char::from_u32(Self::BASE + u32::from(e.unpaired_surrogate()) - Self::FIRST).unwrap_or(char::REPLACEMENT_CHARACTER))).collect()
+        let mut out = String::with_capacity(units.size_hint().0);
+        let hide = |u: u16| char::from_u32(Self::BASE + u32::from(u) - Self::FIRST).unwrap_or(char::REPLACEMENT_CHARACTER);
+        for c in char::decode_utf16(units) {
+            match c {
+                Ok(c) if Self::hidden(c).is_some() => out.extend(c.encode_utf16(&mut [0; 2]).iter().map(|&u| hide(u))),
+                Ok(c) => out.push(c),
+                Err(e) => out.push(hide(e.unpaired_surrogate())),
+            }
+        }
+        out
+    }
+
+    /// How many code units `text` has, and whether it has any of the characters [`HiddenSurrogates::hide`] writes.
+    fn scan(text: &str) -> (usize, bool) {
+        let (mut units, mut last_plane) = (0, false);
+        // in chunks whose counts fit a byte, which the compiler counts many bytes at a time
+        for chunk in text.as_bytes().chunks(127) {
+            let mut n = 0u8;
+            for &b in chunk {
+                n += u8::from(b & 0xC0 != 0x80) + u8::from(b >= 0xF0);
+                last_plane |= b == 0xF4;
+            }
+            units += usize::from(n);
+        }
+        (units, last_plane && Self::any(text))
+    }
+
+    /// Whether `text` has any of the characters [`HiddenSurrogates::hide`] writes, which start with the bytes F4 8F.
+    pub fn any(text: &str) -> bool {
+        text.as_bytes().contains(&0xF4) && text.as_bytes().windows(3).any(|w| w[0] == 0xF4 && w[1] == 0x8F && w[2] >= 0xA0)
+    }
+
+    /// The property name of the string `text`, see [`JsStr::name`].
+    pub fn name(text: &str) -> alloc::borrow::Cow<'_, str> {
+        if Self::any(text) { Self::hide(text.encode_utf16()).into() } else { text.into() }
+    }
+
+    /// A property name as text to show: lone surrogates are U+FFFD again.
+    pub fn shown(name: &str) -> alloc::borrow::Cow<'_, str> {
+        Self::reveal(name).map_or(name.into(), |units| String::from_utf16_lossy(&units).into())
     }
 
     pub fn reveal(text: &str) -> Option<alloc::vec::Vec<u16>> {
-        if !text.chars().any(|c| Self::hidden(c).is_some()) {
+        if !Self::any(text) {
             return None;
         }
         let mut out = alloc::vec::Vec::with_capacity(text.len());
@@ -665,6 +812,45 @@ mod tests {
             let grown = JsStr::concat(mc, JsStr::concat(mc, JsStr::alloc(mc, "ab"), high), low);
             assert!(!grown.lone_surrogates(), "a high surrogate at the end of one piece joins the next low surrogate");
             assert_eq!(grown.as_str(), "ab\u{10200}", "D800 DE00 is U+10200");
+        });
+    }
+
+    /// Pieces whose names are their own, joined with each other and with plain ones, are the string that encoding all the units at once gives.
+    #[test]
+    fn joined_pieces_are_the_string_of_all_their_units() {
+        fn check<'scope>(mc: &Mutation<'scope>, got: &JsStr<'scope>, units: &[u16]) {
+            let want = JsStr::alloc_units(mc, units);
+            assert_eq!((got.as_str(), got.name(), got.lone_surrogates()), (want.as_str(), want.name(), want.lone_surrogates()), "{units:x?}");
+            assert_eq!(got.units().iter().collect::<alloc::vec::Vec<_>>(), units);
+            assert!(got == &*want, "{units:x?}");
+        }
+        let pieces: &[&[u16]] = &[
+            &[],
+            &[0x61],
+            &[0xE9, 0x4E2D],
+            &[0xD800],
+            &[0xDC00],
+            &[0xD83D, 0xDE00],
+            &[0xDBFE, 0xDC00],
+            &[0xDC00, 0x61, 0xD800],
+            &[0xD800, 0xD800],
+            &[0xDC00, 0xDC00],
+            &[0x61, 0xFFFD, 0xDBFF],
+            &[0xDFFF, 0xDBFE, 0xDC01],
+        ];
+        with_heap(|mc| {
+            for a in pieces {
+                let left = JsStr::alloc_units(mc, a);
+                check(mc, &JsStr::concat_ascii(mc, left, b"21", false), &[a, &[0x32, 0x31][..]].concat());
+                check(mc, &JsStr::concat_ascii(mc, left, b"21", true), &[&[0x32, 0x31][..], a].concat());
+                for b in pieces {
+                    let both = JsStr::concat(mc, left, JsStr::alloc_units(mc, b));
+                    check(mc, &both, &[*a, *b].concat());
+                    for c in pieces {
+                        check(mc, &JsStr::concat(mc, both, JsStr::alloc_units(mc, c)), &[*a, *b, *c].concat());
+                    }
+                }
+            }
         });
     }
 

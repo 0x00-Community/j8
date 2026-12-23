@@ -363,13 +363,14 @@ impl<'scope> Context<'scope> {
         ObjectData { kind: ObjectKind::Native(Native::function(f)), proto: Some(self.function_proto), ..ObjectData::default() }.alloc(mc)
     }
 
+    /// Gives `f` the name whose property name is `name`, see [`crate::JsStr::name`].
     pub fn name_function(&self, mc: &Mutation<'scope>, f: JsObject<'scope>, name: &str, length: Option<u32>) {
         let prop = |v: Value<'scope>| Property { slot: crate::Slot::Data(v), enumerable: false, writable: false, configurable: true };
         let d = f.borrow_mut(mc);
         if let Some(n) = length {
             d.define("length", prop(f64::from(n).into()));
         }
-        d.define("name", prop(Value::String(crate::JsStr::alloc(mc, name))));
+        d.define("name", prop(Value::String(crate::JsStr::named_by(mc, name))));
     }
 
     pub fn named_native(&self, mc: &Mutation<'scope>, f: NativeFn, name: &str, length: u32) -> JsObject<'scope> {

@@ -1420,7 +1420,7 @@ impl Regexps {
                 }
                 Some('<') if named != Value::Undefined => match template[i + 2..].iter().position(|&c| c == u16::from(b'>')) {
                     Some(len) => {
-                        let name = String::from_utf16_lossy(&template[i + 2..i + 2 + len]);
+                        let name = j8framework::HiddenSurrogates::hide(template[i + 2..i + 2 + len].iter().copied());
                         let v = a.get_named(named, &name)?;
                         if v != Value::Undefined {
                             out.extend(a.to_string(v)?.encode_utf16());

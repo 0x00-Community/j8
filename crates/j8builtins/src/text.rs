@@ -470,13 +470,13 @@ impl Texts {
     fn symbol_for<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let key = a.to_string(args.at(0))?;
         let registry = &a.context.get().symbol_registry;
-        if let Some(&(_, s)) = registry.get().iter().find(|(k, _)| ***k == **key) {
+        if let Some(&(_, s)) = registry.get().iter().find(|(k, _)| **k == *key) {
             return Ok(s.into());
         }
-        let fresh: JsSymbol<'scope> = a.mc.alloc(SymbolData { description: Some((&**key).into()), private: false });
+        let fresh: JsSymbol<'scope> = a.mc.alloc(SymbolData { description: Some(key.name().into()), private: false });
         let s = registry.update_with(a.mc, |entries| {
             let mut entries = entries.clone();
-            let found = entries.iter().find(|(k, _)| ***k == **key).map(|&(_, s)| s);
+            let found = entries.iter().find(|(k, _)| **k == *key).map(|&(_, s)| s);
             let s = found.unwrap_or(fresh);
             if found.is_none() {
                 entries.push((key, fresh));

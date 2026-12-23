@@ -7,7 +7,7 @@ use crate::ScopeLocal;
 
 use num_traits::Zero;
 
-use crate::{Descriptor, Error, IterKind, IteratorState, JsObject, JsString, JsSymbol, Key, Numeric, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Descriptor, Error, HiddenSurrogates, IterKind, IteratorState, JsObject, JsString, JsSymbol, Key, Numeric, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -315,6 +315,11 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::alloc(self.mc, s)
     }
 
+    /// The string whose name is `name`, see [`crate::JsStr::name`].
+    pub fn name_string(&self, name: &str) -> JsString<'scope> {
+        crate::JsStr::named_by(self.mc, name)
+    }
+
     pub fn slice_units(&self, of: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
         crate::JsStr::slice_units(self.mc, of, r)
     }
@@ -475,7 +480,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn symbol_descriptive(&self, s: JsSymbol<'scope>) -> JsString<'scope> {
-        self.string(&format!("Symbol({})", s.description.as_deref().unwrap_or("")))
+        self.name_string(&format!("Symbol({})", s.description.as_deref().unwrap_or("")))
     }
 
     pub fn type_of(&self, v: Value<'scope>) -> &'static str {
@@ -877,14 +882,14 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(o) = target.as_object() {
             let d = o.borrow();
             if d.non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
-                return self.throw(ErrorKind::Type, &format!("Cannot add property {key}, object is not extensible"));
+                return self.throw(ErrorKind::Type, &format!("Cannot add property {}, object is not extensible", HiddenSurrogates::shown(key)));
             }
         }
         self.read_only(key)
     }
 
     fn read_only(&self, key: &str) -> Error {
-        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{key}'"))
+        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{}'", HiddenSurrogates::shown(key)))
     }
 
     pub fn has_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
@@ -901,7 +906,7 @@ impl<'scope> Scope<'scope, '_> {
         };
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.has_key(o, Key::Sym(k)),
-            PropertyKey::String(k) => self.has_key(o, Key::Str(&k)),
+            PropertyKey::String(k) => self.has_key(o, Key::Str(k.name())),
         }
     }
 
@@ -935,7 +940,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.delete_key(target, Key::Sym(k)),
-            PropertyKey::String(k) => self.delete_key(target, Key::Str(&k)),
+            PropertyKey::String(k) => self.delete_key(target, Key::Str(k.name())),
         }
     }
 
@@ -954,14 +959,14 @@ impl<'scope> Scope<'scope, '_> {
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.define_key(o, Key::Sym(k), prop),
-            PropertyKey::String(k) => self.define_key(o, Key::Str(&k), prop),
+            PropertyKey::String(k) => self.define_key(o, Key::Str(k.name()), prop),
         }
     }
 
     pub fn define_accessor_keyed(&mut self, o: JsObject<'scope>, key: Value<'scope>, f: JsObject<'scope>, setter: bool, enumerable: bool) -> Result<(), Error> {
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.define_accessor_key(o, Key::Sym(k), f, setter, enumerable),
-            PropertyKey::String(k) => self.define_accessor_key(o, Key::Str(&k), f, setter, enumerable),
+            PropertyKey::String(k) => self.define_accessor_key(o, Key::Str(k.name()), f, setter, enumerable),
         }
         Ok(())
     }
@@ -1001,7 +1006,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.get_symbol(target, k, target),
-            PropertyKey::String(k) => self.get_named(target, &k),
+            PropertyKey::String(k) => self.get_named(target, k.name()),
         }
     }
 
@@ -1053,7 +1058,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.try_set_symbol(target, k, value),
-            PropertyKey::String(k) => self.try_set_named(target, &k, value),
+            PropertyKey::String(k) => self.try_set_named(target, k.name(), value),
         }
     }
 
@@ -1109,7 +1114,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn has_property(&mut self, target: Value<'scope>, key: &str) -> Result<bool, Error> {
         let Some(o) = target.as_object() else {
             let what = self.to_string(target)?;
-            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{key}' in {}", &**what)));
+            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{}' in {}", HiddenSurrogates::shown(key), &**what)));
         };
         self.has_key(o, Key::Str(key))
     }
@@ -1485,7 +1490,7 @@ impl<'scope> Scope<'scope, '_> {
         let from = self.to_object(src)?;
         for k in self.own_property_keys(from)? {
             if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| ***e == **s)
+                && exclude.iter().any(|e| **e == *s)
             {
                 continue;
             }
@@ -1512,7 +1517,7 @@ impl<'scope> Scope<'scope, '_> {
                     continue;
                 }
                 seen.push(s);
-                if self.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable) {
+                if self.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
                     out.push(Value::String(s));
                 }
             }

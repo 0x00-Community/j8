@@ -36,14 +36,14 @@ impl Objects {
         let mut out = Vec::new();
         for k in a.own_property_keys(o)? {
             let PropertyKey::String(s) = k else { continue };
-            if !a.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable) {
+            if !a.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
                 continue;
             }
             out.push(match kind {
                 IterKind::Keys => s.into(),
-                IterKind::Values => a.get_named(o.into(), &s)?,
+                IterKind::Values => a.get_named(o.into(), s.name())?,
                 IterKind::Entries => {
-                    let v = a.get_named(o.into(), &s)?;
+                    let v = a.get_named(o.into(), s.name())?;
                     a.array(alloc::vec![s.into(), v]).into()
                 }
             });
@@ -490,11 +490,11 @@ impl Objects {
             }
         }
         let name = match (a.get_named(this, "name")?).kind() {
-            ValueKind::String(s) => alloc::format!("bound {}", &**s),
+            ValueKind::String(s) => alloc::format!("bound {}", s.name()),
             _ => alloc::string::String::from("bound "),
         };
         let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
-        let n = a.string(&name);
+        let n = a.name_string(&name);
         let d = f.borrow_mut(a.mc);
         d.define("length", prop(length.into()));
         d.define("name", prop(n.into()));

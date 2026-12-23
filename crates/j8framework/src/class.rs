@@ -44,7 +44,7 @@ impl<'scope> Scope<'scope, '_> {
         let k = self.to_property_key(key)?;
         let base = self.super_base(proto, &k)?;
         match k {
-            PropertyKey::String(s) => self.get_key(base.into(), Key::Str(&s), receiver),
+            PropertyKey::String(s) => self.get_key(base.into(), Key::Str(s.name()), receiver),
             PropertyKey::Symbol(s) => self.get_key(base.into(), Key::Sym(s), receiver),
         }
     }
@@ -54,7 +54,7 @@ impl<'scope> Scope<'scope, '_> {
         let k = self.to_property_key(key)?;
         let base = self.super_base(proto, &k)?;
         let done = match k {
-            PropertyKey::String(s) => self.set_key(base.into(), Key::Str(&s), value, receiver)?,
+            PropertyKey::String(s) => self.set_key(base.into(), Key::Str(s.name()), value, receiver)?,
             PropertyKey::Symbol(s) => self.set_key(base.into(), Key::Sym(s), value, receiver)?,
         };
         if done {
@@ -66,7 +66,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn set_function_name(&mut self, f: JsObject<'scope>, key: Value<'scope>, prefix: Option<&str>) -> Result<(), Error> {
         let name = match self.to_property_key(key)? {
-            PropertyKey::String(s) => alloc::string::String::from(&**s),
+            PropertyKey::String(s) => alloc::string::String::from(s.name()),
             PropertyKey::Symbol(s) => match s.description.as_deref() {
                 Some(d) if s.private => alloc::string::String::from(d),
                 Some(d) => alloc::format!("[{d}]"),

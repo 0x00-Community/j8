@@ -262,7 +262,7 @@ napi! {
 
     fn napi_create_symbol(env, description: Handle, result: *mut Handle) {
         let a = env.scope()?;
-        let description = if description.0.is_none() { None } else { Some(Box::<str>::from(&**env.string(description)?)) };
+        let description = if description.0.is_none() { None } else { Some(Box::<str>::from(env.string(description)?.name())) };
         env.out(result, Value::Symbol(a.mc.alloc(SymbolData { description, private: false })))
     }
 
