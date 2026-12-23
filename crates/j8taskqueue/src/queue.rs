@@ -32,6 +32,9 @@ impl<'a> Shared<'a> {
             Node::union(&id.0, &d.0);
             id.0.hold();
             if d.0.push_succ(id.clone()).is_err() {
+                if d.0.failed() {
+                    id.0.fail();
+                }
                 id.0.release();
             }
         }
@@ -57,7 +60,7 @@ impl<'a> Shared<'a> {
 
     fn step(&self, id: TaskId<'a>, quota: usize, execs: &mut usize) {
         let Some(mut task) = (unsafe { id.0.take() }) else { return };
-        if id.0.cancelled() {
+        if id.0.cancelled() || id.0.failed() {
             drop(task);
             unsafe { id.0.complete(&self.ready) };
             return;
@@ -91,7 +94,7 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Dropped when a task panics: those that wait for it are then found, and dropped, with the queue.
+/// Dropped when a task panics: those that wait for it are then dropped too, by who takes them next or with the queue.
 struct Panicked<'s, 'a> {
     shared: &'s Shared<'a>,
     id: &'s TaskId<'a>,
@@ -99,6 +102,7 @@ struct Panicked<'s, 'a> {
 
 impl Drop for Panicked<'_, '_> {
     fn drop(&mut self) {
+        self.id.0.fail();
         unsafe { self.id.0.complete(&self.shared.ready) };
     }
 }

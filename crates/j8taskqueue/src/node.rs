@@ -50,13 +50,23 @@ pub(crate) struct Node<'a> {
     succ: PushList<TaskId<'a>>,
     parent: AtomicPtr<Node<'a>>,
     cancelled: AtomicBool,
+    /// It panicked, or what it depends on did: it does not run any more, nor does what depends on it.
+    failed: AtomicBool,
 }
 
 unsafe impl Sync for Node<'_> {}
 
 impl<'a> Node<'a> {
     pub(crate) fn new(task: Task<'a>, seq: usize) -> Self {
-        Self { seq, task: UnsafeCell::new(Some(task)), wait: AtomicUsize::new(1), succ: PushList::default(), parent: AtomicPtr::new(ptr::null_mut()), cancelled: AtomicBool::new(false) }
+        Self {
+            seq,
+            task: UnsafeCell::new(Some(task)),
+            wait: AtomicUsize::new(1),
+            succ: PushList::default(),
+            parent: AtomicPtr::new(ptr::null_mut()),
+            cancelled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }
     }
 
     pub(crate) unsafe fn depend(&self) -> &[TaskId<'a>] {
@@ -83,9 +93,20 @@ impl<'a> Node<'a> {
         self.succ.push(node)
     }
 
+    pub(crate) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub(crate) unsafe fn complete(&self, ready: &Fifo<TaskId<'a>>) {
         drop(unsafe { (*self.task.get()).take() });
         for node in self.succ.seal() {
+            if self.failed() {
+                node.0.fail();
+            }
             if node.0.release() {
                 ready.push(node);
             }

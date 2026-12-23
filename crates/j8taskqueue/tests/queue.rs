@@ -383,3 +383,57 @@ fn what_waits_for_a_task_that_panics_is_dropped_with_the_queue() {
     assert!(ended.is_err(), "the panic goes on");
     assert_eq!(Arc::strong_count(&held), 1, "the task that waited is dropped, and never ran");
 }
+
+#[test]
+fn what_waits_for_a_task_that_panics_does_not_run_on_another_worker() {
+    /// Two workers. One ends with the panic, which the other is told of.
+    struct Two(mpsc::Sender<()>);
+
+    impl Pool for Two {
+        fn threads(&self) -> usize {
+            2
+        }
+
+        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+            std::thread::scope(|s| {
+                for job in jobs {
+                    let tell = self.0.clone();
+                    s.spawn(move || {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                            tell.send(()).unwrap();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    let (tell, told) = mpsc::channel();
+    let (pool, ran) = (Two(tell), Arc::new(AtomicUsize::new(0)));
+    let mut q = TaskQueue::from(&pool);
+    let counts = |after: Vec<TaskId<'static>>| {
+        let ran = Arc::clone(&ran);
+        Job::leaf(after, move |_, _| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            Flow::Done
+        })
+    };
+    let panics = q.add(Job::leaf(vec![], |_, _| panic!("a task panics"))).unwrap();
+    // Keeps the other worker until there is something it could take.
+    let other = q
+        .add(Job::leaf(vec![], move |_, _| {
+            told.recv_timeout(RENDEZVOUS).expect("the other worker panicked");
+            Flow::Done
+        }))
+        .unwrap();
+    let next = q.add(counts(vec![panics.clone()])).unwrap();
+    q.add(counts(vec![next])).unwrap();
+    q.add(counts(vec![other.clone(), panics.clone()])).unwrap();
+    assert_eq!(q.run().unwrap().stop, Stop::Empty);
+    assert_eq!(ran.load(Ordering::Relaxed), 0, "what depends on the one that panicked ran");
+    assert_eq!(Arc::strong_count(&ran), 1, "it is dropped");
+    q.add(counts(vec![panics])).unwrap();
+    q.add(counts(vec![other])).unwrap();
+    q.run().unwrap();
+    assert_eq!(ran.load(Ordering::Relaxed), 1, "what is added later runs only if what it depends on did not panic");
+}
