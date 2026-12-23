@@ -36,14 +36,14 @@ impl Objects {
         let mut out = Vec::new();
         for k in a.own_property_keys(o)? {
             let PropertyKey::String(s) = k else { continue };
-            if !a.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable) {
+            if !a.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
                 continue;
             }
             out.push(match kind {
                 IterKind::Keys => s.into(),
-                IterKind::Values => a.get_named(o.into(), &s)?,
+                IterKind::Values => a.get_named(o.into(), s.name())?,
                 IterKind::Entries => {
-                    let v = a.get_named(o.into(), &s)?;
+                    let v = a.get_named(o.into(), s.name())?;
                     a.array(alloc::vec![s.into(), v]).into()
                 }
             });

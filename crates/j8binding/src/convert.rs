@@ -188,7 +188,7 @@ fn object_of<'scope, T: IntoJs<'scope>>(a: &mut Scope<'scope, '_>, entries: impl
     let o = a.object();
     for (k, v) in entries {
         let v = v.into_js(a)?;
-        o.define(a.mc, &k, j8framework::Property::data(v));
+        o.define(a.mc, &j8framework::HiddenSurrogates::name(&k), j8framework::Property::data(v));
     }
     Ok(o.into())
 }

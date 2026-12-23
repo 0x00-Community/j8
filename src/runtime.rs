@@ -168,11 +168,11 @@ impl<'p> Runtime<'p> {
             let (holder, key) = path.rsplit_once('.').unwrap_or(("", path));
             let mut target: Value<'_> = a.context.global.into();
             for part in holder.split('.').filter(|p| !p.is_empty()) {
-                target = a.get_named(target, part)?;
+                target = a.get_named(target, &j8framework::HiddenSurrogates::name(part))?;
             }
             let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, &format!("{holder} is not an object"))) };
             let v = value.into_js(a)?;
-            o.define(a.mc, key, j8framework::Property::data(v));
+            o.define(a.mc, &j8framework::HiddenSurrogates::name(key), j8framework::Property::data(v));
             Ok(())
         })
     }

@@ -170,6 +170,10 @@ name = "realms"
 path = "tests/realms.rs"
 
 [[test]]
+name = "surrogate_names"
+path = "tests/surrogate_names.rs"
+
+[[test]]
 name = "code_gc"
 path = "tests/code_gc.rs"
 

@@ -1068,7 +1068,7 @@ impl Executor<'_> {
                 CallStep::Closure(c) => {
                     let loaded = self.code(&c);
                     if loaded.class_constructor {
-                        let message = alloc::format!("Class constructor {} cannot be invoked without 'new'", loaded.func.name);
+                        let message = alloc::format!("Class constructor {} cannot be invoked without 'new'", j8framework::HiddenSurrogates::shown(&loaded.func.name));
                         return Err(a.in_realm(loaded.realm, |a| a.throw(ErrorKind::Type, &message)));
                     }
                     return Ok(Callee::Closure { closure: c, callee, this, args });
@@ -2116,7 +2116,7 @@ impl Executor<'_> {
         let mut next = 3;
         for m in &b.members {
             let key = match &m.name {
-                Some(n) => Value::from(a.string(n)),
+                Some(n) => Value::from(a.name_string(n)),
                 None => {
                     next += 1;
                     arg(next - 1)
@@ -2630,7 +2630,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
         let (line, column) = loaded.func.code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
-        j8framework::CallSite { function: loaded.func.name.clone(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
+        j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
     }
 
     fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {

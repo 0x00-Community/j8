@@ -1668,7 +1668,7 @@ impl Regexps {
         let mut names = Vec::with_capacity(t.names);
         for p in &t.pieces {
             if let Piece::Named(r) = p {
-                let name = String::from_utf16_lossy(&t.text[r.clone()]);
+                let name = j8framework::HiddenSurrogates::hide(t.text[r.clone()].iter().copied());
                 let v = a.get_named(groups, &name)?;
                 names.push(if v == Value::Undefined { None } else { Some(a.to_string(v)?) });
             }

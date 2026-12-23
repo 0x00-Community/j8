@@ -247,7 +247,7 @@ impl<'scope> Scope<'scope, '_> {
             return None;
         }
         match &o.borrow().kind {
-            ObjectKind::ModuleNamespace(exports) => Some(exports.iter().find(|(n, _)| ***n == *k).map(|&(_, b)| b)),
+            ObjectKind::ModuleNamespace(exports) => Some(exports.iter().find(|(n, _)| *n.name() == *k).map(|&(_, b)| b)),
             _ => None,
         }
     }
