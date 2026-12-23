@@ -113,7 +113,7 @@ const CIRCLES: [(&str, &str); 10] = [
 ];
 
 /// Objects that a variable of a closure and another variable have, on some paths the same one.
-const SHARED: [(&str, &str); 10] = [
+const SHARED: [(&str, &str); 11] = [
     ("a closure changes one that two variables have", "let o = {}, q = {}; if (i & 1) q = o; (() => { q.a = i; })(); kept = [o, q]; return q.a === i && o.a === (i & 1 ? i : undefined)"),
     ("and the one that two variables have on the other path", "let o = {}; const q = {}; if (i & 1) o = q; (() => { o.a = i; })(); kept = [o, q]; return o.a === i && q.a === (i & 1 ? i : undefined)"),
     (
@@ -137,6 +137,10 @@ const SHARED: [(&str, &str); 10] = [
     (
         "an object of each round",
         "let p = null, was = null; for (let k = 0; k < 3; k++) { const q = { k }; was = p; p = { b: q }; } kept = [p, was]; return p.b !== was.b && p.b.k === 2 && was.b.k === 1",
+    ),
+    (
+        "a loop between a closure's variable and another",
+        "let o = { a: i }; const q = o, get = () => o; let n = 0; const add = () => { n++; }; for (let k = 0; ; k++) { if (k > 2) break; q.a += k; if (k === 1) add(); } kept = [q, get]; return get() === q && q.a === i + 3 && n === 1",
     ),
     ("two objects stay two", "let o = { a: i }, q = { a: i }; const get = () => o; if (i & 1) o.b = 1; else q.b = 1; kept = [o, q]; q.a = -1; return o !== q && get().a === i"),
 ];
@@ -178,12 +182,14 @@ const LEAVES: [(&str, &str); 11] = [
 ];
 
 /// Objects in objects, not allocated yet where machine code gives the function back to the interpreter.
-const EXITS: [(&str, &str); 6] = [
+const EXITS: [(&str, &str); 8] = [
     ("an object with another in it", "const q = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }; delete r.b; return r.a === q && r.a.z === i"),
     ("that is thrown", "try { const q = { z: i }; for (let h = 0; h < 112; h++) {} throw { a: q, b: q }; } catch (e) { return e.a === e.b && e.a.z === i; }"),
     ("three deep", "const q = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }, s = { r, q }; delete s.b; return s.r === r && s.r.a === q && s.q.z === i"),
     ("the outer one first", "let s, r, q; for (let h = 0; h < 112; h++) {} q = { z: i }; r = { a: q }; s = { r }; delete s.b; return s.r === r && r.a === q && q.z === i"),
     ("that a closure has", "const q = { z: i }; let r = null; const get = () => r; for (let h = 0; h < 112; h++) {} r = { a: q }; delete r.b; return get() === r && get().a === q && q.z === i"),
+    ("the inner one in the caller, the outer one in what it calls", "const q = { z: i }; const r = wrap(q, i === 397 ? '1' : i); return r.v === q && q.z === i"),
+    ("the outer one in the caller, the inner one in what it calls", "const q = { z: i }, r = { a: q }; return trim(q, r, i === 397 ? '1' : i) && r.a === q && q.z === i"),
     ("two apart", "const q = { z: i }, p = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }; delete r.b; return r.a !== p && p.z === i"),
 ];
 
@@ -200,7 +206,7 @@ fn check<'c>(cases: impl Iterator<Item = (&'c str, &'c str, &'c str)> + Clone) {
             let js = set.spawn(executor, &Builtins);
             for (what, body, want) in cases.clone() {
                 let text = format!(
-                    "globalThis.got = (() => {{ let kept; const seen = f => f(); const f = i => {{ {body}; }}; const got = []; for (let i = 0; i < 400; i++) {{ const v = JSON.stringify(f(i)); if (i < 4 || i > 395) got.push(v); }} return got.join(' '); }})()"
+                    "globalThis.got = (() => {{ let kept; const seen = f => f(); const wrap = (v, x) => {{ const s = {{ v }}; s.n = x * 2; return s; }}; const trim = (v, w, x) => {{ v.n = x * 2; return w.a === v; }}; const f = i => {{ {body}; }}; const got = []; for (let i = 0; i < 400; i++) {{ const v = JSON.stringify(f(i)); if (i < 4 || i > 395) got.push(v); }} return got.join(' '); }})()"
                 );
                 js.eval(&Source { text: &text, file: "paths.js" }, ScriptKind::Classic).unwrap_or_else(|e| panic!("{what}, {how}: {e:?}"));
                 js.enter(|a| {

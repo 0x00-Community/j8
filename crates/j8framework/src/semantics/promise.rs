@@ -44,7 +44,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn enqueue_job(&self, job: Job<'scope>) {
-        self.context.jobs.push(self.mc, job);
+        self.context.agent.jobs.push(self.mc, job);
     }
 
     fn settle(&mut self, promise: JsObject<'scope>, value: Value<'scope>, rejected: bool) {
@@ -58,7 +58,7 @@ impl<'scope> Scope<'scope, '_> {
             (core::mem::take(reactions), *handled)
         };
         if rejected && !handled {
-            self.context.rejections.push(self.mc, promise);
+            self.context.agent.rejections.push(self.mc, crate::Rejection { promise, realm: self.realm() });
         }
         for reaction in reactions {
             self.enqueue_job(Job::Reaction { reaction, value, rejected });
@@ -138,11 +138,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok(p)
     }
 
-    pub fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<(), Error> {
-        self.drive_in(coroutine, mode, value, false)
-    }
-
-    fn drive_in(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>, safe: bool) -> Result<(), Error> {
+    fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>, safe: bool) -> Result<(), Error> {
         let (promise, async_generator) = match &coroutine.borrow().kind {
             ObjectKind::Coroutine(c) => (c.promise, c.requests.is_some()),
             _ => (None, false),
@@ -173,6 +169,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// The body may run now, and be collected in: the caller must not use what it holds afterwards.
     pub fn async_generator_enqueue(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let promise = self.new_promise();
         let idle = {
@@ -183,7 +180,13 @@ impl<'scope> Scope<'scope, '_> {
             q.len() == 1
         };
         if idle {
-            self.drive_async_generator_in(coroutine, mode, value, false)?;
+            let mark = self.handles.len();
+            self.handles.push(promise.into());
+            let driven = self.drive_async_generator_in(coroutine, mode, value, true);
+            let held = self.handles[mark].as_object();
+            self.handles.truncate(mark);
+            driven?;
+            return Ok(held.expect("a promise"));
         }
         Ok(promise)
     }
@@ -246,13 +249,13 @@ impl<'scope> Scope<'scope, '_> {
 
     fn run_job_in(&mut self, job: Job<'scope>, safe: bool) -> Result<(), Error> {
         match job {
-            Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive_in(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value, safe),
+            Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value, safe),
             Job::Reaction { reaction: Reaction::Host { hook }, value, rejected } => match hook.0.try_borrow_mut().and_then(|mut h| h.take()) {
                 Some(reaction) => (reaction.0)(self, value, rejected),
                 None => Ok(()),
             },
-            Job::Reaction { reaction: Reaction::Module { module }, value, rejected } => {
-                let mut evaluation = self.module_settled(module, value, rejected)?;
+            Job::Reaction { reaction: Reaction::Module { module, realm }, value, rejected } => {
+                let mut evaluation = self.module_settled(module, realm, value, rejected)?;
                 self.run_evaluation(&mut evaluation)
             }
             Job::Reaction { reaction: Reaction::Then { on_fulfilled, on_rejected, capability }, value, rejected } => {
@@ -268,8 +271,8 @@ impl<'scope> Scope<'scope, '_> {
                 let capability = capability.map(|_| Capability { promise: held[0], resolve: held[1], reject: held[2] });
                 self.reacted_in(capability, outcome, safe)
             }
-            Job::Import { module, promise } => {
-                let mut evaluation = self.start_import(module, promise);
+            Job::Import { module, promise, realm } => {
+                let mut evaluation = self.start_import(module, realm, promise);
                 self.run_evaluation(&mut evaluation)
             }
             Job::Cleanup { registry, held } => {
@@ -322,12 +325,12 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Whether a microtask or the report of a rejection waits.
     pub fn has_jobs(&self) -> bool {
-        !self.context.jobs.is_empty() || !self.context.rejections.is_empty()
+        !self.context.agent.jobs.is_empty() || !self.context.agent.rejections.is_empty()
     }
 
     pub fn next_job(&mut self) -> Option<Job<'scope>> {
         loop {
-            if let Some(job) = self.context.jobs.pop(self.mc) {
+            if let Some(job) = self.context.agent.jobs.pop(self.mc) {
                 return Some(job);
             }
             if !self.report_rejections() && !self.finalization_due() {
@@ -353,9 +356,9 @@ impl<'scope> Scope<'scope, '_> {
     fn report_rejections(&mut self) -> bool {
         let mut reported = false;
         let platform = self.platform;
-        while let Some(promise) = self.context.rejections.pop(self.mc) {
+        while let Some(crate::Rejection { promise, realm }) = self.context.agent.rejections.pop(self.mc) {
             let ObjectKind::Promise { state: Settled::Rejected(reason), handled: false, .. } = promise.borrow().kind else { continue };
-            platform.unhandled_rejection(self, promise, reason);
+            self.in_realm(realm, |a| platform.unhandled_rejection(a, promise, reason));
             reported = true;
         }
         reported

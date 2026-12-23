@@ -561,7 +561,7 @@ impl Dates {
                 Self::time_clip(Self::utc(a, local))
             }
         };
-        Ok(a.create_from_ctor(new_target, a.context.date_proto, ObjectKind::Date(tv))?.into())
+        Ok(a.create_from_ctor(new_target, |c| c.date_proto, ObjectKind::Date(tv))?.into())
     }
 
     fn from_parts<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>]) -> Result<f64, Error> {

@@ -107,13 +107,11 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(timer) = root.timer {
             self.cancel_after(timer);
         }
-        let realm = self.mc.stash::<ContextBrand>(self.context);
-        self.context = self.mc.fetch(&root.realm);
-        let resolver = self.local(&root.resolve);
-        let result = self.string(result.text()).into();
-        let outcome = self.call(resolver, Value::Undefined, &[result]).map(drop);
-        self.context = self.mc.fetch(&realm);
-        outcome
+        self.enter_realm(self.mc.fetch(&root.realm), |a| {
+            let resolver = a.local(&root.resolve);
+            let result = a.string(result.text()).into();
+            a.call(resolver, Value::Undefined, &[result]).map(drop)
+        })
     }
 
     fn drain_waits(&mut self) -> Result<(), Error> {

@@ -17,6 +17,10 @@ j8graph.workspace = true
 j8ir.workspace = true
 j8lockfree.workspace = true
 
+[dev-dependencies]
+j8builtins.workspace = true
+j8platform.workspace = true
+
 # The architectures it generates code for, instead of the one this is built for
 [features]
 arch-x86 = ["j8codegen/arch-x86"]

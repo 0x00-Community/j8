@@ -873,7 +873,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         for (p, s) in &mut edges {
             for m in s.heap.mem.clone() {
-                if m.dirty && !mem.iter().any(|x| x.ctx == m.ctx && x.idx == m.idx) {
+                if m.dirty && !mem.iter().any(|x| x.ctx == rekey(m.ctx) && x.idx == m.idx) {
                     self.write_back(s, &m, Some(*p));
                 }
             }
@@ -1027,7 +1027,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             frames.push(self.frame(st, &mut objects, &mut ids, c.func, c.pc, c.argc, &st.r[c.base..c.base + c.len], construct));
         }
         let construct = Self::construct_of(act, st);
-        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.argc, &st.r[st.base..], construct));
+        frames.push(self.frame(st, &mut objects, &mut ids, act.id, u32::try_from(pc).unwrap_or(0), act.argc, &self.read_from(act, &st.r[st.base..], pc), construct));
         let mut writes = Vec::new();
         for m in &st.heap.mem {
             if m.dirty {
@@ -1038,6 +1038,13 @@ impl<'e, 'p> Builder<'e, 'p> {
         // An instruction that is to run again is charged when it does.
         let owed = st.owed.saturating_sub(u32::from(pc == st.at));
         self.g.add_state(FrameState { frames, objects, writes, owed })
+    }
+
+    /// The registers `r` for code that goes on at `pc`: those it does not read are undefined, so that nothing is kept for them. The callee and the
+    /// receiver stay, as the interpreter looks at them too.
+    fn read_from(&self, act: &Act<'e>, r: &[V], pc: usize) -> Vec<V> {
+        let live = act.cfg.live.get(pc).filter(|_| matches!(act.f, Unit::Js(_)));
+        r.iter().enumerate().map(|(i, &v)| if i < 2 || live.is_none_or(|l| l.get(i)) { v } else { self.undef }).collect()
     }
 
     /// Charges what `st` owes above `keep`, at the end of the block `b`.

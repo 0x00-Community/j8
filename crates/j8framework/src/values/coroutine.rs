@@ -104,6 +104,7 @@ pub enum Reaction<'scope> {
     /// The body of module `module` is an async function: goes on with the modules that wait for it.
     Module {
         module: u32,
+        realm: u32,
     },
 }
 
@@ -150,6 +151,9 @@ pub enum Job<'scope> {
         #[collect(require_static)]
         module: u32,
         promise: JsObject<'scope>,
+        /// The realm `module` is of.
+        #[collect(require_static)]
+        realm: u32,
     },
     Cleanup {
         registry: JsObject<'scope>,

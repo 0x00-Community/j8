@@ -1,11 +1,13 @@
 use alloc::vec::Vec;
 
-use crate::{Error, JsObject, ModuleStatus, NativeClosure, ObjectData, ObjectKind, Reaction, Scope, Value};
+use crate::{Error, JsObject, ModuleStatus, ObjectKind, Reaction, Scope, Value};
 
 /// Modules being evaluated: which bodies ran and which come next. Whoever drives it calls the bodies, so an evaluation can stop inside any of them
 /// and go on later.
 #[derive(Debug, Default)]
 pub struct Evaluating {
+    /// The realm of the modules.
+    realm: u32,
     root: u32,
     /// Going over the graph below `root`; otherwise over `waiting`.
     graph: bool,
@@ -93,7 +95,7 @@ impl<'scope> Scope<'scope, '_> {
     /// [`Scope::next_module`] gives, then [`Scope::module_ran`] with what came of it.
     pub fn start_evaluation(&mut self, m: u32) -> Evaluating {
         let root = self.evaluation_root(m);
-        let mut evaluation = Evaluating { root, ..Evaluating::default() };
+        let mut evaluation = Evaluating { realm: self.realm(), root, ..Evaluating::default() };
         if self.modules()[root as usize].capability.is_none() {
             let promise = self.new_promise();
             self.update_module(root, |r| r.capability = Some(promise));
@@ -105,24 +107,30 @@ impl<'scope> Scope<'scope, '_> {
 
     /// The next body to call, as a function without arguments, or None when all have run.
     pub fn next_module(&mut self, e: &mut Evaluating) -> Result<Option<JsObject<'scope>>, Error> {
-        let next = if e.graph { self.next_in_graph(e) } else { Ok(self.next_waiting(e)) };
-        let next = match next {
-            Err(Error::Exception) => {
-                self.evaluation_failed(e);
-                None
-            }
-            next => next?,
-        };
-        e.running = next;
-        Ok(next.map(|m| self.modules()[m as usize].function))
+        self.in_realm(e.realm, |a| {
+            let next = if e.graph { a.next_in_graph(e) } else { Ok(a.next_waiting(e)) };
+            let next = match next {
+                Err(Error::Exception) => {
+                    a.evaluation_failed(e);
+                    None
+                }
+                next => next?,
+            };
+            e.running = next;
+            Ok(next.map(|m| a.modules()[m as usize].function))
+        })
     }
 
     /// Takes what came of the body [`Scope::next_module`] gave last.
     pub fn module_ran(&mut self, e: &mut Evaluating, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
+        self.in_realm(e.realm, |a| a.module_ran_here(e, r))
+    }
+
+    fn module_ran_here(&mut self, e: &mut Evaluating, r: Result<Value<'scope>, Error>) -> Result<(), Error> {
         let Some(m) = e.running.take() else { unreachable!("a body ran") };
         let asynchronous = self.modules()[m as usize].info.top_level_await;
         let r = match r {
-            Ok(done) if asynchronous => self.promise_resolve(done).map(|p| self.perform_then(p, Reaction::Module { module: m })),
+            Ok(done) if asynchronous => self.promise_resolve(done).map(|p| self.perform_then(p, Reaction::Module { module: m, realm: e.realm })),
             Ok(_) if e.graph => Ok(()),
             Ok(_) => self.module_evaluated(m),
             Err(error) => Err(error),
@@ -206,22 +214,20 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    /// As [`Scope::start_evaluation`] for `import(…)`, whose `promise` gets the namespace.
-    pub fn start_import(&mut self, m: u32, promise: JsObject<'scope>) -> Evaluating {
-        let evaluation = self.start_evaluation(m);
-        self.import_evaluated(self.evaluation_promise(m), m, promise);
-        evaluation
+    /// As [`Scope::start_evaluation`] for `import(…)` of a module of `realm`; `promise` gets the namespace.
+    pub fn start_import(&mut self, m: u32, realm: u32, promise: JsObject<'scope>) -> Evaluating {
+        self.in_realm(realm, |a| {
+            let evaluation = a.start_evaluation(m);
+            a.import_evaluated(a.evaluation_promise(m), m, promise);
+            evaluation
+        })
     }
 
     fn import_evaluated(&mut self, evaluation: JsObject<'scope>, m: u32, promise: JsObject<'scope>) {
         let slots = alloc::vec![self.module_namespace(m).into(), promise.into()];
-        let on_fulfilled = self.import_reaction(Import::fulfilled, slots.clone());
-        let on_rejected = self.import_reaction(Import::rejected, slots);
+        let on_fulfilled = self.context.native_closure(self.mc, Import::fulfilled, slots.clone(), false);
+        let on_rejected = self.context.native_closure(self.mc, Import::rejected, slots, false);
         self.perform_then(evaluation, Reaction::Then { on_fulfilled: on_fulfilled.into(), on_rejected: on_rejected.into(), capability: None });
-    }
-
-    fn import_reaction(&self, f: crate::ClosureFn, slots: Vec<Value<'scope>>) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor: false }), proto: Some(self.context.function_proto), ..ObjectData::default() }.alloc(self.mc)
     }
 
     /// The spec's InnerModuleEvaluation with its recursion in `e`: goes on to the next body that is due.
@@ -360,9 +366,13 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    /// The body of `m`, which awaited, has settled: what is left to evaluate is the modules that waited for it.
-    pub fn module_settled(&mut self, m: u32, value: Value<'scope>, rejected: bool) -> Result<Evaluating, Error> {
-        let mut evaluation = Evaluating { root: m, ..Evaluating::default() };
+    /// The body of `m`, a module of `realm` that awaited, has settled: what is left to evaluate is the modules that waited for it.
+    pub fn module_settled(&mut self, m: u32, realm: u32, value: Value<'scope>, rejected: bool) -> Result<Evaluating, Error> {
+        self.in_realm(realm, |a| a.module_settled_here(m, value, rejected))
+    }
+
+    fn module_settled_here(&mut self, m: u32, value: Value<'scope>, rejected: bool) -> Result<Evaluating, Error> {
+        let mut evaluation = Evaluating { realm: self.realm(), root: m, ..Evaluating::default() };
         if rejected {
             self.async_module_rejected(m, value);
         } else if self.modules()[m as usize].status != ModuleStatus::Evaluated {

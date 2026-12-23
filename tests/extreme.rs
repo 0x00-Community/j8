@@ -117,6 +117,10 @@ fn child() {
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let executor = Way::ALL.into_iter().find(|w| format!("{w:?}") == var(WAY)).expect("a way to run").executor();
         let js = set.spawn(executor, &WebAssembly::from(Builtins));
+        if var(STOP) == "1" {
+            // The first compilation on this thread also sets the compiler up, which takes a debug build a quarter of a second, and far more on a full machine
+            js.eval(&Source { text: "for (let i = 0; i < 3; i++);", file: "warm.js" }, ScriptKind::Classic).expect("a loop runs");
+        }
         js.eval(&Source { text: &var(SETUP), file: "setup.js" }, ScriptKind::Classic).expect("the setup runs");
         js.set_heap_limit(var(LIMIT).parse().ok().and_then(NonZeroUsize::new), None);
         let handle = js.handle();
@@ -218,7 +222,8 @@ fn memory_stays_near_the_heap_limit() {
         ("split", "const s = 'x,'.repeat(4e6); const k = []; for (;;) k.push(s.split(','))"),
         ("buffers", "const k = []; for (;;) k.push(new Uint8Array(1 << 20).fill(1))"),
         ("BigInts", "let x = 1n; const k = []; for (;;) k.push(x = (x << 100000n) | 1n)"),
-        ("functions from text", "const k = []; for (let i = 0; ; i++) k.push(new Function('return ' + i + ';' + 'a;'.repeat(200)))"),
+        ("functions from text", "const k = []; for (let i = 0; ; i++) k.push(new Function('return ' + i + ';' + '() => 0;'.repeat(200)))"),
+        ("functions with a long text", "const k = []; for (let i = 0; ; i++) k.push(new Function('return ' + i + ';//' + 'a'.repeat(1e6)))"),
         ("a large pattern", "new RegExp('(a|b)'.repeat(2e6))"),
         ("reactions", "const p = new Promise(() => {}); for (;;) p.then(() => {})"),
         ("generators", "function* g() { yield 1 } const k = []; for (;;) { const i = g(); i.next(); k.push(i) }"),

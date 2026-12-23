@@ -111,8 +111,7 @@ impl Buffers {
         if max.is_some_and(|m| len > m) {
             return Err(a.throw(ErrorKind::Range, "byteLength exceeds maxByteLength"));
         }
-        let fallback = if shared { a.context.shared_array_buffer_proto } else { a.context.array_buffer_proto };
-        let proto = a.proto_from_ctor(new_target, fallback)?;
+        let proto = a.proto_from_ctor(new_target, |c| if shared { c.shared_array_buffer_proto } else { c.array_buffer_proto })?;
         Ok(Self::allocate_collecting(a, proto, len, max, shared)?.into())
     }
 
@@ -414,7 +413,7 @@ impl Buffers {
                 Some(n)
             }
         };
-        let proto = a.proto_from_ctor(new_target, a.context.data_view_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.data_view_proto)?;
         let Some(len) = Self::info(buffer).0 else { return Err(a.throw(ErrorKind::Type, "Cannot construct a DataView on a detached ArrayBuffer")) };
         if offset > len || length.is_some_and(|n| offset + n > len) {
             return Err(a.throw(ErrorKind::Range, "Invalid DataView length"));

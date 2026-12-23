@@ -15,6 +15,12 @@ use functable::{Executor, MultiThreadExecutor};
 use j8codegen::{Isa, NativeBackend};
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
 
+/// What `make` returns; `None` when it panicked, which has been printed: a function that can't be compiled is one for the interpreter, not the
+/// end of the script. `make` must leave nothing half done behind.
+pub fn guarded<T>(make: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(AssertUnwindSafe(make)).ok()
+}
+
 /// Compiles one thing after another.
 #[derive(Default)]
 pub struct Worker {
@@ -33,12 +39,17 @@ impl Worker {
     /// After how many jobs the back end is made anew: it keeps every constant, type and name it has seen.
     const RENEW: usize = 1000;
 
-    pub fn run<T>(&mut self, job: impl FnOnce(&NativeBackend) -> T) -> T {
+    /// `None` when the job panicked: the back end, which may be left half done, is made anew.
+    pub fn run<T>(&mut self, job: impl FnOnce(&NativeBackend) -> T) -> Option<T> {
         if self.done == Self::RENEW {
             self.renew();
         }
         self.done += 1;
-        job(self.backend.get_or_insert_with(|| self.isa.get_or_insert_with(Isa::default).backend()))
+        let made = guarded(|| job(self.backend.get_or_insert_with(|| self.isa.get_or_insert_with(Isa::default).backend())));
+        if made.is_none() {
+            self.renew();
+        }
+        made
     }
 
     fn renew(&mut self) {
@@ -114,13 +125,7 @@ impl Background {
             return None;
         }
         let (send, answer) = Oneshot::new();
-        let job: Job = Box::new(move |worker| {
-            let made = std::panic::catch_unwind(AssertUnwindSafe(|| worker.run(job))).ok();
-            if made.is_none() {
-                worker.renew();
-            }
-            send.send(made);
-        });
+        let job: Job = Box::new(move |worker| send.send(worker.run(job)));
         self.0.jobs.push(job);
         self.0.wake();
         Some(answer)

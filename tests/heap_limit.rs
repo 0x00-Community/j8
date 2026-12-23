@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{CodeKind, Error, HeapLimitCallback, ScriptKind, Source, Value};
+use j8framework::{CodeKind, Error, HeapLimitCallback, NativeFn, Scope, ScriptKind, Source, Value};
 use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
@@ -514,6 +514,40 @@ fn vectors_in_wasm_objects_stay_what_they_are() {
                 let r = run(js, &format!("{{ let k = []; for (let i = 0; i < 2000; i++) k.push({{ i }}); if (e.read({n}n) !== 1) throw {n} }}"), ScriptKind::Classic);
                 assert!(r.is_ok(), "jit {jit}: {n}: {:?}", r.err());
             }
+        });
+    }
+}
+
+/// `makeRealm()`: the global object of a new realm.
+#[expect(clippy::unnecessary_wraps, reason = "the signature of a native function")]
+fn make_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(a.create_realm(&Builtins).global.into())
+}
+
+/// `forgetRealm(f)`: the isolate stops holding the realm of `f`.
+fn forget_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let realm = a.function_realm(args[0].as_object().expect("a function"))?;
+    a.forget_realm(realm);
+    Ok(Value::Undefined)
+}
+
+#[test]
+fn forgotten_realms_are_collected_before_the_limit_stops_the_page() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            js.enter(|a| {
+                for (name, f) in [("makeRealm", make_realm as NativeFn), ("forgetRealm", forget_realm)] {
+                    let native = a.context.native(a.mc, f);
+                    a.set_named(a.context.global.into(), name, native.into())?;
+                }
+                Ok::<_, Error>(())
+            })
+            .expect("installed");
+            // 4 MB in the global object of each: 400 MB in all
+            let text = "for (let i = 0; i < 100; i++) { const w = makeRealm(); const fill = new w.Function('globalThis.keep = []; for (let i = 0; i < 4000; i++) keep.push(new Array(128).fill(i))'); fill(); forgetRealm(fill) }";
+            let r = run(js, text, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
         });
     }
 }

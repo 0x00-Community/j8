@@ -211,7 +211,7 @@ impl Executor<'_> {
             Op::JumpLoop => {
                 let n = Self::count_loop(prepared, f.insn);
                 jump(st, i64::from(w.off()));
-                if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                if self.tiering.get() && self.tier_osr(a, st, budget, n, f.insn)? {
                     return Ok(Some(Flow::Frame));
                 }
                 return Ok(Some(self.back_edge(a, budget)));
@@ -222,7 +222,7 @@ impl Executor<'_> {
                 if Self::compare(a, CompareOp::Lt, v, st.regs[y])? {
                     let n = Self::count_loop(prepared, f.insn);
                     jump(st, i64::from(w.off()));
-                    if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
+                    if self.tiering.get() && self.tier_osr(a, st, budget, n, f.insn)? {
                         return Ok(Some(Flow::Frame));
                     }
                     return Ok(Some(self.back_edge(a, budget)));
@@ -555,10 +555,10 @@ impl Executor<'_> {
             Op::SuspendGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
                 let live = usize::from(w.b());
-                let saved = st.regs[f.base..f.base + live].to_vec();
                 let continuation = u32::try_from(f.pc).unwrap_or(u32::MAX);
                 Self::coroutine_mut(a, co, |c| {
-                    c.frame.regs = saved;
+                    c.frame.regs.clear();
+                    c.frame.regs.extend_from_slice(&st.regs[f.base..f.base + live]);
                     c.frame.context = None;
                     c.frame.continuation = continuation;
                     c.state = j8framework::CoroutineState::Suspended;
@@ -568,9 +568,10 @@ impl Executor<'_> {
             }
             Op::ResumeGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
-                let (input, saved) = Self::coroutine(co, |c| (c.input, c.frame.regs.clone()));
-                st.regs[f.base..f.base + saved.len()].copy_from_slice(&saved);
-                st.regs[d] = input;
+                Self::coroutine(co, |c| {
+                    st.regs[f.base..f.base + c.frame.regs.len()].copy_from_slice(&c.frame.regs);
+                    st.regs[d] = c.input;
+                });
             }
             Op::GeneratorSwitch => {
                 if let Some(co) = st.regs[x].as_object().filter(|o| matches!(&o.borrow().kind, j8framework::ObjectKind::Coroutine(_))) {
@@ -992,15 +993,19 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
     #[cfg(tail_calls)]
     if matches!(flow, Flow::Switched) && a.mc.generation() == generation && exe.debug.is_none() && exe.owed.get() == 0 && budget.runs_on() {
         // What `run` does for a frame when no check is due
-        if exe.tier.is_some() && st.f().pc == 0 && exe.tier_enter(a, st, budget)? {
-            return Ok(Flow::Frame);
-        }
-        let f = st.f();
         // SAFETY: a running frame's code is alive, and stays where it is until the next collection
-        let loaded: &Loaded = unsafe { f.loaded.get() };
+        let mut loaded: &Loaded = unsafe { st.f().loaded.get() };
+        a.switch_realm(loaded.realm);
+        if exe.tiering.get() && st.f().pc == 0 {
+            if exe.tier_enter(a, st, budget)? {
+                return Ok(Flow::Frame);
+            }
+            // SAFETY: as above; it may have collected
+            loaded = unsafe { st.f().loaded.get() };
+        }
         let prepared = loaded.prepared();
         prepared.set_mode(exe.mode());
-        let at = f.pc;
+        let at = st.f().pc;
         if at < prepared.steps.len() {
             budget.tick -= 1;
             let (pc, regs) = (prepared.step(at), st.window());

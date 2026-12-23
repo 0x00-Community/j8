@@ -225,6 +225,8 @@ struct Loaded {
     info: FunctionInfo,
     base: u32,
     id: FuncId,
+    /// The realm it runs in, whoever calls it.
+    realm: u32,
     func: j8bytecode::Function,
     prepared: OnceCell<ExecutionData>,
     function_shape: Cell<Option<ShapeKey>>,
@@ -268,7 +270,7 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>, charge: ExternalCharge) -> Self {
+    fn new(base: u32, id: FuncId, realm: u32, func: j8bytecode::Function, table: &SegVec<ContextShape>, charge: ExternalCharge) -> Self {
         let shapes = func
             .code
             .constants
@@ -306,6 +308,7 @@ impl Loaded {
         Self {
             base,
             id,
+            realm,
             prepared: OnceCell::new(),
             info: FunctionInfo { name: SmallStr::from(&*func.name), length: func.length },
             function_shape: Cell::new(None),
@@ -461,12 +464,14 @@ unsafe impl j8framework::Trace for Loaded {
 
 struct Unit {
     codes: Box<[Code]>,
+    /// The realm it was loaded in lives as long as any of its functions.
+    realm: Code,
     script: source::Script,
 }
 
 unsafe impl j8framework::Trace for Unit {
     fn trace(&self, t: &mut j8framework::Tracer<'_>) {
-        self.codes.iter().for_each(|c| c.trace(t));
+        self.codes.iter().chain([&self.realm]).for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut j8framework::Tracer<'_>) {
@@ -608,7 +613,7 @@ enum CallStep<'scope> {
     Closure(Closure<'scope>),
     Resolver,
     Proxy,
-    NativeClosure(j8framework::ClosureFn),
+    NativeClosure(j8framework::ClosureFn, u32),
     Native(j8framework::Native),
     Forward(j8framework::Native),
     Bound(Value<'scope>, Value<'scope>, Vec<Value<'scope>>),
@@ -740,6 +745,8 @@ impl<'s> Budget<'s> {
 
 struct Running {
     state: NonNull<()>,
+    /// The realm to go back to.
+    realm: Code,
     outer: Option<NonNull<Running>>,
 }
 
@@ -777,6 +784,8 @@ pub struct Executor<'p> {
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
+    /// Whether functions go to the tier: machine code has one realm's pointers in it, so not once a second realm of an agent has code.
+    tiering: Cell<bool>,
     /// The tier's threshold.
     warm: u32,
     meter: Option<meter::Metering<'p>>,
@@ -842,6 +851,7 @@ impl Executor<'_> {
     pub fn with_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
         self.warm = tier.threshold();
         self.tier = Some(Box::new(tier));
+        self.tiering.set(true);
         self
     }
 
@@ -853,7 +863,7 @@ impl Executor<'_> {
     }
 
     pub(crate) fn tier(&self) -> Option<&dyn Tier> {
-        self.tier.as_deref().map(|t| t as &dyn Tier)
+        self.tier.as_deref().filter(|_| self.tiering.get()).map(|t| t as &dyn Tier)
     }
 
     #[must_use]
@@ -899,8 +909,12 @@ impl Executor<'_> {
         r
     }
 
-    pub fn load(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, text: Arc<str>) -> FuncId {
-        let m = mc.gc_scope();
+    /// Loads code into the running realm.
+    pub fn load(&self, a: &Scope<'_, '_>, unit: CodeUnit, text: Arc<str>) -> FuncId {
+        if a.realm() != a.context.agent.first_realm {
+            self.tiering.set(false);
+        }
+        let m = a.mc.gc_scope();
         let base = u32::try_from(self.code.len()).expect("fewer than 2^32 functions");
         let mut codes = Vec::with_capacity(unit.functions.len());
         for func in unit.functions {
@@ -908,12 +922,12 @@ impl Executor<'_> {
             // The first is there as long as any of them, and so is the text
             let text = if codes.is_empty() { text.len() } else { 0 };
             let charge = m.charge_held(text + func.code.bytes());
-            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes, charge));
+            let h = m.alloc_handle(Loaded::new(base, id, a.realm(), func, &self.context_shapes, charge));
             h.this.set(h.id());
             codes.push(Code::new(h));
-            self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
+            self.code.push((a.mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
         }
-        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), script: source::Script::new(text) }));
+        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), realm: a.context.handle(), script: source::Script::new(text) }));
         for c in &codes {
             unsafe { c.get::<Loaded>() }.unit.set(Some(unit));
         }
@@ -965,9 +979,10 @@ impl Executor<'_> {
         let code = &loaded.func.code;
         let receiver = match this.kind() {
             _ if !loaded.wraps_this => this,
-            ValueKind::Undefined | ValueKind::Null => Value::Object(a.context.global),
+            // `OrdinaryCallBindThis` takes both from the callee's realm
+            ValueKind::Undefined | ValueKind::Null => Value::Object(a.realm_or_running(loaded.realm).global),
             ValueKind::Object(_) | ValueKind::Uninit => this,
-            prim => a.to_object(Value::from(prim)).map_or(Value::from(prim), Value::Object),
+            prim => a.in_realm(loaded.realm, |a| a.to_object(Value::from(prim))).map_or(Value::from(prim), Value::Object),
         };
         let argc = args.len();
         let side = st.side.len();
@@ -1026,7 +1041,7 @@ impl Executor<'_> {
                     ObjectKind::Function(c) => CallStep::Closure(*c),
                     ObjectKind::Resolver { .. } => CallStep::Resolver,
                     ObjectKind::Proxy(p) if p.callable => CallStep::Proxy,
-                    ObjectKind::NativeClosure(c) => CallStep::NativeClosure(c.f),
+                    ObjectKind::NativeClosure(c) => CallStep::NativeClosure(c.f, c.realm),
                     ObjectKind::Native(n) if n.forward != j8framework::Forward::No => CallStep::Forward(*n),
                     ObjectKind::Native(n) => CallStep::Native(*n),
                     ObjectKind::Bound(b) => CallStep::Bound(b.target, b.this, b.args.clone()),
@@ -1042,7 +1057,7 @@ impl Executor<'_> {
                 let list = match n.forward {
                     j8framework::Forward::Apply => match rest.next().unwrap_or_default().kind() {
                         ValueKind::Undefined | ValueKind::Null => Vec::new(),
-                        list => a.list_from_array_like(Value::from(list))?,
+                        list => a.in_realm(n.realm, |a| a.list_from_array_like(Value::from(list)))?,
                     },
                     _ => rest.collect(),
                 };
@@ -1053,14 +1068,15 @@ impl Executor<'_> {
                 CallStep::Closure(c) => {
                     let loaded = self.code(&c);
                     if loaded.class_constructor {
-                        return Err(a.throw(ErrorKind::Type, &alloc::format!("Class constructor {} cannot be invoked without 'new'", loaded.func.name)));
+                        let message = alloc::format!("Class constructor {} cannot be invoked without 'new'", loaded.func.name);
+                        return Err(a.in_realm(loaded.realm, |a| a.throw(ErrorKind::Type, &message)));
                     }
                     return Ok(Callee::Closure { closure: c, callee, this, args });
                 }
                 CallStep::Resolver => self.deep(level, || a.run_resolver(o, args.slice(regs).first().copied().unwrap_or_default())),
                 CallStep::Proxy => self.deep(level, || a.proxy_call(o, this, args.slice(regs))),
-                CallStep::NativeClosure(f) => self.native_at(a, level, Value::Undefined, |a| f(a, o, this, args.slice(regs))),
-                CallStep::Native(n) | CallStep::Forward(n) => self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(regs))),
+                CallStep::NativeClosure(f, realm) => a.in_realm(realm, |a| self.native_at(a, level, Value::Undefined, |a| f(a, o, this, args.slice(regs)))),
+                CallStep::Native(n) | CallStep::Forward(n) => a.in_realm(n.realm, |a| self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(regs)))),
                 CallStep::Bound(target, bound_this, mut bound_args) => {
                     bound_args.extend_from_slice(args.slice(regs));
                     (callee, this, args) = (target, bound_this, Argv::Owned(bound_args));
@@ -1074,7 +1090,7 @@ impl Executor<'_> {
     }
 
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let proto = a.proto_from_ctor(new_target, a.context.object_proto)?;
+        let proto = a.proto_from_ctor(new_target, |c| c.closure_proto(f))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
         let outer = core::mem::replace(&mut a.new_target, new_target);
         let r = f(a, o, this, args);
@@ -1100,7 +1116,7 @@ impl Executor<'_> {
             let step = match &o.borrow().kind {
                 ObjectKind::Function(c) => CallStep::Closure(*c),
                 ObjectKind::Native(n) if n.constructor => CallStep::Native(*n),
-                ObjectKind::NativeClosure(c) if c.constructor => CallStep::NativeClosure(c.f),
+                ObjectKind::NativeClosure(c) if c.constructor => CallStep::NativeClosure(c.f, c.realm),
                 ObjectKind::Bound(b) => CallStep::Bound(b.target, b.this, b.args.clone()),
                 ObjectKind::Proxy(p) if p.constructor => CallStep::Proxy,
                 _ => break,
@@ -1115,11 +1131,11 @@ impl Executor<'_> {
                     Ok(Prepared::Frame(Self::open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
                 CallStep::Native(n) => {
-                    let r = self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args));
+                    let r = a.in_realm(n.realm, |a| self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args)));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
-                CallStep::NativeClosure(f) => self.deep(level, || Self::construct_closure(a, o, f, &args, new_target)).map(Prepared::Done),
+                CallStep::NativeClosure(f, realm) => self.deep(level, || a.in_realm(realm, |a| Self::construct_closure(a, o, f, &args, new_target))).map(Prepared::Done),
                 CallStep::Proxy => self.deep(level, || a.proxy_construct(o, &args, new_target)).map(Prepared::Done),
                 CallStep::Bound(target, _, mut bound_args) => {
                     if matches!(new_target.kind(), ValueKind::Object(t) if ScopeLocal::ptr_eq(t, o)) {
@@ -1151,7 +1167,11 @@ impl Executor<'_> {
             }
             _ => a.get_named(new_target, "prototype")?,
         };
-        let proto = proto.as_object().unwrap_or(a.context.object_proto);
+        let proto = match (proto.as_object(), new_target.as_object()) {
+            (Some(p), _) => p,
+            (None, Some(ctor)) => a.realm_or_running(a.function_realm(ctor)?).object_proto,
+            (None, None) => a.context.object_proto,
+        };
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
@@ -1641,8 +1661,9 @@ impl Executor<'_> {
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
-        let running = Running { state: NonNull::from(&*st).cast(), outer: self.active.0.get() };
+        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
+        let realm = a.realm();
         let mut b = Budget::new(a.stop, *budget);
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
@@ -1669,6 +1690,7 @@ impl Executor<'_> {
             }
         };
         self.active.0.set(running.outer);
+        a.switch_realm(realm);
         let r = match r {
             Ok(None) => Ok(Outcome::Paused(Box::new(core::mem::take(st)))),
             r => {
@@ -1689,12 +1711,16 @@ impl Executor<'_> {
             if self.halts(a, budget) == Halt::Pause {
                 return Ok(None);
             }
+            let mut loaded: &Loaded = unsafe { st.f().loaded.get() };
+            a.switch_realm(loaded.realm);
             // A collection may move the code: everything below is reloaded after one.
-            if self.tier.is_some() && st.f().pc == 0 && self.tier_enter(a, st, budget)? {
-                continue;
+            if self.tiering.get() && st.f().pc == 0 {
+                if self.tier_enter(a, st, budget)? {
+                    continue;
+                }
+                loaded = unsafe { st.f().loaded.get() };
             }
             let generation = a.mc.generation();
-            let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let prepared = loaded.prepared();
             prepared.set_mode(self.mode());
             loop {
@@ -1721,7 +1747,7 @@ impl Executor<'_> {
     /// The handlers this executor runs code by.
     #[inline]
     fn mode(&self) -> interp::Mode {
-        interp::Mode { record: self.tier.is_some(), quick: self.debug.is_none() }
+        interp::Mode { record: self.tiering.get(), quick: self.debug.is_none() }
     }
 
     /// Notes `n` bytecode instructions, or work worth as many, for the running execution to pay at its next check.
@@ -1813,10 +1839,12 @@ impl Executor<'_> {
 
     fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, full: bool) -> bool {
         let mut states: Vec<NonNull<State<'scope>>> = Vec::new();
+        let mut codes = Vec::new();
         let mut at = self.active.0.get();
         while let Some(running) = at {
             let running = unsafe { running.as_ref() };
             states.push(running.state.cast());
+            codes.push(running.realm);
             at = running.outer;
         }
         let pending = a.mc.take_exception();
@@ -1831,11 +1859,11 @@ impl Executor<'_> {
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
-        let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
-        let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
+        codes.extend(states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)));
+        let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes.into())));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | answers.is_some();
+        let full = a.stop.take_full_collect() | full | a.heap_limit_pending() | a.forgot_realm() | answers.is_some();
         let collected = if full {
             unsafe { a.mc.collect_full_here() };
             true
@@ -1927,6 +1955,7 @@ impl Executor<'_> {
             }
             if let Some(n) = o.native()
                 && n.forward == j8framework::Forward::No
+                && !a.is_foreign(n.realm)
             {
                 return self.native_from(a, st, n, this, args, ret);
             }
@@ -1934,7 +1963,7 @@ impl Executor<'_> {
         self.other_from(a, st, callee, this, args, base, ret)
     }
 
-    /// [`Self::call_from`] of a native. Code recurses through natives (a callback, a getter), so this keeps to a small frame.
+    /// [`Self::call_from`] of a native of the running realm. Code recurses through natives (a callback, a getter), so this keeps to a small frame.
     #[inline(never)]
     fn native_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, n: j8framework::Native, this: Value<'scope>, args: Args<'_, 'scope>, ret: usize) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
@@ -2328,7 +2357,7 @@ impl Executor<'_> {
                     Ok(m) => m,
                     Err(e) => return Err(a.raise(e)),
                 };
-                let main = self.load(a.mc, module, Arc::from(&*src));
+                let main = self.load(a, module, Arc::from(&*src));
                 let closure = Closure::new(main, arg(6).as_context());
                 Ok(self.function_object(a, closure).into())
             }
@@ -2461,7 +2490,7 @@ impl Executor<'_> {
             (S::Completed, Resume::Return) => return Ok(Resumed::Step(Step::Done(value))),
             (S::Completed, Resume::Throw) => return Err(a.throw_value(value)),
         }
-        let (callee, params) = Self::coroutine(co, |c| (c.frame.closure, c.frame.params.clone()));
+        let (callee, params) = Self::coroutine_mut(a, co, |c| (c.frame.closure, core::mem::take(&mut c.frame.params)));
         let Some(closure) = callee.as_object().and_then(|o| match &o.borrow().kind {
             ObjectKind::Function(c) => Some(*c),
             _ => None,
@@ -2470,24 +2499,8 @@ impl Executor<'_> {
         };
         let (this, args) = params.split_first().map_or((Value::Undefined, &[][..]), |(t, rest)| (*t, rest));
         let st = self.state_for(a, self.function(closure.func), closure, callee, this, Args::Values(args), Opening::Resume(co));
+        Self::coroutine_mut(a, co, |c| c.frame.params = params);
         Ok(Resumed::Frame(st, level))
-    }
-
-    #[inline(never)]
-    fn resume_held<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
-        match self.resume_open(a, co, mode, value)? {
-            Resumed::Step(step) => Ok(step),
-            Resumed::Frame(mut st, level) => {
-                let mut held = [Value::Object(co)];
-                let (r, _) = a.holding(&mut held, |a| {
-                    a.gc_safe.set(false);
-                    self.safe_next.set(true);
-                    self.run_frame(a, &mut st, level)
-                });
-                let Some(co) = held[0].as_object() else { unreachable!("a coroutine") };
-                self.resume_close(a, co, r)
-            }
-        }
     }
 
     fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
@@ -2603,8 +2616,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        // A debugger looks at frames of the interpreter
-        let tier = self.tier.as_ref().filter(|_| self.debug.is_none());
+        // A debugger looks at frames of the interpreter, and machine code runs in the realm it is called in
+        let here = |c: Closure<'scope>| self.code(&c).realm == a.realm();
+        let tier = self.tier().filter(|_| self.debug.is_none() && callee.as_object().and_then(|o| o.closure()).is_some_and(here));
         tier.and_then(|t| t.callback(self, a, callee, this)).unwrap_or_else(|| j8framework::Callback::from((callee, this)))
     }
 
@@ -2629,6 +2643,14 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         loaded.script()?.text(range).map(Into::into)
     }
 
+    fn closure_realm(&self, closure: &Closure<'scope>) -> u32 {
+        self.code(closure).realm
+    }
+
+    fn frame_realm(&self, depth: usize) -> Option<u32> {
+        self.frames().nth(depth).map(|(_, f)| unsafe { f.loaded.get() }.realm)
+    }
+
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
@@ -2645,19 +2667,22 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
             Ok(m) => m,
             Err(e) => return Err(a.raise(e)),
         };
-        let main = self.load_script(a.mc, module, file, Arc::from(src));
+        let main = self.load_script(a, module, file, Arc::from(src));
         let level = self.deeper(a)?;
         self.deep(level, || self.run_script_from(a, main, safe))
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
-        if a.gc_safe.replace(false) {
-            return self.resume_held(a, co, mode, value);
-        }
+        let safe = a.gc_safe.replace(false);
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
             Resumed::Frame(mut st, level) => {
+                let mark = a.handles.len();
+                a.handles.push(co.into());
+                self.safe_next.set(safe);
                 let r = self.run_frame(a, &mut st, level);
+                let co = a.handles[mark].as_object().expect("a coroutine");
+                a.handles.truncate(mark);
                 self.resume_close(a, co, r)
             }
         }
@@ -2784,6 +2809,7 @@ enum Work<'p> {
         settle: j8framework::Settle,
         resolve: Root<'p>,
         reject: Option<Root<'p>>,
+        realm: u32,
     },
     Drain,
     Spent,
@@ -2818,8 +2844,8 @@ impl<'p> Job<'p> {
         Self::from(Work::Call { callee, args })
     }
 
-    pub(crate) fn settle(settle: j8framework::Settle, resolve: Root<'p>, reject: Option<Root<'p>>) -> Self {
-        Self::from(Work::Settle { settle, resolve, reject })
+    pub(crate) fn settle(settle: j8framework::Settle, resolve: Root<'p>, reject: Option<Root<'p>>, realm: u32) -> Self {
+        Self::from(Work::Settle { settle, resolve, reject, realm })
     }
 }
 
@@ -2966,7 +2992,7 @@ impl<'p> Executor<'p> {
             match &mut job.work {
                 Work::Script { .. } => {
                     let Work::Script { module, file, text } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a script") };
-                    let main = self.load_script(a.mc, module, &file, text);
+                    let main = self.load_script(a, module, &file, text);
                     return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Value }));
                 }
                 Work::Module { .. } => {
@@ -3007,8 +3033,8 @@ impl<'p> Executor<'p> {
                     }
                 }
                 Work::Settle { .. } => {
-                    let Work::Settle { settle, resolve, reject } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a promise to settle") };
-                    Self::settle(a, settle, &resolve, reject.as_ref())?;
+                    let Work::Settle { settle, resolve, reject, realm } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a promise to settle") };
+                    a.in_realm(realm, |a| Self::settle(a, settle, &resolve, reject.as_ref()))?;
                 }
                 Work::Drain => {
                     if *budget == Some(0) {
@@ -3055,12 +3081,12 @@ impl<'p> Executor<'p> {
                     return Ok(Some(Execution { state, after: After::Reaction(capability) }));
                 }
             }
-            J::Reaction { reaction: R::Module { module }, value, rejected } => {
-                all.evaluation = Some(a.module_settled(module, value, rejected)?);
+            J::Reaction { reaction: R::Module { module, realm }, value, rejected } => {
+                all.evaluation = Some(a.module_settled(module, realm, value, rejected)?);
                 return Ok(None);
             }
-            J::Import { module, promise } => {
-                all.evaluation = Some(a.start_import(module, promise));
+            J::Import { module, promise, realm } => {
+                all.evaluation = Some(a.start_import(module, realm, promise));
                 return Ok(None);
             }
             J::Reaction { reaction: R::Await { coroutine }, value, rejected } if !Self::coroutine(coroutine, |c| c.requests.is_some()) => {

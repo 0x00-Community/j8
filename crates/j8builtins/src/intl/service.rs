@@ -5,7 +5,7 @@ use core::any::TypeId;
 use core::fmt;
 use core::ptr::NonNull;
 
-use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, ScopeLocal, Trace, Tracer, Value, ValueKind};
+use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, ObjectData, ObjectKind, Scope, Trace, Tracer, Value, ValueKind};
 use writeable::{Part, PartsWrite, Writeable};
 
 use super::collator::Collation;
@@ -78,13 +78,9 @@ impl<'scope> Hosted<'scope> {
     }
 
     pub(crate) fn proto(a: &Scope<'scope, '_>, ctor: JsObject<'scope>, this: Value<'scope>) -> JsObject<'scope> {
-        let intrinsic = Self::slot(ctor, PROTO_SLOT).and_then(Value::as_object).unwrap_or(a.context.object_proto);
-        let given = this.as_object().and_then(|o| o.proto());
-        let explicit = a.new_target.as_object().and_then(|t| t.own(a.mc, "prototype")).and_then(Value::as_object);
-        match given {
-            Some(p) if a.new_target.as_object().is_some() && (!ScopeLocal::ptr_eq(p, a.context.object_proto) || explicit.is_some()) => p,
-            _ => intrinsic,
-        }
+        // Constructed, `this` has the prototype already (`Context::closure_proto`)
+        let made = a.new_target.as_object().and_then(|_| this.as_object()?.proto());
+        made.or_else(|| Self::slot(ctor, PROTO_SLOT)?.as_object()).unwrap_or(a.context.object_proto)
     }
 
     pub(crate) fn slot(f: JsObject<'scope>, i: usize) -> Option<Value<'scope>> {
@@ -95,7 +91,7 @@ impl<'scope> Hosted<'scope> {
     }
 
     pub(crate) fn closure(a: &Scope<'scope, '_>, f: ClosureFn, slots: alloc::vec::Vec<Value<'scope>>, name: &str, length: u32, constructor: bool) -> JsObject<'scope> {
-        let o = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots, constructor }), proto: Some(a.context.function_proto), ..ObjectData::default() }.alloc(a.mc);
+        let o = a.context.native_closure(a.mc, f, slots, constructor);
         a.context.name_function(a.mc, o, name, Some(length));
         o
     }

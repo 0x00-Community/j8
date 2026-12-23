@@ -7,7 +7,7 @@ use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
 use crate::js::{Deopt, Jit, Src};
 use j8codegen::{RESUMED, Reason, THREW};
-use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, Element, OBJECT_TAG, Shared};
+use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, Element, INT_TAG, OBJECT_TAG, Shared};
 use j8ir::{Helper, Rep, Slot, Store};
 
 /// The bytecode instructions machine code runs before it asks the runtime again.
@@ -185,6 +185,12 @@ unsafe fn val<'scope>(w: u64) -> Value<'scope> {
     unsafe { Value::from_bits(w) }
 }
 
+/// The value of a word as machine code passes it.
+#[expect(clippy::cast_possible_truncation, reason = "the i32 is the low half")]
+pub(crate) unsafe fn passed<'scope>(w: u64) -> Value<'scope> {
+    if w & !ValueBits::PAYLOAD == INT_TAG { Value::Number(f64::from(w as i32)) } else { unsafe { val(w) } }
+}
+
 #[expect(clippy::cast_possible_truncation, reason = "an i32 sign-extended to 64 bits")]
 unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
     let v = match rep {
@@ -196,7 +202,7 @@ unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
         // collector, which takes every word at or above WORD_POINTER_MIN for a pointer, would follow it
         Rep::Ctx if bits & ValueBits::PAYLOAD == 0 => Value::Undefined,
         Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
-        Rep::Word | Rep::None => unsafe { val(bits) },
+        Rep::Word | Rep::None => unsafe { passed(bits) },
         Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
     };
     debug_assert!(!v.is_pointer() || v.bits() & ValueBits::PAYLOAD != 0, "a tagged null: {rep:?} {bits:#x}");
@@ -211,18 +217,21 @@ sysv! {
 }
 
 /// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
-/// no code yet, it is no function, or a primitive receiver is to be wrapped.
+/// no code yet, it is no function, a primitive receiver is to be wrapped, or it is given arguments its code does not take.
 #[inline]
 fn compiled(ctx: &Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64; 5])> {
     let in_context = n > 4;
     // First, as a host's function goes no further
     let callee = if in_context { ctx.args[0] } else { a };
-    let target = ctx.jit().native_code(unsafe { val(callee) }.as_object()?.closure()?.func)?;
+    let target = ctx.jit().native_code(unsafe { passed(callee) }.as_object()?.closure()?.func)?;
+    if n > 5 && target.has_more {
+        return None;
+    }
     let mut this = if in_context { ctx.args[1] } else { b };
     if target.wraps_this {
         match this {
             ValueBits::UNDEFINED | ValueBits::NULL => this = ctx.global | OBJECT_TAG,
-            _ => _ = unsafe { val(this) }.as_object()?,
+            _ => _ = unsafe { passed(this) }.as_object()?,
         }
     }
     let none = ValueBits::UNDEFINED;
@@ -244,7 +253,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         && let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d])
     {
         // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
-        return unsafe { core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2) };
+        return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
     }
     jit.reach(ctx.epoch);
     let mut buf = [0u64; ARGS_WORDS];
@@ -592,7 +601,7 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let (exe, a) = unsafe { ctx.parts() };
-    let (f, t, args) = unsafe { (val(callee), val(this), [val(a0), val(a1), val(a2)]) };
+    let (f, t, args) = unsafe { (val(callee), passed(this), [passed(a0), passed(a1), passed(a2)]) };
     if let Some(c) = f.as_object().and_then(|o| o.closure()) {
         jit.native_hot(exe, a, c.func);
     }

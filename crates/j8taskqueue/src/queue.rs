@@ -32,6 +32,9 @@ impl<'a> Shared<'a> {
             Node::union(&id.0, &d.0);
             id.0.hold();
             if d.0.push_succ(id.clone()).is_err() {
+                if d.0.failed() {
+                    id.0.fail();
+                }
                 id.0.release();
             }
         }
@@ -57,14 +60,16 @@ impl<'a> Shared<'a> {
 
     fn step(&self, id: TaskId<'a>, quota: usize, execs: &mut usize) {
         let Some(mut task) = (unsafe { id.0.take() }) else { return };
-        if id.0.cancelled() {
+        if id.0.cancelled() || id.0.failed() {
             drop(task);
             unsafe { id.0.complete(&self.ready) };
             return;
         }
         let recursable = task.recursable();
         let mut left = Quota::from(quota);
+        let panicked = Panicked { shared: self, id: &id };
         let flow = task.exec(&mut Spawn { shared: self, me: &id, recursable }, &mut left);
+        core::mem::forget(panicked);
         self.spent.fetch_add((quota - left.left()).saturating_add(left.over()), Ordering::AcqRel);
         *execs = execs.wrapping_add(1);
         let again = match (flow, recursable, left.exhausted()) {
@@ -86,6 +91,19 @@ impl<'a> Shared<'a> {
             drop(task);
             unsafe { id.0.complete(&self.ready) };
         }
+    }
+}
+
+/// Dropped when a task panics: those that wait for it are then dropped too, by who takes them next or with the queue.
+struct Panicked<'s, 'a> {
+    shared: &'s Shared<'a>,
+    id: &'s TaskId<'a>,
+}
+
+impl Drop for Panicked<'_, '_> {
+    fn drop(&mut self) {
+        self.id.0.fail();
+        unsafe { self.id.0.complete(&self.shared.ready) };
     }
 }
 

@@ -499,8 +499,17 @@ gone past the limit, not before:
 - At each safe point (after a turn or a slice) the isolate runs a full collection once the heap has grown by half the
   limit since the last one, then arms the limit again, so garbage left by earlier tasks does not count and a page whose
   live data stays large is not collected every turn. A safe point never terminates anything.
-- Only the GC heap counts: memory objects own outside it (`ArrayBuffer` bytes, host objects' `Vec`s) does not. Within
+- The bytes of `ArrayBuffer`s and WebAssembly memories count too; what host objects own (their `Vec`s) does not. Within
   one task garbage counts, because j8 collects only at safe points.
+- A buffer or memory that doesn't fit is refused, and JS goes on: `new ArrayBuffer`, `new WebAssembly.Memory`,
+  `Memory.prototype.grow` and instantiation throw a `RangeError`, and `memory.grow` in a module returns -1. The callback
+  above isn't asked. To give buffers and memories more room, set `EventLoop::set_heap_room(Some(callback))`, a
+  `Box<dyn FnMut(room, want) -> granted>`: from then on they are held to the room it grants, beside the limit, which is
+  for the objects. It is asked while code runs, and again with a smaller `want` when a collection left much room unused.
+- Nothing is collected during a call into WebAssembly, so there the limit is twice its value: past it the isolate is
+  terminated, and a WebAssembly array that would go past it is a trap. `terminate()` ends such a call as it ends JS.
+- Limit or not, a WebAssembly memory has at most 65,536 pages (4 GiB) with 32-bit addresses and 262,144 (16 GiB) with
+  64-bit ones; asking for more, or for more than the system has, fails in the same way.
 - The limit needs an event loop: it is enforced by interrupts. `Isolate::set_heap_limit` is the piece the event loop
   builds on; an isolate run without one only collects at safe points.
 
@@ -516,6 +525,9 @@ gone past the limit, not before:
 - **`async fn` cannot take `&self`.** Use `Glue::spawn` (5.3).
 - **A panic in a future propagates out of the loop** (out of `eval` / `run_until_idle`). An error while settling
   stops the loop with the remaining work still queued.
+- **A panic must not leave a callback of the host.** What compiled code calls cannot unwind through it, so the process
+  aborts. Catch it in the callback and throw a JS error instead (4.2). Anywhere else it ends the thread of the loop, and
+  whoever waits for that loop panics with "the event loop's thread has shut down".
 - **Microtasks are not sliced.** A settlement drains its microtasks to the end in one turn.
 
 ## 6. Modules
@@ -621,7 +633,30 @@ let rt = MyHost::runtime(set, executor)?;
 Hot functions and loops are compiled to machine code. The test262 baseline also passes with the JIT on
 (`J8_TEST262_JIT=1`).
 
-## 9. Sharing objects across processes (Linux, feature `crossheap`)
+## 9. Several realms
+
+A page with frames, or `vm.createContext`, needs more than one global object in an isolate. `a.create_realm(&Builtins)`
+makes a realm next to the running one: a global object and intrinsics of its own, and the job queue, the well-known
+symbols and the `Symbol.for` registry shared. A function always runs in the realm it was made in, whoever calls it.
+
+```rust,ignore
+let frame = a.create_realm(&j8builtins::Builtins);
+a.enter_realm(frame, |a| install(a))?;                  // your bindings, on the new global object
+a.set_named(a.context.global.into(), "frame", frame.global.into())?;
+```
+
+- **State of yours by realm**: `set_realm_host(word)` gives the running realm a word, `realm_host()` reads it, and a
+  `set_realm_hook` is called with the word of the realm that goes on at each change.
+- **Who called**: in a native, `frame_realm(1)` is the realm of the code that called the function calling it.
+- **Letting go**: the isolate keeps a realm until `forget_realm(number)`. From then on it lives while a function made by
+  its code, or a call into it, is reachable.
+- **A difference from the specification**: there every function keeps its realm, and here a built-in one does not. If a
+  built-in function (`frame.Array`, or a native of yours) is all that is left of a forgotten realm, the realm goes, and
+  the function runs in its caller's realm: its errors and results are of that one. Hold a function of the realm's code
+  as long as that would matter.
+- **Speed**: machine code is of one realm, so the JIT stops for the executor once a second realm made this way runs code.
+
+## 10. Sharing objects across processes (Linux, feature `crossheap`)
 
 An isolate can take a paragc cross-heap (a heap in shared memory, reserved at the same fixed address in every process)
 as its old generation. Objects allocated with `alloc_shared` (types that are both `Trace` and paragc's `Shared`) move
@@ -651,7 +686,7 @@ from a shared object to private ones (its prototype, a function in a property) s
 keeps alive; other processes read them as empty. `J8_TEST262_CROSSHEAP=1` runs test262 with the harness promoted into a
 cross-heap before each test.
 
-## 10. Where to look in the samples
+## 11. Where to look in the samples
 
 | You want to … | Look at |
 |---|---|

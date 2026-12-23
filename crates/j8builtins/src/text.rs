@@ -485,7 +485,7 @@ impl Texts {
 
     fn symbol_for<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let key = a.to_string(args.at(0))?;
-        let registry = &a.context.get().symbol_registry;
+        let registry = &a.context.get().agent.get().symbol_registry;
         if let Some(&(_, s)) = registry.get().iter().find(|(k, _)| ***k == **key) {
             return Ok(s.into());
         }
@@ -507,7 +507,7 @@ impl Texts {
             let t = a.describe(args.at(0));
             return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a symbol")));
         };
-        Ok(a.context.symbol_registry.get().iter().find(|(_, x)| j8framework::ScopeLocal::ptr_eq(*x, s)).map_or(Value::Undefined, |&(k, _)| k.into()))
+        Ok(a.context.agent.symbol_registry.get().iter().find(|(_, x)| j8framework::ScopeLocal::ptr_eq(*x, s)).map_or(Value::Undefined, |&(k, _)| k.into()))
     }
 
     fn symbol_to_primitive<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

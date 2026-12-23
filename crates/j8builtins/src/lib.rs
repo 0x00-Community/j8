@@ -116,7 +116,7 @@ impl<'scope> Installer<'_, 'scope> {
     }
 
     fn adopt_constructor(&self, ctor: JsObject<'scope>, name: &str, f: j8framework::NativeFn, proto: JsObject<'scope>, n: u32) -> JsObject<'scope> {
-        ctor.borrow_mut(self.mc).kind = j8framework::ObjectKind::Native(j8framework::Native::constructor(f));
+        ctor.borrow_mut(self.mc).kind = j8framework::ObjectKind::Native(j8framework::Native::constructor(f).of_realm(self.context.realm));
         self.context.name_function(self.mc, ctor, name, Some(n));
         self.install_constructor(ctor, name, proto)
     }

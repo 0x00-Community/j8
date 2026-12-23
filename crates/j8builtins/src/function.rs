@@ -2,14 +2,20 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{CodeKind, Error, Native, ObjectKind, Property, Scope, Slot, Value};
+use j8framework::{CodeKind, Error, JsObject, Native, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
 struct Functions;
 
 impl Functions {
-    fn dynamic<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], new_target: Value<'scope>, prefix: &str) -> Result<Value<'scope>, Error> {
+    fn dynamic<'scope>(
+        a: &mut Scope<'scope, '_>,
+        args: &[Value<'scope>],
+        new_target: Value<'scope>,
+        prefix: &str,
+        fallback: fn(&j8framework::Context<'scope>) -> JsObject<'scope>,
+    ) -> Result<Value<'scope>, Error> {
         let (params, body) = match args.split_last() {
             Some((&body, params)) => (params, body),
             None => (&[][..], Value::Undefined),
@@ -34,7 +40,6 @@ impl Functions {
         if let Some(fo) = f.as_object()
             && new_target != Value::Undefined
         {
-            let fallback = fo.proto().unwrap_or(a.context.function_proto);
             let proto = a.proto_from_ctor(new_target, fallback)?;
             fo.set_proto(a.mc, Some(proto));
         }
@@ -42,19 +47,19 @@ impl Functions {
     }
 
     fn function<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::dynamic(a, args, a.new_target, "function")
+        Self::dynamic(a, args, a.new_target, "function", |c| c.function_proto)
     }
 
     fn generator_function<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::dynamic(a, args, a.new_target, "function*")
+        Self::dynamic(a, args, a.new_target, "function*", |c| c.generator_function_proto)
     }
 
     fn async_function<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::dynamic(a, args, a.new_target, "async function")
+        Self::dynamic(a, args, a.new_target, "async function", |c| c.async_function_proto)
     }
 
     fn async_generator_function<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::dynamic(a, args, a.new_target, "async function*")
+        Self::dynamic(a, args, a.new_target, "async function*", |c| c.async_generator_function_proto)
     }
 
     fn eval<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -93,7 +98,7 @@ impl<'scope> Installer<'_, 'scope> {
                 i.define(self.mc, "constructor", Property { writable: false, ..Property::hidden(proto.into()) });
             }
         }
-        r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval));
+        r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval).of_realm(r.realm));
         r.name_function(self.mc, r.eval, "eval", Some(1));
         r.global.define(self.mc, "eval", Property::hidden(r.eval.into()));
     }

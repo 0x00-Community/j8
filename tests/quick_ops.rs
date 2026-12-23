@@ -116,7 +116,7 @@ fn assembled(text: &str, tier: bool) -> String {
         code.insns = insns.into();
         code.registers = 4;
         isolate.enter(&cx, &executor, |a| {
-            let main = executor.load(a.mc, unit, "".into());
+            let main = executor.load(a, unit, "".into());
             let v = executor.run_script(a, main).unwrap_or_else(|_| {
                 let e = a.take_exception();
                 a.get_named(e, "message").expect("an error has a message")

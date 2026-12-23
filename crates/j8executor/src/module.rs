@@ -61,7 +61,7 @@ impl Executor<'_> {
         if kind == ModuleKind::Entry && !info.requests.is_empty() {
             return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{path}: an entry module is self-contained; its static imports would be modules script can load first")));
         }
-        let main = self.load(a.mc, module, alloc::sync::Arc::from(text));
+        let main = self.load(a, module, alloc::sync::Arc::from(text));
         let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
         for &s in &info.lexical {
             Env::set(env, a.mc, usize::from(s), Value::Uninit);
@@ -127,7 +127,7 @@ impl Executor<'_> {
         let expected = mc.fetch(&request_context);
         drop(request_context);
         if !j8framework::ScopeLocal::ptr_eq(expected, a.context) {
-            a.context = expected;
+            a.set_context(expected);
             return Err(a.throw(ErrorKind::Type, "module resolver cannot switch realms"));
         }
         match result? {
@@ -239,8 +239,8 @@ impl Executor<'_> {
         Ok(())
     }
 
-    pub fn load_script(&self, mc: &j8framework::Mutation<'_>, module: j8bytecode::Unit, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
-        let main = self.load(mc, module, text);
+    pub fn load_script(&self, a: &Scope<'_, '_>, module: j8bytecode::Unit, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
+        let main = self.load(a, module, text);
         self.script_files.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, file.into());
         main
     }
@@ -289,7 +289,7 @@ impl Executor<'_> {
     fn import_loaded<'scope>(a: &mut Scope<'scope, '_>, module: u32) -> Result<JsObject<'scope>, Error> {
         Self::link(a, module, &mut Vec::new())?;
         let promise = a.new_promise();
-        a.enqueue_job(j8framework::Job::Import { module, promise });
+        a.enqueue_job(j8framework::Job::Import { module, promise, realm: a.realm() });
         Ok(promise)
     }
 
