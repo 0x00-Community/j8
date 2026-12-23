@@ -16,7 +16,7 @@ const LIMIT: usize = 32 * MIB;
 const SMALL: usize = 4 * MIB;
 
 /// Each calls a function with a loop of its own, which is called rather than inlined, and makes megabytes of garbage.
-const GARBAGE: [(&str, &str); 4] = [
+const GARBAGE: [(&str, &str); 5] = [
     (
         "machine code calls machine code",
         "function each(a, i) { let last; for (let k = 0; k < 4; k++) { a[k] = i; last = [i, { k }]; } return last[0]; }
@@ -35,6 +35,12 @@ const GARBAGE: [(&str, &str); 4] = [
         "function* each(a, i) { let last; for (let k = 0; k < 4; k++) { a[k] = i; last = [i, { k }]; } return last[0]; }
          function all(n) { const a = new Uint8Array(8); let sum = 0; for (let i = 0; i < n; i++) sum += each(a, i).next().value & 1; return sum; }
          if (all(12000) !== 6000) throw new Error('wrong sum');",
+    ),
+    (
+        "machine code in a generator calls what is never compiled",
+        "function slow(i, n) { let last; try { for (let k = 0; k < n; k++) last = [i, { k }]; } catch {} return last[0]; }
+         function* each(n) { const kept = [{ n }]; let sum = 0; for (let i = 0; i < n; i++) sum += slow(i, i < 200 ? 4 : 4000) & 1; yield sum + kept[0].n; }
+         if (each(212).next().value !== 318) throw new Error('wrong sum');",
     ),
     (
         "three functions deep",
@@ -78,6 +84,85 @@ const TAIL: &str = "function one(i) { return i & 1; }
     function tail(n) { let sum = 0; for (let i = 0; i < n; i++) sum += i % 3; return sum; }
     var odd = 0; for (let i = 0; i < 100000; i++) odd += one(i);
     if (odd !== 50000 || tail(1200000) !== 1200000) throw new Error('wrong sum');";
+/// A function that is never compiled, as it catches; it returns `n`.
+const SLOW: &str = "function slow(n) { let sum = 0; try { for (let i = 0; i < n; i++) sum += i % 3; } catch {} return sum; }
+    function same(got, want) { if (got !== want) throw new Error('got ' + got + ', not ' + want); }
+    const long = []; for (let i = 0; i < 103; i++) long.push(i < 100 ? 3 : 999999);";
+/// Once it is hot, the code of each makes three calls that run for many slices.
+const HANDED: [(&str, &str); 10] = [
+    ("one call deep", "function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += slow(long[i]); return sum; } same(all(103), 300 + 3 * 999999);"),
+    (
+        "three calls deep",
+        "function low(n) { let sum = 0; for (let i = 0; i < 2; i++) sum += slow(n); return sum + 1; }
+         function mid(n) { let sum = 0; for (let i = 0; i < 2; i++) sum += low(n); return sum + 1; }
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += mid(long[i]); return sum; }
+         same(all(103), 1500 + 3 * (4 * 999999 + 3));",
+    ),
+    (
+        "a function that is not always the same",
+        "const three = [n => slow(n) + 1, n => slow(n) + 2, slow];
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += three[i % 3](long[i]); return sum; }
+         same(all(103), 300 + 3 * 999999 + 35 + 2 * 34);",
+    ),
+    (
+        "both change what they close over",
+        "function both() {
+           let seen = 0;
+           function low(n) { try { for (let i = 0; i < n; i++) seen++; } catch {} return seen; }
+           return k => { let sum = 0; for (let i = 0; i < k; i++) { seen += 5; const got = low(long[i]); if (got !== seen) throw new Error('two of them'); seen -= 5; sum += seen; } return sum; };
+         }
+         same(both()(103), 15150 + 900 + 6 * 999999);",
+    ),
+    (
+        "an exception goes through",
+        "function fail(n) { const sum = slow(n); if (sum > 3) throw sum; return 0; }
+         function mid(n) { let sum = 0; for (let i = 0; i < 2; i++) sum += fail(n); return sum; }
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += mid(long[i]); return sum; }
+         let caught = 0; for (let i = 0; i < 3; i++) { try { all(101); } catch (e) { caught += e; } }
+         same(caught, 3 * 999999);",
+    ),
+    (
+        "methods, with objects that are on no heap yet",
+        "const o = { slow(p, n) { const got = slow(n); return p.x + got; } };
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) { const p = { x: i, y: { z: i } }; const got = slow(long[i]); sum += p.x + p.y.z + got; sum += o.slow(p, long[i]); } return sum; }
+         same(all(103), 3 * 5253 + 2 * (300 + 3 * 999999));",
+    ),
+    (
+        "what is only read after it",
+        "function mid(n, x, y) { const twice = x * 2, half = y / 2; let got = 0; for (let i = 0; i < 2; i++) got += slow(n); return got + twice + half + x + y; }
+         function all(k) {
+           let sum = 0;
+           for (let i = 0; i < k; i++) { const text = 't' + i, part = i * 2.5, odd = i % 2 === 1, o = { i }; const got = mid(long[i], i, i + 1); sum += got + text.length + part + (odd ? 1 : 0) + o.i; }
+           return sum;
+         }
+         same(all(103), 6043125.5);",
+    ),
+    (
+        "more arguments than machine code takes",
+        "function five(n, a, b, c, d) { const got = slow(n); return got + a + b * 2 + c * 3 + d * 4 + arguments.length; }
+         function six(n, a, b, c, d, e) { let got = 0; for (let i = 0; i < 2; i++) got += slow(n); return got + a + b + c + d + e; }
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += five(long[i], 1, i, 0.5, i + 1) + six(long[i], i, 2, 3, i / 2, 5) + six(long[i], 1, 2, 3, 4, 5, 6); return sum; }
+         same(all(103), 15044642);",
+    ),
+    (
+        "too deep after it",
+        "function deep(n) { return n < 0 ? 0 : deep(n + 1) + 1; }
+         function mid(n) { let sum = 0; for (let i = 0; i < 2; i++) sum += slow(n); return n > 3 ? deep(sum) : sum; }
+         function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += mid(long[i]); return sum; }
+         same(all(100), 600);
+         let caught = 0; for (let i = 0; i < 3; i++) { try { all(101); } catch (e) { caught += e instanceof RangeError ? 1 : 0; } }
+         same(caught, 3);",
+    ),
+    (
+        "deep in a recursion",
+        "function down(n, m) { let sum = 0; for (let i = 0; i < 2; i++) sum += i; return n > 0 ? down(n - 1, m) + sum : slow(m); }
+         for (let i = 0; i < 103; i++) same(down(1000, long[i]), 1000 + long[i]);",
+    ),
+];
+/// A native is in between: the call waits, and what it gives is right.
+const BENEATH_NATIVES: &str =
+    "function all(k) { let sum = 0; for (let i = 0; i < k; i++) sum += [3, 1, 2].map(x => slow(x * 9000))[1] + [2, 1].sort((a, b) => slow(9000) - 9000 + a - b)[0]; return sum; }
+    same(all(40), 40 * 9001);";
 
 fn with_loop<R>(jit: bool, limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
@@ -165,6 +250,25 @@ fn what_comes_after_a_hot_loop_gives_the_host_its_turn() {
     let (interpreted, compiled) = (turns(TAIL, None), turns(TAIL, Some(64)));
     assert!(interpreted > 50, "the script is too short to tell: {interpreted} turns");
     assert!(compiled * 4 >= interpreted, "{compiled} turns with machine code, {interpreted} without");
+}
+
+#[test]
+fn a_call_that_runs_long_gives_the_host_its_turn() {
+    let counted = HANDED.map(|(what, text)| {
+        let text = format!("{SLOW}\n{text}");
+        (what, turns(&text, None), turns(&text, Some(64)))
+    });
+    for (what, interpreted, _) in counted {
+        assert!(interpreted > 50, "{what}: too short to tell: {interpreted} turns");
+    }
+    let without: Vec<_> = counted.iter().filter(|(_, interpreted, compiled)| compiled * 4 < *interpreted).collect();
+    assert!(without.is_empty(), "turns without and with machine code: {without:?}");
+}
+
+#[test]
+fn a_call_beneath_a_native_waits() {
+    let text = format!("{SLOW}\n{BENEATH_NATIVES}");
+    assert!(turns(&text, Some(64)) > 0, "it has turns at all");
 }
 
 #[test]

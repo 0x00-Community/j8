@@ -17,6 +17,8 @@ pub enum Reason {
     Always,
     /// The loop that was entered is over.
     Left,
+    /// A call is not done and goes on in the interpreter. The code leaves as for `Throw`; the runtime tells them apart.
+    Handed,
     Depth,
 }
 

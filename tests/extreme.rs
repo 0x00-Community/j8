@@ -408,6 +408,10 @@ fn both_tiers_charge_the_same() {
         ("a failing builtin", "(function () { let n = 0; for (let i = 0; i < 2000; i++) { try { null.x } catch { n++ } } return n })()"),
         ("callbacks", "new Array(5000).fill(1).map(x => { let s = 0; for (let i = 0; i < 10; i++) s += x; return s }).length"),
         ("constructors", "(function () { class A { constructor(x) { this.x = x } get y() { return this.x + 1 } } let s = 0; for (let i = 0; i < 20000; i++) s += new A(i).y; return s })()"),
+        (
+            "long calls of what is not compiled",
+            "(function () { const g = n => { let s = 0; try { for (let i = 0; i < n; i++) s += i } catch {} return s }; let s = 0; for (let i = 0; i < 9000; i++) s += g(i % 3000 ? 2 : 40000); return s })()",
+        ),
         ("generators", "(function () { function* g() { for (let i = 0; i < 5000; i++) yield i } let s = 0; for (const x of g()) s += x; return s })()"),
     ];
     let mut bad = Vec::new();

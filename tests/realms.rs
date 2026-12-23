@@ -572,6 +572,26 @@ fn a_realm_forgotten_while_its_code_runs_stays_until_it_returns() {
     }
 }
 
+/// Machine code that runs when a second realm gets code goes on, and what it calls there stops for a collection: its frames are handed over with their realm.
+#[test]
+fn machine_code_hands_over_a_call_of_another_realm() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, Some(256 << 10));
+        js.eval("function go(make) { let f = () => 0, got; for (let i = 0; i < 3; i++) { if (i === 2) f = make(); got = f(collections); } return [here(), [] instanceof Array, got] }");
+        js.eval("for (let i = 0; i < 200; i++) go(() => () => 0)");
+        js.eval("var r = createRealm(); 0");
+        js.isolate.collect();
+        let text = "var [n, mine, got] = go(() => r.eval(`(function (collections) {
+                const before = collections();
+                let k;
+                for (let i = 0; i < 50000; i++) k = [i];
+                return { n: here(), collected: collections() > before, k };
+            })`)); [n, mine, got.n, got.collected, got.k instanceof r.Array, here()].join()";
+        assert_eq!(js.eval(text), "0,true,1,true,true,0", "jit {jit}");
+    }
+}
+
 /// A native on the stack is of a realm too: `next` of a forgotten one makes its result there after the generator, of this realm, ran and collected.
 #[test]
 fn a_realm_left_for_a_callback_is_there_to_come_back_to() {

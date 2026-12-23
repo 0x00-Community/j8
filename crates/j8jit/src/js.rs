@@ -377,18 +377,18 @@ impl Jit {
         st.funcs.entry(f.0).or_default()
     }
 
-    /// Takes note of why `d` left; `progress`: it had gone round a loop.
-    pub(crate) fn learn(&self, exe: &j8executor::Executor, d: &Deopt, progress: bool) {
+    /// Takes note that `d` left for `reason`; `progress`: it had gone round a loop.
+    pub(crate) fn learn(&self, exe: &j8executor::Executor, d: &Deopt, reason: Reason, progress: bool) {
         let Some(fr) = d.state().frames.last() else { return };
         if self.debug.log {
-            std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, d.reason, d.op);
+            std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, reason, d.op);
         }
         let mut key = d.hint_at.map_or((fr.func.0, fr.pc), |(f, pc)| (f.0, pc));
-        let bits = match d.reason {
+        let bits = match reason {
             Reason::Int => HINT_FLOAT,
             Reason::Number | Reason::Shape => HINT_GENERIC,
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
-            Reason::Poll | Reason::Throw | Reason::Hole | Reason::Depth => return,
+            Reason::Poll | Reason::Throw | Reason::Handed | Reason::Hole | Reason::Depth => return,
             Reason::Always | Reason::Left => {
                 if let Kind::Osr(at) = d.kind {
                     let mut st = self.st.borrow_mut();

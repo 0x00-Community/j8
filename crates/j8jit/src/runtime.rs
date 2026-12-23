@@ -165,6 +165,28 @@ impl Ctx {
         self.error = Some(e);
         0
     }
+
+    /// Has the machine code leave as if the call had thrown: what was called is handed over.
+    fn handed(&mut self) -> u64 {
+        self.pending = 1;
+        0
+    }
+
+    /// Calls `f` for machine code.
+    fn call<'a>(&mut self, f: Value<'a>, this: Value<'a>, args: &[Value<'a>]) -> u64 {
+        let (exe, a) = unsafe { self.parts() };
+        let r = if self.entry.is_null() { a.call(f, this, args).map(Some) } else { unsafe { self.entry() }.call(f, this, args) };
+        if a.stop.is_set() || exe.owes_much() {
+            // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
+            self.poll_soon();
+        }
+        self.epoch = self.jit().bump();
+        match r {
+            Ok(Some(v)) => v.bits(),
+            Ok(None) => self.handed(),
+            Err(err) => self.fail(err),
+        }
+    }
 }
 
 impl core::ops::Deref for Ctx {
@@ -249,11 +271,23 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ctx = unsafe { &mut *at };
     let jit = ctx.jit();
     let (h, n) = jit.call(id);
-    if h == Helper::Call
-        && let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d])
-    {
-        // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
-        return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
+    if h == Helper::Call {
+        if let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d]) {
+            // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
+            return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
+        }
+        jit.reach(ctx.epoch);
+        let (few, many);
+        let words = if n > 4 {
+            many = ctx.args;
+            &many[..n]
+        } else {
+            few = [a, b, c, d];
+            &few[..n]
+        };
+        // What a call takes are values: a value is its word
+        let values = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<Value<'_>>(), n) };
+        return ctx.call(values[0], values[1], &values[2..]);
     }
     jit.reach(ctx.epoch);
     let mut buf = [0u64; ARGS_WORDS];
@@ -339,14 +373,7 @@ fn direct<'scope>(a: &mut Scope<'scope, '_>, index: u32, out: j8framework::FastO
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
-        Helper::Call => {
-            let mut args = [Value::Undefined; ARGS_WORDS];
-            let n = ops.len().saturating_sub(2);
-            for (i, x) in args.iter_mut().enumerate().take(n) {
-                *x = v(2 + i);
-            }
-            a.call(v(0), v(1), &args[..n])?.bits()
-        }
+        Helper::Call => unreachable!("`dispatch` makes calls"),
         Helper::Construct => {
             let args: Vec<Value<'scope>> = (2..ops.len()).map(v).collect();
             a.construct(v(0), &args, v(1))?.bits()
@@ -498,37 +525,56 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     jit.reach(ctx.epoch);
     let d = jit.deopt(ctx.exit);
     let progress = ctx.budget != BUDGET_CHUNK;
-    // An instruction that threw has run; one that machine code leaves at runs again and is charged then.
+    let mut entry = (!ctx.entry.is_null()).then(|| unsafe { ctx.entry() });
+    let handed = entry.as_ref().is_some_and(|e| e.has_handed());
+    assert!(!handed || d.reason == Reason::Throw, "only a call hands over");
+    let reason = if handed { Reason::Handed } else { d.reason };
+    // An instruction that threw or called has run; one that machine code leaves at runs again and is charged then.
     ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
-    jit.learn(exe, &d, progress);
+    jit.learn(exe, &d, reason, progress);
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
-    let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };
+    let throw = if reason == Reason::Throw { ctx.error.take() } else { None };
     // When the frame that deopts is the outermost native one, an interpreter entered it. Its frames then go
     // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
     // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
-    if d.native && !ctx.entry.is_null() && frame == ctx.outermost {
-        let e = unsafe { ctx.entry() };
+    if d.native
+        && frame == ctx.outermost
+        && let Some(e) = entry
+    {
         e.resume(frames);
         ctx.resumed = true;
         ctx.error = throw;
         return 0;
     }
     if d.native {
+        if let Some(e) = &mut entry
+            && (handed || reason == Reason::Poll && e.hands_over())
+        {
+            // The code that called this one leaves in turn
+            return match e.hand_over(frames) {
+                Ok(()) => ctx.handed(),
+                Err(err) => ctx.fail(err),
+            };
+        }
         ctx.pending = 0;
         let thrown = match throw {
             Some(Error::Exception) => Some(a.take_exception()),
             Some(other) => return ctx.fail(other),
             None => None,
         };
-        let r = exe.resume_frames(a, frames, thrown);
+        let r = match entry {
+            Some(e) => e.resume_called(frames, thrown),
+            None => exe.resume_frames(a, frames, thrown).map(Some),
+        };
         if d.reason == Reason::Poll || a.stop.is_set() {
             // What these frames could not serve is for the caller's next poll, which the budget granted here would put off
             ctx.poll_soon();
         }
         return match r {
-            Ok(v) => v.bits(),
+            Ok(Some(v)) => v.bits(),
+            Ok(None) => ctx.handed(),
             Err(err) => ctx.fail(err),
         };
     }
@@ -606,16 +652,7 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
         jit.native_hot(exe, a, c.func);
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
-    let r = a.call(f, t, &args[..n]);
-    if a.stop.is_set() || exe.owes_much() {
-        // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
-        ctx.poll_soon();
-    }
-    ctx.epoch = jit.bump();
-    match r {
-        Ok(v) => v.bits(),
-        Err(err) => ctx.fail(err),
-    }
+    ctx.call(f, t, &args[..n])
 }
 
 #[cfg(windows)]

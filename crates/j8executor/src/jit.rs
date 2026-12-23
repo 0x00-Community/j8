@@ -12,7 +12,7 @@ use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Property, S
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, Opening, Outcome, State, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -318,6 +318,14 @@ pub struct Entry<'r, 'scope, 'x, 'b, 'p> {
     pub(crate) a: &'r mut Scope<'scope, 'x>,
     pub(crate) st: &'r mut State<'scope>,
     pub(crate) budget: &'r mut Budget<'b>,
+    pub(crate) handed: Option<Handed<'scope>>,
+}
+
+/// The frames of a call that machine code made and that is not done: the machine code has yet to leave, then they go on top of its own.
+pub(crate) struct Handed<'scope> {
+    st: State<'scope>,
+    /// The values are not where a collection would see them, so none may run before they are.
+    generation: u64,
 }
 
 impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
@@ -380,7 +388,68 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         self.budget.tick += 1;
     }
 
-    /// Continues the running frame as `frames[0]` and pushes the frames it had inlined, innermost last.
+    /// Whether the frames of a call from this machine code can be handed to the interpreter that entered it: between that interpreter and the host, or
+    /// who takes over its own frames, there is no native.
+    pub fn hands_over(&self) -> bool {
+        self.exe.debug.is_none() && (self.budget.lent || self.exe.raw.get() == 1)
+    }
+
+    /// Whether a call was handed over, for which the machine code has to leave.
+    pub fn has_handed(&self) -> bool {
+        self.handed.is_some()
+    }
+
+    /// Calls `callee` for machine code. `None` when the call stopped for the host's turn or a collection and is handed over.
+    pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Option<Value<'scope>>, Error> {
+        let exe = self.exe;
+        let closure = callee.as_object().and_then(|o| o.closure()).map(|c| (exe.code(&c), c)).filter(|(code, _)| !code.class_constructor && self.hands_over());
+        let Some((code, closure)) = closure else { return self.a.call(callee, this, args).map(Some) };
+        self.a.gc_safe.set(false);
+        let level = exe.deeper(self.a)?;
+        self.a.check_stack()?;
+        let mut st = exe.state_for(self.a, code, closure, callee, this, Args::Values(args), Opening::Call);
+        self.run_lent(&mut st, level)
+    }
+
+    /// [`Executor::resume_frames`] for machine code that this machine code called; `None` as for [`Self::call`].
+    pub fn resume_called(&mut self, frames: Vec<DeoptFrame<'scope>>, throw: Option<Value<'scope>>) -> Result<Option<Value<'scope>>, Error> {
+        if !self.hands_over() {
+            return self.exe.resume_frames(self.a, frames, throw).map(Some);
+        }
+        let level = self.exe.deeper(self.a)?;
+        let mut st = self.exe.state_of(self.a, frames, throw)?;
+        self.run_lent(&mut st, level)
+    }
+
+    fn run_lent(&mut self, st: &mut State<'scope>, level: usize) -> Result<Option<Value<'scope>>, Error> {
+        let exe = self.exe;
+        let had = self.budget.remaining();
+        let mut left = had;
+        let r = exe.deep(level, || exe.execute_for(self.a, st, &mut left, true));
+        if let (Some(had), Some(left)) = (had, left) {
+            self.budget.charge(had.saturating_sub(left));
+        }
+        Ok(match r? {
+            Outcome::Return(v) => Some(v),
+            Outcome::Paused(st) => {
+                self.handed = Some(Handed { st: *st, generation: self.a.mc.generation() });
+                None
+            }
+        })
+    }
+
+    /// Hands over the frames of machine code that this machine code called, below those already handed over.
+    pub fn hand_over(&mut self, frames: Vec<DeoptFrame<'scope>>) -> Result<(), Error> {
+        let called = self.handed.take();
+        let mut st = self.exe.state_of(self.a, frames, None)?;
+        if let Some(called) = called {
+            self.exe.take_over(self.a, &mut st, called);
+        }
+        self.handed = Some(Handed { st, generation: self.a.mc.generation() });
+        Ok(())
+    }
+
+    /// Continues the running frame as `frames[0]`, pushes the frames it had inlined, innermost last, and then those handed over.
     pub fn resume(&mut self, frames: Vec<DeoptFrame<'scope>>) {
         let mut it = frames.into_iter();
         if let Some(first) = it.next() {
@@ -389,6 +458,9 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         }
         for d in it {
             self.exe.push_deopt(self.a, self.st, d);
+        }
+        if let Some(called) = self.handed.take() {
+            self.exe.take_over(self.a, self.st, called);
         }
     }
 }
@@ -407,6 +479,38 @@ impl Executor<'_> {
         if d.argc != usize::MAX {
             top.argc = d.argc;
         }
+    }
+
+    /// Puts the frames of `called` on top of `st`, whose running frame made the call.
+    fn take_over<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, called: Handed<'scope>) {
+        let Handed { st: mut called, generation } = called;
+        assert!(self.raw.get() > 0 && generation == a.mc.generation(), "a collection missed the frames handed over");
+        let f = *st.f();
+        let code = &unsafe { f.loaded.get() }.func.code;
+        assert!(code.handlers.is_empty(), "machine code that catches would take the hand-over for an exception");
+        let call = code.insns[f.pc];
+        let (base, ret) = match call.op() {
+            Some(Op::Call) => (call.b(), call.d()),
+            Some(Op::CallNamed | Op::CallGlobal) => (call.b(), call.b()),
+            op => unreachable!("{op:?} hands nothing over"),
+        };
+        let (base, side) = (f.base + usize::from(base), st.side.len());
+        let top = st.f_mut();
+        (top.insn, top.pc) = (f.pc, f.pc + 1);
+        st.regs.resize(base, Value::Undefined);
+        st.regs.append(&mut called.regs);
+        st.side.append(&mut called.side);
+        st.frames.extend(called.frames.drain(..).enumerate().map(|(i, c)| Frame {
+            base: c.base + base,
+            top: c.top + base,
+            ret: if i == 0 { f.base + usize::from(ret) } else { c.ret + base },
+            side: c.side + side,
+            ..c
+        }));
+        if !matches!(called.message.kind(), j8framework::ValueKind::Undefined) {
+            st.message = called.message;
+        }
+        self.recycle(a, &mut called);
     }
 
     /// Pushes the frame of a call the tier had inlined into the running frame: the call instruction is the one
@@ -443,10 +547,15 @@ impl Executor<'_> {
     /// interpreter frame (a native call) does when it deoptimizes. With `throw`, the innermost frame throws it.
     pub fn resume_frames<'scope>(&self, a: &mut Scope<'scope, '_>, frames: Vec<DeoptFrame<'scope>>, throw: Option<Value<'scope>>) -> Result<Value<'scope>, Error> {
         let level = self.deeper(a)?;
+        let mut st = self.state_of(a, frames, throw)?;
+        self.run_frame(a, &mut st, level)
+    }
+
+    /// An execution of `frames`, outermost first; with `throw`, the innermost throws it.
+    fn state_of<'scope>(&self, a: &mut Scope<'scope, '_>, frames: Vec<DeoptFrame<'scope>>, throw: Option<Value<'scope>>) -> Result<State<'scope>, Error> {
         let mut st = self.state(a);
         let mut it = frames.into_iter();
-        let Some(first) = it.next() else { return Ok(Value::Undefined) };
-        self.push_frame(a, &mut st, 0, NO_RESULT, first);
+        self.push_frame(a, &mut st, 0, NO_RESULT, it.next().expect("a frame that left"));
         for d in it {
             self.push_deopt(a, &mut st, d);
         }
@@ -456,7 +565,7 @@ impl Executor<'_> {
             self.recycle(a, &mut st);
             return Err(a.throw_value(v));
         }
-        self.run_frame(a, &mut st, level)
+        Ok(st)
     }
 
     /// Runs `f` as a raw frame: machine code may hold values a collection would not see while a native it calls
@@ -559,7 +668,7 @@ impl Executor<'_> {
             return Ok(false);
         }
         let raw = self.raw_frame(a.stop);
-        let r = t.enter(&mut Entry { exe: self, a, st, budget });
+        let r = t.enter(&mut Entry { exe: self, a, st, budget, handed: None });
         drop(raw);
         budget.poll_soon();
         match r {
@@ -582,7 +691,7 @@ impl Executor<'_> {
             return Ok(false);
         }
         let raw = self.raw_frame(a.stop);
-        let r = t.osr(&mut Entry { exe: self, a, st, budget }, at);
+        let r = t.osr(&mut Entry { exe: self, a, st, budget, handed: None }, at);
         drop(raw);
         budget.poll_soon();
         match r {

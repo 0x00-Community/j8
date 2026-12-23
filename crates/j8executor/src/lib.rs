@@ -668,11 +668,13 @@ struct Budget<'s> {
     stop: &'s j8framework::Termination,
     terminated: bool,
     interrupted: bool,
+    /// The execution pauses for what it cannot serve: who called it takes its frames over (`Entry::call`).
+    lent: bool,
 }
 
 impl<'s> Budget<'s> {
     fn new(stop: &'s j8framework::Termination, left: Option<usize>) -> Self {
-        Self { tick: 0, granted: 0, left, opened: 0, stop, terminated: false, interrupted: false }
+        Self { tick: 0, granted: 0, left, opened: 0, stop, terminated: false, interrupted: false, lent: false }
     }
 
     fn remaining(&self) -> Option<usize> {
@@ -1655,6 +1657,11 @@ impl Executor<'_> {
 
     /// Runs `st` until it returns, throws or pauses, and takes it: what is left in its place is empty.
     fn execute<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>) -> Result<Outcome<'scope>, Error> {
+        self.execute_for(a, st, budget, false)
+    }
+
+    /// [`Self::execute`]; `lent`: see `Budget::lent`.
+    fn execute_for<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>, lent: bool) -> Result<Outcome<'scope>, Error> {
         if self.debug.is_some() {
             self.debug_new_code(a);
         }
@@ -1664,7 +1671,7 @@ impl Executor<'_> {
         let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
         let realm = a.realm();
-        let mut b = Budget::new(a.stop, *budget);
+        let mut b = Budget { lent, ..Budget::new(a.stop, *budget) };
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
         let open = self.meter.as_ref().map_or(0, |m| m.open().get());
@@ -1770,6 +1777,9 @@ impl Executor<'_> {
                 return Halt::Pause;
             }
             self.serve_interrupts(a);
+            if budget.lent && a.stop.is_urgent() {
+                return Halt::Pause;
+            }
             // A collection takes blocks of its own, which under a small threshold makes the next one due at once: run on before serving that one,
             // unless the heap is still over its limit, which stops the code here
             if self.serve_collect(a) && !a.stop.is_terminating() {
