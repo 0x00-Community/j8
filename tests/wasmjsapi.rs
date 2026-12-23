@@ -22,6 +22,8 @@ const CASE_ENV: &str = "J8_WASMJSAPI_CASE";
 const JIT_ENV: &str = "J8_WASMJSAPI_JIT";
 
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// It builds modules of up to ten million entries in JavaScript, which takes the interpreter about 400 s on a slow machine: it is slow, not stuck.
+const LONG: (&str, Duration) = ("limits.any.js", Duration::from_mins(20));
 const POLL: Duration = Duration::from_millis(5);
 
 const META: &str = "// META: script=";
@@ -156,11 +158,12 @@ impl File {
             text
         });
         let start = Instant::now();
+        let timeout = if self.rel == LONG.0 { LONG.1 } else { TIMEOUT };
         let ended = loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break None,
                 Ok(Some(status)) => break Some(status.to_string()),
-                Ok(None) if start.elapsed() > TIMEOUT => {
+                Ok(None) if start.elapsed() > timeout => {
                     let _ = child.kill();
                     let _ = child.wait();
                     break Some("timed out".into());
