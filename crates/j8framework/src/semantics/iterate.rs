@@ -67,7 +67,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn array_iter_item(&mut self, o: JsObject<'scope>, target: Value<'scope>, i: f64, kind: IterKind) -> Result<Option<Value<'scope>>, Error> {
-        let len = match target.as_object().and_then(Self::typed_array) {
+        let len = match target.as_object().filter(|o| !o.is_array()).and_then(Self::typed_array) {
             #[expect(clippy::cast_precision_loss, reason = "the element count is far below 2^53")]
             Some((k, view)) => match Self::view_length(&view, k.size()) {
                 Some(n) => n as f64,
