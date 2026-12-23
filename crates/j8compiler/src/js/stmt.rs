@@ -72,24 +72,14 @@ impl<'a> Compiler<'a, '_> {
                         DeclKind::Function(..) => EvalDeclaration::Function,
                         _ => continue,
                     };
-                    let args = self.temps(3);
-                    self.string(args, d.name);
-                    self.int(args.offset(1), check.into());
-                    let ctx = self.context();
-                    self.mov(args.offset(2), ctx);
-                    self.runtime(Runtime::DeclareEvalVar, args, 3);
+                    let args = self.eval_var(d.name, Some(check));
                     self.release(args);
                 }
                 for d in &globals.0 {
                     match d.kind {
                         DeclKind::Var if d.hoisted() => self.hoist(d.name, EvalDeclaration::Hoisted),
                         DeclKind::Var => {
-                            let args = self.temps(3);
-                            self.string(args, d.name);
-                            self.undefined(args.offset(1));
-                            let ctx = self.context();
-                            self.mov(args.offset(2), ctx);
-                            self.runtime(Runtime::DeclareEvalVar, args, 3);
+                            let args = self.eval_var(d.name, None);
                             self.release(args);
                         }
                         DeclKind::Function(f, _) => {
@@ -158,15 +148,26 @@ impl<'a> Compiler<'a, '_> {
     /// Declares the `var` that a function of a block is as well, and keeps whether it could.
     fn hoist(&mut self, name: &'a str, kind: EvalDeclaration) {
         let did = self.temp();
-        let args = self.temps(3);
-        self.string(args, name);
-        self.int(args.offset(1), kind.into());
-        let ctx = self.context();
-        self.mov(args.offset(2), ctx);
-        self.runtime(Runtime::DeclareEvalVar, args, 3);
+        let args = self.eval_var(name, Some(kind));
         self.mov(did, args);
         self.release(args);
         self.frame().hoists.push((name, did));
+    }
+
+    /// Declares `name`, or asks whether it can be when there is a `kind`. The answer is in the register.
+    fn eval_var(&mut self, name: &str, kind: Option<EvalDeclaration>) -> Reg {
+        let args = self.temps(4);
+        self.string(args, name);
+        match kind {
+            Some(kind) => self.int(args.offset(1), kind.into()),
+            None => self.undefined(args.offset(1)),
+        }
+        let ctx = self.context();
+        self.mov(args.offset(2), ctx);
+        let in_parameters = self.frame().eval_parameter_scope.is_some();
+        self.boolean(args.offset(3), in_parameters);
+        self.runtime(Runtime::DeclareEvalVar, args, 4);
+        args
     }
 
     pub(super) fn module_body(&mut self, program: &'a Program<'a>, suspends: u32, scope: ScopeInfo) -> Result<(), Error> {

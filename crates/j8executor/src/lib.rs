@@ -1503,12 +1503,12 @@ impl Executor<'_> {
     }
 
     /// What keeps an eval from declaring `name`, if anything does: the caller knows whether that is an error.
-    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Option<(ErrorKind, String)> {
+    /// The names of a body, in the same context, are not in the way of an eval in its parameters.
+    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration, in_parameters: bool) -> Option<(ErrorKind, String)> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
+                if !(in_parameters && s.kind == ContextKind::Function) && s.slot(name).is_some_and(|(_, n)| n.lexical) {
                     return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
@@ -1537,32 +1537,27 @@ impl Executor<'_> {
         }
     }
 
+    /// Nothing is in its way: [`Self::eval_conflict`] was asked.
     fn declare_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, value: Option<Value<'scope>>) -> Result<(), Error> {
         let mut e = env;
         while let Some(c) = e {
-            if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
-                    return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-                }
-                if s.kind == ContextKind::Function && c.extension.is_some() {
-                    if let Some((i, n)) = s.slot(name)
-                        && !(n.lexical || n.function_name)
-                    {
-                        if let Some(v) = value {
-                            Env::set(c, a.mc, i, v);
-                        }
-                        return Ok(());
+            if let Some(s) = c.shape.map(|s| self.context_shape(s))
+                && s.kind == ContextKind::Function
+                && c.extension.is_some()
+            {
+                if let Some((i, n)) = s.slot(name)
+                    && !(n.lexical || n.function_name)
+                {
+                    if let Some(v) = value {
+                        Env::set(c, a.mc, i, v);
                     }
-                    break;
+                    return Ok(());
                 }
+                break;
             }
             e = c.parent;
         }
         let target = self.var_scope(a, env);
-        if ScopeLocal::ptr_eq(target, a.context.global) && self.script_slot(a, name).is_some() {
-            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-        }
         let existing = target.get_own(a.mc, name);
         match (existing, value) {
             (Some(_), None) => {}
@@ -2296,10 +2291,10 @@ impl Executor<'_> {
                 let name = text(a, arg(0))?;
                 #[expect(clippy::cast_possible_truncation, reason = "a small integer the compiler wrote")]
                 let check = arg(1).as_number().and_then(|n| EvalDeclaration::try_from(n as i32).ok());
-                let env = arg(2).as_context();
+                let (env, in_parameters) = (arg(2).as_context(), arg(3) == Value::Bool(true));
                 match check {
                     Some(kind @ (EvalDeclaration::Hoisted | EvalDeclaration::HoistedGlobal)) => {
-                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function).is_none();
+                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function, in_parameters).is_none();
                         if free && kind == EvalDeclaration::Hoisted {
                             self.declare_eval(a, env, &name, None)?;
                         } else if free && a.context.global.get_own(a.mc, &name).is_none() {
@@ -2308,7 +2303,7 @@ impl Executor<'_> {
                         return Ok(free.into());
                     }
                     Some(kind) => {
-                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind) {
+                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind, in_parameters) {
                             return Err(a.throw(kind, &message));
                         }
                     }

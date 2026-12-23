@@ -330,3 +330,23 @@ fn a_function_of_a_block_that_cannot_be_declared_leaves_no_error_behind() {
         }
     }
 }
+
+/// What a body declares with `let` is there from the start of it, also when it has no value yet, but not for an eval in the parameters.
+#[test]
+fn an_eval_cannot_declare_what_the_body_declares_further_down() {
+    let eval = |code: &str, rest: &str| format!("let r = []; try {{ r.push(eval({code:?})) }} catch (e) {{ r.push(e.name) }} {rest}; r.push(typeof a); return r.join()");
+    let cases = [
+        (eval("var a = 1", "let a = 2"), "SyntaxError,number"),
+        (eval("function a() {}", "const a = 2"), "SyntaxError,number"),
+        (eval("var a", "class a {}"), "SyntaxError,function"),
+        (eval("eval('var a')", "let a = 2"), "SyntaxError,number"),
+        (eval("{ function a() {} } 7", "let a = 2"), "7,number"),
+        (eval("(() => eval('var a = 1; a'))()", "let a = 2"), "1,number"),
+        (eval("var a = 1; a", ""), "1,number"),
+        ("return (function(p = eval('var x = 1; x')) { let x = 2; return p + x })()".to_owned(), "3"),
+        ("return (function(p = eval('eval(\"var x = 1; x\")')) { let x = 2; return p + x })()".to_owned(), "3"),
+        ("return (function(p = eval('{ function x() { return 1 } } x()')) { const x = 2; return p + x })()".to_owned(), "3"),
+        ("return (([] = eval('var x = 1; [x]')) => { let x = 2; return x })()".to_owned(), "2"),
+    ];
+    check(cases.iter().map(|(body, want)| (body.as_str(), *want)));
+}

@@ -271,7 +271,9 @@ impl<'a> Compiler<'a, '_> {
             if !self.strict_here() && self.eval_fns.contains(&params.span.start) {
                 // Sloppy eval in a default initializer declares vars outside the parameter bindings.
                 let this = (self.frame().flavor.kind != Kind::Arrow).then_some(0);
-                let variables = Decls::function(this, None, Some(params), &[], false, None)
+                // The name of its own is there when no other is: an empty list is that of an eval in a body
+                let vars = Hidden::eval_vars(self.alloc, params);
+                let variables = Decls::function(this, None, Some(params), &[], false, Some(vars))
                     .0
                     .into_iter()
                     .filter(|d| matches!(d.kind, DeclKind::Param(_) | DeclKind::Var | DeclKind::Arguments))
