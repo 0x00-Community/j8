@@ -329,36 +329,36 @@ members = ["crates/*"]
 
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/0x00-Community/j8"
 
 [workspace.dependencies]
-j8framework = { version = "=0.7.1", path = "crates/j8framework" }
-j8platform = { version = "=0.7.1", path = "crates/j8platform" }
-j8builtins = { version = "=0.7.1", path = "crates/j8builtins" }
-j8bytecode = { version = "=0.7.1", path = "crates/j8bytecode" }
-j8executor = { version = "=0.7.1", path = "crates/j8executor" }
-j8compiler = { version = "=0.7.1", path = "crates/j8compiler" }
-j8jit = { version = "=0.7.1", path = "crates/j8jit" }
-j8ir = { version = "=0.7.1", path = "crates/j8ir" }
-j8graph = { version = "=0.7.1", path = "crates/j8graph" }
-j8codegen = { version = "=0.7.1", path = "crates/j8codegen" }
+j8framework = { version = "=0.7.2", path = "crates/j8framework" }
+j8platform = { version = "=0.7.2", path = "crates/j8platform" }
+j8builtins = { version = "=0.7.2", path = "crates/j8builtins" }
+j8bytecode = { version = "=0.7.2", path = "crates/j8bytecode" }
+j8executor = { version = "=0.7.2", path = "crates/j8executor" }
+j8compiler = { version = "=0.7.2", path = "crates/j8compiler" }
+j8jit = { version = "=0.7.2", path = "crates/j8jit" }
+j8ir = { version = "=0.7.2", path = "crates/j8ir" }
+j8graph = { version = "=0.7.2", path = "crates/j8graph" }
+j8codegen = { version = "=0.7.2", path = "crates/j8codegen" }
 mliruno = { version = "=0.3.24", default-features = false }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
 dunce = "1"
-j8macros = { version = "=0.7.1", path = "crates/j8macros" }
-j8binding = { version = "=0.7.1", path = "crates/j8binding" }
-j8napi = { version = "=0.7.1", path = "crates/j8napi" }
+j8macros = { version = "=0.7.2", path = "crates/j8macros" }
+j8binding = { version = "=0.7.2", path = "crates/j8binding" }
+j8napi = { version = "=0.7.2", path = "crates/j8napi" }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.8.5"
 functable = { version = "=0.3.2", default-features = false }
-j8lockfree = { version = "=0.7.1", path = "crates/j8lockfree" }
-j8taskqueue = { version = "=0.7.1", path = "crates/j8taskqueue" }
+j8lockfree = { version = "=0.7.2", path = "crates/j8lockfree" }
+j8taskqueue = { version = "=0.7.2", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
 rustc-hash = { version = "2", default-features = false }
 ryu-js = { version = "1", default-features = false }

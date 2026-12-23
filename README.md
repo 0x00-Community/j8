@@ -65,9 +65,12 @@ isolate.enter(&cx, &executor, |scope| {
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
 
-## Known issues in 0.7.1
+## Known issues in 0.7.2
 
-On x86-64 Linux seven tests of metering, termination and heap limits fail in CI; the cause is not known yet. Work may be charged differently by the tiers, and long builtins (`sort`, `JSON.parse`, `JSON.stringify`) may be terminated late. test262 passes there in full. `arch-riscv` compiles, but has never been run.
+- A function that keeps leaving its machine code half-way can be slower than in the interpreter.
+- A panic that leaves a callback of the host aborts the process when compiled code called it ([EMBEDDING.md](EMBEDDING.md), 5.9).
+- Once a second realm of an agent loads code, the JIT is off for that isolate.
+- `arch-riscv` compiles, but has never been run.
 
 ## Quick start
 

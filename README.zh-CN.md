@@ -65,9 +65,12 @@ isolate.enter(&cx, &executor, |scope| {
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
 
-## 0.7.1 已知问题
+## 0.7.2 已知问题
 
-x86-64 Linux 的 CI 上有 7 条计费、终止和堆上限的测试失败, 原因还没查清. 解释器与 JIT 的计费可能不一致, 耗时长的内建函数 (`sort`, `JSON.parse`, `JSON.stringify`) 可能很晚才终止. test262 在那里全部通过. `arch-riscv` 能编译, 但从没运行过.
+- 反复中途退出机器码的函数, 可能比解释器还慢.
+- 宿主回调里的 panic 若从编译后的代码调用, 会中止整个进程 ([EMBEDDING.md](EMBEDDING.md) 5.9).
+- 同一 agent 的第二个 realm 载入代码后, 该 isolate 的 JIT 关闭.
+- `arch-riscv` 能编译, 但从没运行过.
 
 ## 快速开始
 
