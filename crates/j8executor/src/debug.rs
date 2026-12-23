@@ -251,7 +251,7 @@ impl Executor<'_> {
         let mut target = |l: &Loaded| match script {
             Some((base, at)) if base == l.base => at,
             _ => {
-                let at = (*self.referrer(a, l.base) == *r.script).then(|| l.script().map(|s| s.offset(r.line, r.column))).flatten();
+                let at = (*self.referrer(a, l) == *r.script).then(|| l.script().map(|s| s.offset(r.line, r.column))).flatten();
                 script = Some((l.base, at));
                 at
             }

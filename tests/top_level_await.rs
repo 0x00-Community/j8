@@ -48,6 +48,11 @@ impl Platform for Sources {
         match specifier {
             "./dependency.mjs" => Ok((specifier.to_owned(), Self::DEPENDENCY.to_owned())),
             "./failing.mjs" => Ok((specifier.to_owned(), Self::FAILING.to_owned())),
+            "./exports.mjs" => Ok((
+                specifier.to_owned(),
+                format!("globalThis.runs = (globalThis.runs ?? 0) + 1; export const from = '{referrer}', add = (a, b) => a + b, list = [], runs = () => globalThis.runs; export default 7;"),
+            )),
+            "./broken.mjs" => Ok((specifier.to_owned(), String::from("export const = 1;"))),
             _ => Err(scope.module_not_found(referrer, specifier)),
         }
     }
@@ -113,4 +118,24 @@ fn a_module_that_throws_is_reported_once_as_the_evaluation_error() {
         rt.run_until_idle().expect("loop runs");
     });
     assert_eq!(platform.inner().1.iter().collect::<Vec<_>>(), ["Error: dependency failed"], "only the rejection after await reaches the platform, once");
+}
+
+#[test]
+fn a_shadow_realm_imports_modules_of_its_own() {
+    let platform = Waiting::platform(Sources::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Waiting::runtime(set, Executor::default()).expect("runtime");
+        let src = "import { runs } from './exports.mjs'; const s = new ShadowRealm(), out = globalThis.out = [];
+            const get = async (spec, name) => { try { const v = await s.importValue(spec, name); return typeof v === 'function' ? v(20, 22) : v } catch (e) { return Object.getPrototypeOf(e) === TypeError.prototype } };
+            for (const [spec, name] of [['./exports.mjs', 'default'], ['./exports.mjs', 'from'], ['./exports.mjs', 'add'], ['./exports.mjs', 'runs'], ['./exports.mjs', 'list'], ['./exports.mjs', 'none'], ['./broken.mjs', 'x'], ['./failing.mjs', 'x'], ['./missing.mjs', 'x']]) out.push(await get(spec, name));
+            out.push(runs(), await new ShadowRealm().importValue('./exports.mjs', 'default'));
+            // A stack read in one realm names the module of the other
+            out.push(s.evaluate('new Error().stack').includes('main.mjs'));";
+        let evaluation = rt.eval_module(src, "main.mjs").expect("module starts");
+        rt.run_until_idle().expect("loop runs");
+        assert_eq!(state(&rt, &evaluation), "fulfilled undefined");
+        let r = rt.eval("out.join()", "check.js").expect("script runs");
+        assert_eq!(rt.text(&r), "7,main.mjs,42,1,true,true,true,true,true,1,7,true");
+    });
+    assert_eq!(platform.inner().1.iter().count(), 0, "every rejection is handled");
 }

@@ -4,7 +4,7 @@ use j8compiler::Compile;
 
 use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
-use crate::Executor;
+use crate::{Executor, Loaded};
 
 pub const EVAL_FILE: &str = "[eval]";
 const SOURCE_URL: &str = "//# sourceURL=";
@@ -251,10 +251,11 @@ impl Executor<'_> {
         (!url.is_empty()).then_some(url)
     }
 
-    pub fn referrer(&self, a: &Scope<'_, '_>, base: u32) -> String {
-        match self.module_index(base) {
-            Some(m) => String::from(&**a.modules()[m as usize].path),
-            None => self.script_files.borrow().get(&base).cloned().unwrap_or_default(),
+    /// What `code` imports relative to; its realm, which has its modules, need not be the running one.
+    pub(crate) fn referrer(&self, a: &Scope<'_, '_>, code: &Loaded) -> String {
+        match self.module_index(code.base) {
+            Some(m) => String::from(&**a.realm_or_running(code.realm).module_table()[m as usize].path),
+            None => self.script_files.borrow().get(&code.base).cloned().unwrap_or_default(),
         }
     }
 
@@ -308,7 +309,7 @@ impl Executor<'_> {
         a.evaluate_module_sync(module)
     }
 
-    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
+    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let r = (|| -> Result<JsObject<'scope>, Error> {
             if self.resolving.get() {
                 return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
@@ -319,12 +320,12 @@ impl Executor<'_> {
             Self::import_loaded(a, module)
         })();
         let reason = match r.map_err(|e| a.raise(e)) {
-            Ok(promise) => return Ok(promise.into()),
+            Ok(promise) => return Ok(promise),
             Err(Error::Exception) => a.take_exception(),
             Err(e) => return Err(e),
         };
         let promise = a.new_promise();
         a.reject_promise(promise, reason);
-        Ok(promise.into())
+        Ok(promise)
     }
 }

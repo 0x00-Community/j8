@@ -2383,8 +2383,8 @@ impl Executor<'_> {
                 Ok(self.function_object(a, closure).into())
             }
             Runtime::DynamicImportCall => {
-                let referrer = self.referrer(a, loaded.base);
-                self.dynamic_import(a, &referrer, arg(1))
+                let referrer = self.referrer(a, loaded);
+                Ok(self.dynamic_import(a, &referrer, arg(1))?.into())
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
@@ -2613,6 +2613,22 @@ impl Executor<'_> {
     }
 }
 
+impl Executor<'_> {
+    fn eval_file(src: &str) -> &str {
+        Executor::source_url(src).unwrap_or(EVAL_FILE)
+    }
+
+    fn compile_eval(&self, a: &Scope<'_, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<CodeUnit, Error> {
+        CodeUnit::compile_eval(&j8framework::Source { text: src, file: Self::eval_file(src) }, kind, hidden, self.debug_info()).map_err(|e| a.raise(e))
+    }
+
+    fn run_eval<'scope>(&self, a: &mut Scope<'scope, '_>, unit: CodeUnit, src: &str, safe: bool) -> Result<Value<'scope>, Error> {
+        let main = self.load_script(a, unit, Self::eval_file(src), Arc::from(src));
+        let level = self.deeper(a)?;
+        self.deep(level, || self.run_script_from(a, main, safe))
+    }
+}
+
 impl<'scope> Invoke<'scope> for Executor<'_> {
     fn spend(&self, a: &Scope<'scope, '_>, units: usize) {
         self.owe_nested(a, units);
@@ -2651,7 +2667,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
         let (line, column) = loaded.func.code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
-        j8framework::CallSite { function: loaded.func.name.clone(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
+        j8framework::CallSite { function: loaded.func.name.clone(), script: self.referrer(a, loaded).into(), line, column, constructor: frame.constructor }
     }
 
     fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
@@ -2683,14 +2699,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let safe = a.gc_safe.replace(false);
-        let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
-        let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
-            Ok(m) => m,
-            Err(e) => return Err(a.raise(e)),
-        };
-        let main = self.load_script(a, module, file, Arc::from(src));
-        let level = self.deeper(a)?;
-        self.deep(level, || self.run_script_from(a, main, safe))
+        let unit = self.compile_eval(a, src, kind, hidden)?;
+        self.run_eval(a, unit, src, safe)
+    }
+
+    fn eval_in(&self, a: &mut Scope<'scope, '_>, realm: ScopeLocal<'scope, j8framework::Context<'scope>>, src: &str, hidden: bool) -> Result<Result<Value<'scope>, Error>, Error> {
+        let safe = a.gc_safe.replace(false);
+        let unit = self.compile_eval(a, src, j8framework::CodeKind::Eval, hidden)?;
+        Ok(a.enter_realm(realm, |a| self.run_eval(a, unit, src, safe)))
+    }
+
+    fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
+        let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
+        let referrer = code.map_or_default(|code| self.referrer(a, code));
+        self.dynamic_import(a, &referrer, specifier)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

@@ -2,7 +2,7 @@
 
 The main line is raising the test262 pass rate. Each phase: add cases to the semantics table → clippy clean → run the test262 baseline in a snapshot with zero regressions → record newly passing cases in the relevant directories with `J8_TEST262_UPDATE=1` → commit and push.
 
-Out of scope: Temporal, ShadowRealm, explicit resource management (using / DisposableStack), import defer, decorators, source phase imports.
+Out of scope: Temporal, explicit resource management (using / DisposableStack), import defer, decorators, source phase imports.
 
 ## Phase 1: infrastructure
 

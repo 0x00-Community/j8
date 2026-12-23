@@ -309,6 +309,33 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "0,true",
     ),
     (
+        "a ShadowRealm shares no object: primitives cross, functions are wrapped, and what is thrown becomes a TypeError of the caller",
+        &[
+            "var s = new ShadowRealm(); var kind = f => { try { return String(f()) } catch (e) { return [Object.getPrototypeOf(e) === TypeError.prototype, Object.getPrototypeOf(e) === SyntaxError.prototype].join('') } };
+             s.evaluate('var x = 1; let hidden = 2; globalThis.y = 3'); var f = s.evaluate('(function add(a, b, c) { return a + b + (this === globalThis) })');
+             var first = [s.evaluate('x + y'), typeof x, typeof y, s.evaluate('typeof hidden'), s.evaluate('Symbol.iterator') === Symbol.iterator, f(1, 2), f.length, f.name, Object.getPrototypeOf(f) === Function.prototype, 'prototype' in f, f !== s.evaluate('add => add')].join()",
+            "[() => s.evaluate('({})'), () => s.evaluate('throw 1'), () => s.evaluate('null.x'), () => s.evaluate('('), () => s.evaluate(1), () => f({}), () => f.call({}), () => new f(), () => s.evaluate('() => []')(), () => ShadowRealm(), () => s.evaluate.call({}, '1'), () => s.evaluate('let x = 1')].map(kind).join() + '|' + first",
+        ],
+        "truefalse,truefalse,truefalse,falsetrue,truefalse,truefalse,truefalse,truefalse,truefalse,truefalse,truefalse,undefined|4,undefined,undefined,undefined,true,4,3,add,true,false,true",
+    ),
+    (
+        "functions cross a ShadowRealm both ways",
+        &[
+            "var s = new ShadowRealm(), seen = []; var apply = s.evaluate('(f, x) => { const r = f(y => y * 2, x); globalThis.kept = f; return [typeof r, r(1), Object.getPrototypeOf(f) === Function.prototype, f.name, f.length].join() }');
+             function mine(g, x) { seen.push(g(x), g instanceof Function, this === globalThis); return n => n + x } var first = apply(mine, 20) + '|' + seen",
+            "seen = []; [first, s.evaluate('kept(z => z, 5)(6)'), seen].join('|')",
+        ],
+        "function,21,true,mine,2|40,true,true|11|5,true,true",
+    ),
+    (
+        "the name and length a wrapped function takes",
+        &[
+            "var s = new ShadowRealm(); var get = (text) => { try { var f = s.evaluate(text); return [f.name, f.length, Object.getOwnPropertyDescriptor(f, 'length').writable].join(':') } catch (e) { return e instanceof TypeError } };
+             ['Object.defineProperty(() => 1, \"name\", { value: 7 })', 'Object.defineProperty(() => 1, \"length\", { value: -3 })', 'Object.defineProperty(() => 1, \"length\", { value: Infinity })', 'Object.defineProperty(() => 1, \"length\", { value: 2.7 })', 'Object.defineProperty(() => 1, \"length\", { get() { throw 1 } })', 'Proxy.revocable(() => 1, {}).proxy', '(() => { const r = Proxy.revocable(() => 1, {}); r.revoke(); return r.proxy })()'].map(get).join()",
+        ],
+        ":0:false,:0:false,:Infinity:false,:2:false,true,:0:false,true",
+    ),
+    (
         "the caller of a function is found from a native",
         &["function post() { return caller() } var r = createRealm(); var fromChild = r.eval('(function (p) { return p() })')(post); [fromChild, post(), (() => post())()].join()"],
         "1,0,0",
@@ -678,5 +705,47 @@ fn weak_references_and_finalization_are_the_agents() {
             "[seen.join(';'), wr.deref() === undefined].join('|')",
         ];
         assert_eq!(run(&DefaultPlatform::default(), jit, &steps), "gone,1,true|true", "jit {jit}");
+    }
+}
+
+/// Each `ShadowRealm` goes with the last thing that leads into it, and a wrapped function is such a thing: of a native too, which runs there and nowhere else.
+#[test]
+fn a_shadow_realm_lives_as_long_as_what_leads_into_it() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, None);
+        js.eval("var s = new ShadowRealm(); s.evaluate('globalThis.secret = 1'); var ev = s.evaluate('eval'), other = new ShadowRealm(); other.evaluate('0'); s = undefined; 0");
+        js.isolate.collect();
+        js.isolate.collect();
+        assert_eq!((js.lives(1), js.lives(2)), (true, true), "jit {jit}");
+        assert_eq!(js.eval("[ev('typeof secret'), typeof secret, other.evaluate('typeof secret')].join()"), "number,undefined,undefined", "jit {jit}");
+        js.eval("other = undefined");
+        js.isolate.collect();
+        assert_eq!((js.lives(1), js.lives(2)), (true, false), "jit {jit}");
+        js.eval("ev = undefined");
+        js.isolate.collect();
+        assert!(!js.lives(1), "jit {jit}");
+    }
+}
+
+/// Realms made and dropped are collected on the heap's own schedule, and so is garbage of code that runs inside one.
+#[test]
+fn shadow_realms_do_not_pile_up() {
+    for jit in [false, true] {
+        let platform = DefaultPlatform::default();
+        let mut js = forgetful(&platform, jit, Some(4 << 20));
+        js.eval("function make(n) { let sum = 0; for (let i = 0; i < n; i++) sum += new ShadowRealm().evaluate('[1, 2].length'); return sum }");
+        assert_eq!(js.eval("make(20)"), "40", "jit {jit}");
+        js.isolate.collect();
+        let before = js.enter(|a| a.heap_used());
+        assert_eq!(js.eval("make(200)"), "400", "jit {jit}");
+        let live = (1..=220).filter(|&n| js.lives(n)).count();
+        assert!(live < 100, "jit {jit}: {live} of 220 realms are alive with no collection asked for");
+        js.isolate.collect();
+        let after = js.enter(|a| a.heap_used());
+        assert!(after < before + (256 << 10), "jit {jit}: {before} -> {after}");
+        let cycles = js.isolate.gc_cycles();
+        assert_eq!(js.eval("var s = new ShadowRealm(); s.evaluate('let k; for (let i = 0; i < 300000; i++) k = [i]; k[0]')"), "299999", "jit {jit}");
+        assert!(js.isolate.gc_cycles() > cycles, "jit {jit}: collected while the code ran");
     }
 }

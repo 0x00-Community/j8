@@ -25,7 +25,7 @@ A JavaScript engine in Rust, layered like V8:
 - **Heap:** [paragc](https://crates.io/crates/paragc). There is no `'static` and no global state.
 - **Parsing:** oxc.
 
-Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Temporal, ShadowRealm, …).
+Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Temporal, …).
 `Intl` (Collator, NumberFormat, DateTimeFormat, PluralRules, ListFormat, Segmenter, Locale, RelativeTimeFormat, DisplayNames, DurationFormat) is the opt-in `intl` feature, built on ICU4X.
 
 | Check | Result |

@@ -94,6 +94,8 @@ pub enum ObjectKind<'scope> {
     },
     TypedArray(ElementKind, ViewData<'scope>),
     DataView(ViewData<'scope>),
+    /// It holds the realm; so does the slot of a wrapped function, with an object of this kind that script does not see.
+    ShadowRealm(ScopeLocal<'scope, crate::Context<'scope>>),
 }
 
 impl ObjectKind<'_> {
@@ -254,6 +256,7 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::Primitive(_) => "Primitive",
             ObjectKind::Map(_) => "Map",
             ObjectKind::Set(_) => "Set",
+            ObjectKind::ShadowRealm(_) => "ShadowRealm",
         };
         f.write_str(kind)
     }
