@@ -131,6 +131,42 @@ const SHARED: [(&str, &str); 6] = [
     ("two objects stay two", "let o = { a: i }, q = { a: i }; const get = () => o; if (i & 1) o.b = 1; else q.b = 1; kept = [o, q]; q.a = -1; return o !== q && get().a === i"),
 ];
 
+/// Ways out of a loop that changes a variable a closure has, which was read before the loop.
+const LEAVES: [(&str, &str); 11] = [
+    ("break", "let n = 0; const get = () => n; seen(get); const was = n; for (let k = 0; ; k++) { if (k >= 3) break; n = n + 1; } return get() === 3 && was === 0"),
+    (
+        "a call before each change",
+        "let n = 0, sum = 0; const get = () => n; seen(get); const was = n; for (let k = 0; k < 4; k++) { sum += seen(get); n = n + 1; } return sum === 6 && was === 0 && get() === 4",
+    ),
+    (
+        "an exception",
+        "let n = 0; const get = () => n; seen(get); const was = n; try { for (let k = 0; ; k++) { if (k > 2) throw k; n = n + 1; } } catch (e) { return get() === 3 && e === 3 && was === 0; }",
+    ),
+    (
+        "a label further out",
+        "let n = 0; const get = () => n; seen(get); const was = n; outer: for (let j = 0; j < 2; j++) for (let k = 0; ; k++) { if (k > 1) continue outer; n = n + 1; } return get() === 4 && was === 0",
+    ),
+    (
+        "a switch",
+        "let n = 0; const get = () => n; seen(get); const was = n; for (let k = 0; k < 4; k++) { switch (k & 3) { case 3: break; default: n = n + 1; } if (k === 3) break; } return get() === 3 && was === 0",
+    ),
+    ("return", "let n = 0; const get = () => n; seen(get); const was = n; (() => { if (n < 0) return; for (let k = 0; ; k++) { if (k > 2) return; n = n + 1; } })(); return get() === 3 && was === 0"),
+    (
+        "yield",
+        "let n = 0; const get = () => n; seen(get); const g = (function* () { if (n < 0) return; for (let k = 0; k < 3; k++) { yield get(); n = n + 1; } })(); return [...g].join() === '0,1,2' && get() === 3",
+    ),
+    ("an object", "let o = { k: -1 }; const get = () => o; seen(get); const was = o; for (let k = 0; ; k++) { if (k > 2) break; o = { k }; } return get().k === 2 && was.k === -1"),
+    (
+        "a value of another type",
+        "let n = 0; const get = () => n; seen(get); const was = n; for (let k = 0; ; k++) { if (k > 2) break; n = i === 398 ? 'x' + k : n + 1; } return get() === (i === 398 ? 'x2' : 3) && was === 0",
+    ),
+    (
+        "a change by what it calls",
+        "let n = 0; const get = () => n, inc = () => { n++; }; seen(get); const was = n; for (let k = 0; ; k++) { if (k > 2) break; seen(inc); } return get() === 3 && n === 3 && was === 0",
+    ),
+    ("no change", "let n = i; const get = () => n; seen(get); let sum = 0; for (let k = 0; ; k++) { if (k > 2) break; sum += n; } return sum === 3 * i && get() === i"),
+];
+
 /// What a function that returns whether it is right gives.
 const RIGHT: &str = "true true true true true true true true";
 
@@ -172,4 +208,9 @@ fn objects_in_a_circle_are_made() {
 #[test]
 fn one_object_stays_one_where_paths_meet() {
     check(SHARED.into_iter().map(|(what, body)| (what, body, RIGHT)));
+}
+
+#[test]
+fn a_loop_leaves_what_it_changed_to_closures() {
+    check(LEAVES.into_iter().map(|(what, body)| (what, body, RIGHT)));
 }

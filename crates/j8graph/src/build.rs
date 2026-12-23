@@ -170,6 +170,8 @@ struct Widen {
     word: BTreeMap<(u32, usize, usize, Key), Rep>,
     real: BTreeSet<(u32, usize, usize, Key)>,
     flush: BTreeSet<(u32, usize, usize)>,
+    /// Context slots a loop changes and doesn't write back, though they were as written when it was entered.
+    dirty: BTreeSet<(u32, usize, usize, Key)>,
     unknown: BTreeSet<(u32, usize, usize)>,
     bad: Vec<((u32, usize, usize), Fact)>,
 }
@@ -852,7 +854,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
                 let vals: Option<Vec<(V, bool)>> = edges.iter().map(|(_, s)| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| (x.val, x.dirty))).collect();
                 let Some(vals) = vals else { continue };
-                let dirty = vals.iter().any(|(_, d)| *d);
+                let dirty = vals.iter().any(|(_, d)| *d) || header && self.widen.dirty.contains(&hkey(Key::Mem(mem.len())));
                 let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains(&hkey(Key::Mem(mi)));
                 let val = if keep_virtual || (!header && vals.iter().all(|(v, _)| *v == vals[0].0)) {
                     vals[0].0
@@ -1357,6 +1359,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         for (ctx, idx, _) in &h.mem {
             if !st.heap.mem.iter().any(|m| m.ctx == cb(*ctx) && m.idx == *idx) {
                 self.widen.flush.insert((act.inst, ri, tb as usize));
+                fail = true;
+            }
+        }
+        for (mi, hm) in hst.heap.mem.iter().enumerate().filter(|(_, m)| !m.dirty) {
+            if st.heap.mem.iter().any(|m| m.dirty && m.ctx == cb(hm.ctx) && m.idx == hm.idx) {
+                self.widen.dirty.insert(key(Key::Mem(mi)));
                 fail = true;
             }
         }
