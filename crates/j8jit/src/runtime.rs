@@ -457,10 +457,12 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             {
                 return Ok(GLOBAL_MISS);
             }
-            unsafe {
-                let cache = ops[0] as usize as *mut u64;
-                cache.write(epoch);
-                cache.add(1).write(v.bits());
+            if !exe.jit_global_is_let(a, f, pc as usize) {
+                unsafe {
+                    let cache = ops[0] as usize as *mut u64;
+                    cache.write(epoch);
+                    cache.add(1).write(v.bits());
+                }
             }
             v.bits()
         }

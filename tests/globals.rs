@@ -104,6 +104,76 @@ const CASES: &[Case] = &[
         text: "var g = 0; class P { constructor(x) { g = x; } } const all = [P, Map, P]; function r(n) { let bad = 0, last = 0; for (let i = 1; i < n; i++) { const C = all[i % 3]; new C(C === P ? i : undefined); if (C === P) last = i; if (g !== last) bad++; } return bad; } r(5000)",
         want: "0",
     },
+    Case {
+        what: "a let that the top level stores and a function reads",
+        text: "let c = 0, bad = 0; function r() { return c; } for (let i = 1; i < 5000; i++) { c = i; if (r() !== i) bad++; c++; if (r() !== i + 1) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let that a function stores and the top level reads",
+        text: "let c = 0, bad = 0; function w(x) { c = x; } for (let i = 1; i < 5000; i++) { w(i); if (c !== i) bad++; } bad + ',' + c",
+        want: "0,4999",
+    },
+    Case {
+        what: "a let that both store and read",
+        text: "let c = 0, bad = 0; function add() { c += 2; return c; } for (let i = 0; i < 5000; i++) { c = i; if (add() !== i + 2 || c !== i + 2) bad++; c = -c; if (add() !== -i) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let that functions alone store and read",
+        text: "let c = 0; function add() { c++; } function r(n) { for (let i = 0; i < n; i++) { add(); c += 1; } return c; } r(5000) + ',' + c",
+        want: "10000,10000",
+    },
+    Case {
+        what: "a loop in a function over a let that the top level stores",
+        text: "let c = 0, bad = 0; function sum() { let t = 0; for (let k = 0; k < 3; k++) t += c; return t; } for (let i = 1; i < 3000; i++) { c = i; if (sum() !== 3 * i) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let reached through a setter, a getter, valueOf, an iterator and a proxy",
+        text: "let c = 0, bad = 0; const o = { set v(x) { c = x; }, get v() { return c; }, valueOf() { return c; }, *[Symbol.iterator]() { yield c; c++; yield c; } }; const p = new Proxy({}, { get() { return c; }, set(t, k, x) { c = x; return true; } }); for (let i = 1; i < 2000; i++) { c = i; if (o.v !== i || +o !== i || p.q !== i) bad++; o.v = -i; if (c !== -i) bad++; p.q = i; if (c !== i || [...o].join() !== i + ',' + (i + 1) || c !== i + 1) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let stored before the top level throws, breaks and goes on",
+        text: "let c = 0, bad = 0; function r() { return c; } for (let i = 1; i < 3000; i++) { try { c = i; if (i % 7 === 0) throw i; c = -i; } catch (e) { if (r() !== e) bad++; } for (;;) { c = i * 2; if (r() === i * 2) break; bad++; break; } if (r() !== i * 2) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let that changes its type",
+        text: "let c = 0, bad = 0; function r() { return c; } const all = [1, 0.5, 'x', null, undefined, {}, 1n]; for (let i = 0; i < 5000; i++) { c = all[i % 7]; if (r() !== all[i % 7]) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a let that direct eval stores and reads",
+        text: "let c = 0, bad = 0; function r() { return c; } function e(i) { eval('c = i'); return eval('c'); } for (let i = 1; i < 500; i++) { if (e(i) !== i || c !== i || r() !== i) bad++; eval('c = -i'); if (r() !== -i || c !== -i) bad++; } bad",
+        want: "0",
+    },
+    Case {
+        what: "a const, which stays",
+        text: "const c = 7; let n = 0, thrown = 0; function r() { return c; } function w() { c = 1; } for (let i = 0; i < 3000; i++) { n += r(); try { w(); } catch (e) { thrown += e instanceof TypeError; } } n + ',' + thrown + ',' + c",
+        want: "21000,3000,7",
+    },
+    Case {
+        what: "a let before it is initialized",
+        text: "let early = 0, kinds = 0; function r() { return c; } function w() { c = 1; } function t() { return typeof c; } for (let i = 0; i < 3000; i++) for (const f of [r, w, t]) try { f(); } catch (e) { early += e instanceof ReferenceError; } let c = 5; for (let i = 0; i < 3000; i++) kinds += r() === 5 && t() === 'number'; w(); early + ',' + kinds + ',' + r()",
+        want: "9000,3000,1",
+    },
+    Case {
+        what: "a class",
+        text: "class A { v = 1; } let n = 0; function r() { return new A().v; } for (let i = 0; i < 3000; i++) { n += r(); if (i === 1499) A = class { v = 1000; }; } n",
+        want: "1501500",
+    },
+    Case {
+        what: "a function that is a let and changes",
+        text: "let f = () => 1, n = 0; function r() { return f(); } for (let i = 0; i < 3000; i++) { if (i === 2000) f = () => 1000; n += r(); } n",
+        want: "1002000",
+    },
+    Case {
+        what: "the variable of the function around, stored and read by one within",
+        text: "function r() { let c = 0, bad = 0; const get = () => c, set = x => { c = x; }; for (let i = 1; i < 5000; i++) { c = i; if (get() !== i) bad++; set(-i); if (c !== -i) bad++; } return bad; } r()",
+        want: "0",
+    },
 ];
 
 fn executors<'e>() -> [(&'static str, Executor<'e>); 4] {
@@ -156,6 +226,80 @@ fn a_later_script_hides_a_global_that_is_cached() {
             let before = run(first);
             run(&format!("{declared} 0"));
             assert_eq!(format!("{before},{}", run("r(3000)")), want, "{declared} ({how})");
+        }
+    }
+}
+
+/// Each step is a script of its own.
+#[test]
+fn scripts_share_what_they_bind() {
+    let many = (0..300).fold(String::new(), |s, i| s + &format!("let m{i} = {i};"));
+    let cases: [(&str, &[(&str, &str)]); 7] = [
+        (
+            "a let that a later script stores",
+            &[
+                ("let c = 0; function r() { let t = 0; for (let i = 0; i < 3000; i++) t += c; return t; } r()", "0"),
+                ("c = 2; r()", "6000"),
+                ("for (let i = 0; i < 3000; i++) c = i; c + ',' + r()", "2999,8997000"),
+            ],
+        ),
+        (
+            "a let bound after the code that uses it was compiled",
+            &[
+                ("function r() { return c; } function w(x) { c = x; } let n = 0; for (let i = 0; i < 3000; i++) try { r(); } catch (e) { n += e instanceof ReferenceError; } n", "3000"),
+                ("let c = 1; w(4); r() + ',' + c", "4,4"),
+            ],
+        ),
+        (
+            "a let that hides a var-like global that is cached",
+            &[
+                ("globalThis.g = 1; function r() { return g; } function w(x) { g = x; } let n = 0; for (let i = 0; i < 3000; i++) { w(i); n += r() === i; } n", "3000"),
+                ("let g = 'mine'; r()", "mine"),
+                ("w(5); g + ',' + globalThis.g", "5,2999"),
+            ],
+        ),
+        (
+            "a const that hides one",
+            &[
+                ("globalThis.g = 1; function r() { return g; } function w(x) { g = x; } for (let i = 0; i < 3000; i++) { w(i); r(); } r()", "2999"),
+                ("const g = 'mine'; let e = ''; try { w(5); } catch (x) { e = x.name; } r() + e", "mineTypeError"),
+            ],
+        ),
+        (
+            "a property of the global object that comes after the let",
+            &[("let c = 1; function r() { return c; } for (let i = 0; i < 3000; i++) r(); globalThis.c = 9; r()", "1"), ("c = 2; r() + ',' + globalThis.c", "2,9")],
+        ),
+        (
+            "a let that stays uninitialized as its script throws",
+            &[
+                ("function r() { return typeof q === 'x' ? 0 : c; } 0", "0"),
+                ("throw 1; let c = 1;", "threw"),
+                ("let n = 0; for (let i = 0; i < 3000; i++) try { r(); } catch (e) { n += e instanceof ReferenceError; } n", "3000"),
+            ],
+        ),
+        (
+            "more bindings than an object keeps in a shape",
+            &[(&many, ""), ("function r() { let t = 0; for (let i = 0; i < 1000; i++) { m299 = i; t += m299 + m0; } return t; } r() + ',' + m299 + ',' + m7", "499500,999,7")],
+        ),
+    ];
+    let platform = DefaultPlatform::default();
+    for (what, steps) in cases {
+        for (how, executor) in executors() {
+            let mut isolate = Isolate::new(&platform, CreateParams::default());
+            // Another realm that binds the same names differently
+            let contexts = [isolate.create_context(&Builtins), isolate.create_context(&Builtins)];
+            for (text, want) in steps {
+                for context in &contexts {
+                    let got = match executor.eval(&mut isolate, context, &Source { text, file: "globals.js" }) {
+                        Ok(v) => isolate.enter(context, &executor, |a| {
+                            let v = a.local(&v);
+                            String::from(&**a.to_string(v).expect("a primitive"))
+                        }),
+                        Err(_) => String::from("threw"),
+                    };
+                    assert!(want.is_empty() || got == *want, "{what} ({how}): {got}, not {want}, from {text}");
+                }
+            }
         }
     }
 }

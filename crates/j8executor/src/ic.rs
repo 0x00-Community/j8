@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{FuncId, JsObject, Mutation, Object, ObjectKind, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{Env, FuncId, JsObject, Mutation, Object, ObjectKind, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -381,6 +381,8 @@ pub struct GlobalIc {
     global: Cell<usize>,
     slot: Cell<u32>,
     writable: Cell<bool>,
+    /// For a script's binding, whose environment is in the property: its slot there. It stays there, and initialized.
+    binding: Cell<Option<u32>>,
     keep: RefCell<Vec<Kept>>,
 }
 
@@ -403,32 +405,48 @@ impl GlobalIc {
     pub fn get<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<Value<'scope>> {
         let (o, at) = self.locate(scope, global)?;
         match o.get().props().slot(at) {
-            Slot::Data(v) if v.as_lazy().is_none() => Some(v),
+            Slot::Data(v) if v.as_lazy().is_none() => match self.binding.get() {
+                None => Some(v),
+                Some(i) => Some(v.as_context()?.load(i as usize)),
+            },
             _ => None,
         }
     }
 
+    /// Stores `v`, if it is known where to.
     #[inline]
-    pub fn writable<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<(JsObject<'scope>, usize)> {
-        self.locate(scope, global).filter(|_| self.writable.get())
+    pub fn set<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>, v: Value<'scope>) -> bool {
+        let Some((o, at)) = self.locate(scope, global).filter(|_| self.writable.get()) else { return false };
+        let Slot::Data(held) = o.get().props().slot(at) else { return false };
+        match (self.binding.get(), held.as_context()) {
+            (None, _) => o.get().set_at(mc, at, v),
+            (Some(i), Some(env)) => Env::set(env, mc, i as usize, v),
+            (Some(_), None) => return false,
+        }
+        true
     }
 
-    pub fn fill<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>, name: &str) {
+    /// Takes note of where `name` is; `binding`: its slot, when a script binds it, and whether it can be written.
+    pub fn fill<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>, name: &str, binding: Option<(usize, bool)>) {
         self.scope.set(0);
+        self.binding.set(None);
         let mut keep = self.keep.borrow_mut();
         keep.clear();
-        let own = |d: &Object<'_>| d.position(name).filter(|&i| matches!(d.props().slot(i), Slot::Data(_)));
         let (sd, gd) = (scope.get(), global.get());
         if sd.props().is_dict() {
             return;
         }
-        let (holder, at) = match own(sd) {
-            Some(at) => (None, at),
-            None if sd.position(name).is_some() || gd.props().is_dict() => return,
-            None => match own(gd) {
+        let (holder, at) = match (binding, sd.position(name)) {
+            (Some((i, _)), Some(at)) => {
+                let Ok(i) = u32::try_from(i) else { return };
+                self.binding.set(Some(i));
+                (None, at)
+            }
+            (None, None) if !gd.props().is_dict() => match gd.position(name).filter(|&i| matches!(gd.props().slot(i), Slot::Data(_))) {
                 Some(at) => (Some(gd), at),
                 None => return,
             },
+            _ => return,
         };
         let Ok(slot) = u32::try_from(at) else { return };
         keep.extend(sd.props().shape().map(|s| kept_from(mc, s)));
@@ -437,7 +455,7 @@ impl GlobalIc {
             fast(g)
         }));
         self.slot.set(slot);
-        self.writable.set(holder.unwrap_or(sd).props().attrs(at).writable());
+        self.writable.set(binding.map_or_else(|| gd.props().attrs(at).writable(), |(_, writable)| writable));
         self.scope.set(fast(sd));
     }
 }
@@ -463,6 +481,8 @@ pub struct GlobalFeedback {
     pub global: Option<ShapeKey>,
     pub slot: usize,
     pub writable: bool,
+    /// For a script's binding, whose environment is in the property: its slot there.
+    pub binding: Option<u32>,
 }
 
 impl GlobalIc {
@@ -481,7 +501,7 @@ impl GlobalIc {
             EMPTY | DICT => return None,
             g => Some(self.kept(g)?),
         };
-        Some(GlobalFeedback { scope, global, slot: self.slot.get() as usize, writable: self.writable.get() })
+        Some(GlobalFeedback { scope, global, slot: self.slot.get() as usize, writable: self.writable.get(), binding: self.binding.get() })
     }
 }
 

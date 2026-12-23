@@ -1311,10 +1311,11 @@ impl Executor<'_> {
     }
 
     fn script_slot<'scope>(&self, a: &Scope<'scope, '_>, name: &str) -> Option<(JsEnv<'scope>, usize, Mutability)> {
-        a.context.script_contexts.get().iter().find_map(|e| {
-            let (i, n) = self.context_shape(e.shape?).slot(name)?;
-            Some((*e, i, Mutability::from(n)))
-        })
+        let scope = a.context.script_scope.get();
+        let Slot::Data(env) = scope.props().slot(scope.position(name)?) else { return None };
+        let env = env.as_context()?;
+        let (i, n) = self.context_shape(env.shape?).slot(name)?;
+        Some((env, i, Mutability::from(n)))
     }
 
     #[cold]
@@ -1330,9 +1331,13 @@ impl Executor<'_> {
         if let Some(v) = cache.get(scope, global) {
             return Ok(v);
         }
-        if let Some((e, i, _)) = self.script_slot(a, name) {
+        if let Some((e, i, mutability)) = self.script_slot(a, name) {
             let v = e.load(i);
-            return if matches!(v.kind(), ValueKind::Uninit) { Err(Self::uninitialized(a, name)) } else { Ok(v) };
+            if matches!(v.kind(), ValueKind::Uninit) {
+                return Err(Self::uninitialized(a, name));
+            }
+            cache.fill(a.mc, scope, global, name, Some((i, mutability == Mutability::Mutable)));
+            return Ok(v);
         }
         let g = Value::Object(global);
         if !a.has_property(g, name)? {
@@ -1342,16 +1347,13 @@ impl Executor<'_> {
             return Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined")));
         }
         let v = a.get_named(g, name)?;
-        cache.fill(a.mc, scope, global, name);
+        cache.fill(a.mc, scope, global, name, None);
         Ok(v)
     }
 
     fn global_store<'scope>(&self, a: &mut Scope<'scope, '_>, cache: &ic::GlobalIc, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
         let (scope, global) = (a.context.script_scope, a.context.global);
-        if let Some((o, at)) = cache.writable(scope, global)
-            && let Slot::Data(_) = o.get().props().slot(at)
-        {
-            o.get().set_at(a.mc, at, v);
+        if cache.set(a.mc, scope, global, v) {
             return Ok(());
         }
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
@@ -1362,6 +1364,7 @@ impl Executor<'_> {
                 return Err(a.throw(ErrorKind::Type, "Assignment to constant variable."));
             }
             Env::set(e, a.mc, i, v);
+            cache.fill(a.mc, scope, global, name, Some((i, true)));
             return Ok(());
         }
         let g = Value::Object(global);
@@ -1369,7 +1372,7 @@ impl Executor<'_> {
             return Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined")));
         }
         a.put_named(g, name, v, strict)?;
-        cache.fill(a.mc, scope, global, name);
+        cache.fill(a.mc, scope, global, name, None);
         Ok(())
     }
 
@@ -1620,13 +1623,8 @@ impl Executor<'_> {
             }
         }
         let env = Env::context(shape.names.len(), Value::Uninit, None, Some(id), None).alloc(a.mc);
-        a.context.script_contexts.update(a.mc, |v| {
-            let mut v = v.clone();
-            v.push(env);
-            v
-        });
         for n in &shape.names {
-            a.context.script_scope.define(a.mc, &n.name, Property::data(Value::Undefined));
+            a.context.script_scope.define(a.mc, &n.name, Property::data(Value::context(env)));
         }
         Ok(Some(env))
     }

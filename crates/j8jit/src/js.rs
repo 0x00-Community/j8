@@ -588,7 +588,8 @@ impl Jit {
         let (global, scope) = (a.context.global, a.context.script_scope);
         let paths = move |g: bool, i: usize| if g { global.get().props().store_path(i) } else { scope.get().props().store_path(i) };
         let directs = j8graph::directs_from(a);
-        let realm = Realm { paths: &paths, directs: &directs, global: global.get().props().shape().map(ShapeKey::from) };
+        let shape = |o: j8framework::JsObject<'_>| o.get().props().shape().map(ShapeKey::from);
+        let realm = Realm { paths: &paths, directs: &directs, global: shape(global), scope: shape(scope) };
         // It reads the state, and what it makes is its own until it is done.
         let built = guarded(|| {
             #[cfg(test)]

@@ -8,11 +8,11 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
+use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, Opening, Outcome, State, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -632,10 +632,23 @@ impl Executor<'_> {
     /// Loads global `#k` through the global feedback of the instruction at `pc`.
     pub fn jit_global_load<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         let l = self.function(f);
+        self.global_load(a, l.prepared().global_ic(pc), Self::global_at(l, pc), inside_typeof)
+    }
+
+    fn global_at(l: &Loaded, pc: usize) -> &str {
         let w = l.func.code.insns[pc];
-        let k = if w.op() == Some(Op::CallGlobal) { usize::from(w.d()) } else { w.imm32() as usize };
-        let name = Self::name_at(l, k);
-        self.global_load(a, l.prepared().global_ic(pc), name, inside_typeof)
+        Self::name_at(l, if w.op() == Some(Op::CallGlobal) { usize::from(w.d()) } else { w.imm32() as usize })
+    }
+
+    /// Whether the global that the instruction at `pc` of `f` names is a script's `let`: the top level of the script writes it in its slot,
+    /// so nothing tells that a value kept of it is old.
+    pub fn jit_global_is_let(&self, a: &Scope<'_, '_>, f: FuncId, pc: usize) -> bool {
+        self.script_slot(a, Self::global_at(self.function(f), pc)).is_some_and(|(_, _, mutability)| mutability == Mutability::Mutable)
+    }
+
+    /// Whether `f` is the top level of a script that binds names: what it does with them goes by slots, not by `StoreGlobal`.
+    pub fn jit_binds_script(&self, f: FuncId) -> bool {
+        self.function(f).scope.is_some_and(|s| self.context_shape(s).kind == ContextKind::Script)
     }
 
     /// Stores `v` in the global that the store at `pc` of `f` names.
