@@ -350,7 +350,7 @@ j8jit = { version = "=0.7.2", path = "crates/j8jit" }
 j8ir = { version = "=0.7.2", path = "crates/j8ir" }
 j8graph = { version = "=0.7.2", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.2", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.24", default-features = false }
+mliruno = { version = "=0.3.26", default-features = false }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
