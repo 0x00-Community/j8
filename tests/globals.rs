@@ -74,6 +74,36 @@ const CASES: &[Case] = &[
         text: "var o = null; for (var i = 0; i < 60000; i++) { o = { i, prev: i % 100 ? o : null }; } let n = 0; for (let p = o; p; p = p.prev) n++; n + ',' + o.i",
         want: "100,59999",
     },
+    Case {
+        what: "a built-in constructor replaced while a loop uses it",
+        text: "function r(n) { let old = 0, own = 0; for (let i = 0; i < n; i++) { if (i === 3000) globalThis.Map = class Own {}; const m = new Map(); if (m.constructor.name === 'Own') own++; else old++; } return old + ',' + own; } r(5000)",
+        want: "3000,2000",
+    },
+    Case {
+        what: "a built-in constructor deleted while a loop uses it",
+        text: "let n = 0; function r() { for (let i = 0; i < 5000; i++) { if (i === 3000) delete globalThis.Map; new Map(); n++; } } let e = ''; try { r(); } catch (x) { e = x.name; } n + e + typeof Map",
+        want: "3000ReferenceErrorundefined",
+    },
+    Case {
+        what: "a built-in constructor turned into an accessor while a loop uses it",
+        text: "let got = 0; const M = Map; function r(n) { let k = 0; for (let i = 0; i < n; i++) { if (i === 3000) Object.defineProperty(globalThis, 'Map', { get() { got++; return M; } }); k += new Map().size + 1; } return k; } r(5000) + ',' + got",
+        want: "5000,2000",
+    },
+    Case {
+        what: "a constructor that was a script's when the loop was compiled, then built in, then a script's again",
+        text: "class Own { get size() { return 1; } } const built = Map; globalThis.K = Own; function r(n) { let k = 0; for (let i = 0; i < n; i++) k += new K().size === 0 ? 1 : 1000; return k; } const got = [r(5000)]; for (const C of [built, Own, built]) { K = C; got.push(r(3000)); } got.join()",
+        want: "5000000,3000,3000000,3000",
+    },
+    Case {
+        what: "a global read right after it was stored, among calls",
+        text: "var g = 0; function r(n) { let bad = 0; for (let i = 0; i < n; i++) { g = new Map(); const m = g; if (new Set() === g || m !== g || g.size !== 0) bad++; g = i; if (g !== i) bad++; } return bad; } r(5000)",
+        want: "0",
+    },
+    Case {
+        what: "a global that what is called in the loop stores",
+        text: "var g = 0; class P { constructor(x) { g = x; } } const all = [P, Map, P]; function r(n) { let bad = 0, last = 0; for (let i = 1; i < n; i++) { const C = all[i % 3]; new C(C === P ? i : undefined); if (C === P) last = i; if (g !== last) bad++; } return bad; } r(5000)",
+        want: "0",
+    },
 ];
 
 fn executors<'e>() -> [(&'static str, Executor<'e>); 4] {
@@ -106,6 +136,28 @@ fn globals_are_the_same_in_machine_code() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_later_script_hides_a_global_that_is_cached() {
+    let platform = DefaultPlatform::default();
+    let first = "function r(n) { let k = 0; for (let i = 0; i < n; i++) k += new Map().size === 0 ? 1 : 1000; return k; } r(5000)";
+    for (declared, want) in [("let Map = class { size = 1; };", "5000,3000000"), ("const Map = class { size = 1; };", "5000,3000000"), ("let Other = 1;", "5000,3000")] {
+        for (how, executor) in executors() {
+            let mut isolate = Isolate::new(&platform, CreateParams::default());
+            let context = isolate.create_context(&Builtins);
+            let mut run = |text: &str| {
+                let v = executor.eval(&mut isolate, &context, &Source { text, file: "globals.js" }).expect("the script runs");
+                isolate.enter(&context, &executor, |a| {
+                    let v = a.local(&v);
+                    String::from(&**a.to_string(v).expect("a primitive"))
+                })
+            };
+            let before = run(first);
+            run(&format!("{declared} 0"));
+            assert_eq!(format!("{before},{}", run("r(3000)")), want, "{declared} ({how})");
+        }
+    }
 }
 
 /// Whether the global object, or an ordinary object with as many properties, is a dictionary after `text`.

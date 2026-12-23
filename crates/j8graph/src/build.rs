@@ -259,6 +259,7 @@ pub struct Builder<'e, 'p> {
     cfgs: BTreeMap<u32, Rc<Cfg>>,
     /// The globals each function stores.
     stores: BTreeMap<u32, Rc<BTreeSet<String>>>,
+    constructs: BTreeMap<u32, bool>,
     widen: Widen,
     instances: u32,
     pub(super) cur: Option<B>,
@@ -307,6 +308,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 codes: Vec::new(),
                 cfgs: BTreeMap::new(),
                 stores: BTreeMap::new(),
+                constructs: BTreeMap::new(),
                 widen,
                 instances: 0,
                 cur: None,
@@ -2902,6 +2904,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         all.contains(f.name(name))
     }
 
+    /// Whether the function constructs what is not one function of a script.
+    fn constructs(&mut self, act: &Act<'e>) -> bool {
+        let f = act.js();
+        *self.constructs.entry(act.id.0).or_insert_with(|| (0..f.len()).any(|pc| f.insn(pc).op() == Some(Bc::Construct) && matches!(f.call(pc), CallSeen::Native(_) | CallSeen::Many)))
+    }
+
     /// Where the global that the instruction at `pc` names lies, by its feedback: an address and an offset, and whether it
     /// can be written. The shapes of the objects that hold globals are checked.
     fn global_cell(&mut self, act: &Act<'e>, st: &St, name: usize, pc: usize) -> Option<(V, i32, bool)> {
@@ -2970,8 +2978,9 @@ impl<'e, 'p> Builder<'e, 'p> {
             }) {
                 return Ok(v);
             }
-            // A cached value is good until some global is stored: in a function that stores this one, never for long.
-            if !typeof_ && !self.stores(act, name) {
+            // A cached value is good until some global is stored or something unknown runs: in a function that stores this one
+            // or constructs what is not a script's, never for long.
+            if !typeof_ && !self.stores(act, name) && (act.js().global(pc).is_none() || !self.constructs(act)) {
                 let k = u32::try_from(self.g.globals.len()).unwrap_or(0);
                 self.g.globals.push((act.id, nk, u32::try_from(pc).unwrap_or(0)));
                 let fs = self.state(act, st, pc);
