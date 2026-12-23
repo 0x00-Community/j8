@@ -722,8 +722,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         false
     }
 
-    /// Allocates the virtual objects the back edge `b` would bring into a phi of the header `h`. False when one of them is
-    /// itself carried around the loop as a virtual object (`map`: the header's and the back edge's): it can't be both.
+    /// Allocates the virtual objects the back edge `b` would bring into a phi of the header `h`. False when one of them is, or
+    /// has, one that is carried around the loop as a virtual object (`map`: the header's and the back edge's): it can't be both.
     fn materialize_carried(&mut self, st: &mut St, h: &Carried, map: &[(V, V)], b: B) -> bool {
         loop {
             let mut into: Vec<V> = h.regs.iter().map(|&i| st.r[i]).collect();
@@ -735,7 +735,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
             let Some(v) = into.into_iter().find(|&v| Self::is_virtual(st, v)) else { return true };
-            if map.iter().any(|(_, y)| *y == v) {
+            if map.iter().any(|(_, y)| Self::holds(st, v, *y)) {
                 return false;
             }
             self.materialize(st, v, Some(b));
