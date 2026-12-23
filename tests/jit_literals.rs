@@ -167,6 +167,16 @@ const LEAVES: [(&str, &str); 11] = [
     ("no change", "let n = i; const get = () => n; seen(get); let sum = 0; for (let k = 0; ; k++) { if (k > 2) break; sum += n; } return sum === 3 * i && get() === i"),
 ];
 
+/// Objects in objects, not allocated yet where machine code gives the function back to the interpreter.
+const EXITS: [(&str, &str); 6] = [
+    ("an object with another in it", "const q = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }; delete r.b; return r.a === q && r.a.z === i"),
+    ("that is thrown", "try { const q = { z: i }; for (let h = 0; h < 112; h++) {} throw { a: q, b: q }; } catch (e) { return e.a === e.b && e.a.z === i; }"),
+    ("three deep", "const q = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }, s = { r, q }; delete s.b; return s.r === r && s.r.a === q && s.q.z === i"),
+    ("the outer one first", "let s, r, q; for (let h = 0; h < 112; h++) {} q = { z: i }; r = { a: q }; s = { r }; delete s.b; return s.r === r && r.a === q && q.z === i"),
+    ("that a closure has", "const q = { z: i }; let r = null; const get = () => r; for (let h = 0; h < 112; h++) {} r = { a: q }; delete r.b; return get() === r && get().a === q && q.z === i"),
+    ("two apart", "const q = { z: i }, p = { z: i }; for (let h = 0; h < 112; h++) {} const r = { a: q }; delete r.b; return r.a !== p && p.z === i"),
+];
+
 /// What a function that returns whether it is right gives.
 const RIGHT: &str = "true true true true true true true true";
 
@@ -213,4 +223,9 @@ fn one_object_stays_one_where_paths_meet() {
 #[test]
 fn a_loop_leaves_what_it_changed_to_closures() {
     check(LEAVES.into_iter().map(|(what, body)| (what, body, RIGHT)));
+}
+
+#[test]
+fn objects_in_objects_are_there_after_an_exit() {
+    check(EXITS.into_iter().map(|(what, body)| (what, body, RIGHT)));
 }

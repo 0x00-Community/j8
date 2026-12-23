@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use j8codegen::sysv;
 
 use j8executor::{DeoptFrame, Entry, Executor};
@@ -537,7 +536,7 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
 
 fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptFrame<'scope>> {
     let st = d.state();
-    let mut objs: Vec<Option<Value<'scope>>> = alloc::vec![None; st.objects.len()];
+    let mut objs: Vec<Value<'scope>> = Vec::with_capacity(st.objects.len());
     let get = |v: u32| -> Value<'scope> {
         let (rep, src) = d.value(v);
         let bits = match src {
@@ -546,23 +545,22 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptF
         };
         unsafe { boxed(rep, bits) }
     };
-    let cell = RefCell::new(&mut objs);
-    let slot = |s: &Slot| -> Value<'scope> {
+    let slot = |objs: &[Value<'scope>], s: &Slot| -> Value<'scope> {
         match s {
             Slot::Value(v) => get(*v),
-            Slot::Virtual(i) => cell.borrow()[*i as usize].unwrap_or(Value::Undefined),
+            Slot::Virtual(i) => objs[*i as usize],
         }
     };
-    for i in (0..st.objects.len()).rev() {
-        let o = &st.objects[i];
+    for o in &st.objects {
         let proto = get(o.proto).as_object();
-        let fields: Vec<Value<'scope>> = o.fields.iter().map(slot).collect();
+        let fields: Vec<Value<'scope>> = o.fields.iter().map(|s| slot(&objs, s)).collect();
         let ob = ObjectData::ordinary(a.mc, proto, fields.len());
         if let Some(s) = &o.shape {
             ob.fill(a.mc, unsafe { s.handle() }, fields.into_iter().map(PropSlot::Data));
         }
-        cell.borrow_mut()[i] = Some(Value::Object(ob));
+        objs.push(Value::Object(ob));
     }
+    let slot = |s: &Slot| slot(&objs, s);
     for (c, idx, s) in &st.writes {
         let env = get(*c);
         let env = unsafe { val::<'scope>((env.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }.as_context();

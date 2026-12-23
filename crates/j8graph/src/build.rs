@@ -1072,12 +1072,11 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(i) = ids.iter().position(|x| *x == v) {
             return Slot::Virtual(u32::try_from(i).unwrap_or(0));
         }
-        let i = objects.len();
-        ids.push(v);
-        objects.push(VirtualObject { proto: o.proto, shape: o.shape, fields: Vec::new() });
+        // What it has comes before it: they are made in this order
         let fields = o.fields.iter().map(|f| self.slot(st, objects, ids, *f)).collect();
-        objects[i].fields = fields;
-        Slot::Virtual(u32::try_from(i).unwrap_or(0))
+        ids.push(v);
+        objects.push(VirtualObject { proto: o.proto, shape: o.shape, fields });
+        Slot::Virtual(u32::try_from(objects.len() - 1).unwrap_or(0))
     }
 
     fn block(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, mut st: St) -> Result<(), Restart> {
