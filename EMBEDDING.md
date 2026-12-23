@@ -525,6 +525,9 @@ gone past the limit, not before:
 - **`async fn` cannot take `&self`.** Use `Glue::spawn` (5.3).
 - **A panic in a future propagates out of the loop** (out of `eval` / `run_until_idle`). An error while settling
   stops the loop with the remaining work still queued.
+- **A panic must not leave a callback of the host.** What compiled code calls cannot unwind through it, so the process
+  aborts. Catch it in the callback and throw a JS error instead (4.2). Anywhere else it ends the thread of the loop, and
+  whoever waits for that loop panics with "the event loop's thread has shut down".
 - **Microtasks are not sliced.** A settlement drains its microtasks to the end in one turn.
 
 ## 6. Modules
