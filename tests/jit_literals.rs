@@ -41,3 +41,89 @@ fn literals_are_made_right() {
         });
     }
 }
+
+/// An object made in a function of `i` that gets properties on some of its paths only; and what the function returns for 0 to 3 and 396 to 399.
+const PATHS: [(&str, &str, &str); 16] = [
+    ("a property on one path", "const o = { a: 1 }; if (i & 1) o.b = i; return o", r#"{"a":1} {"a":1,"b":1} {"a":1} {"a":1,"b":3} {"a":1} {"a":1,"b":397} {"a":1} {"a":1,"b":399}"#),
+    ("another on each", "const o = {}; if (i & 1) o.b = i; else o.c = -i; return o", r#"{"c":0} {"b":1} {"c":-2} {"b":3} {"c":-396} {"b":397} {"c":-398} {"b":399}"#),
+    (
+        "the same two in another order",
+        "const o = {}; if (i & 1) { o.a = 1; o.b = i; } else { o.b = i; o.a = 1; } return o",
+        r#"{"b":0,"a":1} {"a":1,"b":1} {"b":2,"a":1} {"a":1,"b":3} {"b":396,"a":1} {"a":1,"b":397} {"b":398,"a":1} {"a":1,"b":399}"#,
+    ),
+    (
+        "the same on both",
+        "const o = { a: 1 }; if (i & 1) o.b = i; else o.b = -i; return o",
+        r#"{"a":1,"b":0} {"a":1,"b":1} {"a":1,"b":-2} {"a":1,"b":3} {"a":1,"b":-396} {"a":1,"b":397} {"a":1,"b":-398} {"a":1,"b":399}"#,
+    ),
+    ("another value", "const o = { a: 1 }; if (i & 1) o.a = i; return o", r#"{"a":1} {"a":1} {"a":1} {"a":3} {"a":1} {"a":397} {"a":1} {"a":399}"#),
+    (
+        "three paths",
+        "const o = { a: 1 }; switch (i % 3) { case 0: o.b = i; break; case 1: o.c = i; o.d = 1; break; } return o",
+        r#"{"a":1,"b":0} {"a":1,"c":1,"d":1} {"a":1} {"a":1,"b":3} {"a":1,"b":396} {"a":1,"c":397,"d":1} {"a":1} {"a":1,"b":399}"#,
+    ),
+    (
+        "inside another object",
+        "const p = { x: i }, o = { p }; if (i & 1) p.y = i; return [o, p, o.p === p]",
+        r#"[{"p":{"x":0}},{"x":0},true] [{"p":{"x":1,"y":1}},{"x":1,"y":1},true] [{"p":{"x":2}},{"x":2},true] [{"p":{"x":3,"y":3}},{"x":3,"y":3},true] [{"p":{"x":396}},{"x":396},true] [{"p":{"x":397,"y":397}},{"x":397,"y":397},true] [{"p":{"x":398}},{"x":398},true] [{"p":{"x":399,"y":399}},{"x":399,"y":399},true]"#,
+    ),
+    ("that a closure sees", "const o = { a: 1 }; const f = () => o; if (i & 1) o.b = i; return f()", r#"{"a":1} {"a":1,"b":1} {"a":1} {"a":1,"b":3} {"a":1} {"a":1,"b":397} {"a":1} {"a":1,"b":399}"#),
+    ("read after they met", "let o = { a: 1 }; if (i & 1) o.b = i; const s = o.b; o = null; return s", r" 1  3  397  399"),
+    (
+        "and one more after",
+        "const o = { a: 1 }; if (i & 1) o.b = i; o.z = 9; return o",
+        r#"{"a":1,"z":9} {"a":1,"b":1,"z":9} {"a":1,"z":9} {"a":1,"b":3,"z":9} {"a":1,"z":9} {"a":1,"b":397,"z":9} {"a":1,"z":9} {"a":1,"b":399,"z":9}"#,
+    ),
+    ("used by a call only", "const o = { a: 1 }; if (i & 1) o.b = i; return Object.keys(o).length", "1 2 1 2 1 2 1 2"),
+    (
+        "in a loop",
+        "const o = { n: 0 }; for (let k = 0; k < 4; k++) if (k === (i & 7)) o.b = k; else o.n += k; return o",
+        r#"{"n":6,"b":0} {"n":5,"b":1} {"n":4,"b":2} {"n":3,"b":3} {"n":6} {"n":6} {"n":6} {"n":6}"#,
+    ),
+    ("where the other path leaves", "const o = { a: 1 }; if (i & 1) o.b = i; else return 7; return o.b", "7 1 7 3 7 397 7 399"),
+    (
+        "in an expression",
+        "const o = { a: 1 }; const w = i & 1 && (o.b = i); return [w, o]",
+        r#"[0,{"a":1}] [1,{"a":1,"b":1}] [0,{"a":1}] [3,{"a":1,"b":3}] [0,{"a":1}] [397,{"a":1,"b":397}] [0,{"a":1}] [399,{"a":1,"b":399}]"#,
+    ),
+    (
+        "by a constructor",
+        "class P { constructor(c) { this.a = 1; if (c) this.b = c; } } return new P(i & 1)",
+        r#"{"a":1} {"a":1,"b":1} {"a":1} {"a":1,"b":1} {"a":1} {"a":1,"b":1} {"a":1} {"a":1,"b":1}"#,
+    ),
+    (
+        "by a constructor that returns early",
+        "class P { a = 1; constructor(c) { if (c) { this.b = c; return; } this.c = 2; } } return new P(i & 1)",
+        r#"{"a":1,"c":2} {"a":1,"b":1} {"a":1,"c":2} {"a":1,"b":1} {"a":1,"c":2} {"a":1,"b":1} {"a":1,"c":2} {"a":1,"b":1}"#,
+    ),
+];
+
+/// Has the functions of `i` whose bodies are in `cases`, with what is wanted for 0 to 3 and 396 to 399, called 400 times interpreted and compiled.
+fn check<'c>(cases: impl Iterator<Item = (&'c str, &'c str, &'c str)> + Clone) {
+    let platform = DefaultPlatform::default();
+    let mut wrong = Vec::new();
+    for (how, tier) in [("interpreted", None), ("compiled at once", Some(Jit::from(0))), ("compiled later", Some(Jit::from(50))), ("compiled meanwhile", Some(Jit::default()))] {
+        EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let executor = tier.map_or_else(Executor::default, |jit| Executor::default().with_tier(jit));
+            let js = set.spawn(executor, &Builtins);
+            for (what, body, want) in cases.clone() {
+                let text = format!(
+                    "globalThis.got = (() => {{ let kept; const seen = f => f(); const f = i => {{ {body}; }}; const got = []; for (let i = 0; i < 400; i++) {{ const v = JSON.stringify(f(i)); if (i < 4 || i > 395) got.push(v); }} return got.join(' '); }})()"
+                );
+                js.eval(&Source { text: &text, file: "paths.js" }, ScriptKind::Classic).unwrap_or_else(|e| panic!("{what}, {how}: {e:?}"));
+                js.enter(|a| {
+                    let got = a.get_named(Value::Object(a.context.global), "got").and_then(|v| a.to_string(v)).expect("a string");
+                    if &**got != want {
+                        wrong.push(format!("{what}, {how}: {}, not {want}", &**got));
+                    }
+                });
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_object_keeps_what_it_got_on_the_path_taken() {
+    check(PATHS.into_iter());
+}

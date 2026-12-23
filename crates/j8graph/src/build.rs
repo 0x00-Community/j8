@@ -660,6 +660,20 @@ impl<'e, 'p> Builder<'e, 'p> {
         st.heap.objs.iter().find(|(id, _)| *id == v).map(|(_, o)| o)
     }
 
+    /// Allocates a virtual object that has other properties on one edge than on another: where they meet it can have only one
+    /// shape. Whether there was one.
+    fn materialize_unlike(&mut self, edges: &mut [(B, St)]) -> bool {
+        let unlike = edges[0].1.heap.objs.iter().find(|(id, o)| {
+            let others: Option<Vec<&VObj>> = edges.iter().map(|(_, s)| Self::vobj(s, *id)).collect();
+            others.is_some_and(|x| x.iter().any(|x| x.fields.len() != o.fields.len() || !Self::same_shape(x.shape, o.shape))) && edges.iter().any(|(_, s)| Self::reachable(s, *id))
+        });
+        let Some(id) = unlike.map(|(id, _)| *id) else { return false };
+        for (p, s) in edges {
+            self.materialize(s, id, Some(*p));
+        }
+        true
+    }
+
     /// Allocates the virtual objects that fields of an object virtual on every edge would bring into a phi: a phi takes
     /// values, and a virtual object has none. Whether there was one.
     fn materialize_joined_fields(&mut self, edges: &mut [(B, St)], header: bool) -> bool {
@@ -710,6 +724,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         let keep = if header { 0 } else { edges.iter().map(|(_, s)| s.owed).min().unwrap_or(0) };
         for (p, s) in &mut edges {
             self.settle(*p, s, keep);
+            let base = s.base;
+            for i in (0..n).filter(|&i| !live.get(i)) {
+                s.r[base + i] = self.undef;
+            }
         }
         let hkey = |k: Key| (act.inst, ri, bb as usize, k);
         // The callers' registers are all kept: their liveness is not known here.
@@ -736,13 +754,13 @@ impl<'e, 'p> Builder<'e, 'p> {
                     }
                 }
             }
+            changed |= self.materialize_unlike(&mut edges);
             changed |= self.materialize_joined_fields(&mut edges, header);
             if !changed {
                 break;
             }
         }
         let mut out = edges[0].1.clone();
-        out.r.iter_mut().for_each(|v| *v = self.undef);
         let mut phis = Vec::new();
         for &k in &slots {
             let vals: Vec<V> = edges.iter().map(|(_, s)| slot_val(s, k)).collect();
