@@ -22,7 +22,7 @@ impl Lazy {
 
     pub fn resolve<'scope>(self, holder: &Object<'scope>, mc: &Mutation<'scope>) -> Value<'scope> {
         match self {
-            Self::FunctionName => holder.closure().and_then(|c| c.code).map(|c| unsafe { c.info() }).map(|info| Value::String(JsStr::alloc(mc, &info.name))),
+            Self::FunctionName => holder.closure().and_then(|c| c.code).map(|c| unsafe { c.info() }).map(|info| Value::String(JsStr::named_by(mc, &info.name))),
             Self::BoundName => match &holder.borrow().kind {
                 ObjectKind::Bound(b) => Some(Value::String(b.name.text(mc))),
                 _ => None,

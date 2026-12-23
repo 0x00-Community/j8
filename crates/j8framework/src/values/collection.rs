@@ -26,7 +26,7 @@ impl From<Value<'_>> for MapKey {
             ValueKind::Bool(b) => MapKey::Bool(b),
             ValueKind::Number(x) if x.is_nan() => MapKey::Number(f64::NAN.to_bits()),
             ValueKind::Number(x) => MapKey::Number((x + 0.0).to_bits()),
-            ValueKind::String(s) => MapKey::String(crate::SmallStr::from(s.as_str())),
+            ValueKind::String(s) => MapKey::String(crate::SmallStr::from(s.name())),
             ValueKind::BigInt(b) => MapKey::BigInt(alloc::format!("{}", b.0).into()),
             ValueKind::Symbol(s) => MapKey::Ref(ScopeLocal::as_ptr(s) as usize),
             ValueKind::Object(o) => MapKey::Ref(ScopeLocal::as_ptr(o).cast::<u8>() as usize),

@@ -25,6 +25,7 @@ impl<'scope> Closure<'scope> {
 
 #[derive(Debug)]
 pub struct FunctionInfo {
+    /// The function's name as a property name, see [`crate::JsStr::name`]
     pub name: SmallStr,
     pub length: u16,
 }
@@ -148,8 +149,8 @@ impl<'scope> BoundName<'scope> {
 
     pub(crate) fn text(self, mc: &Mutation<'scope>) -> JsString<'scope> {
         let mut text = Self::PREFIX.repeat(self.binds);
-        text.push_str(self.of.as_deref().map_or("", |of| of));
-        JsStr::alloc(mc, &text)
+        text.push_str(self.of.as_deref().map_or("", JsStr::name));
+        JsStr::named_by(mc, &text)
     }
 }
 

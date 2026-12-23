@@ -2,7 +2,7 @@
 
 use super::numbers::number_text;
 use crate::ValueKind;
-use crate::{Error, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Value};
+use crate::{Error, HiddenSurrogates, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Value};
 use alloc::format;
 use alloc::string::String;
 
@@ -73,14 +73,14 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(o) = target.as_object() {
             let d = o.borrow();
             if d.object().non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
-                return self.throw(ErrorKind::Type, &format!("Cannot add property {key}, object is not extensible"));
+                return self.throw(ErrorKind::Type, &format!("Cannot add property {}, object is not extensible", HiddenSurrogates::shown(key)));
             }
         }
         self.read_only(key)
     }
 
     pub(super) fn read_only(&self, key: &str) -> Error {
-        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{key}'"))
+        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{}'", HiddenSurrogates::shown(key)))
     }
 
     pub fn describe(&self, v: Value<'scope>) -> String {

@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
 
-use j8framework::{Descriptor, Integrity, JsObject, PropertyKey, SymbolData, Value};
+use j8framework::{Descriptor, HiddenSurrogates, Integrity, JsObject, PropertyKey, SymbolData, Value};
 
 use crate::convert::Ffi;
 use crate::convert::Name;
@@ -53,7 +53,7 @@ impl Env<'_> {
     pub fn define<'scope>(&self, a: &mut j8framework::Scope<'scope, '_>, target: JsObject<'scope>, p: &PropertyDescriptor) -> Result<(), Status> {
         let name: Name<'scope> = if p.utf8name.is_null() { self.name(p.name)? } else { Name::Str(a.string(&Ffi::utf8(p.utf8name, crate::AUTO_LENGTH)?)) };
         let label = match &name {
-            Name::Str(s) => alloc::string::String::from(&***s),
+            Name::Str(s) => alloc::string::String::from(s.name()),
             Name::Sym(_) => alloc::string::String::new(),
         };
         let attrs = p.attributes;
@@ -199,7 +199,7 @@ napi! {
         let a = env.scope()?;
         let o = env.to_object(a, object)?;
         let k = Ffi::utf8(utf8name, crate::AUTO_LENGTH)?;
-        env.js(a.set_named(o.into(), &k, env.value(value)?))
+        env.js(a.set_named(o.into(), &HiddenSurrogates::name(&k), env.value(value)?))
     }
 
     fn napi_get_named_property(env, object: Handle, utf8name: *const c_char, result: *mut Handle) {
@@ -207,7 +207,7 @@ napi! {
         let a = env.scope()?;
         let o = env.to_object(a, object)?;
         let k = Ffi::utf8(utf8name, crate::AUTO_LENGTH)?;
-        let v = env.js(a.get_named(o.into(), &k))?;
+        let v = env.js(a.get_named(o.into(), &HiddenSurrogates::name(&k)))?;
         env.out(result, v)
     }
 
@@ -216,7 +216,7 @@ napi! {
         let a = env.scope()?;
         let o = env.to_object(a, object)?;
         let k = Ffi::utf8(utf8name, crate::AUTO_LENGTH)?;
-        let b = env.js(a.has_property(o.into(), &k))?;
+        let b = env.js(a.has_property(o.into(), &HiddenSurrogates::name(&k)))?;
         Ffi::put(result, b)
     }
 

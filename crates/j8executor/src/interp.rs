@@ -343,7 +343,7 @@ impl Executor<'_> {
                 }
             }
             Op::GetNamedSuper => {
-                let name = a.string(Self::name_at(loaded, k)).into();
+                let name = a.name_string(Self::name_at(loaded, k)).into();
                 st.regs[d] = a.super_get(st.regs[x], name, st.regs[d])?;
             }
             Op::GetKeyed => st.regs[d] = a.get_keyed(st.regs[x], st.regs[y])?,

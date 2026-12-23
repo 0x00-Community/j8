@@ -1,7 +1,7 @@
 //! Classes: their scope, members, fields, private names and brands; `super`.
 
 use j8bytecode::{ClassBoilerplate, ClassMember, Constant, MemberKind, Op, Runtime, ScopeType};
-use j8framework::Error;
+use j8framework::{Error, HiddenSurrogates};
 use oxc_ast::ast::{Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey};
 use oxc_span::{GetSpan, Span};
 
@@ -13,14 +13,22 @@ use crate::flavor::{Body, Flavor, Kind};
 use crate::scope::{Decls, Hidden, NEW_TARGET, THIS};
 
 impl<'a> Compiler<'a, '_> {
-    /// The key as a string when it is known statically.
+    /// The property name of a string literal, see [`j8framework::JsStr::name`]; hidden source text has names in it already.
+    fn literal_name(&self, s: oxc_str::JSStr<'a>) -> &'a str {
+        match s.as_str() {
+            Some(t) if self.hidden || !HiddenSurrogates::any(t) => t,
+            _ => self.alloc.alloc_str(&HiddenSurrogates::hide(s.encode_utf16())),
+        }
+    }
+
+    /// The key's name when it is known statically.
     pub(super) fn static_name(&self, key: &'a PropertyKey<'a>, computed: bool) -> Option<&'a str> {
         if computed {
             return None;
         }
         match key {
             PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-            PropertyKey::StringLiteral(s) => s.value.as_str(),
+            PropertyKey::StringLiteral(s) => Some(self.literal_name(s.value)),
             PropertyKey::NumericLiteral(n) => Some(self.alloc.alloc_str(ryu_js::Buffer::new().format(n.value))),
             PropertyKey::PrivateIdentifier(id) => Some(Hidden::private(self.alloc, id)),
             _ => None,
@@ -43,10 +51,7 @@ impl<'a> Compiler<'a, '_> {
         }
         Some(match key {
             PropertyKey::StaticIdentifier(id) => Ok(self.name(id.name.as_str())),
-            PropertyKey::StringLiteral(s) => Ok(match s.value.as_str() {
-                Some(t) => self.name(t),
-                None => self.string_const(s.value),
-            }),
+            PropertyKey::StringLiteral(s) => Ok(self.string_const(s.value)),
             PropertyKey::NumericLiteral(n) => Ok(self.name(ryu_js::Buffer::new().format(n.value))),
             PropertyKey::PrivateIdentifier(id) => Err(self.unsupported(id.span, "private names")),
             _ => return None,
