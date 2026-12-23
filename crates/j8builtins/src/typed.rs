@@ -898,14 +898,14 @@ impl Typed {
     }
 }
 
-impl<'scope> Installer<'_, 'scope> {
+impl Installer<'_, '_> {
     pub(crate) fn typed_arrays(&mut self) {
         let r = self.context;
         let base = r.typed_array_ctor;
         let proto = r.typed_array_proto;
         base.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Typed::abstract_ctor).of_realm(r.realm));
         r.name_function(self.mc, base, "TypedArray", Some(0));
-        base.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        base.define(self.mc, "prototype", Property::fixed(proto.into()));
         self.set(proto, "constructor", base.into());
         self.method(base, "from", Typed::from, 1);
         self.method(base, "of", Typed::of, 0);
@@ -975,12 +975,11 @@ impl<'scope> Installer<'_, 'scope> {
             let p = r.typed_protos[i];
             c.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(f).of_realm(r.realm));
             r.name_function(self.mc, c, kind.name(), Some(3));
-            let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
             #[expect(clippy::cast_precision_loss, reason = "element size is 1 / 2 / 4 / 8 bytes")]
             let bytes = Value::Number(kind.size() as f64);
-            c.define(self.mc, "prototype", fixed(p.into()));
-            c.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
-            p.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
+            c.define(self.mc, "prototype", Property::fixed(p.into()));
+            c.define(self.mc, "BYTES_PER_ELEMENT", Property::fixed(bytes));
+            p.define(self.mc, "BYTES_PER_ELEMENT", Property::fixed(bytes));
             self.set(p, "constructor", c.into());
             self.set(r.global, kind.name(), c.into());
             if kind == ElementKind::Uint8 {

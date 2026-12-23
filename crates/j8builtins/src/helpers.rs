@@ -408,7 +408,7 @@ impl Installer<'_, '_> {
         if let ObjectKind::Native(n) = &mut ctor.borrow_mut(self.mc).kind {
             n.constructor = true;
         }
-        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property::fixed(proto.into()));
         self.set(r.global, "Iterator", ctor.into());
         self.method(ctor, "from", Helpers::from, 1);
         let methods: [(&str, j8framework::NativeFn, u32); 11] = [

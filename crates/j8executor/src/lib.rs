@@ -2132,7 +2132,7 @@ impl Executor<'_> {
         let (proto_parent, ctor_parent) = a.class_heritage(arg(2))?;
         ctor.set_proto(a.mc, Some(ctor_parent));
         let proto = ObjectData { proto: proto_parent, ..ObjectData::default() }.alloc(a.mc);
-        ctor.define(a.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(a.mc, "prototype", Property::fixed(proto.into()));
         proto.define(a.mc, "constructor", Property::hidden(ctor.into()));
         let mut next = 3;
         for m in &b.members {

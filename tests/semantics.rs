@@ -137,6 +137,32 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          const d = new Float64Array(new SharedArrayBuffer(16)); d.set(new Float32Array([1.5, NaN])); out.push(d.join()); } return out.join('|'); })()",
         "7f800001,ffbfffff,3f800000|ffbfffff,3f800000|7f800001,ffbfffff,3f800000|7f800001,7f800001,ffbfffff|1.5,NaN|7f800001,ffbfffff,3f800000|ffbfffff,3f800000|7f800001,ffbfffff,3f800000|7f800001,7f800001,ffbfffff|1.5,NaN",
     ),
+    // An array iterator goes by the length of the view, not by `length`; by `length` for what is no typed array, as an integer
+    (
+        "(() => { const a = new Uint8Array([1, 2]), end = (r) => `${r.value}${r.done}`, out = []; Object.defineProperty(a, 'length', { value: 0 }); \
+         out.push([...a].join(), [...Array.prototype.values.call(a)].join(), [...a.entries()].join(';')); \
+         out.push([...Array.prototype.values.call({ length: 2.9, 0: 'a', 1: 'b', 2: 'c' })].join(), [...Array.prototype.keys.call({ length: NaN })].length); \
+         const s = [1, 2, 3]; let n = 0; for (const x of s) { if (n++ < 2) s.push(x); } out.push(n, end([, 1].values().next())); \
+         return out.join('|'); })()",
+        "1,2|1,2|0,1;1,2|a,b|0|5|undefinedfalse",
+    ),
+    // One of a view that is gone throws, unless it had ended before; an error ends it
+    (
+        "(() => { const next = (i) => { try { const r = i.next(); return `${r.value}${r.done}`; } catch (e) { return e.name ?? e; } }; \
+         const b = new ArrayBuffer(2), a = new Uint8Array(b), ended = a.values(), live = a.keys(); next(ended); next(ended); next(ended); next(live); b.transfer(); \
+         const r = new ArrayBuffer(4, { maxByteLength: 8 }), fixed = new Uint8Array(r, 2, 2).values(), follows = new Uint8Array(r).keys(); next(follows); r.resize(3); \
+         const bad = Array.prototype.values.call({ length: 2, get 0() { throw 'x'; }, 1: 1 }), len = Array.prototype.keys.call({ get length() { throw 'y'; } }); \
+         return [ended, ended, live, live, fixed, fixed, follows, follows, follows, bad, bad, len, len].map(next).join(); })()",
+        "undefinedtrue,undefinedtrue,TypeError,undefinedtrue,TypeError,undefinedtrue,1false,2false,undefinedtrue,x,undefinedtrue,y,undefinedtrue",
+    ),
+    // The well-known symbols of `Symbol` cannot be replaced or removed; its other properties can
+    (
+        "(() => { 'use strict'; const names = Object.getOwnPropertyNames(Symbol).filter((k) => typeof Symbol[k] === 'symbol'), before = names.map((k) => Symbol[k]); \
+         const fails = (f) => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }; \
+         const kept = names.every((k) => fails(() => { Symbol[k] = 1; }) && fails(() => delete Symbol[k]) && fails(() => Object.defineProperty(Symbol, k, { value: 1 })) && !Object.getOwnPropertyDescriptor(Symbol, k).enumerable); \
+         const d = Object.getOwnPropertyDescriptor(Symbol, 'for'); return [names.length, kept, names.every((k, i) => Symbol[k] === before[i]), d.writable, d.configurable, d.enumerable].join(); })()",
+        "13,true,true,true,true,false",
+    ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
     (

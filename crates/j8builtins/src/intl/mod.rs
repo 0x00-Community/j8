@@ -64,7 +64,7 @@ impl<'scope> Installer<'_, 'scope> {
         let proto = self.plain();
         let ctor = a.native_closure(self.mc, construct, alloc::vec![proto.into()], true);
         a.name_function(self.mc, ctor, name, Some(length));
-        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property::fixed(proto.into()));
         self.set(proto, "constructor", ctor.into());
         self.set(intl, name, ctor.into());
         let mut services = a.services.get().clone();

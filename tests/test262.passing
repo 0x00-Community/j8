@@ -4273,6 +4273,7 @@ built-ins/ArrayIteratorPrototype/next/args-unmapped-expansion-after-exhaustion.j
 built-ins/ArrayIteratorPrototype/next/args-unmapped-expansion-before-exhaustion.js
 built-ins/ArrayIteratorPrototype/next/args-unmapped-iteration.js
 built-ins/ArrayIteratorPrototype/next/args-unmapped-truncation-before-exhaustion.js
+built-ins/ArrayIteratorPrototype/next/detach-typedarray-in-progress.js
 built-ins/ArrayIteratorPrototype/next/iteration-mutable.js
 built-ins/ArrayIteratorPrototype/next/iteration.js
 built-ins/ArrayIteratorPrototype/next/length.js
@@ -16395,6 +16396,7 @@ built-ins/StringIteratorPrototype/next/next-iteration.js
 built-ins/StringIteratorPrototype/next/next-missing-internal-slots.js
 built-ins/Symbol/asyncDispose/cross-realm.js
 built-ins/Symbol/asyncIterator/cross-realm.js
+built-ins/Symbol/asyncIterator/prop-desc.js
 built-ins/Symbol/auto-boxing-non-strict.js
 built-ins/Symbol/auto-boxing-strict.js
 built-ins/Symbol/constructor.js
@@ -16411,10 +16413,13 @@ built-ins/Symbol/for/prop-desc.js
 built-ins/Symbol/for/retrieve-value.js
 built-ins/Symbol/for/to-string-err.js
 built-ins/Symbol/hasInstance/cross-realm.js
+built-ins/Symbol/hasInstance/prop-desc.js
 built-ins/Symbol/invoked-with-new.js
 built-ins/Symbol/is-constructor.js
 built-ins/Symbol/isConcatSpreadable/cross-realm.js
+built-ins/Symbol/isConcatSpreadable/prop-desc.js
 built-ins/Symbol/iterator/cross-realm.js
+built-ins/Symbol/iterator/prop-desc.js
 built-ins/Symbol/keyFor/arg-non-symbol.js
 built-ins/Symbol/keyFor/arg-symbol-registry-hit.js
 built-ins/Symbol/keyFor/arg-symbol-registry-miss.js
@@ -16425,7 +16430,9 @@ built-ins/Symbol/keyFor/not-a-constructor.js
 built-ins/Symbol/keyFor/prop-desc.js
 built-ins/Symbol/length.js
 built-ins/Symbol/match/cross-realm.js
+built-ins/Symbol/match/prop-desc.js
 built-ins/Symbol/matchAll/cross-realm.js
+built-ins/Symbol/matchAll/prop-desc.js
 built-ins/Symbol/name.js
 built-ins/Symbol/not-callable.js
 built-ins/Symbol/prototype/Symbol.toPrimitive/length.js
@@ -16464,15 +16471,22 @@ built-ins/Symbol/prototype/valueOf/this-val-obj-non-symbol.js
 built-ins/Symbol/prototype/valueOf/this-val-obj-symbol.js
 built-ins/Symbol/prototype/valueOf/this-val-symbol.js
 built-ins/Symbol/replace/cross-realm.js
+built-ins/Symbol/replace/prop-desc.js
 built-ins/Symbol/search/cross-realm.js
+built-ins/Symbol/search/prop-desc.js
+built-ins/Symbol/species/basic.js
 built-ins/Symbol/species/cross-realm.js
 built-ins/Symbol/species/subclassing.js
 built-ins/Symbol/split/cross-realm.js
+built-ins/Symbol/split/prop-desc.js
 built-ins/Symbol/symbol.js
 built-ins/Symbol/toPrimitive/cross-realm.js
+built-ins/Symbol/toPrimitive/prop-desc.js
 built-ins/Symbol/toStringTag/cross-realm.js
+built-ins/Symbol/toStringTag/prop-desc.js
 built-ins/Symbol/uniqueness.js
 built-ins/Symbol/unscopables/cross-realm.js
+built-ins/Symbol/unscopables/prop-desc.js
 built-ins/ThrowTypeError/distinct-cross-realm.js
 built-ins/ThrowTypeError/forbidden-arguments.js
 built-ins/ThrowTypeError/forbidden-caller.js
@@ -17196,6 +17210,7 @@ built-ins/TypedArray/prototype/keys/name.js
 built-ins/TypedArray/prototype/keys/not-a-constructor.js
 built-ins/TypedArray/prototype/keys/prop-desc.js
 built-ins/TypedArray/prototype/keys/resizable-buffer-grow-mid-iteration.js
+built-ins/TypedArray/prototype/keys/resizable-buffer-shrink-mid-iteration.js
 built-ins/TypedArray/prototype/keys/resizable-buffer.js
 built-ins/TypedArray/prototype/keys/return-abrupt-from-this-out-of-bounds.js
 built-ins/TypedArray/prototype/keys/return-itor.js
@@ -17897,6 +17912,7 @@ built-ins/TypedArray/prototype/values/name.js
 built-ins/TypedArray/prototype/values/not-a-constructor.js
 built-ins/TypedArray/prototype/values/prop-desc.js
 built-ins/TypedArray/prototype/values/resizable-buffer-grow-mid-iteration.js
+built-ins/TypedArray/prototype/values/resizable-buffer-shrink-mid-iteration.js
 built-ins/TypedArray/prototype/values/resizable-buffer.js
 built-ins/TypedArray/prototype/values/return-abrupt-from-this-out-of-bounds.js
 built-ins/TypedArray/prototype/values/return-itor.js
@@ -44507,6 +44523,7 @@ staging/sm/Symbol/property-inheritance.js
 staging/sm/Symbol/property-nonwritable.js
 staging/sm/Symbol/property-reflection.js
 staging/sm/Symbol/realms.js
+staging/sm/Symbol/surfaces.js
 staging/sm/Symbol/symbol-object-not-unboxed-for-value-to-id.js
 staging/sm/Symbol/toPrimitive-undefined-or-null.js
 staging/sm/Symbol/toPrimitive.js
@@ -44515,6 +44532,7 @@ staging/sm/Symbol/toStringTag.js
 staging/sm/Symbol/typed-arrays.js
 staging/sm/Symbol/typeof.js
 staging/sm/Symbol/valueOf.js
+staging/sm/Symbol/well-known.js
 staging/sm/TypedArray/Tconstructor-fromTypedArray-byteLength.js
 staging/sm/TypedArray/at.js
 staging/sm/TypedArray/bug1526838.js
@@ -44553,6 +44571,8 @@ staging/sm/TypedArray/has-property-op.js
 staging/sm/TypedArray/includes.js
 staging/sm/TypedArray/indexOf-and-lastIndexOf.js
 staging/sm/TypedArray/indexOf-never-returns-negative-zero.js
+staging/sm/TypedArray/iterator-next-with-detached.js
+staging/sm/TypedArray/iterator.js
 staging/sm/TypedArray/join.js
 staging/sm/TypedArray/keys.js
 staging/sm/TypedArray/lastIndexOf-never-returns-negative-zero.js

@@ -404,7 +404,7 @@ impl Installer<'_, '_> {
         let ctor = r.promise_ctor;
         ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Promises::construct).of_realm(r.realm));
         r.name_function(self.mc, ctor, "Promise", Some(1));
-        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property::fixed(proto.into()));
         self.set(proto, "constructor", ctor.into());
         self.set(r.global, "Promise", ctor.into());
         let statics: [(&str, j8framework::NativeFn, u32); 8] = [

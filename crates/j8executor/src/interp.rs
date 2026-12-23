@@ -8,7 +8,7 @@ use core::cell::Cell;
 
 use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
-use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
+use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, UnaryOp, Value, ValueKind};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, State, ic};
 
@@ -844,8 +844,7 @@ impl Executor<'_> {
         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
         let cooked = a.array(cooked);
         let raw = a.array(raw);
-        let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-        cooked.define(a.mc, "raw", frozen(raw.into()));
+        cooked.define(a.mc, "raw", Property::fixed(raw.into()));
         a.context.templates.update(a.mc, |m| {
             let mut m = m.clone();
             m.insert(key, cooked);
