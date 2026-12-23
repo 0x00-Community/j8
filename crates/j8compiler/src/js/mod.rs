@@ -34,6 +34,7 @@ use crate::emit::{Emitter, JumpTable, Label, Overflow, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::Flavor;
 use crate::layout::{Layout, ModuleName};
+use crate::names::{Named, Names};
 use crate::nesting::Nesting;
 use crate::scope::{Decls, Key, Resolver};
 
@@ -85,11 +86,17 @@ struct Bound<'a> {
     self_name: bool,
 }
 
+impl<'a> Named<'a> for Bound<'a> {
+    fn name(&self) -> &'a str {
+        self.name
+    }
+}
+
 /// One scope.
 struct Level<'a> {
     /// The frame it belongs to; `usize::MAX` for the module scope, which is the module function's own context.
     func: usize,
-    names: Vec<Bound<'a>>,
+    names: Names<'a, Bound<'a>>,
     /// The register holding the scope's context, when it has one.
     context: Option<Reg>,
     /// The pool index of its `ScopeInfo`, when it has a context.

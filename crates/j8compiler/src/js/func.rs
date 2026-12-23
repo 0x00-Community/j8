@@ -126,7 +126,7 @@ impl<'a> Compiler<'a, '_> {
             self.frame().var_level = Some(self.levels.len() - 1);
             self.frame().annexb = Decls::annexb_functions(stmts, params).iter().map(|f| f.span.start).collect();
         }
-        if derived && let Some(t) = self.levels.last_mut().and_then(|l| l.names.iter_mut().find(|n| n.name == THIS)) {
+        if derived && let Some(t) = self.levels.last_mut().and_then(|l| l.names.get_mut(THIS)) {
             t.ready = Some(u32::MAX);
         }
         if flavor.kind == (Kind::Constructor { derived: false }) {
