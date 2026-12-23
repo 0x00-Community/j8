@@ -70,16 +70,30 @@ pub enum Store {
     Sloppy,
 }
 
+/// Whether a keyed access is of an element an array has, which machine code looks for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    /// It has not run yet: machine code looks, and records what else it meets.
+    Unknown,
+    Seen,
+    Never,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Helper {
     Call,
     Construct,
-    GetNamed(FuncId, u32),
-    SetNamed(FuncId, u32, Store),
+    /// The name constant and the instruction, whose cache serves the load.
+    GetNamed(FuncId, u32, u32),
+    SetNamed(FuncId, u32, u32, Store),
     CreateClosure(FuncId, u32),
     CreateContext(j8framework::ShapeId, u32),
     ObjectLiteral(FuncId, u32),
     RegExpLiteral(FuncId, u32, u32),
+    ArrayLiteral(FuncId, u32),
+    EmptyArray,
+    /// Defines what a literal or a class has under a key worked out; whether a function takes its name from it.
+    DefineKeyed(bool),
     Constant(FuncId, u32),
     ModF,
     ToBoolean,
@@ -96,8 +110,10 @@ pub enum Helper {
     Alloc(u32),
     Direct(u32, j8framework::FastOut),
     InlinePush(u32),
-    GetKeyed,
-    SetKeyed(bool),
+    /// `a[b]` at an instruction.
+    GetKeyed(FuncId, u32, Element),
+    /// `a[b] = c` at an instruction; whether it is strict code.
+    SetKeyed(FuncId, u32, bool, Element),
     Unary(j8framework::UnaryOp),
     /// `ToNumeric(a) + n` in `a`'s numeric type (`++` / `--`, also on BigInt).
     Increment(i8),
@@ -115,8 +131,8 @@ impl Helper {
                 | Helper::Construct
                 | Helper::GetNamed(..)
                 | Helper::SetNamed(..)
-                | Helper::GetKeyed
-                | Helper::SetKeyed(_)
+                | Helper::GetKeyed(..)
+                | Helper::SetKeyed(..)
                 | Helper::Unary(_)
                 | Helper::Increment(_)
                 | Helper::ToNumeric
@@ -131,6 +147,8 @@ impl Helper {
                 | Helper::Direct(..)
                 | Helper::InlinePush(_)
                 | Helper::RegExpLiteral(..)
+                | Helper::ArrayLiteral(..)
+                | Helper::DefineKeyed(_)
         )
     }
 
@@ -139,7 +157,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(..) | Helper::DefineKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }
@@ -199,6 +217,8 @@ pub enum Op {
     Branch(V, B, B),
     Return(V, u32),
     Deopt(Fs),
+    /// The loop the code was entered at is over; the interpreter goes on after it.
+    Leave(Fs),
     /// These bits, as a value of the instruction's type.
     Bits(u64),
     /// The same bits as the instruction's type: the low ones when it is narrower, zero-extended when it is wider.
@@ -220,7 +240,7 @@ pub enum Op {
 
 impl Op {
     pub fn is_terminator(&self) -> bool {
-        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_) | Op::Exit(_))
+        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_) | Op::Leave(_) | Op::Exit(_))
     }
 
     pub fn inputs(&self, out: &mut Vec<V>) {
@@ -240,6 +260,7 @@ impl Op {
             | Op::Global(..)
             | Op::Jump(_)
             | Op::Deopt(_)
+            | Op::Leave(_)
             | Op::Bits(_)
             | Op::File(_) => {}
             Op::Phi(v) => out.extend_from_slice(v),
@@ -306,6 +327,7 @@ impl Op {
             | Op::Global(..)
             | Op::Jump(_)
             | Op::Deopt(_)
+            | Op::Leave(_)
             | Op::Bits(_)
             | Op::File(_) => {}
             Op::Phi(v) => v.iter_mut().for_each(|x| *x = f(*x)),
@@ -391,7 +413,8 @@ impl Op {
             | Op::Poll(fs)
             | Op::Enter(fs)
             | Op::Global(_, _, fs)
-            | Op::Deopt(fs) => Some(*fs),
+            | Op::Deopt(fs)
+            | Op::Leave(fs) => Some(*fs),
             _ => None,
         }
     }
@@ -607,6 +630,7 @@ impl Graph {
                     Op::Enter(_) => "Enter",
                     Op::Return(..) => "Return",
                     Op::Deopt(_) => "Deopt",
+                    Op::Leave(_) => "Leave",
                     Op::Callee => "Callee",
                     Op::Cast(_) => "Cast",
                     Op::Select(..) => "Select",

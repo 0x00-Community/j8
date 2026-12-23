@@ -140,7 +140,7 @@ impl<'scope> Scope<'scope, '_> {
             }
             (ValueKind::Symbol(_), _) | (_, ValueKind::Symbol(_)) => false,
             (ValueKind::BigInt(x), ValueKind::BigInt(y)) => x.0 == y.0,
-            (ValueKind::BigInt(x), ValueKind::String(s)) | (ValueKind::String(s), ValueKind::BigInt(x)) => Self::parse_bigint(&s).is_some_and(|y| x.0 == y),
+            (ValueKind::BigInt(x), ValueKind::String(s)) | (ValueKind::String(s), ValueKind::BigInt(x)) => self.read_bigint(&s)?.is_some_and(|y| x.0 == y),
             (ValueKind::BigInt(x), _) | (_, ValueKind::BigInt(x)) => {
                 let other = if matches!(a.kind(), ValueKind::BigInt(_)) { b } else { a };
                 let n = self.to_number(other)?;

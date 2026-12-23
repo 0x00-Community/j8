@@ -3,9 +3,11 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ops::Range;
 
+/// A sticky regex is `(?:source)|()` here too (see `Program` in regexp.rs), so that a search ends where it starts.
 pub(crate) struct Dfa {
     re: regex::bytes::Regex,
     groups: usize,
+    sticky: bool,
 }
 
 enum ClassAtom {
@@ -78,8 +80,10 @@ impl Dfa {
             dot_all: flags.contains('s'),
         };
         t.pattern()?;
-        let re = regex::bytes::RegexBuilder::new(&t.out).unicode(false).case_insensitive(flags.contains('i')).build().ok()?;
-        (re.captures_len() == t.groups + 1).then_some(Self { re, groups: t.groups })
+        let sticky = flags.contains('y');
+        let pattern = if sticky { alloc::format!("(?:{})|()", t.out) } else { t.out };
+        let re = regex::bytes::RegexBuilder::new(&pattern).unicode(false).case_insensitive(flags.contains('i')).build().ok()?;
+        (re.captures_len() == t.groups + 1 + usize::from(sticky)).then_some(Self { re, groups: t.groups, sticky })
     }
 
     pub(crate) fn is_match(&self, s: &str) -> bool {
@@ -91,14 +95,22 @@ impl Dfa {
     }
 
     pub(crate) fn find_at(&self, s: &str, start: usize) -> Option<Range<usize>> {
-        self.re.find_at(s.as_bytes(), start).map(|m| m.range())
+        let range = self.re.find_at(s.as_bytes(), start)?.range();
+        // Only an empty match may be the added alternative's
+        if self.sticky && range.is_empty() && self.re.captures_at(s.as_bytes(), start)?.get(self.groups + 1).is_some() {
+            return None;
+        }
+        Some(range)
     }
 
     pub(crate) fn find(&self, s: &str, start: usize) -> Option<Match> {
         if self.groups == 0 {
-            return self.re.find_at(s.as_bytes(), start).map(|m| (m.range(), Vec::new()));
+            return self.find_at(s, start).map(|range| (range, Vec::new()));
         }
         let c = self.re.captures_at(s.as_bytes(), start)?;
+        if self.sticky && c.get(self.groups + 1).is_some() {
+            return None;
+        }
         let whole = c.get(0)?.range();
         Some((whole, (1..=self.groups).map(|i| c.get(i).map(|m| m.range())).collect()))
     }

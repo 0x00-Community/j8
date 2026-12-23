@@ -50,12 +50,22 @@ impl Tier for Counting {
 
 /// What `text` gives, how often the JIT was asked and how often its code ran.
 fn run(jit: Jit, text: &str) -> (String, usize, usize) {
+    run_until(jit, text, |_| true)
+}
+
+/// As `run`, with `text` evaluated again and again until `done`, which gets how often compiled code ran.
+fn run_until(jit: Jit, text: &str, done: impl Fn(usize) -> bool) -> (String, usize, usize) {
     let platform = DefaultPlatform::default();
     let (asked, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let executor = Executor::default().with_tier(Counting { jit, asked: Arc::clone(&asked), ran: Arc::clone(&ran) });
     let mut isolate = Isolate::new(&platform, CreateParams::default());
     let context = isolate.create_context(&WebAssembly::from(Builtins));
-    let r = executor.eval(&mut isolate, &context, &Source { text, file: "background.js" }).expect("the script runs");
+    let r = loop {
+        let r = executor.eval(&mut isolate, &context, &Source { text, file: "background.js" }).expect("the script runs");
+        if done(ran.load(Ordering::Relaxed)) {
+            break r;
+        }
+    };
     let got = isolate.enter(&context, &executor, |a| {
         let v = a.local(&r);
         String::from(&**a.to_string(v).expect("a primitive"))
@@ -63,15 +73,14 @@ fn run(jit: Jit, text: &str) -> (String, usize, usize) {
     (got, asked.load(Ordering::Relaxed), ran.load(Ordering::Relaxed))
 }
 
-/// Runs until the clock says so, so that the code is ready in time on a slow machine too.
-const LONG: &str = "const end = Date.now() + 1500; let rounds = 0, wrong = 0; function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; } \
-    while (Date.now() < end) { rounds++; if (f(800) !== 2800) wrong++; } wrong + ',' + (rounds > 0)";
+/// Evaluated until the code is ready, however slow the machine is.
+const LONG: &str = "globalThis.wrong ??= 0; globalThis.f ??= function (n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; }; \
+    for (let i = 0; i < 100; i++) if (f(800) !== 2800) wrong++; wrong";
 
 #[test]
 fn a_function_goes_on_interpreted_until_its_code_is_ready() {
-    let (got, asked, ran) = run(Jit::from(64).in_background(), LONG);
-    assert_eq!(got, "0,true");
-    assert!(ran > 0, "the code came");
+    let (got, asked, ran) = run_until(Jit::from(64).in_background(), LONG, |ran| ran > 0);
+    assert_eq!(got, "0");
     assert!(asked > ran, "{asked} times asked, and the script never went on without the code");
 }
 
@@ -136,9 +145,9 @@ fn webassembly_below_the_threshold_is_not_compiled() {
 #[test]
 fn webassembly_goes_on_interpreted_until_its_code_is_ready() {
     let text = format!(
-        "{SUM} const end = Date.now() + 1000; let wrong = 0; (function go(n) {{ for (const _ of [1, 2, 3]) if (f(800) !== 2800) wrong++; if (n && Date.now() < end) go(n - 1); }})(100); while (Date.now() < end) if (f(800) !== 2800) wrong++; wrong"
+        "if (!globalThis.sum) {{ {SUM} globalThis.sum = f; globalThis.wrong = 0; }} (function go(n) {{ for (const _ of [1, 2, 3]) if (sum(800) !== 2800) wrong++; if (n) go(n - 1); }})(100); wrong"
     );
-    let (got, asked, ran) = run(Jit::from(64).in_background(), &text);
+    let (got, asked, ran) = run_until(Jit::from(64).in_background(), &text, |ran| ran > 0);
     assert_eq!(got, "0");
-    assert!(ran > 0 && asked > ran, "asked {asked} times, ran {ran}");
+    assert!(asked > ran, "{asked} times asked, and the script never went on without the code");
 }

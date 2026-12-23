@@ -4,15 +4,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use j8bytecode::{Constant, Insn, LiteralValue, Op as Bc};
-use j8executor::{CallSeen, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
+use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, LiteralValue, Op as Bc};
+use j8executor::{CallSeen, Elements, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
 use crate::unit::Unit;
 use crate::wasm::Wasm;
 use j8ir::{ARGS_WORDS, CONTEXT_TAG, Kind, OBJECT_TAG, STRING_TAG, Shared as Ctx};
-use j8ir::{B, Cond, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
+use j8ir::{B, Cond, Element, FloatOp, Frame, FrameState, Fs, Graph, Helper, IntOp, Op, Rep, Slot, Store, V, VirtualObject};
 
 pub type Hints = BTreeMap<(u32, u32), u8>;
 
@@ -25,6 +25,9 @@ pub const HINT_NO_INLINE: u8 = 4;
 const INLINE_DEPTH: usize = 4;
 
 const INLINE_SIZE: usize = 80;
+
+/// The size of a graph past which no more is built into it: compiling takes longer than in proportion to the size, and is done again after every wrong guess.
+const INLINE_TOTAL: usize = 500;
 
 const LOAD_WORD: u8 = 0;
 const LOAD_PTR: u8 = 1;
@@ -167,6 +170,8 @@ struct Widen {
     word: BTreeMap<(u32, usize, usize, Key), Rep>,
     real: BTreeSet<(u32, usize, usize, Key)>,
     flush: BTreeSet<(u32, usize, usize)>,
+    /// Context slots a loop changes and doesn't write back, though they were as written when it was entered.
+    dirty: BTreeSet<(u32, usize, usize, Key)>,
     unknown: BTreeSet<(u32, usize, usize)>,
     bad: Vec<((u32, usize, usize), Fact)>,
 }
@@ -256,6 +261,7 @@ pub struct Builder<'e, 'p> {
     cfgs: BTreeMap<u32, Rc<Cfg>>,
     /// The globals each function stores.
     stores: BTreeMap<u32, Rc<BTreeSet<String>>>,
+    constructs: BTreeMap<u32, bool>,
     widen: Widen,
     instances: u32,
     pub(super) cur: Option<B>,
@@ -304,6 +310,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 codes: Vec::new(),
                 cfgs: BTreeMap::new(),
                 stores: BTreeMap::new(),
+                constructs: BTreeMap::new(),
                 widen,
                 instances: 0,
                 cur: None,
@@ -363,6 +370,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         let generic = if seen & (TypeHistory::STRING | TypeHistory::BIGINT | TypeHistory::OTHER) != 0 { HINT_GENERIC } else { 0 };
         let float = if seen & (TypeHistory::F64 | TypeHistory::OVERFLOW) != 0 { HINT_FLOAT } else { 0 };
         learned | generic | float
+    }
+
+    /// The number of the keyed access at `pc`, and whether it was of an element of an array.
+    fn keyed(&self, act: &Act, pc: usize) -> (u32, Element) {
+        let seen = self.js().exe.jit_function(act.id).elements(pc);
+        let element = match seen {
+            // One that no loop repeats is not worth the code for arrays
+            0 if !act.cfg.enclosing(pc).is_empty() => Element::Unknown,
+            _ if seen & Elements::PRESENT != 0 => Element::Seen,
+            _ => Element::Never,
+        };
+        (u32::try_from(pc).unwrap_or(u32::MAX), element)
     }
 
     pub(super) fn emit(&mut self, op: Op, rep: Rep) -> V {
@@ -432,7 +451,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 match self.kind {
                     Kind::Osr(j) => {
                         let (h, _) = cfg.loop_at(j).ok_or(Reject::Unsupported)?;
-                        regions = Self::osr_regions(&cfg, h, f.len().saturating_sub(1));
+                        regions = Self::osr_regions(&cfg, h);
                         start_pc = h;
                     }
                     _ => {
@@ -477,7 +496,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         from
     }
 
-    fn osr_regions(cfg: &Cfg, h: usize, last: usize) -> Vec<Region> {
+    /// The loop at `h` and those around it. What comes after them is left to the interpreter: it runs once, and a function it calls that is not
+    /// compiled would run in an execution inside this code, which can neither pause nor collect.
+    fn osr_regions(cfg: &Cfg, h: usize) -> Vec<Region> {
         let loops = cfg.enclosing(h);
         let mut out = Vec::new();
         let mut prev_end = None;
@@ -488,11 +509,6 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             out.push(Region { start: lh, end: lj, peel: None });
             prev_end = Some(lj);
-        }
-        if let Some(e) = prev_end
-            && e < last
-        {
-            out.push(Region { start: e + 1, end: last, peel: None });
         }
         out
     }
@@ -643,6 +659,45 @@ impl<'e, 'p> Builder<'e, 'p> {
         st.heap.objs.iter().find(|(id, _)| *id == v).map(|(_, o)| o)
     }
 
+    /// Allocates a virtual object that has other properties on one edge than on another: where they meet it can have only one
+    /// shape. Whether there was one.
+    fn materialize_unlike(&mut self, edges: &mut [(B, St)]) -> bool {
+        let unlike = edges[0].1.heap.objs.iter().find(|(id, o)| {
+            let others: Option<Vec<&VObj>> = edges.iter().map(|(_, s)| Self::vobj(s, *id)).collect();
+            others.is_some_and(|x| x.iter().any(|x| x.fields.len() != o.fields.len() || !Self::same_shape(x.shape, o.shape))) && edges.iter().any(|(_, s)| Self::reachable(s, *id))
+        });
+        let Some(id) = unlike.map(|(id, _)| *id) else { return false };
+        for (p, s) in edges {
+            self.materialize(s, id, Some(*p));
+        }
+        true
+    }
+
+    /// Allocates a virtual object in a context slot that has something else on another edge, that is written back where they meet, or that `real`
+    /// says has to be one. This comes before anything is joined: a register may have the same object. Whether there was one.
+    fn materialize_kept(&mut self, edges: &mut [(B, St)], header: bool, real: &[bool]) -> bool {
+        let slot = |s: &St, m: &Mem| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| x.val);
+        let found = edges.iter().enumerate().find_map(|(j, (_, s))| {
+            let mut kept = s.heap.mem.iter().enumerate().filter(|(_, m)| Self::is_virtual(s, m.val));
+            kept.find(|(i, m)| {
+                let vals: Option<Vec<V>> = edges.iter().map(|(_, s)| slot(s, m)).collect();
+                let same = vals.as_ref().is_some_and(|v| (edges.len() == 1 || !header) && v.iter().all(|v| *v == m.val));
+                (m.dirty || vals.is_some()) && (!same || real.get(*i).copied().unwrap_or(false))
+            })
+            .map(|(_, m)| (j, m.val))
+        });
+        let Some((j, id)) = found else { return false };
+        let (p, s) = &mut edges[j];
+        self.materialize(s, id, Some(*p));
+        true
+    }
+
+    /// Whether `v` is the object `id` or a virtual one that has it somewhere: in a property of `id` it would close a circle, which can't be
+    /// allocated one object after another.
+    fn holds(st: &St, v: V, id: V) -> bool {
+        v == id || Self::vobj(st, v).is_some_and(|o| o.fields.iter().any(|&f| Self::holds(st, f, id)))
+    }
+
     /// Allocates the virtual objects that fields of an object virtual on every edge would bring into a phi: a phi takes
     /// values, and a virtual object has none. Whether there was one.
     fn materialize_joined_fields(&mut self, edges: &mut [(B, St)], header: bool) -> bool {
@@ -664,8 +719,8 @@ impl<'e, 'p> Builder<'e, 'p> {
         false
     }
 
-    /// Allocates the virtual objects the back edge `b` would bring into a phi of the header `h`. False when one of them is
-    /// itself carried around the loop as a virtual object (`map`: the header's and the back edge's): it can't be both.
+    /// Allocates the virtual objects the back edge `b` would bring into a phi of the header `h`. False when one of them is, or
+    /// has, one that is carried around the loop as a virtual object (`map`: the header's and the back edge's): it can't be both.
     fn materialize_carried(&mut self, st: &mut St, h: &Carried, map: &[(V, V)], b: B) -> bool {
         loop {
             let mut into: Vec<V> = h.regs.iter().map(|&i| st.r[i]).collect();
@@ -677,7 +732,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
             let Some(v) = into.into_iter().find(|&v| Self::is_virtual(st, v)) else { return true };
-            if map.iter().any(|(_, y)| *y == v) {
+            if map.iter().any(|(_, y)| Self::holds(st, v, *y)) {
                 return false;
             }
             self.materialize(st, v, Some(b));
@@ -693,6 +748,10 @@ impl<'e, 'p> Builder<'e, 'p> {
         let keep = if header { 0 } else { edges.iter().map(|(_, s)| s.owed).min().unwrap_or(0) };
         for (p, s) in &mut edges {
             self.settle(*p, s, keep);
+            let base = s.base;
+            for i in (0..n).filter(|&i| !live.get(i)) {
+                s.r[base + i] = self.undef;
+            }
         }
         let hkey = |k: Key| (act.inst, ri, bb as usize, k);
         // The callers' registers are all kept: their liveness is not known here.
@@ -702,6 +761,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             Key::Reg(i) => st.r[i],
             Key::Mem(_) => unreachable!("memory is merged below"),
         };
+        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
+        let real: Vec<bool> = edges[0].1.heap.mem.iter().enumerate().map(|(i, _)| flush || header && self.widen.real.contains(&hkey(Key::Mem(i)))).collect();
         loop {
             let mut changed = false;
             for &k in &slots {
@@ -719,13 +780,14 @@ impl<'e, 'p> Builder<'e, 'p> {
                     }
                 }
             }
+            changed |= self.materialize_unlike(&mut edges);
+            changed |= self.materialize_kept(&mut edges, header, &real);
             changed |= self.materialize_joined_fields(&mut edges, header);
             if !changed {
                 break;
             }
         }
         let mut out = edges[0].1.clone();
-        out.r.iter_mut().for_each(|v| *v = self.undef);
         let mut phis = Vec::new();
         for &k in &slots {
             let vals: Vec<V> = edges.iter().map(|(_, s)| slot_val(s, k)).collect();
@@ -781,7 +843,6 @@ impl<'e, 'p> Builder<'e, 'p> {
                 o.proto = proto;
             }
         }
-        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
         let remap: Vec<(V, V)> = phis.iter().filter(|&(k, _phi)| matches!(k, Key::Reg(_))).map(|(k, phi)| (slot_val(&edges[0].1, *k), *phi)).collect();
@@ -790,7 +851,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             for (mi, m) in edges[0].1.heap.mem.clone().iter().enumerate() {
                 let vals: Option<Vec<(V, bool)>> = edges.iter().map(|(_, s)| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| (x.val, x.dirty))).collect();
                 let Some(vals) = vals else { continue };
-                let dirty = vals.iter().any(|(_, d)| *d);
+                let dirty = vals.iter().any(|(_, d)| *d) || header && self.widen.dirty.contains(&hkey(Key::Mem(mem.len())));
                 let keep_virtual = header && edges.len() == 1 && Self::is_virtual(&edges[0].1, vals[0].0) && !self.widen.real.contains(&hkey(Key::Mem(mi)));
                 let val = if keep_virtual || (!header && vals.iter().all(|(v, _)| *v == vals[0].0)) {
                     vals[0].0
@@ -800,27 +861,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     if header && let Some(w) = self.widen.word.get(&hkey(Key::Mem(mem.len()))) {
                         rep = Self::join(rep, *w);
                     }
-                    if vals.iter().any(|(v, _)| edges.iter().any(|(_, s)| Self::is_virtual(s, *v))) {
-                        for (p, s) in &mut edges {
-                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| x.val);
-                            if let Some(x) = x
-                                && Self::is_virtual(s, x)
-                            {
-                                self.materialize(s, x, Some(*p));
-                            }
-                        }
-                        rep = Rep::Word;
-                    }
-                    let inputs: Vec<V> = edges
-                        .iter()
-                        .map(|(p, s)| {
-                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
-                            (*p, x)
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|(p, x)| self.convert_at(p, x, rep))
-                        .collect();
+                    let inputs: Vec<V> = edges.iter().zip(&vals).map(|((p, _), (x, _))| self.convert_at(*p, *x, rep)).collect();
                     let phi = self.g.push_phi(b, inputs, rep);
                     if header {
                         hmem.push((rekey(m.ctx), m.idx, phi));
@@ -1028,12 +1069,11 @@ impl<'e, 'p> Builder<'e, 'p> {
         if let Some(i) = ids.iter().position(|x| *x == v) {
             return Slot::Virtual(u32::try_from(i).unwrap_or(0));
         }
-        let i = objects.len();
-        ids.push(v);
-        objects.push(VirtualObject { proto: o.proto, shape: o.shape, fields: Vec::new() });
+        // What it has comes before it: they are made in this order
         let fields = o.fields.iter().map(|f| self.slot(st, objects, ids, *f)).collect();
-        objects[i].fields = fields;
-        Slot::Virtual(u32::try_from(i).unwrap_or(0))
+        ids.push(v);
+        objects.push(VirtualObject { proto: o.proto, shape: o.shape, fields });
+        Slot::Virtual(u32::try_from(objects.len() - 1).unwrap_or(0))
     }
 
     fn block(&mut self, act: &mut Act<'e>, ri: usize, bb: u32, mut st: St) -> Result<(), Restart> {
@@ -1151,7 +1191,8 @@ impl<'e, 'p> Builder<'e, 'p> {
                         return;
                     }
                     let fs = self.state(act, &st, t);
-                    self.emit_exit(b, fs);
+                    self.emit(Op::Leave(fs), Rep::None);
+                    self.cur = None;
                     return;
                 }
             }
@@ -1169,11 +1210,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         {
             self.g.blocks[b as usize].insts.pop();
         }
-    }
-
-    fn emit_exit(&mut self, _b: B, fs: Fs) {
-        self.emit(Op::Deopt(fs), Rep::None);
-        self.cur = None;
     }
 
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {
@@ -1315,6 +1351,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         for (ctx, idx, _) in &h.mem {
             if !st.heap.mem.iter().any(|m| m.ctx == cb(*ctx) && m.idx == *idx) {
                 self.widen.flush.insert((act.inst, ri, tb as usize));
+                fail = true;
+            }
+        }
+        for (mi, hm) in hst.heap.mem.iter().enumerate().filter(|(_, m)| !m.dirty) {
+            if st.heap.mem.iter().any(|m| m.dirty && m.ctx == cb(hm.ctx) && m.idx == hm.idx) {
+                self.widen.dirty.insert(key(Key::Mem(mi)));
                 fail = true;
             }
         }
@@ -1663,7 +1705,8 @@ impl<'e, 'p> Builder<'e, 'p> {
 
     fn strict_equals(&mut self, act: &Act<'e>, st: &mut St, l: V, r: V, pc: usize) -> R<V> {
         let (lr, rr) = (self.g.rep(l), self.g.rep(r));
-        if (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
+        if self.hint(act.id, pc) & HINT_GENERIC == 0
+            && (matches!(lr, Rep::I32 | Rep::F64) || matches!(rr, Rep::I32 | Rep::F64))
             && let Some((a, b, ints)) = self.numbers(act, st, l, r, pc)?
         {
             return Ok(if ints { self.emit(Op::CmpInt(Cond::Eq, a, b), Rep::Bool) } else { self.emit(Op::CmpFloat(Cond::Eq, a, b), Rep::Bool) });
@@ -1939,7 +1982,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         self.flush(st);
         let fs = self.state(act, st, pc);
-        let v = self.emit(Op::Call(Helper::GetNamed(act.id, u32::try_from(name).unwrap_or(0)), vec![w], Some(fs)), Rep::Word);
+        let v = self.emit(Op::Call(Helper::GetNamed(act.id, u32::try_from(name).unwrap_or(0), u32::try_from(pc).unwrap_or(0)), vec![w], Some(fs)), Rep::Word);
         Self::forget(st);
         Ok(v)
     }
@@ -1952,6 +1995,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
             && Self::same_shape(o.shape, fb.shape)
+            && !Self::holds(st, v, obj)
         {
             match &fb.to {
                 Some(to) if fb.slot == o.fields.len() => {
@@ -2030,7 +2074,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let w = self.real(st, v);
         self.flush(st);
         let fs = self.state(act, st, pc);
-        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), store), vec![o, w], Some(fs)), Rep::None);
+        self.emit(Op::Call(Helper::SetNamed(act.id, u32::try_from(name).unwrap_or(0), u32::try_from(pc).unwrap_or(0), store), vec![o, w], Some(fs)), Rep::None);
         Self::forget(st);
         Ok(())
     }
@@ -2050,7 +2094,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.codes.push(t);
             if tf.plain()
                 && !tf.class_constructor()
-                && let Some(this) = self.receiver(st, tf, this)
+                && let Some(this) = self.receiver(act, st, tf, this, pc)
             {
                 let p = self.checked_callee(act, st, callee, t, pc);
                 if self.inlinable(act, tf, pc) {
@@ -2065,7 +2109,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     let k = self.target(t);
                     let v = self.emit(Op::CallJit(k, cw, tw, aw, fs), Rep::Word);
                     Self::forget(st);
-                    if self.hint(act.id, pc + 1) & HINT_FLOAT == 0 {
+                    if self.wants_int(act, pc, dest) {
                         let mut after = st.clone();
                         Self::set_reg(&mut after, dest, v)?;
                         let fs = self.state(act, &after, pc + 1);
@@ -2152,7 +2196,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
-    fn receiver(&mut self, st: &St, tf: Function<'_>, this: V) -> Option<V> {
+    /// What `tf` finds as its receiver. A sloppy function gets the global object for an undefined one, and an object as it is;
+    /// for a primitive, which each call wraps, the code is left, and compiled again with the general call.
+    fn receiver(&mut self, act: &Act<'e>, st: &mut St, tf: Function<'_>, this: V, pc: usize) -> Option<V> {
         if !tf.wraps_this() || matches!(self.g.rep(this), Rep::Ptr) || Self::is_virtual(st, this) {
             return Some(this);
         }
@@ -2161,8 +2207,59 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let g = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
                 Some(g)
             }
+            None if self.g.rep(this) == Rep::Word => {
+                if let Some(undefined) = self.entered_as(this).filter(|w| matches!(*w, ValueBits::UNDEFINED | ValueBits::NULL)) {
+                    let fs = self.state(act, st, pc);
+                    let w = self.word(undefined);
+                    let same = self.emit(Op::CmpWord(Cond::Eq, this, w), Rep::Bool);
+                    self.emit(Op::Check(same, true, fs), Rep::None);
+                    return Some(self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr));
+                }
+                Some(self.object(act, st, this, pc))
+            }
             _ => None,
         }
+    }
+
+    /// The constant `v` was before the loops it went through, which may have changed it.
+    fn entered_as(&self, v: V) -> Option<u64> {
+        let mut v = v;
+        while let Op::Phi(ins) = self.g.op(v) {
+            // What a loop starts with is older than its phi
+            v = *ins.first().filter(|x| **x < v)?;
+        }
+        self.const_word(v)
+    }
+
+    /// Whether what the call at `pc` leaves in `dest` is worth a guess that it is an int32: arithmetic that has seen nothing else takes it. A wrong
+    /// guess costs a compilation, at each call anew.
+    fn wants_int(&self, act: &Act<'e>, pc: usize, dest: u16) -> bool {
+        const FAR: usize = 16;
+        const OTHER: u8 = HINT_FLOAT | HINT_GENERIC;
+        if self.hint(act.id, pc + 1) & OTHER != 0 {
+            return false;
+        }
+        let f = act.js();
+        let mut at = dest;
+        for pc in pc + 1..f.len().min(pc + 1 + FAR) {
+            let w = f.insn(pc);
+            let Some(op) = w.op() else { return false };
+            let spec = op.spec();
+            let [p, q, r] = spec.args();
+            let branch = matches!(spec.fmt(), Fmt::B);
+            let (first, second) = if branch { (p, q) } else { (q, r) };
+            if first == Arg::Reg && w.a() == at || second == Arg::Reg && w.b() == at {
+                if op == Bc::Mov {
+                    at = w.d();
+                    continue;
+                }
+                return matches!(spec.feedback(), FeedbackKind::TypeHistory) && self.hint(act.id, pc) & OTHER == 0;
+            }
+            if branch || p == Arg::Reg && w.d() == at {
+                return false;
+            }
+        }
+        false
     }
 
     fn known_target(&self, act: &Act<'e>, pc: usize) -> Option<FuncId> {
@@ -2171,7 +2268,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn inlinable(&self, act: &Act<'e>, tf: Function<'_>, pc: usize) -> bool {
-        if act.depth + 1 >= INLINE_DEPTH || tf.len() > INLINE_SIZE || self.hint(act.id, pc) & HINT_NO_INLINE != 0 {
+        if self.g.insts.len() > INLINE_TOTAL || act.depth + 1 >= INLINE_DEPTH || tf.len() > INLINE_SIZE || self.hint(act.id, pc) & HINT_NO_INLINE != 0 {
             return false;
         }
         let mut c = act.caller.clone();
@@ -2630,12 +2727,14 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             Bc::GetKeyed => {
                 let (o, k) = (Self::reg(st, a)?, Self::reg(st, b)?);
-                let v = self.helper_call(act, st, Helper::GetKeyed, &[o, k], pc);
+                let (at, element) = self.keyed(act, pc);
+                let v = self.helper_call(act, st, Helper::GetKeyed(act.id, at, element), &[o, k], pc);
                 Self::set_reg(st, d, v)?;
             }
             Bc::SetKeyed | Bc::SetKeyedSloppy => {
                 let (o, k, v) = (Self::reg(st, a)?, Self::reg(st, b)?, Self::reg(st, d)?);
-                self.helper_call(act, st, Helper::SetKeyed(op == Bc::SetKeyed), &[o, k, v], pc);
+                let (at, element) = self.keyed(act, pc);
+                self.helper_call(act, st, Helper::SetKeyed(act.id, at, op == Bc::SetKeyed, element), &[o, k, v], pc);
             }
             Bc::Return => {
                 let v = Self::reg(st, a)?;
@@ -2735,6 +2834,19 @@ impl<'e, 'p> Builder<'e, 'p> {
                 st.heap.objs.push((id, VObj { proto, shape: None, fields: Vec::new() }));
                 Self::set_reg(st, d, id)?;
             }
+            Bc::NewArray => {
+                let fs = self.state(act, st, pc);
+                let v = self.emit(Op::Call(Helper::ArrayLiteral(act.id, w.imm32()), vec![], Some(fs)), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::NewArrayEmpty => {
+                let v = self.emit(Op::Call(Helper::EmptyArray, vec![], None), Rep::Word);
+                Self::set_reg(st, d, v)?;
+            }
+            Bc::DefineKeyed | Bc::DefineInLiteral | Bc::SetInArrayLiteral | Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed => {
+                let (o, k, v) = (Self::reg(st, a)?, Self::reg(st, b)?, Self::reg(st, d)?);
+                self.helper_call(act, st, Helper::DefineKeyed(matches!(op, Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed)), &[o, k, v], pc);
+            }
             Bc::NewRegExp => {
                 let fs = self.state(act, st, pc);
                 let v = self.emit(Op::Call(Helper::RegExpLiteral(act.id, u32::from(b), u32::from(a)), vec![], Some(fs)), Rep::Word);
@@ -2818,6 +2930,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         all.contains(f.name(name))
     }
 
+    /// Whether the function constructs what is not one function of a script.
+    fn constructs(&mut self, act: &Act<'e>) -> bool {
+        let f = act.js();
+        *self.constructs.entry(act.id.0).or_insert_with(|| (0..f.len()).any(|pc| f.insn(pc).op() == Some(Bc::Construct) && matches!(f.call(pc), CallSeen::Native(_) | CallSeen::Many)))
+    }
+
     /// Where the global that the instruction at `pc` names lies, by its feedback: an address and an offset, and whether it
     /// can be written. The shapes of the objects that hold globals are checked.
     fn global_cell(&mut self, act: &Act<'e>, st: &St, name: usize, pc: usize) -> Option<(V, i32, bool)> {
@@ -2886,8 +3004,9 @@ impl<'e, 'p> Builder<'e, 'p> {
             }) {
                 return Ok(v);
             }
-            // A cached value is good until some global is stored: in a function that stores this one, never for long.
-            if !typeof_ && !self.stores(act, name) {
+            // A cached value is good until some global is stored or something unknown runs: in a function that stores this one
+            // or constructs what is not a script's, never for long.
+            if !typeof_ && !self.stores(act, name) && (act.js().global(pc).is_none() || !self.constructs(act)) {
                 let k = u32::try_from(self.g.globals.len()).unwrap_or(0);
                 self.g.globals.push((act.id, nk, u32::try_from(pc).unwrap_or(0)));
                 let fs = self.state(act, st, pc);

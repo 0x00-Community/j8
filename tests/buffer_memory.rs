@@ -1,10 +1,11 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
 use j8framework::{Error, HeapRoomCallback, ScriptKind, Source, Value};
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 const MIB: usize = 1 << 20;
@@ -37,10 +38,19 @@ fn collections(js: &EventLoop<'_>) -> u64 {
     js.enter(|a| a.mc.generation())
 }
 
+/// What the heap uses after a collection. Everything counts to the byte, so what starting up left behind must be gone before a difference is taken.
+fn settled(js: &EventLoop<'_>) -> usize {
+    let before = collections(js);
+    js.reclaimer().collect(|| ());
+    assert!(run(js, "0").is_ok());
+    assert!(collections(js) > before, "a collection was asked for");
+    js.heap_used()
+}
+
 #[test]
 fn a_live_buffer_counts_in_the_heap() {
     with_loop(false, None, |js| {
-        let before = js.heap_used();
+        let before = settled(js);
         assert!(run(js, "globalThis.keep = new ArrayBuffer(64 * 2 ** 20)").is_ok());
         assert!(js.heap_used() >= before + 64 * MIB, "the buffer's bytes count: {} after {before}", js.heap_used());
         assert!(run(js, "globalThis.keep = new Uint8Array(32 * 2 ** 20)").is_ok());
@@ -118,10 +128,10 @@ fn a_drop_loop_under_the_limit_does_not_throw() {
 
 #[test]
 fn the_room_callback_grants_room_for_buffers() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Chain::default());
     let seen = Arc::clone(&calls);
     let rooms: HeapRoomCallback<'static> = Box::new(move |room, want| {
-        seen.lock().unwrap().push((room, want));
+        seen.push((room, want));
         if want <= 512 * MIB { want } else { room }
     });
     with_loop(false, Some(64 * MIB), |js| {
@@ -132,9 +142,9 @@ fn the_room_callback_grants_room_for_buffers() {
         let kept: usize = read(js, "keep.length").parse().expect("a count");
         assert_eq!(kept, 10, "ten buffers of 50 MiB in 512 MiB of room, beside the 64 MiB limit");
     });
-    let calls = calls.lock().unwrap();
+    let calls: Vec<_> = calls.iter().copied().collect();
     assert!(calls.len() >= 10, "{calls:?}");
-    let (back, asked) = calls.split_last().expect("calls");
+    let (back, asked) = calls.split_first().expect("calls");
     assert!(asked.iter().all(|&(room, want)| want > room), "{calls:?}");
     assert_eq!(*back, (500 * MIB, 0), "dropping the isolate gives the room back");
 }
@@ -191,7 +201,7 @@ fn room_goes_back_to_the_host_after_a_collection() {
 #[test]
 fn detaching_moves_the_bytes_and_their_count() {
     with_loop(false, None, |js| {
-        let base = js.heap_used();
+        let base = settled(js);
         assert!(run(js, "globalThis.a = new ArrayBuffer(64 * 2 ** 20); globalThis.b = a.transfer()").is_ok());
         let moved = js.heap_used() - base;
         assert!((64 * MIB..96 * MIB).contains(&moved), "counted once after transfer: {moved}");
@@ -210,7 +220,7 @@ fn detaching_moves_the_bytes_and_their_count() {
 #[test]
 fn growing_wasm_memory_counts() {
     with_loop(false, None, |js| {
-        let base = js.heap_used();
+        let base = settled(js);
         assert!(run(js, "globalThis.m = new WebAssembly.Memory({ initial: 256, maximum: 4096 })").is_ok());
         assert!(js.heap_used() - base >= 16 * MIB, "256 pages count: {}", js.heap_used() - base);
         assert!(run(js, "m.grow(1024)").is_ok());
@@ -438,4 +448,123 @@ fn a_buffer_made_by_the_host_does_not_collect_under_it() {
         assert!(!made, "the host's call keeps values the collector cannot see, so the buffer is refused as before");
         assert_eq!(before, after, "and nothing was collected under the host");
     });
+}
+
+/// What runs while the bytes under it move goes on in the new ones, and the old view reads and writes nothing. Expected values from Node.
+const MOVING: &[(&str, &str, &str)] = &[
+    (
+        "a wasm loop whose import grows its memory",
+        r"let mem, old, was; const { run, mem: m } = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,9,2,96,0,0,96,1,127,1,127,2,8,1,1,109,2,99,98,0,0,3,2,1,1,5,4,1,1,1,4,7,13,2,3,114,117,110,0,1,3,109,101,109,2,0,10,65,1,63,1,2,127,3,64,32,1,65,2,116,65,252,1,113,32,1,54,2,0,32,1,65,244,3,70,4,64,16,0,11,32,2,32,1,65,2,116,65,252,1,113,40,2,0,106,33,2,32,1,65,1,106,34,1,32,0,72,13,0,11,32,2,11])), { m: { cb() { old = new Int32Array(mem.buffer); was = old[500 & 63]; mem.grow(1); } } }).exports; mem = m; const out = []; for (let k = 0; k < 3; k++) { const sum = run(1000); const now = new Int32Array(mem.buffer); out.push(sum, was, old.length, String(old[0]), now[999 & 63], now.length); } globalThis.result = out.join()",
+        "499500,500,0,undefined,999,32768,499500,500,0,undefined,999,49152,499500,500,0,undefined,999,65536",
+    ),
+    (
+        "a loop over a view of a memory its callback grows",
+        r"const m = new WebAssembly.Memory({ initial: 1, maximum: 8 }); function f(v, cb) { let s = 0; for (let i = 0; i < 4000; i++) { v[i & 15] = i; if (i === 2000) cb(); const x = v[i & 15]; s += x === undefined ? 1 : 0; } return s; } const out = []; for (let k = 0; k < 4; k++) { const v = new Int32Array(m.buffer); const s = f(v, () => m.grow(1)); const n = new Int32Array(m.buffer); out.push(s, v.length, v.byteLength, n[2000 & 15], n[2001 & 15], n.length); n[0] = -1; out.push(v[0] === undefined, n[0]); } globalThis.result = out.join()",
+        "2000,0,0,2000,1985,32768,true,-1,2000,0,0,2000,1985,49152,true,-1,2000,0,0,2000,1985,65536,true,-1,2000,0,0,2000,1985,81920,true,-1",
+    ),
+    (
+        "a loop over a view of a buffer its callback transfers",
+        r"function f(v, cb) { let s = 0; for (let i = 0; i < 4000; i++) { v[i & 15] = i; if (i === 2000) cb(); s += v[i & 15] === undefined ? 1 : 0; } return s; } const out = []; for (let k = 0; k < 4; k++) { const b = new ArrayBuffer(64); let to; const v = new Int32Array(b); const s = f(v, () => { to = b.transfer(k % 2 ? 128 : 64); }); const n = new Int32Array(to); out.push(s, v.length, b.byteLength, b.detached, n[2000 & 15], n[2001 & 15], n.length); } globalThis.result = out.join()",
+        "2000,0,0,true,2000,1985,16,2000,0,0,true,2000,1985,32,2000,0,0,true,2000,1985,16,2000,0,0,true,2000,1985,32",
+    ),
+];
+
+#[test]
+fn bytes_that_move_under_running_code_are_not_used_any_more() {
+    for jit in [false, true] {
+        for (what, text, want) in MOVING {
+            with_loop(jit, None, |js| {
+                assert!(run(js, text).is_ok(), "jit {jit}: {what}");
+                assert_eq!(read(js, "result"), *want, "jit {jit}: {what}");
+            });
+        }
+    }
+}
+
+/// The bytes of a module as JavaScript.
+fn wasm(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("lexes");
+    let bytes = wast::parser::parse::<wast::Wat>(&buf).expect("parses").encode().expect("encodes");
+    format!("new Uint8Array({bytes:?})")
+}
+
+fn throws(expr: &str) -> String {
+    format!("(() => {{ try {{ {expr}; return 'no error' }} catch (e) {{ return e.constructor.name }} }})()")
+}
+
+#[test]
+fn the_room_callback_grants_room_for_wasm_memory() {
+    for jit in [false, true] {
+        with_loop(jit, Some(64 * MIB), |js| {
+            js.set_heap_room(Some(Box::new(|room, want| if want <= 512 * MIB { want } else { room })));
+            let r = run(js, "globalThis.m = new WebAssembly.Memory({ initial: 1 }); m.grow(6399); globalThis.result = 'granted'; try { m.grow(3200) } catch (e) { result = e.name }");
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert_eq!(read(js, "result + ' ' + m.buffer.byteLength / 65536"), "RangeError 6400", "jit {jit}: 400 MiB of the 512, and not 200 more");
+        });
+    }
+}
+
+/// A guest that asks for more than there may be, or than there is, gets an error it can catch; the process goes on. The JavaScript interface has memories of 65,536 pages at
+/// most with 32-bit addresses and 262,144 with 64-bit ones, though a descriptor or a module may name a larger maximum.
+#[test]
+fn wasm_memory_too_large_is_refused() {
+    let grows = wasm(
+        r#"(module (memory (export "m") i64 1)
+            (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0)))
+            (func (export "size") (result i64) (memory.size)))"#,
+    );
+    let mut cases = vec![
+        (
+            format!(
+                "(() => {{ const {{ grow, size }} = new WebAssembly.Instance(new WebAssembly.Module({grows})).exports; return [grow(2n ** 36n), grow(262_144n), grow(2n ** 63n), grow(1n), size()].join() }})()"
+            ),
+            "-1,-1,-1,1,2",
+        ),
+        ("String(new WebAssembly.Memory({ initial: 1n, maximum: 2n ** 37n - 1n, address: 'i64' }).buffer.byteLength)".into(), "65536"),
+    ];
+    for expr in [
+        "new WebAssembly.Memory({ initial: 2n ** 36n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 2n ** 36n, maximum: 2n ** 37n - 1n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 262_145n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 1n, maximum: 2n ** 37n, address: 'i64' })",
+        "new WebAssembly.Memory({ initial: 65_537 })",
+        "new WebAssembly.Memory({ initial: 1n, address: 'i64' }).grow(262_144n)",
+        "new WebAssembly.Memory({ initial: 1n, address: 'i64' }).grow(2n ** 48n)",
+        "new WebAssembly.Memory({ initial: 1 }).grow(65_536)",
+    ] {
+        cases.push((throws(expr), "RangeError"));
+    }
+    for declared in ["i64 68719476736", "i64 262145"] {
+        cases.push((throws(&format!("new WebAssembly.Instance(new WebAssembly.Module({}))", wasm(&format!("(module (memory {declared}))")))), "RangeError"));
+    }
+    for jit in [false, true] {
+        with_loop(jit, None, |js| {
+            for (text, want) in &cases {
+                assert_eq!(read(js, text), *want, "jit {jit}: {text}");
+            }
+        });
+    }
+}
+
+/// Bytes of memory this process has now.
+fn resident() -> usize {
+    let ps = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&ps.stdout).trim().parse::<usize>().expect("KiB") << 10
+}
+
+/// With 64-bit addresses a memory grows past 4 GiB, and the system backs only the pages that were touched. The other tests here hold much less than half of it.
+#[test]
+fn a_memory_of_gigabytes_takes_what_is_touched() {
+    const GROWN: usize = 5 << 30;
+    for jit in [false, true] {
+        with_loop(jit, None, |js| {
+            let before = resident();
+            let text = "globalThis.m = new WebAssembly.Memory({ initial: 1n, address: 'i64' }); new Uint8Array(m.buffer)[7] = 9; const was = m.grow(81_919n); \
+                        [was, m.buffer.byteLength, new Uint8Array(m.buffer, 0, 8)[7], new Uint8Array(m.buffer, 2 ** 32 + 5, 1)[0]].join()";
+            assert_eq!(read(js, text), format!("1,{GROWN},9,0"), "jit {jit}");
+            let more = resident().saturating_sub(before);
+            assert!(more < GROWN / 2, "jit {jit}: {} MiB for a page or two", more >> 20);
+            assert_eq!(read(js, "m.buffer.byteLength"), GROWN.to_string(), "jit {jit}: it was there all the while");
+        });
+    }
 }

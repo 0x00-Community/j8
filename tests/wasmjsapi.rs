@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{Executor, WebAssembly};
 use j8framework::{CreateParams, Error, Isolate, Platform, Source, Task};
+use j8lockfree::Chain;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm-jsapi");
 
@@ -22,6 +22,8 @@ const CASE_ENV: &str = "J8_WASMJSAPI_CASE";
 const JIT_ENV: &str = "J8_WASMJSAPI_JIT";
 
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// It builds modules of up to ten million entries in JavaScript, which takes the interpreter about 400 s on a slow machine: it is slow, not stuck.
+const LONG: (&str, Duration) = ("limits.any.js", Duration::from_mins(20));
 const POLL: Duration = Duration::from_millis(5);
 
 const META: &str = "// META: script=";
@@ -29,11 +31,13 @@ const SITE: &str = "/wasm/jsapi/";
 const PASS: &str = "PASS\t";
 const FAIL: &str = "FAIL\t";
 const DONE: &str = "DONE";
+/// The case that stands for how a file's process ended.
+const ENDED: &str = "[ended]";
 
 struct Capture {
     rel: String,
     start: Instant,
-    lines: Mutex<Vec<String>>,
+    lines: Chain<String>,
 }
 
 impl j8framework::Pool for Capture {
@@ -61,7 +65,7 @@ impl Platform for Capture {
         if let Some(c) = Case::console(&self.rel, line) {
             println!("{}", c.line());
         }
-        self.lines.lock().expect("an unpoisoned log").push(line.into());
+        self.lines.push(line.into());
     }
 }
 
@@ -138,8 +142,13 @@ impl File {
     }
 
     fn spawn(&self, exe: &Path) -> Vec<Case> {
-        let fail = |why: &str| vec![Case { id: format!("{}\t[load]", self.rel), outcome: Outcome::Fail, why: why.into() }];
-        let Ok(mut child) = Command::new(exe).env(CASE_ENV, &self.rel).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return fail("could not start") };
+        self.watch(Command::new(exe).env(CASE_ENV, &self.rel))
+    }
+
+    /// The cases a process reports, and one more that failed when it does not end by itself and in good order.
+    fn watch(&self, command: &mut Command) -> Vec<Case> {
+        let fail = |why: String| vec![Case { id: format!("{}\t{ENDED}", self.rel), outcome: Outcome::Fail, why }];
+        let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return fail("could not start".into()) };
         let mut out = child.stdout.take();
         let reader = std::thread::spawn(move || {
             let mut text = String::new();
@@ -149,23 +158,27 @@ impl File {
             text
         });
         let start = Instant::now();
-        loop {
+        let timeout = if self.rel == LONG.0 { LONG.1 } else { TIMEOUT };
+        let ended = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if start.elapsed() > TIMEOUT => {
+                Ok(Some(status)) if status.success() => break None,
+                Ok(Some(status)) => break Some(status.to_string()),
+                Ok(None) if start.elapsed() > timeout => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let mut cases: Vec<Case> = reader.join().unwrap_or_default().lines().filter_map(Case::parse).collect();
-                    cases.extend(fail("timed out"));
-                    return cases;
+                    break Some("timed out".into());
                 }
                 Ok(None) => std::thread::sleep(POLL),
-                Err(_) => return fail("lost the child"),
+                Err(e) => break Some(e.to_string()),
             }
+        };
+        let mut cases: Vec<Case> = reader.join().unwrap_or_default().lines().filter_map(Case::parse).collect();
+        if let Some(why) = ended {
+            cases.extend(fail(why));
+        } else if cases.is_empty() {
+            cases.extend(fail("reported nothing".into()));
         }
-        let text = reader.join().unwrap_or_default();
-        let cases: Vec<Case> = text.lines().filter_map(Case::parse).collect();
-        if cases.is_empty() { fail("crashed") } else { cases }
+        cases
     }
 
     fn run(&self) -> Vec<Case> {
@@ -174,7 +187,7 @@ impl File {
             Ok(s) => s,
             Err(e) => return load(e),
         };
-        let platform = Capture { rel: self.rel.clone(), start: Instant::now(), lines: Mutex::default() };
+        let platform = Capture { rel: self.rel.clone(), start: Instant::now(), lines: Chain::default() };
         let mut isolate = Isolate::new(&platform, CreateParams::default());
         let executor = match std::env::var(JIT_ENV).ok().and_then(|n| n.parse::<u32>().ok()) {
             Some(threshold) => Executor::default().with_tier(j8jit::Jit::from(threshold)),
@@ -191,11 +204,10 @@ impl File {
             }
             Err(e) => Some(format!("{e:?}")),
         });
-        let lines = std::mem::take(&mut *platform.lines.lock().expect("an unpoisoned log"));
         let mut out = Vec::new();
         if let Some(e) = error {
             out.extend(load(e));
-        } else if !lines.iter().any(|l| l == DONE) {
+        } else if !platform.lines.iter().any(|l| l == DONE) {
             out.extend(load(String::from("promise tests did not finish")));
         }
         out
@@ -221,6 +233,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let Ok(exe) = std::env::current_exe() else { return ExitCode::FAILURE };
+    let dies = File { path: PathBuf::new(), rel: "a process that dies".into() }.watch(Command::new("sh").args(["-c", "printf 'PASS\\tit\\tfirst\\t\\n'; kill -9 $$"]));
+    if !matches!(&dies[..], [first, end] if first.outcome == Outcome::Pass && end.outcome == Outcome::Fail && end.id.ends_with(ENDED)) {
+        eprintln!("wasmjsapi: a process that dies after its first case goes unnoticed");
+        return ExitCode::FAILURE;
+    }
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let files = File::all(&filters);
     if files.is_empty() {
@@ -230,26 +247,17 @@ fn main() -> ExitCode {
     let verbose = std::env::var_os(VERBOSE_ENV).is_some();
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Mutex<Vec<Case>> = Mutex::default();
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(f) = files.get(i) else { break };
-                    let c = f.spawn(&exe);
-                    results.lock().expect("an unpoisoned result list").extend(c);
-                }
-            });
-        }
+    let run = || std::iter::from_fn(|| files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).flat_map(|f| f.spawn(&exe)).collect::<Vec<_>>();
+    let cases: Vec<Case> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..workers).map(|_| s.spawn(run)).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a worker's results")).collect()
     });
-    let cases = results.into_inner().unwrap_or_default();
     let mut per: BTreeMap<String, [usize; 2]> = BTreeMap::new();
     for c in &cases {
         let file = c.id.split('\t').next().unwrap_or_default().to_owned();
         let row = per.entry(file).or_default();
         row[usize::from(c.outcome == Outcome::Fail)] += 1;
-        if verbose && c.outcome == Outcome::Fail {
+        if c.outcome == Outcome::Fail && (verbose || c.id.ends_with(ENDED)) {
             println!("FAIL {}\t{}", c.id, c.why);
         }
     }
@@ -290,5 +298,5 @@ fn main() -> ExitCode {
     for l in &lost {
         println!("REGRESSED {l}");
     }
-    if lost.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if lost.is_empty() && !cases.iter().any(|c| c.id.ends_with(ENDED)) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

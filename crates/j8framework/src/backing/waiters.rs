@@ -266,14 +266,14 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    fn await_entry(mem: &SharedMemory, expected: usize) {
+    fn await_entry(mem: &SharedMemory, at: usize, expected: usize) {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
-            if mem.waiters.get().is_some_and(|queues| queues.waiting(0) == expected) {
+            if mem.waiters.get().is_some_and(|queues| queues.waiting(at) == expected) {
                 return;
             }
             assert!(Instant::now() < until, "waiters did not register");
-            thread::yield_now();
+            thread::sleep(Duration::from_micros(100));
         }
     }
 
@@ -290,7 +290,7 @@ mod tests {
                     let result = memory.wait(0, 4, 0, timeout, &Termination::default());
                     send.send((index, result.unwrap())).unwrap();
                 });
-                await_entry(memory, index + 1);
+                await_entry(memory, 0, index + 1);
             }
 
             assert_eq!(memory.notify(4, usize::MAX), 0);
@@ -307,17 +307,17 @@ mod tests {
     fn timeout_and_notify_claim_a_waiter_only_once() {
         let memory = SharedMemory::new(8, None).unwrap();
         for i in 0..48 {
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let shared = &memory;
-                let start = &start;
+                let ready = &ready;
                 // A thread joining after the notifier is legal. A notification that removes
                 // an actual waiter must be paired with exactly one successful wait.
                 let join = scope.spawn(move || {
-                    start.wait();
+                    ready.send(()).unwrap();
                     shared.wait(0, 4, 0, Some(Duration::from_millis(2)), &Termination::default()).unwrap()
                 });
-                start.wait();
+                start.recv().unwrap();
                 if i % 2 == 0 {
                     thread::sleep(Duration::from_millis(2));
                 } else {
@@ -338,7 +338,7 @@ mod tests {
         let (send, result) = mpsc::channel();
         let (shared, termination) = (Arc::clone(&memory), Arc::clone(&stop));
         let job = thread::spawn(move || send.send(shared.wait(0, 8, 0, None, &termination)).unwrap());
-        await_entry(&memory, 1);
+        await_entry(&memory, 0, 1);
         stop.request();
         assert!(matches!(result.recv_timeout(Duration::from_secs(1)), Ok(Err(Error::Terminated))));
         job.join().unwrap();
@@ -350,13 +350,13 @@ mod tests {
         const ROUNDS: usize = if cfg!(miri) { 20 } else { 2_000 };
         for _ in 0..ROUNDS {
             let memory = SharedMemory::new(8, None).unwrap();
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
-                    start.wait();
+                    ready.send(()).unwrap();
                     memory.wait(0, 4, 0, Some(Duration::from_secs(10)), &Termination::default()).unwrap()
                 });
-                start.wait();
+                start.recv().unwrap();
                 memory.update(0, 4, |_| Some(1));
                 let count = memory.notify(0, usize::MAX);
                 let outcome = waiter.join().unwrap();
@@ -377,10 +377,8 @@ mod tests {
                     scope.spawn(move || memory.wait(i % 2 * 256, 4, 0, Some(Duration::from_secs(10)), &Termination::default()).unwrap())
                 })
                 .collect();
-            await_entry(&memory, WAITERS);
-            while memory.waiters.get().unwrap().waiting(256) < WAITERS {
-                thread::yield_now();
-            }
+            await_entry(&memory, 0, WAITERS);
+            await_entry(&memory, 256, WAITERS);
             assert_eq!(memory.notify(512, usize::MAX), 0, "nobody waits there");
             let counts: Vec<_> = (0..4).map(|_| scope.spawn(|| memory.notify(0, 3))).collect();
             assert_eq!(counts.into_iter().map(|c| c.join().unwrap()).sum::<usize>(), WAITERS, "each waiter is counted once");
@@ -398,13 +396,13 @@ mod tests {
         let memory = SharedMemory::new(8, None).unwrap();
         for _ in 0..ROUNDS {
             let stop = Termination::default();
-            let start = std::sync::Barrier::new(2);
+            let (ready, start) = mpsc::sync_channel(0);
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
-                    start.wait();
+                    ready.send(()).unwrap();
                     memory.wait(0, 4, 0, Some(Duration::from_secs(10)), &stop)
                 });
-                start.wait();
+                start.recv().unwrap();
                 stop.request();
                 assert!(matches!(waiter.join().unwrap(), Err(Error::Terminated)));
             });

@@ -123,7 +123,7 @@ impl Texts {
 
     fn code_point_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this_string(a, this)?;
-        let units: Vec<u16> = s.encode_utf16().collect();
+        let units = s.units();
         let pos = a.to_integer_or_infinity(args.at(0))?;
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
         if pos < 0.0 || pos >= units.len() as f64 {
@@ -131,9 +131,9 @@ impl Texts {
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in bounds")]
         let i = pos as usize;
-        let first = units[i];
+        let Some(first) = units.get(i) else { return Ok(Value::Undefined) };
         let cp = match units.get(i + 1) {
-            Some(&second) if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&second) => 0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00),
+            Some(second) if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&second) => 0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00),
             _ => u32::from(first),
         };
         Ok(f64::from(cp).into())
@@ -201,9 +201,8 @@ impl Texts {
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this_string(a, this)?;
-        let units: Vec<u16> = s.encode_utf16().collect();
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
-        let size = units.len() as f64;
+        let size = s.utf16_len() as f64;
         let start = a.to_integer_or_infinity(args.at(0))?;
         let start = if start == f64::NEG_INFINITY {
             0.0
@@ -219,7 +218,7 @@ impl Texts {
         let end = (start + len).clamp(start, size);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, size]")]
         let (s0, e0) = (start as usize, end as usize);
-        Ok(a.string_units(&units[s0..e0]).into())
+        Ok(crate::string::Strings::cut(a, s, s0..e0).into())
     }
 
     fn html<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], tag: &str, attr: Option<&str>) -> Result<Value<'scope>, Error> {

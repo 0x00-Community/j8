@@ -1,8 +1,9 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use j8lockfree::OnceBox;
 use j8taskqueue::{Fault, Flow, ITask, ITaskPoll, Pool, Quota, Stop, Task, TaskId, TaskQueue};
 
 struct Threads(usize);
@@ -168,7 +169,7 @@ fn spawned_tasks_join_family_and_dataflow() {
     let pool = Threads(THREADS.get());
     let count = AtomicUsize::new(0);
     let seen = AtomicUsize::new(0);
-    let family = std::sync::OnceLock::new();
+    let family = OnceBox::new();
     let mut q = TaskQueue::from(&pool);
     let root = q
         .add(Job::recursable(vec![], |poll, _| {
@@ -187,7 +188,7 @@ fn spawned_tasks_join_family_and_dataflow() {
                     Flow::Done
                 }))
                 .unwrap();
-            family.set(format!("{:?}", last.family())).unwrap();
+            family.get_or_init(|| format!("{:?}", last.family()));
             Flow::Done
         }))
         .unwrap();
@@ -305,7 +306,7 @@ fn completed_work_is_counted_when_the_pool_catches_a_panic() {
 #[test]
 fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
     struct RetireHelpers {
-        started: std::sync::Mutex<mpsc::Receiver<()>>,
+        started: Arc<AtomicBool>,
         retired: mpsc::Sender<()>,
     }
 
@@ -318,7 +319,11 @@ fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
             let mut jobs = jobs.into_iter();
             std::thread::scope(|scope| {
                 scope.spawn(jobs.next().unwrap());
-                self.started.lock().unwrap().recv_timeout(RENDEZVOUS).unwrap();
+                let until = Instant::now() + RENDEZVOUS;
+                while !self.started.load(Ordering::Acquire) {
+                    assert!(Instant::now() < until, "the first task did not start");
+                    std::thread::park_timeout(RENDEZVOUS);
+                }
                 for helper in jobs {
                     helper();
                 }
@@ -327,14 +332,18 @@ fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
         }
     }
 
-    let (start, started) = mpsc::channel();
+    let started = Arc::new(AtomicBool::new(false));
+    let start = Arc::clone(&started);
+    // `run` is called on this thread.
+    let waiter = std::thread::current();
     let (retired, resume) = mpsc::channel();
-    let pool = RetireHelpers { started: std::sync::Mutex::new(started), retired };
+    let pool = RetireHelpers { started, retired };
     let count = AtomicUsize::new(0);
     let count = &count;
     let mut q = TaskQueue::from(&pool);
     q.add(Job::recursable(vec![], move |poll, _| {
-        start.send(()).unwrap();
+        start.store(true, Ordering::Release);
+        waiter.unpark();
         resume.recv_timeout(RENDEZVOUS).unwrap();
         let first = poll
             .add(Job::leaf(vec![], |_, _| {

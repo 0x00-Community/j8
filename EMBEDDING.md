@@ -10,7 +10,7 @@ together. The attribute-by-attribute reference for the binding macros is
 ```toml
 [dependencies]
 j8 = "0.4"                                          # default feature `runtime`: executor + built-ins + platform
-# j8 = { version = "0.4", features = ["jit"] }      # + the x86-64 JIT (x86-64 Unix and Windows)
+# j8 = { version = "0.4", features = ["jit"] }      # + the JIT
 # j8 = { version = "0.4", features = ["json"] }     # + j8::Json<T> (serde)
 ```
 
@@ -487,7 +487,7 @@ checks cost what they did before. See the book's Framework chapter.
 ### 5.8 A heap limit
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` (or `Runtime::set_heap_limit`) limits the bytes the GC heap holds
-(paragc's `Heap::used`: its blocks plus its large objects; `heap_used()` reports it). `callback` is
+(paragc's `Heap::effective`: what its objects take, buffers and garbage not yet collected included; `heap_used()` reports it). `callback` is
 `Box<dyn FnMut(current, initial) -> new_limit>`, the shape of V8's near-heap-limit callback, but it runs once the heap has
 gone past the limit, not before:
 
@@ -610,7 +610,8 @@ lookups try the child's modules first, then the parent's. The parent does not ch
 
 ## 8. The JIT
 
-With feature `jit` (x86-64 Unix and Windows):
+With feature `jit`. It generates code for the architecture you build for. The features `arch-x86`, `arch-arm` and
+`arch-riscv` name the architectures instead: the one you build for has to be among them.
 
 ```rust,ignore
 let executor = Executor::default().with_tier(j8::jit::Jit::default());

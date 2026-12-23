@@ -14,7 +14,7 @@ cargo run --release -- --runs 10        # runs per benchmark, the shortest is ke
 
 - Each engine runs in its own child process (`--jitless` is process-wide); timing covers compile + execute, each run in
   a fresh execution environment
-- Every script's completion value is a checksum that must match across the engines
+- Every script's completion value is checked against `bench/expected.tsv`; a wrong one, an error or a missing time fails the run
 - A workspace of its own (excluded from the root workspace): it downloads V8's prebuilt library
 
 ## License

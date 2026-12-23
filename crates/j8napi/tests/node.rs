@@ -2,8 +2,7 @@ use core::ffi::{c_char, c_void};
 use core::num::NonZeroUsize;
 use core::ptr::{null, null_mut};
 use core::time::Duration;
-use std::sync::Barrier;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc;
 
 use j8builtins::Builtins;
@@ -146,35 +145,30 @@ unsafe fn bounded(env: *mut Env, callback: Handle, threads: usize) -> *mut c_voi
 
 unsafe extern "C" fn race_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
     let callback = unsafe { first(env, info) };
-    let function = AtomicPtr::new(null_mut());
-    let start = Barrier::new(CAPACITY_CALLERS + 1);
-    let done = Barrier::new(CAPACITY_CALLERS + 1);
-    let accepted = AtomicUsize::new(0);
     let mut excess: u32 = 0;
-    std::thread::scope(|scope| {
-        for _ in 0..CAPACITY_CALLERS {
-            scope.spawn(|| {
-                for _ in 0..CAPACITY_TRIALS {
-                    start.wait();
-                    let t = function.load(Ordering::Acquire);
-                    let status = unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) };
-                    if status == Status::Ok {
-                        accepted.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        assert_eq!(status, Status::QueueFull);
-                    }
-                    assert_eq!(unsafe { napi_release_threadsafe_function(t, 0) }, Status::Ok);
-                    done.wait();
-                }
-            });
-        }
-        for _ in 0..CAPACITY_TRIALS {
-            function.store(unsafe { bounded(env, callback, CAPACITY_CALLERS) }, Ordering::Release);
-            start.wait();
-            done.wait();
-            excess += u32::try_from(accepted.swap(0, Ordering::Relaxed).saturating_sub(1)).unwrap();
-        }
-    });
+    for _ in 0..CAPACITY_TRIALS {
+        let function = AtomicPtr::new(unsafe { bounded(env, callback, CAPACITY_CALLERS) });
+        let go = AtomicBool::new(false);
+        let call = || {
+            while !go.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            let t = function.load(Ordering::Acquire);
+            let status = unsafe { napi_call_threadsafe_function(t, core::ptr::without_provenance_mut(1), 0) };
+            assert!(matches!(status, Status::Ok | Status::QueueFull));
+            assert_eq!(unsafe { napi_release_threadsafe_function(t, 0) }, Status::Ok);
+            u32::from(status == Status::Ok)
+        };
+        let accepted: u32 = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CAPACITY_CALLERS).map(|_| scope.spawn(call)).collect();
+            go.store(true, Ordering::Release);
+            for caller in &callers {
+                caller.thread().unpark();
+            }
+            callers.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        excess += accepted.saturating_sub(1);
+    }
     let mut result = Handle::default();
     assert_eq!(unsafe { napi_create_double(env, f64::from(excess), &raw mut result) }, Status::Ok);
     result
@@ -214,8 +208,27 @@ unsafe extern "C" fn abort_bounded(env: *mut Env, info: *mut CallbackInfo) -> Ha
     unsafe { send_bounded(env, info, true) }
 }
 
+const FLOODERS: usize = 8;
+const FLOOD_EACH: usize = 200;
+
+/// Threads that all block on a queue of one, over and over.
+unsafe extern "C" fn flood_bounded(env: *mut Env, info: *mut CallbackInfo) -> Handle {
+    let t = unsafe { bounded(env, first(env, info), FLOODERS) };
+    for _ in 0..FLOODERS {
+        let remote = Remote(t);
+        std::thread::spawn(move || {
+            let remote = remote;
+            for _ in 0..FLOOD_EACH {
+                assert_eq!(unsafe { napi_call_threadsafe_function(remote.0, core::ptr::without_provenance_mut(1), 1) }, Status::Ok);
+            }
+            assert_eq!(unsafe { napi_release_threadsafe_function(remote.0, 0) }, Status::Ok);
+        });
+    }
+    Handle::default()
+}
+
 unsafe extern "C" fn register_bounded(env: *mut Env, exports: Handle) -> Handle {
-    let methods: [(&core::ffi::CStr, Cb); 3] = [(c"race", Some(race_bounded)), (c"drain", Some(drain_bounded)), (c"abort", Some(abort_bounded))];
+    let methods: [(&core::ffi::CStr, Cb); 4] = [(c"flood", Some(flood_bounded)), (c"race", Some(race_bounded)), (c"drain", Some(drain_bounded)), (c"abort", Some(abort_bounded))];
     for (name, callback) in methods {
         let mut f = Handle::default();
         assert_eq!(unsafe { napi_create_function(env, null(), 0, callback, null_mut(), &raw mut f) }, Status::Ok);
@@ -307,6 +320,21 @@ fn bounded_threadsafe_function_rejects_excess_concurrent_calls() {
         let delivered = text(&l, "got.length");
         assert_eq!(excess, "0", "{delivered} callbacks delivered for {CAPACITY_TRIALS} one-slot queues");
         assert_eq!(delivered, CAPACITY_TRIALS.to_string());
+    });
+}
+
+#[test]
+fn every_blocked_call_of_a_threadsafe_function_gets_through() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let l = set.spawn(Executor::default(), &Builtins);
+        l.enter(|a| {
+            let exports = Env::open(a, register_bounded).expect("register");
+            a.set_named(a.context.global.into(), "addon", exports).expect("global");
+        });
+        text(&l, "globalThis.got = 0; addon.flood(n => { got += n }); 0");
+        l.run().expect("take every call");
+        assert_eq!(text(&l, "got"), (FLOODERS * FLOOD_EACH).to_string());
     });
 }
 

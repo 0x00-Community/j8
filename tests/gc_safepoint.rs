@@ -22,7 +22,7 @@ fn dictionary_properties_release_fast_slots_after_conversion() {
         let kept = a.object();
         a.put_named(root.into(), "drop_inline", inline.into(), true).unwrap();
         a.put_named(root.into(), "keep", kept.into(), true).unwrap();
-        for i in 0..j8framework::Props::INLINE {
+        for i in 0..j8framework::Layout::INLINE_PROPS {
             a.put_named(root.into(), &format!("pad{i}"), Value::Undefined, true).unwrap();
         }
         a.put_named(root.into(), "drop_spilled", spilled.into(), true).unwrap();

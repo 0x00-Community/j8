@@ -1,13 +1,14 @@
-use crate::{JsStr, Mutation, Object, Value};
+use crate::{JsStr, Mutation, Object, ObjectKind, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Lazy {
     FunctionName,
+    BoundName,
 }
 
 impl Lazy {
-    const ALL: [Self; 1] = [Self::FunctionName];
+    const ALL: [Self; 2] = [Self::FunctionName, Self::BoundName];
 
     pub fn possible(name: &str) -> bool {
         Self::ALL.iter().any(|k| k.key() == name)
@@ -15,15 +16,19 @@ impl Lazy {
 
     const fn key(self) -> &'static str {
         match self {
-            Self::FunctionName => "name",
+            Self::FunctionName | Self::BoundName => "name",
         }
     }
 
     pub fn resolve<'scope>(self, holder: &Object<'scope>, mc: &Mutation<'scope>) -> Value<'scope> {
-        let Some(info) = holder.closure().and_then(|c| c.code).map(|c| unsafe { c.info() }) else { return Value::Undefined };
         match self {
-            Self::FunctionName => Value::String(JsStr::alloc(mc, &info.name)),
+            Self::FunctionName => holder.closure().and_then(|c| c.code).map(|c| unsafe { c.info() }).map(|info| Value::String(JsStr::alloc(mc, &info.name))),
+            Self::BoundName => match &holder.borrow().kind {
+                ObjectKind::Bound(b) => Some(Value::String(b.name.text(mc))),
+                _ => None,
+            },
         }
+        .unwrap_or_default()
     }
 }
 

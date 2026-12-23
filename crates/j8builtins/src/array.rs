@@ -493,9 +493,11 @@ impl Arrays {
         Ok(a.try_string(&joined?)?.into())
     }
 
-    /// Joins a dense array of primitives (None for any other array). The result's length is bounded before any text is built: every number adds
+    /// Joins an array of primitives, with or without holes at its end (None for any other array). The result's length is bounded before any text is built: every number adds
     /// at least one code unit, so text, separators and numbers past [`j8framework::MAX_STRING_LENGTH`] are refused up front.
     fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: JsString<'scope>) -> Option<Result<String, StringTooLong>> {
+        /// The separators written at once for holes.
+        const BLOCK: usize = 4096;
         #[derive(Clone, Copy)]
         enum Part<'s> {
             Number(f64),
@@ -508,10 +510,13 @@ impl Arrays {
         let items = o.elements().to_vec();
         #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
         let dense = items.len() as f64 == len && d.object().sparse_length() == 0;
-        if !dense {
+        let holes_at_end = || o.reads_nothing_past_elements() && o.array_length().map(f64::from) == Some(len);
+        if !dense && !holes_at_end() {
             return None;
         }
-        let mut least = sep.utf16_len().saturating_mul(items.len().saturating_sub(1));
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an array's length")]
+        let seps = (len as usize).saturating_sub(1);
+        let mut least = sep.utf16_len().saturating_mul(seps);
         for v in &items {
             least = least.saturating_add(match v.kind() {
                 ValueKind::Number(_) => 1,
@@ -549,7 +554,9 @@ impl Arrays {
             }
             s
         });
-        let total = pieces.iter().map(String::len).sum::<usize>() + sep.len() * pieces.len().saturating_sub(1);
+        // What the holes add: the elements have separators between them only.
+        let tail = seps - items.len().saturating_sub(1);
+        let total = pieces.iter().map(String::len).sum::<usize>() + sep.len() * (pieces.len().saturating_sub(1) + tail);
         let mut out = String::with_capacity(total);
         for (i, p) in pieces.iter().enumerate() {
             if i > 0 {
@@ -557,6 +564,11 @@ impl Arrays {
             }
             out.push_str(p);
         }
+        let block = sep.repeat(tail.min(BLOCK));
+        for _ in 0..tail / BLOCK {
+            out.push_str(&block);
+        }
+        out.push_str(&block[..tail % BLOCK * sep.len()]);
         Some(Ok(out))
     }
 
@@ -987,6 +999,27 @@ impl Arrays {
         Ok(acc)
     }
 
+    /// The loop of [`Self::visit`] over an array whose callback takes its arguments as words. Apart from it, as callbacks recurse through `visit`.
+    #[expect(clippy::too_many_arguments, reason = "what a visiting loop works on")]
+    fn visit_fast<'scope>(
+        a: &mut Scope<'scope, '_>,
+        how: Visit,
+        o: JsObject<'scope>,
+        out: Option<JsObject<'scope>>,
+        fresh: bool,
+        n: u32,
+        cb: &Callback<'scope>,
+        arity: usize,
+    ) -> Result<Pass<'scope>, Error> {
+        match how {
+            Visit::ForEach => Self::each_fast(a, o, n, cb, arity),
+            Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, cb, arity),
+            Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, cb, arity),
+            Visit::Some => Self::pred_fast(a, o, n, cb, arity, true),
+            Visit::Every => Self::pred_fast(a, o, n, cb, arity, false),
+        }
+    }
+
     fn visit<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Visit) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
@@ -1010,14 +1043,7 @@ impl Arrays {
             && let Some(n) = Self::span(len)
             && let Some(arity) = cb.passed()
         {
-            let pass = match how {
-                Visit::ForEach => Self::each_fast(a, o, n, &cb, arity)?,
-                Visit::Map => Self::map_fast(a, o, out.expect("map builds an array"), fresh, n, &cb, arity)?,
-                Visit::Filter => Self::filter_fast(a, o, out.expect("filter builds an array"), fresh, n, &cb, arity)?,
-                Visit::Some => Self::pred_fast(a, o, n, &cb, arity, true)?,
-                Visit::Every => Self::pred_fast(a, o, n, &cb, arity, false)?,
-            };
-            match pass {
+            match Self::visit_fast(a, how, o, out, fresh, n, &cb, arity)? {
                 Pass::Done(v) => return Ok(v),
                 Pass::From(i, kept) => (start, to) = (i, f64::from(kept)),
             }
@@ -1308,13 +1334,15 @@ impl Arrays {
         })
     }
 
-    fn sort_plain<'scope>(a: &Scope<'scope, '_>, items: &[Value<'scope>]) -> Option<Vec<Value<'scope>>> {
+    fn sort_plain<'scope>(a: &Scope<'scope, '_>, items: &[Value<'scope>]) -> Result<Option<Vec<Value<'scope>>>, Error> {
         if !items.iter().all(|v| matches!(v.kind(), ValueKind::Number(_) | ValueKind::String(_) | ValueKind::Bool(_) | ValueKind::Null | ValueKind::Undefined)) {
-            return None;
+            return Ok(None);
         }
+        a.check_stop()?;
         let (undef, rest): (Vec<Value<'scope>>, Vec<Value<'scope>>) = items.iter().copied().partition(|v| *v == Value::Undefined);
         let numbers: Vec<f64> = rest.iter().filter_map(|v| v.as_number()).collect();
         let texts: Vec<String> = a.par().map(&numbers, &|&x| String::from(&*j8framework::number_text(x)));
+        a.check_stop()?;
         let mut next = texts.iter();
         let keys: Vec<&str> = rest
             .iter()
@@ -1326,14 +1354,18 @@ impl Arrays {
                 _ => "null",
             })
             .collect();
+        a.check_stop()?;
         let bytewise = keys.iter().all(|k| !k.chars().any(|c| c >= '\u{E000}'));
-        let mut order: Vec<u32> = (0..u32::try_from(keys.len()).ok()?).collect();
+        a.check_stop()?;
+        let Ok(count) = u32::try_from(keys.len()) else { return Ok(None) };
+        let mut order: Vec<u32> = (0..count).collect();
         let cmp = |&i: &u32, &j: &u32| {
             let (x, y) = (keys[i as usize], keys[j as usize]);
             if bytewise { x.cmp(y) } else { x.encode_utf16().cmp(y.encode_utf16()) }
         };
-        a.par().sort_by(&mut order, &cmp);
-        Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect())
+        a.par().sort_by(&mut order, &cmp, &|| a.stop.is_terminating());
+        a.check_stop()?;
+        Ok(Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect()))
     }
 
     fn merge_sort<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, mut v: Vec<Value<'scope>>) -> Result<Vec<Value<'scope>>, Error> {
@@ -1392,7 +1424,7 @@ impl Arrays {
             k += 1.0;
         }
         a.work(items.len().saturating_mul(items.len().max(2).ilog2() as usize) / Self::ELEMENTS_PER_UNIT)?;
-        let plain = if f == Value::Undefined { Self::sort_plain(a, &items) } else { None };
+        let plain = if f == Value::Undefined { Self::sort_plain(a, &items)? } else { None };
         let sorted = match plain {
             Some(s) => s,
             None => Self::merge_sort(a, f, items)?,
@@ -1422,7 +1454,7 @@ impl Arrays {
             k += 1.0;
         }
         a.work(items.len().saturating_mul(items.len().max(2).ilog2() as usize) / Self::ELEMENTS_PER_UNIT)?;
-        let plain = if f == Value::Undefined { Self::sort_plain(a, &items) } else { None };
+        let plain = if f == Value::Undefined { Self::sort_plain(a, &items)? } else { None };
         let sorted = match plain {
             Some(s) => s,
             None => Self::merge_sort(a, f, items)?,

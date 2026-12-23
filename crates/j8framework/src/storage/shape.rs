@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use core::hash::BuildHasherDefault;
+use core::num::NonZeroUsize;
 
 use crate::{Handle, HandleSlot, Weak};
 use j8lockfree::{AtomicRefCell, OnceBox};
@@ -8,7 +9,7 @@ use crate::Collect;
 use rustc_hash::FxHasher;
 
 use crate::Store;
-use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Property, ScopeLocal, Slot, SmallStr, Value, ValueCell};
+use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Object, Property, ScopeLocal, Slot, SmallStr, Value, ValueCell, erase};
 
 const LINEAR: usize = 8;
 
@@ -59,19 +60,20 @@ impl<'scope> From<(Slot<'scope>, Attrs)> for Property<'scope> {
 pub type ShapeRef<'scope> = Handle<'scope, Shape<'scope>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ShapeKey(usize);
+pub struct ShapeKey(NonZeroUsize);
 
 impl ShapeKey {
+    #[inline]
     pub fn id(self) -> usize {
-        self.0
+        self.0.get()
     }
 
     pub unsafe fn shape<'a>(self) -> &'a Shape<'a> {
-        unsafe { Handle::<'a, Shape<'a>>::from_id(self.0) }.get().get()
+        unsafe { Handle::<'a, Shape<'a>>::from_id(self.id()) }.get().get()
     }
 
     pub unsafe fn handle<'scope>(self) -> ShapeRef<'scope> {
-        unsafe { Handle::from_id(self.0) }
+        unsafe { Handle::from_id(self.id()) }
     }
 }
 
@@ -87,7 +89,7 @@ unsafe impl crate::Trace for ShapeKey {
 
 impl From<ShapeRef<'_>> for ShapeKey {
     fn from(h: ShapeRef<'_>) -> Self {
-        Self(h.id())
+        Self(NonZeroUsize::new(h.id()).expect("a shape has an address"))
     }
 }
 
@@ -277,7 +279,7 @@ impl<'scope> Shape<'scope> {
 }
 
 #[derive(Collect)]
-pub struct Dict<'scope> {
+struct Dict<'scope> {
     #[collect(require_static)]
     keys: Vec<(SmallStr, Attrs)>,
     #[collect(require_static)]
@@ -300,113 +302,134 @@ impl Dict<'_> {
 
 #[repr(C)]
 #[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
-pub struct Props<'scope> {
+pub(crate) struct Cells<'scope> {
     inline: [ValueCell<'scope>; INLINE],
+    /// The properties after those, or the dictionary with all of them
     store: GcSlot<'scope, Erased>,
-    dict: GcSlot<'scope, GcCell<'scope, Dict<'scope>>>,
     shape: HandleSlot<'scope, Shape<'scope>>,
 }
 
-impl Default for Props<'_> {
+/// The properties of an object that have strings for keys: in its cells as its shape says, or in a dictionary beside it.
+#[derive(Clone, Copy)]
+pub struct Props<'a, 'scope>(pub(crate) &'a Object<'scope>);
+
+impl Default for Cells<'_> {
     fn default() -> Self {
-        Self { shape: HandleSlot::default(), store: GcSlot::default(), dict: GcSlot::default(), inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)) }
+        Self { shape: HandleSlot::default(), store: GcSlot::default(), inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)) }
     }
 }
 
-unsafe impl crate::Trace for Props<'_> {
+unsafe impl crate::Trace for Cells<'_> {
     fn trace(&self, t: &mut crate::Tracer<'_>) {
         self.shape.trace(t);
         self.store.trace(t);
-        self.dict.trace(t);
         self.inline.iter().for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
         self.shape.relocate(t);
         self.store.relocate(t);
-        self.dict.relocate(t);
         self.inline.iter_mut().for_each(|c| c.relocate(t));
     }
 }
 
-impl<'scope> Props<'scope> {
-    pub(crate) const SHAPE_OFFSET: usize = core::mem::offset_of!(Props<'static>, shape);
-    pub(crate) const STORE_OFFSET: usize = core::mem::offset_of!(Props<'static>, store);
-    pub(crate) const DICT_OFFSET: usize = core::mem::offset_of!(Props<'static>, dict);
-    pub(crate) const INLINE_OFFSET: usize = core::mem::offset_of!(Props<'static>, inline);
-    pub const INLINE: usize = INLINE;
+impl<'scope> Cells<'scope> {
+    pub(crate) const SHAPE_OFFSET: usize = core::mem::offset_of!(Cells<'static>, shape);
+    pub(crate) const STORE_OFFSET: usize = core::mem::offset_of!(Cells<'static>, store);
+    pub(crate) const INLINE_OFFSET: usize = core::mem::offset_of!(Cells<'static>, inline);
+    pub(crate) const INLINE: usize = INLINE;
 
-    pub fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
+    pub(crate) fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
         let store = (n > INLINE).then(|| Store::reserve(mc, n - INLINE).gc());
         Self { store: GcSlot::from(store), ..Self::default() }
     }
+}
 
-    fn dict_cell(&self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
-        self.dict.get().map(ScopeLocal::get)
+impl<'a, 'scope> Props<'a, 'scope> {
+    fn dict_cell(self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
+        if !self.is_dict() {
+            return None;
+        }
+        // SAFETY: that is what `with_dict` left there
+        self.0.cells().store.get().map(|g| unsafe { g.cast::<GcCell<'scope, Dict<'scope>>>() }.get())
     }
 
-    fn store(&self) -> Option<Store<'scope>> {
-        self.store.get().map(|g| unsafe { Store::from_gc(g) })
+    fn store(self) -> Option<Store<'scope>> {
+        if self.is_dict() { None } else { self.0.cells().store.get().map(|g| unsafe { Store::from_gc(g) }) }
     }
 
-    pub fn store_path(&self, i: usize) -> Option<crate::StorePath> {
+    pub fn store_path(self, i: usize) -> Option<crate::StorePath> {
         self.store()?.path(i.checked_sub(INLINE)?)
     }
 
     #[inline]
-    fn cell(&self, i: usize) -> Option<&ValueCell<'scope>> {
+    fn cell(self, i: usize) -> Option<&'a ValueCell<'scope>> {
         match i.checked_sub(INLINE) {
-            None => Some(&self.inline[i]),
+            None => Some(&self.0.cells().inline[i]),
             Some(k) => self.store()?.cell(k),
         }
     }
 
     #[inline]
-    pub(crate) fn shape_ref(&self) -> Option<&'scope Shape<'scope>> {
-        self.shape.get().map(|h| h.get().get())
+    pub(crate) fn shape_ref(self) -> Option<&'scope Shape<'scope>> {
+        self.0.cells().shape.get().map(|h| h.get().get())
     }
 
     #[inline]
-    pub fn shape_id(&self) -> Option<usize> {
-        self.shape.get().map(Handle::id)
+    pub fn shape_id(self) -> Option<usize> {
+        self.0.cells().shape.get().map(Handle::id)
     }
 
     #[inline]
-    pub fn shape(&self) -> Option<ShapeRef<'scope>> {
-        self.shape.get()
+    pub fn shape(self) -> Option<ShapeRef<'scope>> {
+        self.0.cells().shape.get()
     }
 
     #[inline]
-    pub fn is_dict(&self) -> bool {
-        self.dict.get().is_some()
+    pub fn is_dict(self) -> bool {
+        self.0.in_dict()
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         match self.dict_cell() {
             Some(d) => d.borrow().keys.len(),
             None => self.shape_ref().map_or(0, Shape::len),
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.len() == 0
     }
 
-    pub fn position(&self, key: &str) -> Option<usize> {
+    pub fn position(self, key: &str) -> Option<usize> {
         match self.dict_cell() {
             Some(d) => d.borrow().find(key),
             None => self.shape_ref()?.find(key),
         }
     }
 
-    pub fn key(&self, i: usize) -> SmallStr {
+    pub fn key(self, i: usize) -> SmallStr {
         match self.dict_cell() {
             Some(d) => d.borrow().keys[i].0.clone(),
             None => SmallStr::from(self.shape_ref().expect("a property's shape").key(i)),
         }
     }
 
-    pub fn attrs(&self, i: usize) -> Attrs {
+    /// Whether keys may be array indices, which come before the others whenever properties are listed.
+    pub fn may_have_indices(self) -> bool {
+        self.shape_ref().is_none_or(Shape::digit_keys)
+    }
+
+    /// The positions of the properties in the order they are listed in: array indices from the lowest, then the others as they were added.
+    pub fn listed(self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        if self.may_have_indices() {
+            order.sort_by_cached_key(|&i| crate::index_of_str(&self.key(i)).map_or((true, 0), |n| (false, n)));
+        }
+        order
+    }
+
+    pub fn attrs(self, i: usize) -> Attrs {
         match self.dict_cell() {
             Some(d) => d.borrow().keys[i].1,
             None => self.shape_ref().expect("a property's shape").attrs(i),
@@ -414,13 +437,13 @@ impl<'scope> Props<'scope> {
     }
 
     #[inline]
-    pub fn read_data(&self, i: usize) -> Option<Value<'scope>> {
+    pub fn read_data(self, i: usize) -> Option<Value<'scope>> {
         let v = self.cell(i)?.get();
         v.is_plain_slot().then_some(v)
     }
 
     #[inline]
-    pub fn write_data(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
+    pub fn write_data(self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
         let Some(c) = self.cell(i) else { return false };
         if c.get().as_accessor().is_some() {
             return false;
@@ -430,23 +453,23 @@ impl<'scope> Props<'scope> {
     }
 
     #[inline]
-    pub fn word(&self, i: usize) -> Option<Value<'scope>> {
-        if self.dict.get().is_some() {
+    pub fn word(self, i: usize) -> Option<Value<'scope>> {
+        if self.is_dict() {
             return None;
         }
         Some(self.cell(i).map_or(Value::Undefined, ValueCell::get))
     }
 
     #[inline]
-    pub fn same_words(&self, slots: &[(u16, Value<'scope>)]) -> bool {
-        if self.dict.get().is_some() {
+    pub fn same_words(self, slots: &[(u16, Value<'scope>)]) -> bool {
+        if self.is_dict() {
             return false;
         }
         let mut store = None;
         let mut loaded = false;
         for &(i, orig) in slots {
             let got = match usize::from(i).checked_sub(INLINE) {
-                None => self.inline[usize::from(i)].get(),
+                None => self.0.cells().inline[usize::from(i)].get(),
                 Some(k) => {
                     if !loaded {
                         store = self.store();
@@ -464,14 +487,14 @@ impl<'scope> Props<'scope> {
     }
 
     #[inline]
-    pub fn slot(&self, i: usize) -> Slot<'scope> {
+    pub fn slot(self, i: usize) -> Slot<'scope> {
         match self.dict_cell() {
             Some(d) => d.borrow().slots[i],
             None => Slot::decode(self.cell(i).map_or(Value::Undefined, ValueCell::get)),
         }
     }
 
-    pub fn get(&self, i: usize) -> Property<'scope> {
+    pub fn get(self, i: usize) -> Property<'scope> {
         if let Some(d) = self.dict_cell() {
             let d = d.borrow();
             return Property::from((d.slots[i], d.keys[i].1));
@@ -479,7 +502,7 @@ impl<'scope> Props<'scope> {
         Property::from((self.slot(i), self.attrs(i)))
     }
 
-    pub fn lookup(&self, key: &str) -> Option<(usize, Property<'scope>)> {
+    pub fn lookup(self, key: &str) -> Option<(usize, Property<'scope>)> {
         match self.dict_cell() {
             Some(d) => {
                 let d = d.borrow();
@@ -490,7 +513,7 @@ impl<'scope> Props<'scope> {
     }
 
     #[inline]
-    pub fn set_slot(&self, mc: &Mutation<'scope>, i: usize, slot: Slot<'scope>) {
+    pub fn set_slot(self, mc: &Mutation<'scope>, i: usize, slot: Slot<'scope>) {
         match self.dict_cell() {
             Some(d) => d.borrow_mut(mc).slots[i] = slot,
             None => {
@@ -501,11 +524,11 @@ impl<'scope> Props<'scope> {
         }
     }
 
-    pub fn entries(&self) -> Vec<(SmallStr, Property<'scope>)> {
+    pub fn entries(self) -> Vec<(SmallStr, Property<'scope>)> {
         (0..self.len()).map(|i| (self.key(i), self.get(i))).collect()
     }
 
-    fn to_dict(&self) -> Dict<'scope> {
+    fn to_dict(self) -> Dict<'scope> {
         let shape = self.shape_ref();
         let n = shape.map_or(0, Shape::len);
         let mut d = Dict {
@@ -517,46 +540,46 @@ impl<'scope> Props<'scope> {
         d
     }
 
-    fn with_dict(&self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
-        if self.dict.get().is_none() {
+    fn with_dict(self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
+        if !self.is_dict() {
             let d = mc.alloc(GcCell::new(mc, self.to_dict()));
-            self.dict.set(mc.gc_scope(), Some(d));
-            self.shape.set(None);
+            self.0.cells().store.set(mc.gc_scope(), Some(erase(d)));
+            self.0.enter_dict();
+            self.0.cells().shape.set(None);
             // Once in dictionary mode, only the dictionary should root property values.
-            self.store.set(mc.gc_scope(), None);
-            for cell in &self.inline {
+            for cell in &self.0.cells().inline {
                 cell.set(mc, Value::Undefined);
             }
         }
         f(&mut self.dict_cell().expect("just converted").borrow_mut(mc));
     }
 
-    fn advance(&self, mc: &Mutation<'scope>, from: Option<ShapeRef<'scope>>, to: ShapeRef<'scope>, slot: Slot<'scope>) -> bool {
+    fn advance(self, mc: &Mutation<'scope>, from: Option<ShapeRef<'scope>>, to: ShapeRef<'scope>, slot: Slot<'scope>) -> bool {
         let n = to.len() - 1;
         let v = slot.encode(mc);
         match n.checked_sub(INLINE) {
-            None => self.inline[n].set(mc, v),
+            None => self.0.cells().inline[n].set(mc, v),
             Some(k) => {
                 let cur = self.store();
                 let grown = Store::put(cur, mc, k, k, v);
                 if cur.is_none_or(|s| !ScopeLocal::ptr_eq(s.gc(), grown.gc())) {
-                    self.store.set(mc.gc_scope(), Some(grown.gc()));
+                    self.0.cells().store.set(mc.gc_scope(), Some(grown.gc()));
                 }
             }
         }
-        if self.shape.get() != from {
+        if self.0.cells().shape.get() != from {
             return false;
         }
-        self.shape.set(Some(to));
+        self.0.cells().shape.set(Some(to));
         true
     }
 
-    pub fn push(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>, wide: bool, root: impl Fn() -> Option<ShapeRef<'scope>>) {
+    pub fn push(self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>, root: impl Fn() -> Option<ShapeRef<'scope>>) {
         let attrs = Attrs::from(&prop);
         while !self.is_dict() {
             let from = self.shape();
             let to = match from {
-                Some(f) if !wide && f.len() >= MAX_FAST => break,
+                Some(f) if !self.0.is_wide() && f.len() >= MAX_FAST => break,
                 Some(f) => f.child(mc, key, attrs),
                 None => match root() {
                     Some(r) => r.child(mc, key, attrs),
@@ -579,7 +602,7 @@ impl<'scope> Props<'scope> {
         });
     }
 
-    pub fn push_to(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slot: Slot<'scope>) {
+    pub fn push_to(self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slot: Slot<'scope>) {
         loop {
             let from = self.shape();
             debug_assert_eq!(to.len(), from.map_or(0, |f| f.len()) + 1);
@@ -589,54 +612,54 @@ impl<'scope> Props<'scope> {
         }
     }
 
-    pub fn fill(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
+    pub fn fill(self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
         debug_assert!(self.shape_ref().is_none() && !self.is_dict());
         for (i, slot) in slots.into_iter().enumerate().take(to.len()) {
             let v = slot.encode(mc);
             match i.checked_sub(INLINE) {
-                None => self.inline[i].set(mc, v),
+                None => self.0.cells().inline[i].set(mc, v),
                 Some(k) => {
                     let cur = self.store();
                     let grown = Store::put(cur, mc, k, k, v);
                     if cur.is_none_or(|s| !ScopeLocal::ptr_eq(s.gc(), grown.gc())) {
-                        self.store.set(mc.gc_scope(), Some(grown.gc()));
+                        self.0.cells().store.set(mc.gc_scope(), Some(grown.gc()));
                     }
                 }
             }
         }
-        self.shape.set(Some(to));
+        self.0.cells().shape.set(Some(to));
     }
 
     /// Whether to give the object a shape of its own rather than a dictionary when a property is removed or gets other
     /// attributes: a script's globals are read through caches, which only know shapes. It costs what a dictionary's
     /// removal does, which makes its index again.
-    fn reshapes(&self, wide: bool) -> bool {
-        wide && !self.is_dict() && self.len() <= MAX_WIDE
+    fn reshapes(self) -> bool {
+        self.0.is_wide() && !self.is_dict() && self.len() <= MAX_WIDE
     }
 
     /// The object holds just `props`, under a shape no other object has: what was cached for the old one is not found again.
-    fn reshape(&self, mc: &Mutation<'scope>, props: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) {
+    fn reshape(self, mc: &Mutation<'scope>, props: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) {
         let (keys, slots): (Vec<_>, Vec<_>) = props.map(|(k, a, s)| ((k, a), s)).unzip();
         let to = Shape::rooted(mc, &keys);
-        self.shape.set(None);
+        self.0.cells().shape.set(None);
         let store = (slots.len() > INLINE).then(|| Store::reserve(mc, slots.len() - INLINE).gc());
-        self.store.set(mc.gc_scope(), store);
-        for cell in &self.inline {
+        self.0.cells().store.set(mc.gc_scope(), store);
+        for cell in &self.0.cells().inline {
             cell.set(mc, Value::Undefined);
         }
         self.fill(mc, to, slots);
     }
 
-    fn all(&self) -> Vec<(SmallStr, Attrs, Slot<'scope>)> {
+    fn all(self) -> Vec<(SmallStr, Attrs, Slot<'scope>)> {
         (0..self.len()).map(|i| (self.key(i), self.attrs(i), self.slot(i))).collect()
     }
 
-    pub fn replace(&self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>, wide: bool) {
+    pub fn replace(self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>) {
         let attrs = Attrs::from(&prop);
         if self.attrs(i) == attrs {
             return self.set_slot(mc, i, prop.slot);
         }
-        if self.reshapes(wide) {
+        if self.reshapes() {
             let mut all = self.all();
             (all[i].1, all[i].2) = (attrs, prop.slot);
             return self.reshape(mc, all.into_iter());
@@ -647,20 +670,26 @@ impl<'scope> Props<'scope> {
         });
     }
 
-    pub fn remove(&self, mc: &Mutation<'scope>, i: usize, wide: bool) {
-        if self.reshapes(wide) {
+    pub fn remove(self, mc: &Mutation<'scope>, i: usize) {
+        if self.reshapes() {
             let mut all = self.all();
             all.remove(i);
             return self.reshape(mc, all.into_iter());
         }
         self.with_dict(mc, |d| {
-            d.keys.remove(i);
+            let (key, _) = d.keys.remove(i);
             d.slots.remove(i);
-            d.reindex();
+            match &mut d.index {
+                // Nothing moved: the others are where the index says
+                Some(m) if i == d.keys.len() && i > LINEAR => {
+                    m.remove(&key);
+                }
+                _ => d.reindex(),
+            }
         });
     }
 
-    pub fn retain(&self, mc: &Mutation<'scope>, keep: impl Fn(&str) -> bool) {
+    pub fn retain(self, mc: &Mutation<'scope>, keep: impl Fn(&str) -> bool) {
         let gone: Vec<usize> = (0..self.len()).filter(|&i| !keep(&self.key(i))).collect();
         if gone.is_empty() {
             return;

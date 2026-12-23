@@ -195,7 +195,7 @@ fn start<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'sco
     let thread = thread::Builder::new()
         .name("test262-agent".into())
         .spawn(move || {
-            let platform = Capture { start: origin, lines: std::sync::Mutex::default() };
+            let platform = Capture { start: origin, lines: j8lockfree::Chain::default() };
             let host = Host { origin, reports, asynchronous, role: Role::Worker { incoming: inbox, shutdown: worker_shutdown } };
             let bootstrap = Source { text: HOST_262, file: "[agent host]" };
             let script = Source { text: &src, file: "[agent]" };

@@ -13,7 +13,7 @@ use syn::{Expr, ExprArray, Ident, ItemEnum, LitInt, LitStr};
 
 const FORMATS: [&str; 4] = ["R", "I", "B", "U"];
 const EXTENSIONS: [&str; 7] = ["Base", "J", "F", "M", "G", "V", "E"];
-const FEEDBACK: [&str; 7] = ["None", "Property", "Global", "Call", "TypeHistory", "LoopCounter", "Allocation"];
+const FEEDBACK: [&str; 8] = ["None", "Property", "Global", "Call", "TypeHistory", "Element", "LoopCounter", "Allocation"];
 const ARGS: [&str; 6] = ["none", "reg", "imm", "off", "pool", "count"];
 
 struct Spec {

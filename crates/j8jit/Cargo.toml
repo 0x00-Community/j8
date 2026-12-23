@@ -8,8 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-functable.workspace = true
-moremath = { workspace = true, features = ["std"] }
+functable = { workspace = true, features = ["std"] }
 j8bytecode.workspace = true
 j8codegen.workspace = true
 j8executor.workspace = true
@@ -17,6 +16,12 @@ j8framework.workspace = true
 j8graph.workspace = true
 j8ir.workspace = true
 j8lockfree.workspace = true
+
+# The architectures it generates code for, instead of the one this is built for
+[features]
+arch-x86 = ["j8codegen/arch-x86"]
+arch-arm = ["j8codegen/arch-arm"]
+arch-riscv = ["j8codegen/arch-riscv"]
 
 [lints]
 workspace = true

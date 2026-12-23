@@ -50,8 +50,14 @@ platform = ["dep:j8platform"]
 taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
-# j8::jit: the speculative JIT, bytecode ⇒ machine code (x86-64 Unix and Windows, AArch64 Linux)
+# j8::jit: the speculative JIT, bytecode ⇒ machine code of the architecture this is built for, unless some are named below
 jit = ["executor", "dep:j8jit"]
+# x86-64 (Unix and Windows)
+arch-x86 = ["j8jit?/arch-x86"]
+# AArch64
+arch-arm = ["j8jit?/arch-arm"]
+# RV64GC
+arch-riscv = ["j8jit?/arch-riscv"]
 # j8::Json<T>: Rust values crossing as JSON-shaped data through serde
 json = ["j8binding/json"]
 # j8::napi: Node-API (the C interface native addons link against)
@@ -89,6 +95,10 @@ name = "wasmjsapi"
 path = "tests/wasmjsapi.rs"
 harness = false
 
+[[test]]
+name = "long_work"
+path = "tests/long_work.rs"
+
 # every j8 crate at the workspace version, required exactly (`=X.Y.Z`) by the others
 [[test]]
 name = "versions"
@@ -125,6 +135,10 @@ path = "tests/interrupt.rs"
 [[test]]
 name = "heap_limit"
 path = "tests/heap_limit.rs"
+
+[[test]]
+name = "bound_names"
+path = "tests/bound_names.rs"
 
 [[test]]
 name = "big_objects"
@@ -168,6 +182,21 @@ required-features = ["jit"]
 [[test]]
 name = "wasm_stop"
 path = "tests/wasm_stop.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_collect"
+path = "tests/jit_collect.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_context"
+path = "tests/jit_context.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_elements"
+path = "tests/jit_elements.rs"
 required-features = ["jit"]
 
 [[test]]
@@ -241,6 +270,11 @@ path = "tests/jit_regexp.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_retype"
+path = "tests/jit_retype.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "string_fast"
 path = "tests/string_fast.rs"
 
@@ -261,6 +295,11 @@ required-features = ["jit"]
 [[test]]
 name = "param_tdz"
 path = "tests/param_tdz.rs"
+
+[[test]]
+name = "quick_ops"
+path = "tests/quick_ops.rs"
+required-features = ["jit"]
 
 [[test]]
 name = "references"
@@ -292,7 +331,7 @@ j8jit = { version = "=0.7.1", path = "crates/j8jit" }
 j8ir = { version = "=0.7.1", path = "crates/j8ir" }
 j8graph = { version = "=0.7.1", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.1", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.22", default-features = false, features = ["dialect-aarch64", "dialect-x86"] }
+mliruno = { version = "=0.3.23", default-features = false }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
@@ -300,11 +339,10 @@ dunce = "1"
 j8macros = { version = "=0.7.1", path = "crates/j8macros" }
 j8binding = { version = "=0.7.1", path = "crates/j8binding" }
 j8napi = { version = "=0.7.1", path = "crates/j8napi" }
-moremath = { version = "=0.2.14", default-features = false }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
-paragc = "0.7.5"
-functable = { version = "=0.3.1", default-features = false }
+paragc = "0.8.5"
+functable = { version = "=0.3.2", default-features = false }
 j8lockfree = { version = "=0.7.1", path = "crates/j8lockfree" }
 j8taskqueue = { version = "=0.7.1", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
@@ -337,7 +375,8 @@ icu_experimental = { version = "~0.7", default-features = false, features = ["co
 icu_provider = { version = "~2.4", default-features = false, features = ["sync"] }
 fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
 writeable = { version = "~0.6", default-features = false }
-jiff = { version = "~1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "~1.0", default-features = false, features = ["alloc"] }
+jiff-tzdb = "~1.0"
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 
 [workspace.lints.clippy]
@@ -384,6 +423,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Most of the time a script with many live objects takes in a debug build is the collector's: tests/extreme.rs has three million. Its assertions stay
+[profile.dev.package.paragc]
+opt-level = 2
+debug = false
+debug-assertions = true
+overflow-checks = true
+
 # Matching in a debug build takes minutes on the texts of tests/big_objects.rs
 [profile.dev.package.regex-automata]
 opt-level = 2
@@ -400,3 +446,29 @@ path = "tests/weak.rs"
 [[test]]
 name = "collections"
 path = "tests/collections.rs"
+
+[[test]]
+name = "object_parts"
+path = "tests/object_parts.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "array_holes"
+path = "tests/array_holes.rs"
+
+[[test]]
+name = "poly_cache"
+path = "tests/poly_cache.rs"
+
+[[test]]
+name = "named_length"
+path = "tests/named_length.rs"
+
+[[test]]
+name = "direct_calls"
+path = "tests/direct_calls.rs"
+
+[[test]]
+name = "jit_literals"
+path = "tests/jit_literals.rs"
+required-features = ["jit"]

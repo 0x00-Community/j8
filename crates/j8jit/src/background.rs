@@ -5,21 +5,28 @@
 //! lies between, by far the most of the time, needs only the graph and some addresses.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
-use std::sync::Mutex;
-use std::sync::mpsc;
+use core::sync::atomic::{AtomicBool, Ordering, fence};
+use std::thread::Thread;
 
-use functable::Executor;
-use j8codegen::NativeBackend;
-use j8lockfree::{Oneshot, Receiver};
-use moremath::ThreadMulti;
+use functable::{Executor, MultiThreadExecutor};
+use j8codegen::{Isa, NativeBackend};
+use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
 
 /// Compiles one thing after another.
 #[derive(Default)]
 pub struct Worker {
+    isa: Option<Isa>,
     backend: Option<NativeBackend>,
     done: usize,
+}
+
+impl From<Isa> for Worker {
+    fn from(isa: Isa) -> Self {
+        Self { isa: Some(isa), ..Self::default() }
+    }
 }
 
 impl Worker {
@@ -28,18 +35,29 @@ impl Worker {
 
     pub fn run<T>(&mut self, job: impl FnOnce(&NativeBackend) -> T) -> T {
         if self.done == Self::RENEW {
-            *self = Self::default();
+            self.renew();
         }
         self.done += 1;
-        job(self.backend.get_or_insert_with(NativeBackend::default))
+        job(self.backend.get_or_insert_with(|| self.isa.get_or_insert_with(Isa::default).backend()))
     }
 
-    /// Runs what `jobs` gives until nobody can send any more.
-    fn serve(mut self, jobs: &Mutex<mpsc::Receiver<Job>>) {
+    fn renew(&mut self) {
+        self.backend = None;
+        self.done = 0;
+    }
+
+    /// Runs the jobs of `desk` until it is closed and none is left; sleeps while there is none.
+    fn serve(mut self, desk: &Desk) {
+        desk.workers.push(std::thread::current());
+        // Either this thread sees what came before it was listed, or who brought it sees this thread.
+        fence(Ordering::SeqCst);
         loop {
-            let Ok(next) = jobs.lock().map(|j| j.recv()) else { return };
-            let Ok(job) = next else { return };
-            job(&mut self);
+            let closed = desk.closed.load(Ordering::Acquire);
+            match desk.jobs.pop() {
+                Some(job) => job(&mut self),
+                None if closed => return,
+                None => std::thread::park(),
+            }
         }
     }
 }
@@ -49,39 +67,73 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 /// Where the result of a job appears: `None` when the compiler panicked.
 pub type Answer<T> = Receiver<Option<T>>;
 
+/// Where jobs lie until a thread takes them. Nothing here locks: a thread without a job sleeps, and every new job wakes the threads.
+#[derive(Default)]
+struct Desk {
+    jobs: Fifo<Job>,
+    workers: SegVec<Thread>,
+    closed: AtomicBool,
+}
+
+impl Desk {
+    fn wake(&self) {
+        fence(Ordering::SeqCst);
+        self.workers.iter().for_each(Thread::unpark);
+    }
+}
+
 /// The threads that compile.
-pub struct Background(mpsc::Sender<Job>);
+pub struct Background(Arc<Desk>);
 
 impl Background {
     /// The most threads that compile at once.
     const THREADS: usize = 4;
     const STACK: usize = 256 << 20;
 
-    /// Starts the threads: half of the processor's, at most `THREADS`. They end once this is dropped, each after the job it
-    /// is at; nobody waits for them.
+    /// Starts the threads: half of the processor's, at most `THREADS`. They end once this is dropped and
+    /// the jobs are done; nobody waits for them.
     pub fn start() -> Option<Self> {
         let half = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
         let n = NonZeroUsize::new(half.clamp(1, Self::THREADS))?;
-        let (send, receive) = mpsc::channel::<Job>();
+        let desk = Arc::new(Desk::default());
+        let theirs = Arc::clone(&desk);
         let serve = move || {
-            let jobs = Mutex::new(receive);
-            ThreadMulti::from(n).execute((0..n.get()).map(|_| || Worker::default().serve(&jobs)).collect());
+            let desk = &*theirs;
+            let isa = Isa::default();
+            let serve = |worker: Worker| move || worker.serve(desk);
+            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone().into())).collect());
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
-        Some(Self(send))
+        Some(Self(desk))
     }
 
     /// Has `job` run; `None` when no thread is left to.
     pub fn submit<T: Send + 'static>(&self, job: impl FnOnce(&NativeBackend) -> T + Send + 'static) -> Option<Answer<T>> {
+        // The threads hold the desk as long as one of them is there.
+        if Arc::strong_count(&self.0) == 1 {
+            return None;
+        }
         let (send, answer) = Oneshot::new();
         let job: Job = Box::new(move |worker| {
             let made = std::panic::catch_unwind(AssertUnwindSafe(|| worker.run(job))).ok();
             if made.is_none() {
-                *worker = Worker::default();
+                worker.renew();
             }
             send.send(made);
         });
-        self.0.send(job).ok()?;
+        self.0.jobs.push(job);
+        self.0.wake();
         Some(answer)
     }
 }
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.wake();
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/background.rs"]
+mod tests;

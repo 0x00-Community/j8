@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
+use j8framework::{Callback, Closure, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
-pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
+use crate::ic::Ic;
+pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
 use crate::{Budget, Executor, Frame, Loaded, LoadedRef, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
@@ -27,6 +28,12 @@ pub trait Tier {
     /// The running frame took the back edge of the loop instruction `at` and the loop is hot: continue it in
     /// compiled code from the loop's header, or decline.
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered;
+
+    /// `callee`, which a native will call again and again with `this`, ready to be run as machine code without a frame of the
+    /// interpreter; `None` when it never is.
+    fn callback<'scope>(&self, _exe: &Executor<'_>, _a: &mut Scope<'scope, '_>, _callee: Value<'scope>, _this: Value<'scope>) -> Option<Callback<'scope>> {
+        None
+    }
 
     /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
     /// be.
@@ -47,6 +54,8 @@ pub enum Compiled<T> {
 /// What the tier did with a frame.
 #[derive(Debug)]
 pub enum Tiered {
+    /// Not ready: the interpreter goes on and asks again after `Executor::PATIENCE` calls and rounds.
+    Later,
     /// Nothing: the interpreter goes on.
     Interpret,
     /// It ran: the frames to continue are on the stack (see `Entry::returned` and `Entry::resume`).
@@ -118,26 +127,75 @@ impl<'e> Function<'e> {
         (ops.contains(&op) && i != NO_IC).then_some(i as usize)
     }
 
+    /// Machine code met what it did not expect: the interpreter records again what the function's instructions see.
+    pub fn relearn(self) {
+        if let Some(p) = self.0.prepared.get() {
+            p.relearn();
+        }
+    }
+
     const PROPERTY: [Op; 5] = [Op::GetNamed, Op::SetNamed, Op::SetNamedSloppy, Op::DefineNamed, Op::CallNamed];
 
     const GLOBAL: [Op; 5] = [Op::LoadGlobal, Op::LoadGlobalTypeof, Op::StoreGlobal, Op::StoreGlobalSloppy, Op::CallGlobal];
 
+    fn property_ic(self, pc: usize) -> Option<&'e Ic> {
+        self.0.prepared.get()?.ics.get(self.feedback_of(pc, &Self::PROPERTY)?)
+    }
+
+    /// Loads the name constant `k` of `obj` as the instruction `pc` does, through its cache.
+    pub fn get_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize) -> Result<Value<'scope>, Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::get_named(a, ic, obj, self.name(k)),
+            None => a.get_named(obj, self.name(k)),
+        }
+    }
+
+    /// Assigns the name constant `k` of `obj` as the instruction `pc` does, through its cache.
+    pub fn set_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::set_named(a, ic, obj, self.name(k), v, strict),
+            None => a.put_named(obj, self.name(k), v, strict),
+        }
+    }
+
+    /// Defines the name constant `k` on `o` as the instruction `pc` does, through its cache.
+    pub fn define_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, o: JsObject<'scope>, k: usize, v: Value<'scope>) -> Result<(), Error> {
+        match self.property_ic(pc) {
+            Some(ic) => Executor::define_named(a, ic, o, self.name(k), v),
+            None => a.define(o, self.name(k), Property::data(v)),
+        }
+    }
+
     /// The property feedback of the named access at `pc`: a named load or store, or the method load of a named call.
     pub fn property(self, pc: usize) -> Option<PropertyFeedback> {
-        let i = self.feedback_of(pc, &Self::PROPERTY)?;
-        self.0.prepared.get()?.ics.get(i)?.feedback()
+        self.property_ic(pc)?.feedback()
     }
 
     /// The feedback of a named load at `pc` from a string.
     pub fn string_property(self, pc: usize) -> Option<StringFeedback> {
-        let i = self.feedback_of(pc, &Self::PROPERTY)?;
-        self.0.prepared.get()?.ics.get(i)?.string_feedback()
+        self.property_ic(pc)?.string_feedback()
     }
 
     /// The global feedback of the global access at `pc`.
     pub fn global(self, pc: usize) -> Option<GlobalFeedback> {
         let i = self.feedback_of(pc, &Self::GLOBAL)?;
         self.0.prepared.get()?.globals.get(i)?.feedback()
+    }
+
+    const KEYED: [Op; 3] = [Op::GetKeyed, Op::SetKeyed, Op::SetKeyedSloppy];
+
+    /// What the keyed access at `pc` has seen (`Elements` bits).
+    pub fn elements(self, pc: usize) -> u8 {
+        self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)).map_or(0, TypeHistory::seen)
+    }
+
+    /// Records for the keyed access at `pc`, which machine code runs, what it is of.
+    #[cold]
+    #[inline(never)]
+    pub fn record_element(self, pc: usize, target: Value<'_>, key: Value<'_>) {
+        if let Some(t) = self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)) {
+            t.record(Elements::of(target, key));
+        }
     }
 
     /// The operand and result types the arithmetic or compare instruction at `pc` has seen (`TypeHistory` bits), 0
@@ -395,10 +453,10 @@ impl Executor<'_> {
         if let Some(v) = throw
             && !Self::unwind(&mut st, v)
         {
-            self.recycle(a, st);
+            self.recycle(a, &mut st);
             return Err(a.throw_value(v));
         }
-        self.run_frame(a, st, level)
+        self.run_frame(a, &mut st, level)
     }
 
     /// Runs `f` as a raw frame: machine code may hold values a collection would not see while a native it calls
@@ -406,6 +464,17 @@ impl Executor<'_> {
     pub fn jit_raw<R>(&self, stop: &j8framework::Termination, f: impl FnOnce() -> R) -> R {
         let _raw = self.raw_frame(stop);
         f()
+    }
+
+    /// Runs machine code of `f` that a native calls: one call deeper, and as a raw frame (`jit_raw`).
+    #[inline]
+    pub fn jit_call<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, f: FuncId, run: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> Result<R, Error> {
+        let level = self.deeper(a)?;
+        a.check_stack()?;
+        a.profiler.enter(f);
+        let _depth = self.at_depth(level);
+        let _raw = self.raw_frame(a.stop);
+        Ok(run(a))
     }
 
     pub fn jit_function(&self, f: FuncId) -> Function<'_> {
@@ -439,6 +508,14 @@ impl Executor<'_> {
         Self::regexp_literal(a, self.function(f), k, bits)
     }
 
+    pub fn jit_array_literal<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, k: usize) -> Result<Value<'scope>, Error> {
+        Self::array_literal(a, self.function(f), k)
+    }
+
+    pub fn jit_define_keyed<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
+        Self::define_literal(a, target, key, v, named)
+    }
+
     pub fn jit_constant<'scope>(&self, a: &Scope<'scope, '_>, f: FuncId, k: usize) -> Value<'scope> {
         Self::pool_value(a, self.function(f), k)
     }
@@ -462,6 +539,9 @@ impl Executor<'_> {
 }
 
 impl Executor<'_> {
+    /// How many calls and rounds of loops go by before the tier is asked again for what was not ready: asking costs more than a round.
+    pub const PATIENCE: u32 = 32;
+
     /// The running frame was just entered: lets the tier run it once its function is hot.
     #[inline(never)]
     pub(crate) fn tier_enter<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<bool, Error> {
@@ -484,6 +564,10 @@ impl Executor<'_> {
         budget.poll_soon();
         match r {
             Tiered::Interpret => Ok(false),
+            Tiered::Later => {
+                l.calls.set(n.saturating_sub(Self::PATIENCE));
+                Ok(false)
+            }
             Tiered::Resumed => Ok(true),
             Tiered::Threw(e) => Err(e),
         }
@@ -502,7 +586,17 @@ impl Executor<'_> {
         drop(raw);
         budget.poll_soon();
         match r {
-            Tiered::Interpret => Ok(false),
+            Tiered::Interpret => {
+                // Asking costs as much as a round: once more only after as many as it took to ask first
+                let l: &Loaded = unsafe { st.f().loaded.get() };
+                l.prepared().loop_counter(at).set(0);
+                Ok(false)
+            }
+            Tiered::Later => {
+                let l: &Loaded = unsafe { st.f().loaded.get() };
+                l.prepared().loop_counter(at).set(count.saturating_sub(Self::PATIENCE));
+                Ok(false)
+            }
             Tiered::Resumed => Ok(true),
             Tiered::Threw(e) => Err(e),
         }

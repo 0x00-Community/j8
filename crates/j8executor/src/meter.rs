@@ -6,15 +6,13 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use j8framework::Termination;
+use j8framework::paragc::SuUsage;
 
 use crate::Executor;
 use crate::event_loop::Bell;
 
 /// Instructions of bytecode, or work of builtins worth as many, in one compute unit.
 const WORK_PER_CU: i64 = 1_000_000;
-
-/// Bytes in one storage unit.
-const BYTES_PER_SU: usize = 128 << 10;
 
 /// Decides what becomes of code whose compute units run out.
 pub trait Meter {
@@ -28,8 +26,8 @@ pub trait Meter {
 pub struct Usage {
     /// The units left, rounded down: below zero for code that has run past its last one.
     pub cu: i64,
-    /// The storage units in use, rounded up.
-    pub su_current: usize,
+    /// The storage units the heap holds, and what its objects take of them.
+    pub su: SuUsage,
     /// Whether [`Verdict::Pause`] can be carried out now: not inside a call from native code, such as the callback of a sort.
     pub pausable: bool,
 }
@@ -130,7 +128,7 @@ impl<'p> Metering<'p> {
     }
 
     /// Asks the host when it is time to, with `owed` used and not paid for besides what is open. True when the code is to pause.
-    pub(crate) fn check(&self, stop: &Termination, heap_used: impl FnOnce() -> usize, owed: usize, pausable: bool) -> bool {
+    pub(crate) fn check(&self, stop: &Termination, su: impl FnOnce() -> SuUsage, owed: usize, pausable: bool) -> bool {
         let Some(bell) = self.bell.upgrade() else { return false };
         let units = bell.units();
         let changes = units.changes.load(Ordering::SeqCst);
@@ -144,7 +142,7 @@ impl<'p> Metering<'p> {
             return false;
         }
         self.ask_at.set(if left > 0 { 0 } else { left.saturating_sub(WORK_PER_CU) });
-        let usage = Usage { cu: left.div_euclid(WORK_PER_CU), su_current: heap_used().div_ceil(BYTES_PER_SU), pausable };
+        let usage = Usage { cu: left.div_euclid(WORK_PER_CU), su: su(), pausable };
         match self.host.borrow_mut().reached(&usage) {
             Verdict::Pause if pausable => {
                 units.paused.store(true, Ordering::SeqCst);
@@ -180,6 +178,6 @@ impl<'p> Executor<'p> {
 
     /// Whether the next slice has to wait for units, by the host's word.
     pub(crate) fn has_to_wait(&self, isolate: &j8framework::Isolate<'p>) -> bool {
-        self.meter.as_ref().is_some_and(|m| m.check(&isolate.handle().0, || isolate.heap_used(), 0, true))
+        self.meter.as_ref().is_some_and(|m| m.check(&isolate.handle().0, || isolate.su_current(), 0, true))
     }
 }

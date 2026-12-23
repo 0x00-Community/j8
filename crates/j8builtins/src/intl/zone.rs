@@ -1,9 +1,15 @@
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+
+use j8framework::{Scope, Static};
 
 use icu_time::TimeZone as ZoneId;
 
 const UTC: &str = "UTC";
+/// The name of a zone nobody knows, which is as UTC.
+const UNKNOWN: &str = "Etc/Unknown";
 const SECONDS_PER_MINUTE: i32 = 60;
 const MINUTES_PER_HOUR: i32 = 60;
 const HOURS_MAX: i32 = 23;
@@ -13,6 +19,27 @@ pub(crate) enum Zone {
     Utc,
     Offset(i32),
     Named(String, jiff::tz::TimeZone),
+}
+
+/// The zones a context has read, which takes microseconds each.
+#[derive(Clone, Default)]
+struct Zones {
+    /// The name the platform gave last, and its zone.
+    local: Option<(String, Zone)>,
+    /// By the names they have in the data, so there are only so many.
+    read: BTreeMap<&'static str, jiff::tz::TimeZone>,
+}
+
+impl Zones {
+    fn of<'scope>(a: &Scope<'scope, '_>) -> Option<&'scope Self> {
+        a.context.zones.get().0.as_ref()?.downcast_ref()
+    }
+
+    fn update(a: &Scope<'_, '_>, f: impl FnOnce(&mut Self)) {
+        let mut zones = Self::of(a).cloned().unwrap_or_default();
+        f(&mut zones);
+        a.context.zones.set(a.mc, Static(Some(Box::new(zones))));
+    }
 }
 
 impl Zone {
@@ -35,7 +62,7 @@ impl Zone {
         (hours <= HOURS_MAX && minutes < MINUTES_PER_HOUR).then_some(sign * (hours * MINUTES_PER_HOUR + minutes))
     }
 
-    pub(crate) fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(a: &Scope<'_, '_>, name: &str) -> Option<Self> {
         if let Some(m) = Self::offset_minutes(name) {
             return Some(Self::Offset(m));
         }
@@ -45,21 +72,41 @@ impl Zone {
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-+".contains(&b)) {
             return None;
         }
-        let tz = jiff::tz::db().get(name).ok()?;
-        let canonical = tz.iana_name().map_or_else(|| String::from(name), String::from);
-        Some(Self::Named(canonical, tz))
+        if name.eq_ignore_ascii_case(UNKNOWN) {
+            return Some(Self::Named(String::from(name), jiff::tz::TimeZone::unknown()));
+        }
+        // Not through the database of `jiff`, which keeps what it has read behind a lock
+        let (canonical, data) = jiff_tzdb::get(name)?;
+        let known = Zones::of(a).and_then(|z| z.read.get(canonical)).cloned();
+        let zone = match known {
+            Some(z) => z,
+            None => {
+                let z = jiff::tz::TimeZone::tzif(canonical, data).ok()?;
+                Zones::update(a, |zones| drop(zones.read.insert(canonical, z.clone())));
+                z
+            }
+        };
+        Some(Self::Named(String::from(canonical), zone))
     }
 
     pub(crate) fn names() -> alloc::vec::Vec<String> {
-        let mut names: alloc::vec::Vec<String> = jiff::tz::db().available().map(|n| String::from(n.as_str())).filter(|n| n != "Factory").collect();
+        let mut names: alloc::vec::Vec<String> = jiff_tzdb::available().map(String::from).filter(|n| n != "Factory").collect();
         names.push(String::from(UTC));
         names.sort();
         names.dedup();
         names
     }
 
-    pub(crate) fn host(platform_zone: Option<String>) -> Self {
-        platform_zone.and_then(|z| Self::parse(&z)).unwrap_or(Self::Utc)
+    /// The zone the platform names: it is asked each time, as it may move to another; UTC if it names none that is known.
+    pub(crate) fn local<'scope>(a: &Scope<'scope, '_>) -> &'scope Self {
+        let Some(name) = a.platform.time_zone() else { return &Self::Utc };
+        let local = || Zones::of(a)?.local.as_ref();
+        if let Some((_, zone)) = local().filter(|(n, _)| *n == name) {
+            return zone;
+        }
+        let zone = Self::parse(a, &name).unwrap_or(Self::Utc);
+        Zones::update(a, |zones| zones.local = Some((name, zone)));
+        local().map_or(&Self::Utc, |(_, zone)| zone)
     }
 
     pub(crate) fn identifier(&self) -> String {

@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use j8::frame::{CreateParams, Isolate, ScriptKind, Source, Value};
 use j8builtins::Builtins;
 use j8executor::{Action, Breakpoint, Debugger, EventLoop, EventLoopSet, Executor, PauseOnExceptions, Paused, Reason, ScopeKind};
+use j8lockfree::{Chain, Fifo};
 use j8platform::DefaultPlatform;
 
 const SCRIPT: &str = "function add(a, b) {
@@ -22,23 +22,28 @@ main();
 ";
 
 #[derive(Default)]
-struct Log {
-    actions: VecDeque<Action>,
-    evaluate: VecDeque<&'static str>,
-    pauses: Vec<String>,
+struct Recorder {
+    actions: Fifo<Action>,
+    evaluate: Fifo<&'static str>,
+    pauses: Chain<String>,
 }
-
-#[derive(Default)]
-struct Recorder(Mutex<Log>);
 
 impl Recorder {
     fn with(actions: &[Action], evaluate: &[&'static str]) -> Self {
-        let log = Log { actions: actions.iter().copied().collect(), evaluate: evaluate.iter().copied().collect(), pauses: Vec::new() };
-        Self(Mutex::new(log))
+        let recorder = Self::default();
+        for &action in actions {
+            recorder.actions.push(action);
+        }
+        for expr in evaluate {
+            recorder.evaluate.push(expr);
+        }
+        recorder
     }
 
     fn pauses(&self) -> Vec<String> {
-        self.0.lock().expect("not poisoned").pauses.clone()
+        let mut pauses: Vec<String> = self.pauses.iter().cloned().collect();
+        pauses.reverse();
+        pauses
     }
 }
 
@@ -48,10 +53,7 @@ fn text<'s>(p: &mut Paused<'_, 's, '_, '_>, v: Value<'s>) -> String {
 
 impl Debugger for Recorder {
     fn paused(&self, p: &mut Paused<'_, '_, '_, '_>) -> Action {
-        let (action, expr) = {
-            let mut log = self.0.lock().expect("not poisoned");
-            (log.actions.pop_front().unwrap_or(Action::Continue), log.evaluate.pop_front())
-        };
+        let (action, expr) = (self.actions.pop().unwrap_or(Action::Continue), self.evaluate.pop());
         let reason = match p.reason().clone() {
             Reason::Breakpoint(ids) => format!("breakpoint {}", ids.len()),
             Reason::Step => String::from("step"),
@@ -70,7 +72,7 @@ impl Debugger for Recorder {
             Err(_) => String::from("threw"),
         });
         let line = format!("{reason} | {}:{} | {} | {} | {}", top.function, top.line, frames.len(), locals.unwrap_or_default(), evaluated.unwrap_or_default());
-        self.0.lock().expect("not poisoned").pauses.push(line);
+        self.pauses.push(line);
         action
     }
 }
@@ -215,19 +217,16 @@ fn an_interrupt_pauses_a_busy_loop() {
         let script = "var spin = true, end = Date.now() + 20000;\nvar turns = 0;\nwhile (spin && Date.now() < end) {\n  turns++;\n}\nturns > 0;\n";
         let ticket = js.submit(&Source { text: script, file: "spin.js" }, ScriptKind::Classic);
         let handle = js.handle();
-        let finished = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (finished, watch) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|threads| {
-            let watch = std::sync::Arc::clone(&finished);
             let watched = handle.clone();
             // the test fails instead of hanging: the JS thread is stopped 30 s in, whatever state it is in
             let watchdog = threads.spawn(move || {
-                let (done, changed) = &*watch;
-                let (done, timeout) = changed.wait_timeout_while(done.lock().unwrap(), Duration::from_secs(30), |d| !*d).unwrap();
-                if timeout.timed_out() && !*done {
+                let late = watch.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout);
+                if late {
                     watched.terminate();
-                    return true;
                 }
-                false
+                late
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut armed = None;
@@ -253,11 +252,7 @@ fn an_interrupt_pauses_a_busy_loop() {
                 handle.terminate();
             }
             let result = js.wait(ticket).map_or_else(|e| format!("not finished: {e:?}"), |g| answer(&js, &g));
-            {
-                let (done, changed) = &*finished;
-                *done.lock().unwrap() = true;
-                changed.notify_all();
-            }
+            drop(finished);
             if watchdog.join().unwrap_or(false) {
                 tries.push("stopped by the 30 s watchdog".to_owned());
             }

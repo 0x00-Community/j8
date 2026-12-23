@@ -3,7 +3,8 @@
 //! Registers are read and written through the running frame's `base`. A call's window is the caller's topmost live
 //! registers; the callee's frame starts at the window, and its result goes to the register the instruction names.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
+use core::cell::Cell;
 
 use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
@@ -11,16 +12,20 @@ use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, Er
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic};
 
+#[cfg(tail_calls)]
+mod quick;
+
 /// The kinds `istype` tests, by its immediate.
 const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
 
 impl Executor<'_> {
     /// Runs one instruction of the running frame, operation `OP`; `f.insn` is its index and `f.pc` the next one.
-    /// Monomorphised per operation (see [`HANDLERS`]): the `match` below folds to the one arm, and the operation's
-    /// spec is a constant. `RECORD`: the instruction records its type history.
-    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
-    #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
-    #[inline(always)]
+    /// Monomorphised per operation (see [`HANDLERS`]): each `match` below folds to one arm or to None, and the operation's
+    /// spec is a constant. The arms are in several functions because code recurses through many of them (a getter, a
+    /// `valueOf`, a callback), and a build that does not optimize gives a function room for every arm it has.
+    /// `RECORD`: the instruction records its type history.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn step_op<'scope, const OP: u16, const RECORD: bool>(
         &self,
         a: &mut Scope<'scope, '_>,
@@ -30,33 +35,60 @@ impl Executor<'_> {
         w: Insn,
         budget: &mut Budget<'_>,
     ) -> Result<Flow<'scope>, Error> {
+        let history = RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory) };
+        let before = if history { Some(Self::record_operands::<OP>(st, prepared, w)) } else { None };
+        let at = st.f().insn;
+        if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::Element) } {
+            let f = st.f();
+            prepared.type_history(at).record(ic::Elements::of(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]));
+        }
+        if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory | FeedbackKind::Element) } && prepared.type_history(at).settled() {
+            Step::settle(prepared, at, self.debug.is_none());
+        }
+        let flow = if let Some(flow) = self.step_value::<OP>(a, st, loaded, w)? {
+            flow
+        } else if let Some(flow) = self.step_branch::<OP>(a, st, loaded, prepared, w, budget)? {
+            flow
+        } else if let Some(flow) = self.step_object::<OP>(a, st, loaded, prepared, w)? {
+            flow
+        } else if let Some(flow) = self.step_scope::<OP>(a, st, loaded, prepared, w)? {
+            flow
+        } else if let Some(flow) = self.step_construct::<OP>(a, st, prepared, w, budget)? {
+            flow
+        } else if let Some(flow) = self.step_other::<OP>(a, st, loaded, w)? {
+            flow
+        } else {
+            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", const { Self::op_of(OP) }.spec().mnemonic())));
+        };
+        if let Some(operands) = before
+            && const { !matches!(Self::op_of(OP).spec().fmt(), Fmt::B) }
+        {
+            let f = st.f();
+            prepared.type_history(f.insn).record_result(operands, st.regs[f.base + usize::from(w.d())]);
+        }
+        Ok(flow)
+    }
+
+    /// The type history (Discussion #153, 6a) before the instruction: the types of its operands.
+    #[inline]
+    fn record_operands<const OP: u16>(st: &State<'_>, prepared: &ExecutionData, w: Insn) -> u8 {
+        let f = st.f();
+        // `B` names `a, b, off`; the others `d, a, b`
+        let [p, q, r] = const { Self::op_of(OP).spec().args() };
+        let (first, second) = if const { matches!(Self::op_of(OP).spec().fmt(), Fmt::B) } { (p, q) } else { (q, r) };
+        let reg = |arg: Arg, i: u16| if arg == Arg::Reg { ic::TypeHistory::of(st.regs[f.base + usize::from(i)]) } else { 0 };
+        let operands = reg(first, w.a()) | reg(second, w.b());
+        prepared.type_history(f.insn).record(operands);
+        operands
+    }
+
+    /// Constants, arithmetic, comparisons, conversions.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_value<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
         let op = const { Self::op_of(OP) };
         let f = *st.f();
-        let base = f.base;
-        let (d, x, y) = (base + usize::from(w.d()), base + usize::from(w.a()), base + usize::from(w.b()));
-        let k = usize::from(w.b());
-        let jump = |st: &mut State<'scope>, off: i64| {
-            let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + off;
-            st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
-        };
-        // The type history (Discussion #153, 6a): the operand types now, the result type after the instruction.
-        let history = RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory) };
-        let branchy = const { matches!(Self::op_of(OP).spec().fmt(), Fmt::B) };
-        let mut operands = 0;
-        if history {
-            // `B` names `a, b, off`; the others `d, a, b`.
-            let [p, q, r] = const { Self::op_of(OP).spec().args() };
-            let (first, second) = if branchy { (p, q) } else { (q, r) };
-            let reg = |arg: Arg, i: usize| if arg == Arg::Reg { ic::TypeHistory::of(st.regs[i]) } else { 0 };
-            operands = reg(first, x) | reg(second, y);
-            prepared.type_history(f.insn).record(operands);
-        }
-        let branch = |st: &mut State<'scope>, take: bool| {
-            if take {
-                let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + i64::from(w.off());
-                st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
-            }
-        };
+        let (d, x, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()), f.base + usize::from(w.b()));
         match op {
             // ---- moves and constants ----
             Op::Mov => st.regs[d] = st.regs[x],
@@ -110,6 +142,69 @@ impl Executor<'_> {
             Op::Sle => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::Le, st.regs[x], st.regs[y])?),
             Op::Sgt => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::Gt, st.regs[x], st.regs[y])?),
             Op::Sge => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::Ge, st.regs[x], st.regs[y])?),
+            // ---- operators with JS semantics only ----
+            Op::TypeOf => st.regs[d] = a.unary(UnaryOp::Typeof, st.regs[x])?,
+            Op::TestTypeOf => {
+                let t = a.type_of(st.regs[x]);
+                st.regs[d] = Value::Bool(TYPE_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
+            }
+            Op::TestNull => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Null)),
+            Op::TestUndefined => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Undefined)),
+            Op::TestUndetectable => st.regs[d] = Value::Bool(st.regs[x].is_nullish()),
+            Op::ToBoolean => st.regs[d] = Value::Bool(a.to_boolean(st.regs[x])),
+            Op::LogicalNot => st.regs[d] = Value::Bool(!a.to_boolean(st.regs[x])),
+            Op::ToNumber => {
+                let v = st.regs[x];
+                st.regs[d] = if v.is_number() { v } else { a.to_number(v)?.into() };
+            }
+            Op::ToNumeric => {
+                let v = st.regs[x];
+                st.regs[d] = if v.is_number() {
+                    v
+                } else {
+                    match a.to_numeric(v)? {
+                        j8framework::Numeric::Number(n) => n.into(),
+                        j8framework::Numeric::BigInt(b) => Value::BigInt(b),
+                    }
+                };
+            }
+            Op::ToString => st.regs[d] = a.to_string(st.regs[x])?.into(),
+            Op::ToName => {
+                let v = st.regs[x];
+                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.property_key(v)?.into() };
+            }
+            Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
+            _ => return Ok(None),
+        }
+        Ok(Some(Flow::Next))
+    }
+
+    /// Jumps, and the return.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_branch<'scope, const OP: u16>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<Flow<'scope>>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (x, y) = (f.base + usize::from(w.a()), f.base + usize::from(w.b()));
+        let k = usize::from(w.b());
+        let jump = |st: &mut State<'scope>, off: i64| {
+            let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + off;
+            st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
+        };
+        let branch = |st: &mut State<'scope>, take: bool| {
+            if take {
+                jump(st, i64::from(w.off()));
+            }
+        };
+        match op {
             // ---- control flow ----
             Op::Jump => jump(st, i64::from(w.off())),
             Op::JumpLong => jump(st, i64::from(w.imm32().cast_signed())),
@@ -117,9 +212,9 @@ impl Executor<'_> {
                 let n = Self::count_loop(prepared, f.insn);
                 jump(st, i64::from(w.off()));
                 if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
-                    return Ok(Flow::Frame);
+                    return Ok(Some(Flow::Frame));
                 }
-                return Ok(self.back_edge(a, budget));
+                return Ok(Some(self.back_edge(a, budget)));
             }
             Op::LoopInc => {
                 let v = Self::binary(a, BinaryOp::Add, st.regs[x], Value::Number(1.0))?;
@@ -128,9 +223,9 @@ impl Executor<'_> {
                     let n = Self::count_loop(prepared, f.insn);
                     jump(st, i64::from(w.off()));
                     if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
-                        return Ok(Flow::Frame);
+                        return Ok(Some(Flow::Frame));
                     }
-                    return Ok(self.back_edge(a, budget));
+                    return Ok(Some(self.back_edge(a, budget)));
                 }
             }
             Op::JumpIfEq => branch(st, Self::compare(a, CompareOp::StrictEq, st.regs[x], st.regs[y])?),
@@ -176,7 +271,7 @@ impl Executor<'_> {
                         return Err(e);
                     }
                 };
-                return Ok(st.returned(v));
+                return Ok(Some(st.returned(v)));
             }
             Op::Debugger => {
                 if self.debug.is_some() {
@@ -184,6 +279,30 @@ impl Executor<'_> {
                 }
             }
             Op::Unreachable | Op::Abort => return Err(a.throw(ErrorKind::Type, "unreachable code was reached")),
+            // ---- branches on JS values ----
+            Op::JumpIfTrue => branch(st, a.to_boolean(st.regs[x])),
+            Op::JumpIfFalse => branch(st, !a.to_boolean(st.regs[x])),
+            Op::JumpIfUndefined => branch(st, matches!(st.regs[x].kind(), ValueKind::Undefined)),
+            Op::JumpIfNotUndefined => branch(st, !matches!(st.regs[x].kind(), ValueKind::Undefined)),
+            Op::JumpIfNull => branch(st, matches!(st.regs[x].kind(), ValueKind::Null)),
+            Op::JumpIfNotNull => branch(st, !matches!(st.regs[x].kind(), ValueKind::Null)),
+            Op::JumpIfNullish => branch(st, st.regs[x].is_nullish()),
+            Op::JumpIfNotNullish => branch(st, !st.regs[x].is_nullish()),
+            Op::JumpIfReceiver => branch(st, st.regs[x].as_object().is_some()),
+            _ => return Ok(None),
+        }
+        Ok(Some(Flow::Next))
+    }
+
+    /// Literals, closures and properties.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_object<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (d, x, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()), f.base + usize::from(w.b()));
+        let k = usize::from(w.b());
+        match op {
             // ---- literals and closures ----
             Op::NewClosure => {
                 let env = st.regs[x].as_context();
@@ -214,28 +333,13 @@ impl Executor<'_> {
             Op::SetNamed | Op::SetNamedSloppy => {
                 let (obj, v) = (st.regs[x], st.regs[d]);
                 let name = Self::name_at(loaded, k);
-                let ic = prepared.property_ic(f.insn);
-                match obj.kind() {
-                    ValueKind::Object(ob) => {
-                        if !ic.set(a.mc, ob, v, true) {
-                            let before = ic::Before::from(ob);
-                            a.put_named(obj, name, v, op == Op::SetNamed)?;
-                            ic.fill_set(a.mc, ob, name, before, true);
-                        }
-                    }
-                    _ => a.put_named(obj, name, v, op == Op::SetNamed)?,
-                }
+                Self::set_named(a, prepared.property_ic(f.insn), obj, name, v, op == Op::SetNamed)?;
             }
             Op::DefineNamed => {
                 let v = st.regs[d];
                 let name = Self::name_at(loaded, k);
                 if let Some(ob) = st.regs[x].as_object() {
-                    let ic = prepared.property_ic(f.insn);
-                    if !ic.set(a.mc, ob, v, false) {
-                        let before = ic::Before::from(ob);
-                        a.define(ob, name, Property::data(v))?;
-                        ic.fill_set(a.mc, ob, name, before, false);
-                    }
+                    Self::define_named(a, prepared.property_ic(f.insn), ob, name, v)?;
                 }
             }
             Op::GetNamedSuper => {
@@ -245,15 +349,7 @@ impl Executor<'_> {
             Op::GetKeyed => st.regs[d] = a.get_keyed(st.regs[x], st.regs[y])?,
             Op::SetKeyed | Op::SetKeyedSloppy => a.put_keyed(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?,
             Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral | Op::DefineInLiteralNamed | Op::DefineKeyedNamed => {
-                let (v, key) = (st.regs[d], st.regs[y]);
-                if matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed)
-                    && let Some(fo) = v.as_object()
-                {
-                    a.set_function_name(fo, key, None)?;
-                }
-                if let Some(ob) = st.regs[x].as_object() {
-                    a.define_keyed(ob, key, Property::data(v))?;
-                }
+                Self::define_literal(a, st.regs[x], st.regs[y], st.regs[d], matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed))?;
             }
             Op::DeleteStrict | Op::DeleteSloppy => {
                 let ok = a.delete_keyed(st.regs[x], st.regs[y])?;
@@ -264,6 +360,20 @@ impl Executor<'_> {
             }
             Op::In => st.regs[d] = Value::Bool(a.has_keyed(st.regs[y], st.regs[x])?),
             Op::InstanceOf => st.regs[d] = Value::Bool(a.instance_of(st.regs[x], st.regs[y])?),
+            _ => return Ok(None),
+        }
+        Ok(Some(Flow::Next))
+    }
+
+    /// Globals, lookup slots, modules, contexts and the checks of what they hold.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_scope<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (d, x) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()));
+        let k = usize::from(w.b());
+        match op {
             // ---- globals, lookup slots, modules ----
             Op::LoadGlobal | Op::LoadGlobalTypeof => {
                 let name = Self::name_at(loaded, w.imm32() as usize);
@@ -369,94 +479,24 @@ impl Executor<'_> {
                     return Err(a.throw(ErrorKind::Type, &alloc::format!("Super constructor {what} of anonymous class is not a constructor")));
                 }
             }
-            // ---- operators with JS semantics only ----
-            Op::TypeOf => st.regs[d] = a.unary(UnaryOp::Typeof, st.regs[x])?,
-            Op::TestTypeOf => {
-                let t = a.type_of(st.regs[x]);
-                st.regs[d] = Value::Bool(TYPE_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
-            }
-            Op::TestNull => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Null)),
-            Op::TestUndefined => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Undefined)),
-            Op::TestUndetectable => st.regs[d] = Value::Bool(st.regs[x].is_nullish()),
-            Op::ToBoolean => st.regs[d] = Value::Bool(a.to_boolean(st.regs[x])),
-            Op::LogicalNot => st.regs[d] = Value::Bool(!a.to_boolean(st.regs[x])),
-            Op::ToNumber => {
-                let v = st.regs[x];
-                st.regs[d] = if v.is_number() { v } else { a.to_number(v)?.into() };
-            }
-            Op::ToNumeric => {
-                let v = st.regs[x];
-                st.regs[d] = if v.is_number() {
-                    v
-                } else {
-                    match a.to_numeric(v)? {
-                        j8framework::Numeric::Number(n) => n.into(),
-                        j8framework::Numeric::BigInt(b) => Value::BigInt(b),
-                    }
-                };
-            }
-            Op::ToString => st.regs[d] = a.to_string(st.regs[x])?.into(),
-            Op::ToName => {
-                let v = st.regs[x];
-                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.property_key(v)?.into() };
-            }
-            Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
-            // ---- branches on JS values ----
-            Op::JumpIfTrue => branch(st, a.to_boolean(st.regs[x])),
-            Op::JumpIfFalse => branch(st, !a.to_boolean(st.regs[x])),
-            Op::JumpIfUndefined => branch(st, matches!(st.regs[x].kind(), ValueKind::Undefined)),
-            Op::JumpIfNotUndefined => branch(st, !matches!(st.regs[x].kind(), ValueKind::Undefined)),
-            Op::JumpIfNull => branch(st, matches!(st.regs[x].kind(), ValueKind::Null)),
-            Op::JumpIfNotNull => branch(st, !matches!(st.regs[x].kind(), ValueKind::Null)),
-            Op::JumpIfNullish => branch(st, st.regs[x].is_nullish()),
-            Op::JumpIfNotNullish => branch(st, !st.regs[x].is_nullish()),
-            Op::JumpIfReceiver => branch(st, st.regs[x].as_object().is_some()),
-            // ---- calls and construction ----
-            Op::Call => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                Self::record_call(prepared, f.insn, callee);
-                return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d));
-            }
-            Op::CallNamed => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let receiver = st.regs[win + 1];
-                let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = Self::get_named(a, prepared.property_ic(f.insn), receiver, name)?;
-                st.regs[win] = callee;
-                Self::record_call(prepared, f.insn, callee);
-                return Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win));
-            }
-            Op::CallGlobal => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
-                st.regs[win] = callee;
-                st.regs[win + 1] = Value::Undefined;
-                Self::record_call(prepared, f.insn, callee);
-                return Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win));
-            }
-            Op::CallSpread => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                let args = Self::spread_args(a, st, win + 2, argc)?;
-                return Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d));
-            }
-            Op::Construct | Op::ConstructSpread => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
-                if op == Op::Construct {
-                    Self::record_call(prepared, f.insn, callee);
-                }
-                let args = if op == Op::ConstructSpread { Self::spread_args(a, st, win + 2, argc)? } else { st.regs[win + 2..win + 2 + argc].to_vec() };
-                return Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d));
-            }
-            Op::ConstructForward => {
-                let win = y;
-                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
-                let args = f.args(&st.side);
-                return Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d));
-            }
+            _ => return Ok(None),
+        }
+        Ok(Some(Flow::Next))
+    }
+
+    /// What the engine runs for the code, iteration, generators and exceptions.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_other<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (d, x, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()), f.base + usize::from(w.b()));
+        let jump = |st: &mut State<'scope>, off: i64| {
+            let to = i64::try_from(f.insn).unwrap_or(i64::MAX) + off;
+            st.f_mut().pc = usize::try_from(to).unwrap_or(usize::MAX);
+        };
+        match op {
+            // ---- calls that run inside the instruction (the others: `step_call`) ----
             Op::FindConstructor => {
                 let parent = match st.regs[x].as_object() {
                     Some(fo) => a.get_prototype_of(fo)?.map_or(Value::Null, Value::Object),
@@ -485,23 +525,6 @@ impl Executor<'_> {
                 let args = st.regs[win..win + argc].to_vec();
                 st.regs[win] = if i == Intrinsic::GetImportMetaObject { self.import_meta(a, loaded.base)? } else { self.intrinsic(a, i, &args)? };
             }
-            Op::CallJsRuntime => {
-                let (argc, win) = (usize::from(w.a()), y);
-                let list = st.regs[win..win + argc].to_vec();
-                let arg = |i: usize| list.get(i).copied().unwrap_or_default();
-                return match u8::try_from(w.d()).ok().and_then(NativeContextIndex::from_u8) {
-                    Some(NativeContextIndex::ReflectApply) => {
-                        let args = a.list_from_array_like(arg(2))?;
-                        Self::served(budget, self.call_from(a, st, arg(0), arg(1), Args::Values(&args), win, win))
-                    }
-                    Some(NativeContextIndex::ReflectConstruct) => {
-                        let args = a.list_from_array_like(arg(1))?;
-                        let new_target = if list.len() > 2 { arg(2) } else { arg(0) };
-                        Self::served(budget, self.construct_from(a, st, arg(0), args, new_target, win, win))
-                    }
-                    _ => Err(a.throw(ErrorKind::Type, "unsupported native context function")),
-                };
-            }
             // ---- iteration and generators ----
             Op::GetIterator => st.regs[d] = a.iterator_object(st.regs[x])?,
             Op::ForInEnumerate => {
@@ -525,12 +548,14 @@ impl Executor<'_> {
             }
             Op::JumpIfForInDone => {
                 let (i, n) = (st.regs[x].as_number().unwrap_or(0.0), st.regs[y].as_number().unwrap_or(0.0));
-                branch(st, i >= n);
+                if i >= n {
+                    jump(st, i64::from(w.off()));
+                }
             }
             Op::SuspendGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
                 let live = usize::from(w.b());
-                let saved = st.regs[base..base + live].to_vec();
+                let saved = st.regs[f.base..f.base + live].to_vec();
                 let continuation = u32::try_from(f.pc).unwrap_or(u32::MAX);
                 Self::coroutine_mut(a, co, |c| {
                     c.frame.regs = saved;
@@ -539,12 +564,12 @@ impl Executor<'_> {
                     c.state = j8framework::CoroutineState::Suspended;
                 });
                 let v = st.regs[d];
-                return Ok(st.returned(v));
+                return Ok(Some(st.returned(v)));
             }
             Op::ResumeGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
                 let (input, saved) = Self::coroutine(co, |c| (c.input, c.frame.regs.clone()));
-                st.regs[base..base + saved.len()].copy_from_slice(&saved);
+                st.regs[f.base..f.base + saved.len()].copy_from_slice(&saved);
                 st.regs[d] = input;
             }
             Op::GeneratorSwitch => {
@@ -560,14 +585,111 @@ impl Executor<'_> {
                 let pending = core::mem::replace(&mut st.message, st.regs[x]);
                 st.regs[d] = pending;
             }
-            op => return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic()))),
+            _ => return Ok(None),
         }
-        if history && !branchy {
-            let result = ic::TypeHistory::of(st.regs[d]);
-            let overflow = operands == ic::TypeHistory::INT32 && result == ic::TypeHistory::F64;
-            prepared.type_history(f.insn).record(result | if overflow { ic::TypeHistory::OVERFLOW } else { 0 });
+        Ok(Some(Flow::Next))
+    }
+
+    /// Calls through the frames.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_call<'scope, const OP: u16>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Flow<'scope>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (d, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.b()));
+        match op {
+            Op::Call => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                Self::record_call(prepared, f.insn, callee);
+                Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d))
+            }
+            Op::CallNamed => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let receiver = st.regs[win + 1];
+                let name = Self::name_at(loaded, usize::from(w.d()));
+                let callee = Self::get_named(a, prepared.property_ic(f.insn), receiver, name)?;
+                st.regs[win] = callee;
+                Self::record_call(prepared, f.insn, callee);
+                Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win))
+            }
+            Op::CallGlobal => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let name = Self::name_at(loaded, usize::from(w.d()));
+                let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
+                st.regs[win] = callee;
+                st.regs[win + 1] = Value::Undefined;
+                Self::record_call(prepared, f.insn, callee);
+                Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win))
+            }
+            Op::CallSpread => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                let args = Self::spread_args(a, st, win + 2, argc)?;
+                Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d))
+            }
+            _ => unreachable!("a call"),
         }
-        Ok(Flow::Next)
+    }
+
+    /// Constructions through the frames, and the calls the engine makes for the code.
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn step_construct<'scope, const OP: u16>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<Flow<'scope>>, Error> {
+        let op = const { Self::op_of(OP) };
+        let f = *st.f();
+        let (d, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.b()));
+        let flow = match op {
+            Op::Construct | Op::ConstructSpread => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
+                if op == Op::Construct {
+                    Self::record_call(prepared, f.insn, callee);
+                }
+                let args = if op == Op::ConstructSpread { Self::spread_args(a, st, win + 2, argc)? } else { st.regs[win + 2..win + 2 + argc].to_vec() };
+                Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
+            }
+            Op::ConstructForward => {
+                let win = y;
+                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
+                let args = f.args(&st.side);
+                Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
+            }
+            Op::CallJsRuntime => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let list = st.regs[win..win + argc].to_vec();
+                let arg = |i: usize| list.get(i).copied().unwrap_or_default();
+                match u8::try_from(w.d()).ok().and_then(NativeContextIndex::from_u8) {
+                    Some(NativeContextIndex::ReflectApply) => {
+                        let args = a.list_from_array_like(arg(2))?;
+                        Self::served(budget, self.call_from(a, st, arg(0), arg(1), Args::Values(&args), win, win))
+                    }
+                    Some(NativeContextIndex::ReflectConstruct) => {
+                        let args = a.list_from_array_like(arg(1))?;
+                        let new_target = if list.len() > 2 { arg(2) } else { arg(0) };
+                        Self::served(budget, self.construct_from(a, st, arg(0), args, new_target, win, win))
+                    }
+                    _ => Err(a.throw(ErrorKind::Type, "unsupported native context function")),
+                }
+            }
+            _ => return Ok(None),
+        };
+        flow.map(Some)
     }
 
     /// A loop back-edge: the interrupt and budget check.
@@ -638,7 +760,26 @@ impl Executor<'_> {
         }
     }
 
-    fn get_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
+    pub(super) fn set_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        let Some(o) = obj.as_object() else { return a.put_named(obj, name, v, strict) };
+        if !ic.set(a.mc, o, v, true) {
+            let before = ic::Before::from(o);
+            a.put_named(obj, name, v, strict)?;
+            ic.fill_set(a.mc, o, name, before, true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn define_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, o: j8framework::JsObject<'scope>, name: &str, v: Value<'scope>) -> Result<(), Error> {
+        if !ic.set(a.mc, o, v, false) {
+            let before = ic::Before::from(o);
+            a.define(o, name, Property::data(v))?;
+            ic.fill_set(a.mc, o, name, before, false);
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
         Ok(match obj.kind() {
             ValueKind::Object(ob) => match ic.get(ob) {
                 Some(v) => v,
@@ -664,7 +805,18 @@ impl Executor<'_> {
         })
     }
 
-    fn array_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Result<Value<'scope>, Error> {
+    /// Defines `v` under `key` in what a literal or a class makes; `named`: `v`, a function, takes its name from it.
+    pub(crate) fn define_literal<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
+        if named && let Some(f) = v.as_object() {
+            a.set_function_name(f, key, None)?;
+        }
+        if let Some(o) = target.as_object() {
+            a.define_keyed(o, key, Property::data(v))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn array_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Result<Value<'scope>, Error> {
         let Some(Constant::Array(b)) = loaded.func.code.constants.get(k) else { unreachable!("an array boilerplate") };
         if !b.elements.iter().any(|e| matches!(e, Some(LiteralValue::Hole))) {
             let items = b.elements.iter().map(|e| e.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v))).collect();
@@ -729,35 +881,132 @@ macro_rules! tail {
 }
 
 /// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
-/// tier, or [`unsupported`]. `generation` is the collector's generation the loop loaded the code at.
-pub(crate) type Handler = for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, Insn, &mut Budget<'b>, u64) -> Result<Flow<'scope>, Error>;
+/// tier, or [`unsupported`]. It gets the running frame's code, the step it runs, and the frame's registers.
+pub(crate) type Handler =
+    for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, *const Step, &mut Budget<'b>, *mut Value<'scope>) -> Result<Flow<'scope>, Error>;
 
-/// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler while the
-/// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
-/// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
-#[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
+/// An instruction and its handler.
+pub(crate) struct Step {
+    handler: Cell<Handler>,
+    insn: Insn,
+}
+
+/// Which handlers a function's steps have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mode {
+    /// The handlers record type histories. Only a tier reads them.
+    pub(crate) record: bool,
+    /// The common cases have handlers of their own. They look at no breakpoint, so not under a debugger.
+    pub(crate) quick: bool,
+}
+
+impl Step {
+    /// The steps of `code`, and one more that ends code that runs past its end.
+    pub(crate) fn all(code: &j8bytecode::Code, registers: usize, mode: Mode) -> Box<[Self]> {
+        let n = code.insns.len();
+        let steps = code.insns.iter().enumerate().map(|(at, &insn)| Self { handler: Cell::new(Self::choose(insn, at, n, registers, mode)), insn });
+        steps.chain([Self { handler: Cell::new(past_end), insn: Insn::from_bits(0) }]).collect()
+    }
+
+    /// Gives every one of `steps` its handler for `mode`.
+    pub(crate) fn set_mode(steps: &[Self], registers: usize, mode: Mode) {
+        let n = steps.len() - 1;
+        for (at, s) in steps[..n].iter().enumerate() {
+            s.handler.set(Self::choose(s.insn, at, n, registers, mode));
+        }
+    }
+
+    #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "only tail calls have quick handlers"))]
+    fn choose(w: Insn, at: usize, n: usize, registers: usize, mode: Mode) -> Handler {
+        #[cfg(tail_calls)]
+        if mode.quick
+            && let Some(h) = w.op().and_then(|op| quick::of(op, mode.record))
+            && quick::fits(w, at, n, registers)
+        {
+            return h;
+        }
+        handler_of(w, mode.record)
+    }
+
+    pub(crate) fn handler(&self) -> Handler {
+        self.handler.get()
+    }
+
+    /// Has step `at` of `prepared` record no more; what goes round a loop still asks the tier.
+    #[cold]
+    #[inline(never)]
+    fn settle(prepared: &ExecutionData, at: usize, quick: bool) {
+        let s = &prepared.steps[at];
+        s.handler.set(Self::choose(s.insn, at, prepared.steps.len() - 1, prepared.registers, Mode { record: false, quick }));
+    }
+
+    /// Notes in the running frame that `step` runs, the one after it next.
+    ///
+    /// # Safety
+    /// `step` is one of `prepared`'s, the code of the running frame.
+    #[inline]
+    unsafe fn enter(step: *const Self, prepared: &ExecutionData, st: &mut State<'_>) -> Insn {
+        let at = unsafe { step.offset_from_unsigned(prepared.steps.as_ptr()) };
+        let f = st.f_mut();
+        f.insn = at;
+        f.pc = at + 1;
+        unsafe { (*step).insn }
+    }
+}
+
+/// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler, in the
+/// same frame or in the one a call or a return made the running one, so every handler ends in its own indirect jump.
+/// Anything else (a check that is due, a collection, a breakpoint, the end of the code) goes back to
+/// [`Executor::run`].
+#[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop goes on to the next step"))]
 fn handler<'scope, const OP: u16, const RECORD: bool>(
     exe: &Executor<'_>,
     a: &mut Scope<'scope, '_>,
     st: &mut State<'scope>,
     loaded: &Loaded,
     prepared: &ExecutionData,
-    w: Insn,
+    pc: *const Step,
     budget: &mut Budget<'_>,
-    generation: u64,
+    _: *mut Value<'scope>,
 ) -> Result<Flow<'scope>, Error> {
-    let flow = exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?;
+    // SAFETY: every caller passes a step of the running frame's code
+    let w = unsafe { Step::enter(pc, prepared, st) };
+    let generation = a.mc.generation();
+    // Calls apart: code recurses through them, and in a build that does not optimize `step_op` is a frame more
+    let flow = if const { matches!(Executor::op_of(OP), Op::Call | Op::CallNamed | Op::CallGlobal | Op::CallSpread) } {
+        exe.step_call::<OP>(a, st, loaded, prepared, w, budget)?
+    } else {
+        exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?
+    };
     #[cfg(tail_calls)]
     if matches!(flow, Flow::Next) && a.mc.generation() == generation {
-        let f = st.f_mut();
-        let at = f.pc;
-        if let (Some(&w), Some(h)) = (loaded.func.code.insns.get(at), prepared.handlers.get(at).map(core::cell::Cell::get))
-            && !(exe.debug.is_some() && prepared.armed[at].get())
-        {
-            f.insn = at;
-            f.pc = at + 1;
+        let at = st.f().pc;
+        if at < prepared.steps.len() && !(exe.debug.is_some() && prepared.is_armed(at)) {
             budget.tick -= 1;
-            tail!(h(exe, a, st, loaded, prepared, w, budget, generation));
+            let (pc, regs) = (prepared.step(at), st.window());
+            // SAFETY: `at` is a step
+            let h = unsafe { (*pc).handler() };
+            tail!(h(exe, a, st, loaded, prepared, pc, budget, regs));
+        }
+    }
+    #[cfg(tail_calls)]
+    if matches!(flow, Flow::Switched) && a.mc.generation() == generation && exe.debug.is_none() && exe.owed.get() == 0 && budget.runs_on() {
+        // What `run` does for a frame when no check is due
+        if exe.tier.is_some() && st.f().pc == 0 && exe.tier_enter(a, st, budget)? {
+            return Ok(Flow::Frame);
+        }
+        let f = st.f();
+        // SAFETY: a running frame's code is alive, and stays where it is until the next collection
+        let loaded: &Loaded = unsafe { f.loaded.get() };
+        let prepared = loaded.prepared();
+        prepared.set_mode(exe.mode());
+        let at = f.pc;
+        if at < prepared.steps.len() {
+            budget.tick -= 1;
+            let (pc, regs) = (prepared.step(at), st.window());
+            // SAFETY: `at` is a step
+            let h = unsafe { (*pc).handler() };
+            tail!(h(exe, a, st, loaded, prepared, pc, budget, regs));
         }
     }
     Ok(flow)
@@ -765,11 +1014,38 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
 
 /// An instruction the interpreter does not run: an invalid code, or an operation only compiled code has.
 #[cold]
-fn unsupported<'scope>(_: &Executor<'_>, a: &mut Scope<'scope, '_>, _: &mut State<'scope>, _: &Loaded, _: &ExecutionData, w: Insn, _: &mut Budget<'_>, _: u64) -> Result<Flow<'scope>, Error> {
-    Err(match w.op() {
+fn unsupported<'scope>(
+    _: &Executor<'_>,
+    a: &mut Scope<'scope, '_>,
+    st: &mut State<'scope>,
+    _: &Loaded,
+    prepared: &ExecutionData,
+    pc: *const Step,
+    _: &mut Budget<'_>,
+    _: *mut Value<'scope>,
+) -> Result<Flow<'scope>, Error> {
+    // SAFETY: every caller passes a step of the running frame's code
+    Err(match unsafe { Step::enter(pc, prepared, st) }.op() {
         Some(op) => a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
         None => a.throw(ErrorKind::Syntax, "an invalid instruction"),
     })
+}
+
+/// The step after the last instruction.
+#[cold]
+fn past_end<'scope>(
+    _: &Executor<'_>,
+    a: &mut Scope<'scope, '_>,
+    st: &mut State<'scope>,
+    _: &Loaded,
+    prepared: &ExecutionData,
+    pc: *const Step,
+    _: &mut Budget<'_>,
+    _: *mut Value<'scope>,
+) -> Result<Flow<'scope>, Error> {
+    // SAFETY: every caller passes a step of the running frame's code
+    unsafe { Step::enter(pc, prepared, st) };
+    Err(a.throw(ErrorKind::Syntax, "ran past the end of the code"))
 }
 
 const CODES: usize = 1 << 12;
@@ -1103,7 +1379,7 @@ static RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler
     .with(Op::SwapPendingMessage.code() as usize, handler::<{ Op::SwapPendingMessage.code() }, false>);
 
 /// The handler of instruction `w`; `record`: a tier reads the type histories.
-pub(crate) fn handler_of(w: Insn, record: bool) -> Handler {
+fn handler_of(w: Insn, record: bool) -> Handler {
     let code = ((w.bits() >> 4) & 0xFFF) as usize;
     if record { RECORDING[code] } else { RAW[code] }
 }

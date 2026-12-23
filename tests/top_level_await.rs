@@ -1,8 +1,8 @@
-use std::sync::Mutex;
 use std::time::Duration;
 
 use j8::frame::{JsObject, Platform, Pool, Scope, ScopeGlobal, Settled, Task, Value, ValueBrand};
 use j8executor::Executor;
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 struct Later;
@@ -22,7 +22,7 @@ j8::runtime! {
 }
 
 #[derive(Default)]
-struct Sources(DefaultPlatform, Mutex<Vec<String>>);
+struct Sources(DefaultPlatform, Chain<String>);
 
 impl Sources {
     const DEPENDENCY: &str = "globalThis.order = ['dependency starts']; export const value = await later.echo(20); order.push('dependency done');";
@@ -58,7 +58,7 @@ impl Platform for Sources {
 
     fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: JsObject<'scope>, reason: Value<'scope>) {
         let reason = text(scope, reason);
-        self.1.lock().expect("rejection log").push(reason);
+        self.1.push(reason);
     }
 }
 
@@ -112,5 +112,5 @@ fn a_module_that_throws_is_reported_once_as_the_evaluation_error() {
         assert!(rt.eval_module("import './failing.mjs';", "sync-wait.mjs").is_ok(), "an awaiting module starts");
         rt.run_until_idle().expect("loop runs");
     });
-    assert_eq!(*platform.inner().1.lock().expect("rejection log"), ["Error: dependency failed"], "only the rejection after await reaches the platform, once");
+    assert_eq!(platform.inner().1.iter().collect::<Vec<_>>(), ["Error: dependency failed"], "only the rejection after await reaches the platform, once");
 }

@@ -8,13 +8,15 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
 use j8framework::{Layout, Value, ValueBits};
-use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, FloatOp, Fs, Graph, Helper, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
+use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, Element, FloatOp, Fs, Graph, Helper, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
 
+use mliruno::context::{BlockId, Ty, ValueId};
+use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
+
+use super::unit::{Binary, Convert, Unit};
 use super::{Lower, Lowering};
 use crate::codegen::{Exit, Generated, RETURNED, Reason};
 
@@ -115,20 +117,18 @@ impl Saves {
     }
 }
 
-impl<'g> Lower<'g> {
-    /// The `llvm.func @name` of a JavaScript function's graph, and its exits and helper calls (with no code yet).
-    pub fn js(name: &str, g: &'g Graph, host: &'g Host<'g>) -> Lowering<(String, Generated)> {
-        let mut me = Lower::new(g, Some(host));
-        me.head(name, host.words());
+impl<'g, 'c> Lower<'g, 'c> {
+    /// Adds to `unit` the `llvm.func @name` of a JavaScript function's graph; its exits and helper calls (with no code yet).
+    pub fn js(name: &str, g: &'g Graph, host: &'g Host<'g>, unit: Unit<'c>) -> Lowering<(Unit<'c>, Generated)> {
+        let mut me = Lower::new(g, Some(host), unit, name, host.words());
         if host.native() {
-            let one = me.int(Rep::I64, 1);
-            let p = me.temp(&format!("llvm.alloca {one} x i64 : (i64) -> !llvm.ptr"));
-            let _ = writeln!(me.out, "    %frame = llvm.ptrtoint {p} : !llvm.ptr to i64");
+            me.stack = Some(me.unit.stack(1));
         }
-        me.blocks()?;
+        let mut order = me.fill()?;
         me.leave(host)?;
-        me.out.push_str("  }\n");
-        Ok((me.out, me.gen_))
+        order.extend(me.unit.laid().hot);
+        me.unit.lay_out(order);
+        Ok((me.unit, me.gen_))
     }
 
     fn host(&self) -> Lowering<&'g Host<'g>> {
@@ -138,52 +138,47 @@ impl<'g> Lower<'g> {
     // ---- types ----
 
     /// `v` as a 64-bit word: a number as its bits (an `i32` sign-extended), a flag as 0 / 1.
-    fn word(&mut self, v: V) -> String {
-        let x = self.name(v);
-        match self.g.rep(v) {
-            Rep::I32 => self.temp(&format!("llvm.sext {x} : i32 to i64")),
-            Rep::Bool => self.temp(&format!("llvm.zext {x} : i1 to i64")),
-            Rep::F64 => self.temp(&format!("llvm.bitcast {x} : f64 to i64")),
-            _ => x,
-        }
+    fn word(&mut self, v: V) -> Lowering<ValueId> {
+        let x = self.value(v)?;
+        let op = match self.g.rep(v) {
+            Rep::I32 => Convert::SExt,
+            Rep::Bool => Convert::ZExt,
+            Rep::F64 => Convert::Bits,
+            _ => return Ok(x),
+        };
+        Ok(self.unit.convert(op, x, Ty::I64))
     }
 
-    fn i32(&mut self, v: V) -> String {
-        let x = self.name(v);
-        match self.g.rep(v) {
-            Rep::I32 => x,
-            Rep::Bool => self.temp(&format!("llvm.zext {x} : i1 to i32")),
-            _ => {
-                let w = self.word(v);
-                self.temp(&format!("llvm.trunc {w} : i64 to i32"))
-            }
-        }
+    fn i32(&mut self, v: V) -> Lowering<ValueId> {
+        let (op, x) = match self.g.rep(v) {
+            Rep::I32 => return self.value(v),
+            Rep::Bool => (Convert::ZExt, self.value(v)?),
+            _ => (Convert::Trunc, self.word(v)?),
+        };
+        Ok(self.unit.convert(op, x, Ty::I32))
     }
 
-    fn f64(&mut self, v: V) -> String {
-        let x = self.name(v);
-        match self.g.rep(v) {
-            Rep::F64 => x,
-            Rep::I32 => self.temp(&format!("llvm.sitofp {x} : i32 to f64")),
-            _ => {
-                let w = self.word(v);
-                self.temp(&format!("llvm.bitcast {w} : i64 to f64"))
-            }
-        }
+    fn f64(&mut self, v: V) -> Lowering<ValueId> {
+        let (op, x) = match self.g.rep(v) {
+            Rep::F64 => return self.value(v),
+            Rep::I32 => (Convert::SignedToFloat, self.value(v)?),
+            _ => (Convert::Bits, self.word(v)?),
+        };
+        Ok(self.unit.convert(op, x, Ty::F64))
     }
 
-    fn flag(&mut self, v: V) -> String {
+    fn flag(&mut self, v: V) -> Lowering<ValueId> {
         if self.g.rep(v) == Rep::Bool {
-            return self.name(v);
+            return self.value(v);
         }
-        let w = self.word(v);
-        self.icmp64("ne", &w, 0)
+        let w = self.word(v)?;
+        Ok(self.icmp64(ICmpPredicate::Ne, w, 0))
     }
 
     /// `v` where a value of type `rep` is wanted.
-    pub(super) fn typed(&mut self, v: V, rep: Rep) -> String {
+    pub(super) fn typed(&mut self, v: V, rep: Rep) -> Lowering<ValueId> {
         match rep {
-            _ if self.g.rep(v) == rep => self.name(v),
+            _ if self.g.rep(v) == rep => self.value(v),
             Rep::I32 => self.i32(v),
             Rep::F64 => self.f64(v),
             Rep::Bool => self.flag(v),
@@ -192,135 +187,142 @@ impl<'g> Lower<'g> {
     }
 
     /// `v` as a JavaScript value.
-    fn boxed(&mut self, v: V) -> String {
+    fn boxed(&mut self, v: V) -> Lowering<ValueId> {
         match self.g.rep(v) {
             Rep::I32 => {
-                let f = self.f64(v);
-                self.temp(&format!("llvm.bitcast {f} : f64 to i64"))
+                let f = self.f64(v)?;
+                Ok(self.bits(f))
             }
             Rep::Bool => {
-                let w = self.word(v);
-                let f = self.int(Rep::I64, ValueBits::FALSE);
-                self.temp(&format!("llvm.add {f}, {w} : i64"))
+                let w = self.word(v)?;
+                Ok(self.plus(w, ValueBits::FALSE))
             }
             _ => self.word(v),
         }
     }
 
-    // ---- text ----
-
-    fn define(&mut self, v: V, text: &str) {
-        let _ = writeln!(self.out, "    %v{v} = {text}");
+    /// The bits of the float `f`.
+    fn bits(&mut self, f: ValueId) -> ValueId {
+        self.unit.convert(Convert::Bits, f, Ty::I64)
     }
 
-    /// `v` is the word `text` computes.
-    fn define_word(&mut self, v: V, text: &str) {
-        match self.g.rep(v) {
-            Rep::None => {
-                self.temp(text);
-            }
-            Rep::F64 => {
-                let w = self.temp(text);
-                self.define(v, &format!("llvm.bitcast {w} : i64 to f64"));
-            }
-            Rep::I32 => {
-                let w = self.temp(text);
-                self.define(v, &format!("llvm.trunc {w} : i64 to i32"));
-            }
-            Rep::Bool => {
-                let w = self.temp(text);
-                let z = self.int(Rep::I64, 0);
-                self.define(v, &format!("llvm.icmp \"ne\" {w}, {z} : i64"));
-            }
-            _ => self.define(v, text),
+    fn plus(&mut self, w: ValueId, k: u64) -> ValueId {
+        let k = self.int(Rep::I64, k);
+        self.unit.binary(Binary::Add, w, k)
+    }
+
+    /// `v`, when it is a value, is the word `w`.
+    fn define_word(&mut self, v: V, w: ValueId) {
+        let x = match self.g.rep(v) {
+            Rep::None => return,
+            Rep::F64 => self.unit.convert(Convert::Bits, w, Ty::F64),
+            Rep::I32 => self.unit.convert(Convert::Trunc, w, Ty::I32),
+            Rep::Bool => self.icmp64(ICmpPredicate::Ne, w, 0),
+            _ => w,
+        };
+        self.define(v, x);
+    }
+
+    /// `v` is the `i1` `c`.
+    fn define_flag(&mut self, v: V, c: ValueId) {
+        if self.g.rep(v) == Rep::Bool {
+            return self.define(v, c);
         }
+        let w = self.unit.convert(Convert::ZExt, c, Ty::I64);
+        self.define_word(v, w);
     }
 
-    fn label(&mut self) -> String {
-        self.temps += 1;
-        format!("^l{}", self.temps)
-    }
+    // ---- shorthands ----
 
-    fn start(&mut self, label: &str) {
-        let _ = writeln!(self.out, "  {label}:");
-    }
-
-    /// Writes blocks out of the way of the hot ones.
+    /// Has `f` write blocks out of the way of the hot ones.
     fn aside(&mut self, f: impl FnOnce(&mut Self) -> Lowering<()>) -> Lowering<()> {
-        let hot = core::mem::take(&mut self.out);
+        let was = self.unit.set_aside(true);
         let r = f(self);
-        let cold = core::mem::replace(&mut self.out, hot);
-        self.tail.push_str(&cold);
+        self.unit.set_aside(was);
         r
     }
 
-    fn icmp64(&mut self, p: &str, a: &str, b: u64) -> String {
+    /// Goes on to `stay` unless `c`, which is rare: the first way of a branch is the one that lies next to it.
+    fn unless(&mut self, c: ValueId, rare: BlockId, stay: BlockId) {
+        match self.unit.inverse(c) {
+            Some(c) => self.split(c, stay, rare),
+            None => self.split(c, rare, stay),
+        }
+    }
+
+    /// Goes to `yes` when `c` is set, else to `no`.
+    fn split(&mut self, c: ValueId, yes: BlockId, no: BlockId) {
+        self.unit.cond_br(c, (yes, Vec::new()), (no, Vec::new()));
+    }
+
+    fn icmp64(&mut self, p: ICmpPredicate, a: ValueId, b: u64) -> ValueId {
         let k = self.int(Rep::I64, b);
-        self.temp(&format!("llvm.icmp \"{p}\" {a}, {k} : i64"))
+        self.unit.icmp(p, a, k)
     }
 
-    fn icmp32(&mut self, p: &str, a: &str, b: i32) -> String {
+    fn icmp32(&mut self, p: ICmpPredicate, a: ValueId, b: i32) -> ValueId {
         let k = self.int(Rep::I32, u64::from(b.cast_unsigned()));
-        self.temp(&format!("llvm.icmp \"{p}\" {a}, {k} : i32"))
+        self.unit.icmp(p, a, k)
     }
 
-    fn load(&mut self, base: &str, off: usize, ty: &str) -> Lowering<String> {
-        let off = i32::try_from(off).map_err(|_| "an offset out of range")?;
+    fn load_at(&mut self, base: ValueId, off: i32, ty: Ty) -> ValueId {
         let p = self.pointer(base, off);
-        Ok(self.temp(&format!("llvm.load {p} : !llvm.ptr -> {ty}")))
+        self.unit.load(p, ty, false)
     }
 
-    pub(super) fn shared(&mut self, field: i32) -> String {
-        let p = self.pointer(Self::CONTEXT, field);
-        self.temp(&format!("llvm.load {p} : !llvm.ptr -> i64"))
+    fn load(&mut self, base: ValueId, off: usize, ty: Ty) -> Lowering<ValueId> {
+        let off = i32::try_from(off).map_err(|_| "an offset out of range")?;
+        Ok(self.load_at(base, off, ty))
     }
 
-    pub(super) fn set_shared(&mut self, field: i32, w: &str) {
-        let p = self.pointer(Self::CONTEXT, field);
-        self.stmt(&format!("llvm.store {w}, {p} : i64, !llvm.ptr"));
+    pub(super) fn shared(&mut self, field: i32) -> ValueId {
+        self.load_at(self.context(), field, Ty::I64)
     }
 
-    fn untag_text(&mut self, x: &str) -> String {
+    pub(super) fn set_shared(&mut self, field: i32, w: ValueId) {
+        let p = self.pointer(self.context(), field);
+        self.unit.store(w, p);
+    }
+
+    fn untag(&mut self, x: ValueId) -> ValueId {
         let m = self.int(Rep::I64, ValueBits::PAYLOAD);
-        format!("llvm.and {x}, {m} : i64")
+        self.unit.binary(Binary::And, x, m)
     }
 
-    fn untag(&mut self, x: &str) -> String {
-        let text = self.untag_text(x);
-        self.temp(&text)
-    }
-
-    /// The text of a call of the function at `address`.
-    fn call_text(&mut self, address: u64, args: &[String]) -> String {
+    /// A call of the function at `address`.
+    fn call(&mut self, address: u64, args: &[ValueId]) -> ValueId {
         let f = self.int(Rep::I64, address);
-        let p = self.pointer(&f, 0);
-        format!("llvm.call {p}({}) : !llvm.ptr, ({}) -> i64", args.join(", "), alloc::vec!["i64"; args.len()].join(", "))
+        let p = self.pointer(f, 0);
+        self.unit.call(p, args)
     }
 
     // ---- exits ----
 
-    fn exit(&mut self, fs: Fs, reason: Reason) -> usize {
+    fn exit(&mut self, fs: Fs, reason: Reason) -> BlockId {
         let hint = self.g.hoisted.iter().find(|(v, _)| *v == self.cur).map(|(_, f)| *f);
         let exits = &mut self.gen_.exits;
-        exits.iter().position(|e| e.fs == fs && e.reason == reason && e.hint == hint).unwrap_or_else(|| {
-            exits.push(Exit { fs, reason, op: self.cur, hint });
-            exits.len() - 1
-        })
+        if let Some(i) = exits.iter().position(|e| e.fs == fs && e.reason == reason && e.hint == hint) {
+            return self.exits[i];
+        }
+        exits.push(Exit { fs, reason, op: self.cur, hint });
+        let block = self.unit.block();
+        self.exits.push(block);
+        block
     }
 
     /// Goes to an exit when the `i1` `c` is set.
-    fn exit_if(&mut self, c: &str, fs: Fs, reason: Reason) {
-        let i = self.exit(fs, reason);
-        let stay = self.label();
-        self.stmt(&format!("llvm.cond_br {c}, ^x{i}, {stay}"));
-        self.start(&stay);
+    fn exit_if(&mut self, c: ValueId, fs: Fs, reason: Reason) {
+        let exit = self.exit(fs, reason);
+        let stay = self.unit.block();
+        self.split(c, exit, stay);
+        self.unit.start(stay);
     }
 
     /// Exits when a callback left an exception.
     fn pending(&mut self, fs: Fs) {
         let p = self.shared(Shared::PENDING);
-        let threw = self.icmp64("ne", &p, 0);
-        self.exit_if(&threw, fs, Reason::Throw);
+        let threw = self.icmp64(ICmpPredicate::Ne, p, 0);
+        self.exit_if(threw, fs, Reason::Throw);
     }
 
     /// The blocks of the exits, of what they store, and the one that leaves.
@@ -329,6 +331,7 @@ impl<'g> Lower<'g> {
             return Ok(());
         }
         let mut saves = Saves::default();
+        let mut newest = Vec::new();
         for i in 0..self.gen_.exits.len() {
             let mut values = self.state_values(self.gen_.exits[i].fs);
             values.retain(|&v| self.g.rep(v) != Rep::None && !matches!(self.g.op(v), Op::I32(_) | Op::F64(_) | Op::Word(_)));
@@ -337,35 +340,35 @@ impl<'g> Lower<'g> {
             if values.len() > BUF_WORDS {
                 return Err("a frame state with too many values".into());
             }
-            let at = saves.add(&values);
+            newest.push(saves.add(&values));
             self.gen_.values.push(values.into_iter().zip(0..).collect());
-            self.start(&format!("^x{i}"));
+        }
+        // The block that stores a value of `Saves` and the older ones; the one that leaves when there are none
+        let stores: BTreeMap<usize, BlockId> = saves.blocks().map(|(n, _)| (n, self.unit.block())).collect();
+        let leave = self.unit.block();
+        let save = |at: Option<usize>| at.map_or(Ok(leave), |n| stores.get(&n).copied().ok_or("values that no block stores"));
+        for (i, at) in newest.into_iter().enumerate() {
+            self.unit.start(self.exits[i]);
             let id = self.int(Rep::I64, host.first + i as u64);
-            self.set_shared(Shared::EXIT, &id);
-            self.stmt(&format!("llvm.br {}", Self::save(at)));
+            self.set_shared(Shared::EXIT, id);
+            self.unit.br(save(at)?, Vec::new());
         }
         for (first, run) in saves.blocks() {
-            self.start(&Self::save(Some(first)));
+            self.unit.start(save(Some(first))?);
             let mut next = None;
             for n in run {
                 let node = &saves.nodes[n];
-                let w = self.word(node.value);
-                self.set_shared(Shared::BUF + Self::words(node.slot)?, &w);
+                let w = self.word(node.value)?;
+                self.set_shared(Shared::BUF + Self::words(node.slot)?, w);
                 next = node.older;
             }
-            self.stmt(&format!("llvm.br {}", Self::save(next)));
+            self.unit.br(save(next)?, Vec::new());
         }
-        self.start(&Self::save(None));
-        let frame = if host.native() { String::from("%frame") } else { self.int(Rep::I64, 0) };
-        let call = self.call_text(host.deopt, &[Self::CONTEXT.into(), frame]);
-        let r = self.temp(&call);
-        self.stmt(&format!("llvm.return {r} : i64"));
+        self.unit.start(leave);
+        let frame = if host.native() { self.stack()? } else { self.int(Rep::I64, 0) };
+        let r = self.call(host.deopt, &[self.context(), frame]);
+        self.unit.ret(r);
         Ok(())
-    }
-
-    /// The block that stores value `at` of `Saves` and the older ones, or that leaves when there are none.
-    fn save(at: Option<usize>) -> String {
-        at.map_or_else(|| "^leave".into(), |n| format!("^s{n}"))
     }
 
     fn words(n: usize) -> Lowering<i32> {
@@ -409,201 +412,221 @@ impl<'g> Lower<'g> {
                 if !host.native() {
                     // The window holds the frame's registers; the header starts with new.target and the constructed `this`.
                     let i = *i as usize;
-                    let (base, at) = if i < g.entry_regs { ("%a1", i) } else { ("%a2", i - g.entry_regs) };
-                    let p = self.pointer(base, Self::words(at)?);
-                    self.define_word(v, &format!("llvm.load {p} : !llvm.ptr -> i64"));
+                    let (base, at) = if i < g.entry_regs { (self.args[1], i) } else { (self.args[2], i - g.entry_regs) };
+                    let w = self.load_at(base, Self::words(at)?, Ty::I64);
+                    self.define_word(v, w);
                 }
             }
-            Op::I32(x) if g.rep(v) == Rep::Bool => self.define(v, &format!("llvm.mlir.constant({}) : i1", *x != 0)),
-            Op::I32(x) => self.define(v, &Self::int_text(Rep::I32, u64::from(x.cast_unsigned()))),
-            Op::F64(x) => {
-                let i = self.int(Rep::I64, x.to_bits());
-                self.define(v, &format!("llvm.bitcast {i} : i64 to f64"));
+            Op::I32(x) if g.rep(v) == Rep::Bool => {
+                let c = self.unit.int(1, i64::from(*x != 0));
+                self.define(v, c);
             }
-            Op::Word(w) => self.define_word(v, &Self::int_text(Rep::I64, *w)),
+            Op::I32(x) => {
+                let k = self.int(Rep::I32, u64::from(x.cast_unsigned()));
+                self.define(v, k);
+            }
+            Op::F64(x) => {
+                let k = self.constant(Rep::F64, x.to_bits())?;
+                self.define(v, k);
+            }
+            Op::Word(w) => {
+                let w = self.int(Rep::I64, *w);
+                self.define_word(v, w);
+            }
             Op::CtxField(off) => {
-                let p = self.pointer(Self::CONTEXT, *off);
-                self.define_word(v, &format!("llvm.load {p} : !llvm.ptr -> i64"));
+                let w = self.shared(*off);
+                self.define_word(v, w);
             }
             Op::Int(op, x, y, fs) => self.int_op(v, *op, *x, *y, *fs)?,
             Op::Float(op, x, y) => {
-                let (a, b) = (self.f64(*x), self.f64(*y));
-                let name = match op {
-                    FloatOp::Add => "fadd",
-                    FloatOp::Sub => "fsub",
-                    FloatOp::Mul => "fmul",
-                    FloatOp::Div => "fdiv",
+                let (a, b) = (self.f64(*x)?, self.f64(*y)?);
+                let op = match op {
+                    FloatOp::Add => Binary::FAdd,
+                    FloatOp::Sub => Binary::FSub,
+                    FloatOp::Mul => Binary::FMul,
+                    FloatOp::Div => Binary::FDiv,
                 };
-                self.define(v, &format!("llvm.{name} {a}, {b} : f64"));
+                let r = self.unit.binary(op, a, b);
+                self.define(v, r);
             }
             Op::IntToFloat(x) => {
-                let a = self.i32(*x);
-                self.define(v, &format!("llvm.sitofp {a} : i32 to f64"));
+                let a = self.i32(*x)?;
+                let f = self.unit.convert(Convert::SignedToFloat, a, Ty::F64);
+                self.define(v, f);
             }
             Op::BoxInt(x) => {
-                let a = self.i32(*x);
-                let f = self.temp(&format!("llvm.sitofp {a} : i32 to f64"));
-                self.define(v, &format!("llvm.bitcast {f} : f64 to i64"));
+                let a = self.i32(*x)?;
+                let f = self.unit.convert(Convert::SignedToFloat, a, Ty::F64);
+                let w = self.bits(f);
+                self.define(v, w);
             }
             Op::BoxFloat(x) => {
-                let f = self.f64(*x);
-                let bits = self.temp(&format!("llvm.bitcast {f} : f64 to i64"));
-                let nan = self.temp(&format!("llvm.fcmp \"uno\" {f}, {f} : f64"));
+                let f = self.f64(*x)?;
+                let bits = self.bits(f);
+                let nan = self.unit.fcmp(FCmpPredicate::Uno, f, f);
                 let canonical = self.int(Rep::I64, ValueBits::CANONICAL_NAN);
-                self.define(v, &format!("llvm.select {nan}, {canonical}, {bits} : i1, i64"));
+                let w = self.unit.select(nan, canonical, bits);
+                self.define(v, w);
             }
             Op::BoxBool(x) => {
-                let c = self.flag(*x);
-                let w = self.temp(&format!("llvm.zext {c} : i1 to i64"));
-                let f = self.int(Rep::I64, ValueBits::FALSE);
-                self.define(v, &format!("llvm.add {f}, {w} : i64"));
+                let c = self.flag(*x)?;
+                let w = self.unit.convert(Convert::ZExt, c, Ty::I64);
+                let w = self.plus(w, ValueBits::FALSE);
+                self.define(v, w);
             }
             Op::BoxPtr(x, tag) => {
-                let x = self.word(*x);
+                let context = self.g.rep(*x) == Rep::Ctx;
+                let x = self.word(*x)?;
                 let tag = self.int(Rep::I64, *tag);
-                self.define(v, &format!("llvm.or {x}, {tag} : i64"));
+                let mut w = self.unit.binary(Binary::Or, x, tag);
+                if context {
+                    // A script has none, which is undefined for the interpreter; the collector would follow a tagged null
+                    let none = self.icmp64(ICmpPredicate::Eq, x, 0);
+                    let undefined = self.int(Rep::I64, ValueBits::UNDEFINED);
+                    w = self.unit.select(none, undefined, w);
+                }
+                self.define(v, w);
             }
             Op::Untag(x) => {
-                let x = self.word(*x);
-                let text = self.untag_text(&x);
-                self.define(v, &text);
+                let x = self.word(*x)?;
+                let p = self.untag(x);
+                self.define(v, p);
             }
             Op::UnboxInt(x, fs) => {
-                let x = self.word(*x);
-                let other = self.icmp64("uge", &x, ValueBits::BOXED_MIN);
-                self.exit_if(&other, *fs, Reason::Number);
-                let f = self.temp(&format!("llvm.bitcast {x} : i64 to f64"));
-                self.integral(v, &f, &x, *fs);
+                let x = self.word(*x)?;
+                self.number(x, *fs);
+                let f = self.unit.convert(Convert::Bits, x, Ty::F64);
+                self.integral(v, f, x, *fs);
             }
             Op::FloatToInt(x, fs) => {
-                let f = self.f64(*x);
-                let raw = self.temp(&format!("llvm.bitcast {f} : f64 to i64"));
-                self.integral(v, &f, &raw, *fs);
+                let f = self.f64(*x)?;
+                let raw = self.bits(f);
+                self.integral(v, f, raw, *fs);
             }
             Op::UnboxFloat(x, fs) => {
-                let x = self.word(*x);
-                let other = self.icmp64("uge", &x, ValueBits::BOXED_MIN);
-                self.exit_if(&other, *fs, Reason::Number);
-                self.define(v, &format!("llvm.bitcast {x} : i64 to f64"));
+                let x = self.word(*x)?;
+                self.number(x, *fs);
+                let f = self.unit.convert(Convert::Bits, x, Ty::F64);
+                self.define(v, f);
             }
-            Op::CheckObject(x, fs) => self.tagged(v, *x, OBJECT_TAG, *fs),
-            Op::CheckString(x, fs) => self.tagged(v, *x, STRING_TAG, *fs),
+            Op::CheckObject(x, fs) => self.tagged(v, *x, OBJECT_TAG, *fs)?,
+            Op::CheckString(x, fs) => self.tagged(v, *x, STRING_TAG, *fs)?,
             Op::CheckNotHole(x, fs) => {
-                let w = self.word(*x);
-                let hole = self.icmp64("eq", &w, ValueBits::UNINIT);
-                self.exit_if(&hole, *fs, Reason::Hole);
-                self.same(v, &w);
+                let w = self.word(*x)?;
+                let hole = self.icmp64(ICmpPredicate::Eq, w, ValueBits::UNINIT);
+                self.exit_if(hole, *fs, Reason::Hole);
+                self.define_word(v, w);
             }
             Op::CheckNotLazy(x, fs) => {
-                let w = self.word(*x);
-                let tag = self.tag(&w);
-                let lazy = self.icmp64("eq", &tag, Value::LAZY_TAG);
-                self.exit_if(&lazy, *fs, Reason::Shape);
-                self.same(v, &w);
+                let w = self.word(*x)?;
+                let tag = self.tag(w);
+                let lazy = self.icmp64(ICmpPredicate::Eq, tag, Value::LAZY_TAG);
+                self.exit_if(lazy, *fs, Reason::Shape);
+                self.define_word(v, w);
             }
             Op::CheckFunc(p, f, fs) => {
                 let c = self.callable(*p, Layout::FAST_CLOSURE_TAG.into(), *fs, Reason::Func)?;
-                let id = self.load(&c, Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC, "i32")?;
-                let other = self.icmp32("ne", &id, f.0.cast_signed());
-                self.exit_if(&other, *fs, Reason::Func);
+                let id = self.load(c, Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC, Ty::I32)?;
+                let other = self.icmp32(ICmpPredicate::Ne, id, f.0.cast_signed());
+                self.exit_if(other, *fs, Reason::Func);
             }
             Op::CheckNative(p, native, fs) => {
                 let c = self.callable(*p, Layout::FAST_NATIVE_TAG.into(), *fs, Reason::Shape)?;
-                let f = self.load(&c, Layout::FAST_NATIVE_FN, "i64")?;
-                let other = self.icmp64("ne", &f, *native);
-                self.exit_if(&other, *fs, Reason::Shape);
+                let f = self.load(c, Layout::FAST_NATIVE_FN, Ty::I64)?;
+                let other = self.icmp64(ICmpPredicate::Ne, f, *native);
+                self.exit_if(other, *fs, Reason::Shape);
             }
             Op::CheckShape(p, shape, fs) => {
-                let p = self.word(*p);
-                let s = self.load(&p, Layout::OBJECT_SHAPE, "i64")?;
-                let other = self.icmp64("ne", &s, shape.as_ref().map_or(0, |s| s.id() as u64));
-                self.exit_if(&other, *fs, Reason::Shape);
-                let class = self.load(&p, Layout::OBJECT_CLASS, "i8")?;
-                let class = self.temp(&format!("llvm.zext {class} : i8 to i32"));
+                let p = self.word(*p)?;
+                let s = self.load(p, Layout::OBJECT_SHAPE, Ty::I64)?;
+                let other = self.icmp64(ICmpPredicate::Ne, s, shape.as_ref().map_or(0, |s| s.id() as u64));
+                self.exit_if(other, *fs, Reason::Shape);
+                let class = self.byte(p, Layout::OBJECT_CLASS)?;
                 let bit = self.int(Rep::I32, Layout::OBJECT_PLAIN_BIT.into());
-                let plain = self.temp(&format!("llvm.and {class}, {bit} : i32"));
-                let exotic = self.icmp32("eq", &plain, 0);
-                self.exit_if(&exotic, *fs, Reason::Shape);
+                let plain = self.unit.binary(Binary::And, class, bit);
+                let exotic = self.icmp32(ICmpPredicate::Eq, plain, 0);
+                self.exit_if(exotic, *fs, Reason::Shape);
                 if shape.is_none() {
-                    let d = self.load(&p, Layout::OBJECT_DICT, "i64")?;
-                    let has = self.icmp64("ne", &d, 0);
-                    self.exit_if(&has, *fs, Reason::Shape);
+                    let flags = self.byte(p, Layout::OBJECT_FLAGS)?;
+                    let bit = self.int(Rep::I32, Layout::OBJECT_DICT_BIT.into());
+                    let dict = self.unit.binary(Binary::And, flags, bit);
+                    let has = self.icmp32(ICmpPredicate::Ne, dict, 0);
+                    self.exit_if(has, *fs, Reason::Shape);
                 }
             }
             Op::Check(c, expect, fs) => {
-                let mut fail = self.flag(*c);
+                let mut fail = self.flag(*c)?;
                 if *expect {
-                    let set = self.temp("llvm.mlir.constant(true) : i1");
-                    fail = self.temp(&format!("llvm.xor {fail}, {set} : i1"));
+                    let set = self.unit.int(1, 1);
+                    fail = self.unit.binary(Binary::Xor, fail, set);
                 }
-                self.exit_if(&fail, *fs, Reason::Shape);
+                self.exit_if(fail, *fs, Reason::Shape);
             }
             Op::CmpInt(c, x, y) if matches!(g.rep(*x), Rep::I32 | Rep::Bool) => {
-                let (a, b) = (self.i32(*x), self.i32(*y));
-                self.define_flag(v, &format!("llvm.icmp \"{}\" {a}, {b} : i32", Self::signed(*c)));
+                let (a, b) = (self.i32(*x)?, self.i32(*y)?);
+                let c = self.unit.icmp(Self::signed(*c), a, b);
+                self.define_flag(v, c);
             }
             Op::CmpInt(c, x, y) | Op::CmpWord(c, x, y) => {
-                let (a, b) = (self.word(*x), self.word(*y));
-                self.define_flag(v, &format!("llvm.icmp \"{}\" {a}, {b} : i64", Self::signed(*c)));
+                let (a, b) = (self.word(*x)?, self.word(*y)?);
+                let c = self.unit.icmp(Self::signed(*c), a, b);
+                self.define_flag(v, c);
             }
             Op::CmpFloat(c, x, y) => {
-                let (a, b) = (self.f64(*x), self.f64(*y));
+                let (a, b) = (self.f64(*x)?, self.f64(*y)?);
                 let p = match c {
-                    Cond::Lt => "olt",
-                    Cond::Le => "ole",
-                    Cond::Gt => "ogt",
-                    Cond::Ge => "oge",
-                    Cond::Eq => "oeq",
-                    Cond::Ne => "one",
+                    Cond::Lt => FCmpPredicate::Olt,
+                    Cond::Le => FCmpPredicate::Ole,
+                    Cond::Gt => FCmpPredicate::Ogt,
+                    Cond::Ge => FCmpPredicate::Oge,
+                    Cond::Eq => FCmpPredicate::Oeq,
+                    Cond::Ne => FCmpPredicate::One,
                 };
-                self.define_flag(v, &format!("llvm.fcmp \"{p}\" {a}, {b} : f64"));
+                let c = self.unit.fcmp(p, a, b);
+                self.define_flag(v, c);
             }
             Op::LoadWord(base, off) | Op::LoadRaw(base, off) => {
-                let base = self.word(*base);
-                let p = self.pointer(&base, *off);
-                self.define_word(v, &format!("llvm.load {p} : !llvm.ptr -> i64"));
+                let base = self.word(*base)?;
+                let w = self.load_at(base, *off, Ty::I64);
+                self.define_word(v, w);
             }
             Op::LoadPtr(base, off) => {
-                let base = self.word(*base);
-                let p = self.pointer(&base, *off);
-                let w = self.temp(&format!("llvm.load {p} : !llvm.ptr -> i64"));
-                let text = self.untag_text(&w);
-                self.define(v, &text);
+                let base = self.word(*base)?;
+                let w = self.load_at(base, *off, Ty::I64);
+                let p = self.untag(w);
+                self.define(v, p);
             }
             Op::Load32(base, off) => {
-                let base = self.word(*base);
-                let p = self.pointer(&base, *off);
-                let x = self.temp(&format!("llvm.load {p} : !llvm.ptr -> i32"));
-                self.define_word(v, &format!("llvm.sext {x} : i32 to i64"));
+                let base = self.word(*base)?;
+                let x = self.load_at(base, *off, Ty::I32);
+                let w = self.unit.convert(Convert::SExt, x, Ty::I64);
+                self.define_word(v, w);
             }
             Op::StoreCell(base, off, w) => self.store_cell(*base, *off, *w, host)?,
             Op::StoreCellAddr(o, slot) => {
-                let o = self.word(*o);
-                let s = self.load(&o, Layout::OBJECT_STORE, "i64")?;
-                let s = self.untag(&s);
-                let k = self.int(Rep::I64, (Layout::STORE_CELLS + (*slot as usize).saturating_sub(Layout::INLINE_PROPS) * Layout::CELL) as u64);
-                self.define(v, &format!("llvm.add {s}, {k} : i64"));
+                let o = self.word(*o)?;
+                let s = self.load(o, Layout::OBJECT_STORE, Ty::I64)?;
+                let s = self.untag(s);
+                let at = self.plus(s, (Layout::STORE_CELLS + (*slot as usize).saturating_sub(Layout::INLINE_PROPS) * Layout::CELL) as u64);
+                self.define(v, at);
             }
             Op::ContextCell(c, i) => {
-                let c = self.word(*c);
+                let c = self.word(*c)?;
                 let k = *i as usize * Layout::CELL;
-                let boxed = self.load(&c, Layout::ENV_BOXED_PTR, "i64")?;
-                let at = self.int(Rep::I64, k as u64);
-                let boxed = self.temp(&format!("llvm.add {boxed}, {at} : i64"));
-                let at = self.int(Rep::I64, (Layout::ENV_INLINE_CELLS + k) as u64);
-                let inline = self.temp(&format!("llvm.add {c}, {at} : i64"));
-                let tag = self.load(&c, Layout::ENV_TAG, "i8")?;
-                let tag = self.temp(&format!("llvm.zext {tag} : i8 to i32"));
-                let out = self.icmp32("ne", &tag, Layout::ENV_INLINE_TAG.into());
-                self.define(v, &format!("llvm.select {out}, {boxed}, {inline} : i1, i64"));
+                let boxed = self.load(c, Layout::ENV_BOXED_PTR, Ty::I64)?;
+                let boxed = self.plus(boxed, k as u64);
+                let inline = self.plus(c, (Layout::ENV_INLINE_CELLS + k) as u64);
+                let tag = self.byte(c, Layout::ENV_TAG)?;
+                let out = self.icmp32(ICmpPredicate::Ne, tag, Layout::ENV_INLINE_TAG.into());
+                let cell = self.unit.select(out, boxed, inline);
+                self.define(v, cell);
             }
             Op::Poll(fs) => self.poll(*fs, host)?,
             // The runtime takes the epoch over whenever it is called, and gives out later ones.
             Op::GlobalStored => {
                 let epoch = self.shared(Shared::EPOCH);
-                let one = self.int(Rep::I64, 1);
-                let next = self.temp(&format!("llvm.add {epoch}, {one} : i64"));
-                self.set_shared(Shared::EPOCH, &next);
+                let next = self.plus(epoch, 1);
+                self.set_shared(Shared::EPOCH, next);
             }
             Op::Enter(fs) => self.enter(*fs, host)?,
             Op::Global(k, _, fs) => self.global(v, *k, *fs, host)?,
@@ -612,207 +635,257 @@ impl<'g> Lower<'g> {
                 if args.len() > Host::ARGS {
                     return Err("a call with too many arguments".into());
                 }
-                let mut words: Vec<String> = alloc::vec![Self::CONTEXT.into()];
+                let mut words = alloc::vec![self.context()];
                 for x in [callee, this].into_iter().chain(args) {
-                    words.push(self.boxed(*x));
+                    words.push(self.boxed(*x)?);
                 }
                 while words.len() < 3 + Host::ARGS {
                     words.push(self.int(Rep::I64, ValueBits::UNDEFINED));
                 }
                 let target = *host.targets.get(*k as usize).ok_or("a call to no target")?;
-                let call = self.call_text(target, &words);
-                self.define_word(v, &call);
+                let w = self.call(target, &words);
+                self.define_word(v, w);
                 self.pending(*fs);
             }
             Op::Return(w, pc) => {
-                let w = self.word(*w);
+                let w = self.word(*w)?;
                 let r = if host.native() {
                     w
                 } else {
-                    self.set_shared(Shared::RET, &w);
+                    self.set_shared(Shared::RET, w);
                     let pc = self.int(Rep::I64, u64::from(*pc));
-                    self.set_shared(Shared::RET_PC, &pc);
+                    self.set_shared(Shared::RET_PC, pc);
                     self.int(Rep::I64, RETURNED.cast_unsigned())
                 };
-                self.stmt(&format!("llvm.return {r} : i64"));
+                self.unit.ret(r);
             }
             Op::Deopt(fs) => {
-                let i = self.exit(*fs, Reason::Always);
-                self.stmt(&format!("llvm.br ^x{i}"));
+                let exit = self.exit(*fs, Reason::Always);
+                self.unit.br(exit, Vec::new());
+            }
+            Op::Leave(fs) => {
+                let exit = self.exit(*fs, Reason::Left);
+                self.unit.br(exit, Vec::new());
             }
             _ => return Err(format!("v{v} has no lowering")),
         }
         Ok(())
     }
 
-    /// `v`, when it is a value, is the word `w`.
-    fn same(&mut self, v: V, w: &str) {
-        if self.g.rep(v) != Rep::None {
-            let z = self.int(Rep::I64, 0);
-            self.define_word(v, &format!("llvm.add {w}, {z} : i64"));
-        }
+    /// The byte at `base + off`, as an `i32`.
+    fn byte(&mut self, base: ValueId, off: usize) -> Lowering<ValueId> {
+        let b = self.load(base, off, Ty::I8)?;
+        Ok(self.unit.convert(Convert::ZExt, b, Ty::I32))
     }
 
-    /// `v` is the `i1` `text` computes.
-    fn define_flag(&mut self, v: V, text: &str) {
-        if self.g.rep(v) == Rep::Bool {
-            return self.define(v, text);
-        }
-        let c = self.temp(text);
-        self.define_word(v, &format!("llvm.zext {c} : i1 to i64"));
-    }
-
-    fn tag(&mut self, w: &str) -> String {
+    fn tag(&mut self, w: ValueId) -> ValueId {
         let s = self.int(Rep::I64, u64::from(ValueBits::TAG_SHIFT));
-        self.temp(&format!("llvm.lshr {w}, {s} : i64"))
+        self.unit.binary(Binary::ShrU, w, s)
+    }
+
+    /// Exits when the word `x` is no number.
+    fn number(&mut self, x: ValueId, fs: Fs) {
+        let other = self.icmp64(ICmpPredicate::Uge, x, ValueBits::BOXED_MIN);
+        self.exit_if(other, fs, Reason::Number);
     }
 
     /// The address in the word `x`, which has the tag `want`.
-    fn tagged(&mut self, v: V, x: V, want: u64, fs: Fs) {
-        let x = self.word(x);
-        let tag = self.tag(&x);
-        let other = self.icmp64("ne", &tag, want >> ValueBits::TAG_SHIFT);
-        self.exit_if(&other, fs, Reason::Shape);
-        let text = self.untag_text(&x);
-        self.define_word(v, &text);
+    fn tagged(&mut self, v: V, x: V, want: u64, fs: Fs) -> Lowering<()> {
+        let x = self.word(x)?;
+        let tag = self.tag(x);
+        let other = self.icmp64(ICmpPredicate::Ne, tag, want >> ValueBits::TAG_SHIFT);
+        self.exit_if(other, fs, Reason::Shape);
+        let p = self.untag(x);
+        self.define_word(v, p);
+        Ok(())
     }
 
     /// What object `p` calls, which has the tag `want`.
-    fn callable(&mut self, p: V, want: i32, fs: Fs, reason: Reason) -> Lowering<String> {
-        let p = self.word(p);
-        let c = self.load(&p, Layout::OBJECT_CALL, "i64")?;
-        let c = self.untag(&c);
-        let none = self.icmp64("eq", &c, 0);
-        self.exit_if(&none, fs, reason);
-        let tag = self.load(&c, 0, "i8")?;
-        let tag = self.temp(&format!("llvm.zext {tag} : i8 to i32"));
-        let other = self.icmp32("ne", &tag, want);
-        self.exit_if(&other, fs, reason);
+    fn callable(&mut self, p: V, want: i32, fs: Fs, reason: Reason) -> Lowering<ValueId> {
+        let p = self.word(p)?;
+        let c = self.load(p, Layout::OBJECT_CALL, Ty::I64)?;
+        let c = self.untag(c);
+        let none = self.icmp64(ICmpPredicate::Eq, c, 0);
+        self.exit_if(none, fs, reason);
+        let tag = self.byte(c, 0)?;
+        let other = self.icmp32(ICmpPredicate::Ne, tag, want);
+        self.exit_if(other, fs, reason);
         Ok(c)
     }
 
     /// The float `f` (its bits in `raw`) as an `i32`; exits when it is none, -0 included.
-    fn integral(&mut self, v: V, f: &str, raw: &str, fs: Fs) {
-        let i = format!("%v{v}");
-        self.define(v, &format!("llvm.fptosi {f} : f64 to i32"));
-        let back = self.temp(&format!("llvm.sitofp {i} : i32 to f64"));
-        let inexact = self.temp(&format!("llvm.fcmp \"une\" {f}, {back} : f64"));
-        self.exit_if(&inexact, fs, Reason::Int);
-        let zero = self.icmp32("eq", &i, 0);
-        let signed = self.icmp64("ne", raw, 0);
-        let minus = self.temp(&format!("llvm.and {zero}, {signed} : i1"));
-        self.exit_if(&minus, fs, Reason::Int);
+    fn integral(&mut self, v: V, f: ValueId, raw: ValueId, fs: Fs) {
+        let i = self.unit.convert(Convert::FloatToSigned, f, Ty::I32);
+        self.define(v, i);
+        let back = self.unit.convert(Convert::SignedToFloat, i, Ty::F64);
+        let inexact = self.unit.fcmp(FCmpPredicate::Une, f, back);
+        self.exit_if(inexact, fs, Reason::Int);
+        let zero = self.icmp32(ICmpPredicate::Eq, i, 0);
+        let signed = self.icmp64(ICmpPredicate::Ne, raw, 0);
+        let minus = self.unit.binary(Binary::And, zero, signed);
+        self.exit_if(minus, fs, Reason::Int);
     }
 
-    fn signed(c: Cond) -> &'static str {
+    fn signed(c: Cond) -> ICmpPredicate {
         match c {
-            Cond::Lt => "slt",
-            Cond::Le => "sle",
-            Cond::Gt => "sgt",
-            Cond::Ge => "sge",
-            Cond::Eq => "eq",
-            Cond::Ne => "ne",
+            Cond::Lt => ICmpPredicate::Slt,
+            Cond::Le => ICmpPredicate::Sle,
+            Cond::Gt => ICmpPredicate::Sgt,
+            Cond::Ge => ICmpPredicate::Sge,
+            Cond::Eq => ICmpPredicate::Eq,
+            Cond::Ne => ICmpPredicate::Ne,
         }
     }
 
     fn int_op(&mut self, v: V, op: IntOp, x: V, y: V, fs: Option<Fs>) -> Lowering<()> {
-        let (a, b) = (self.i32(x), self.i32(y));
-        let r = format!("%v{v}");
+        let (a, b) = (self.i32(x)?, self.i32(y)?);
+        let name = match op {
+            IntOp::Add => Binary::Add,
+            IntOp::Sub => Binary::Sub,
+            IntOp::Mul => Binary::Mul,
+            IntOp::Mod => Binary::RemS,
+            IntOp::And => Binary::And,
+            IntOp::Or => Binary::Or,
+            IntOp::Xor => Binary::Xor,
+            IntOp::Shl => Binary::Shl,
+            IntOp::Sar => Binary::ShrS,
+            IntOp::Shr => Binary::ShrU,
+        };
         match (op, fs) {
             (IntOp::Add | IntOp::Sub | IntOp::Mul, Some(fs)) => {
-                let wa = self.temp(&format!("llvm.sext {a} : i32 to i64"));
-                let wb = self.temp(&format!("llvm.sext {b} : i32 to i64"));
-                let name = match op {
-                    IntOp::Add => "add",
-                    IntOp::Sub => "sub",
-                    _ => "mul",
-                };
-                let wide = self.temp(&format!("llvm.{name} {wa}, {wb} : i64"));
-                self.define(v, &format!("llvm.trunc {wide} : i64 to i32"));
-                let back = self.temp(&format!("llvm.sext {r} : i32 to i64"));
-                let over = self.temp(&format!("llvm.icmp \"ne\" {back}, {wide} : i64"));
-                self.exit_if(&over, fs, Reason::Int);
+                let wa = self.unit.convert(Convert::SExt, a, Ty::I64);
+                let wb = self.unit.convert(Convert::SExt, b, Ty::I64);
+                let wide = self.unit.binary(name, wa, wb);
+                let r = self.unit.convert(Convert::Trunc, wide, Ty::I32);
+                self.define(v, r);
+                let back = self.unit.convert(Convert::SExt, r, Ty::I64);
+                let over = self.unit.icmp(ICmpPredicate::Ne, back, wide);
+                self.exit_if(over, fs, Reason::Int);
                 if op == IntOp::Mul {
-                    let sign = self.temp(&format!("llvm.or {a}, {b} : i32"));
-                    self.minus_zero(&r, &sign, fs);
+                    let sign = self.unit.binary(Binary::Or, a, b);
+                    self.minus_zero(r, sign, fs);
                 }
             }
             (IntOp::Mod, None) => return Err("a modulus without a frame state".into()),
             (IntOp::Mod, Some(fs)) => {
                 for k in [0, -1] {
-                    let bad = self.icmp32("eq", &b, k);
-                    self.exit_if(&bad, fs, Reason::Int);
+                    let bad = self.icmp32(ICmpPredicate::Eq, b, k);
+                    self.exit_if(bad, fs, Reason::Int);
                 }
-                self.define(v, &format!("llvm.srem {a}, {b} : i32"));
-                self.minus_zero(&r, &a, fs);
+                let r = self.unit.binary(name, a, b);
+                self.define(v, r);
+                self.minus_zero(r, a, fs);
             }
             (IntOp::Shl | IntOp::Sar | IntOp::Shr, _) => {
                 let mask = self.int(Rep::I32, 31);
-                let n = self.temp(&format!("llvm.and {b}, {mask} : i32"));
-                let name = match op {
-                    IntOp::Shl => "shl",
-                    IntOp::Sar => "ashr",
-                    _ => "lshr",
-                };
-                self.define(v, &format!("llvm.{name} {a}, {n} : i32"));
+                let n = self.unit.binary(Binary::And, b, mask);
+                let r = self.unit.binary(name, a, n);
+                self.define(v, r);
                 if let (IntOp::Shr, Some(fs)) = (op, fs) {
-                    let large = self.icmp32("slt", &r, 0);
-                    self.exit_if(&large, fs, Reason::Int);
+                    let large = self.icmp32(ICmpPredicate::Slt, r, 0);
+                    self.exit_if(large, fs, Reason::Int);
                 }
             }
             _ => {
-                let name = match op {
-                    IntOp::Add => "add",
-                    IntOp::Sub => "sub",
-                    IntOp::Mul => "mul",
-                    IntOp::And => "and",
-                    IntOp::Or => "or",
-                    _ => "xor",
-                };
-                self.define(v, &format!("llvm.{name} {a}, {b} : i32"));
+                let r = self.unit.binary(name, a, b);
+                self.define(v, r);
             }
         }
         Ok(())
     }
 
     /// Exits when the result `r` is 0 and `sign` negative: JavaScript's is -0.
-    fn minus_zero(&mut self, r: &str, sign: &str, fs: Fs) {
-        let zero = self.icmp32("eq", r, 0);
-        let negative = self.icmp32("slt", sign, 0);
-        let both = self.temp(&format!("llvm.and {zero}, {negative} : i1"));
-        self.exit_if(&both, fs, Reason::Int);
+    fn minus_zero(&mut self, r: ValueId, sign: ValueId, fs: Fs) {
+        let zero = self.icmp32(ICmpPredicate::Eq, r, 0);
+        let negative = self.icmp32(ICmpPredicate::Slt, sign, 0);
+        let both = self.unit.binary(Binary::And, zero, negative);
+        self.exit_if(both, fs, Reason::Int);
     }
 
     // ---- the runtime ----
 
-    fn helper_id(&mut self, h: Helper, n: usize, host: &Host<'_>) -> String {
+    /// A call of the runtime for `h`, which has `operands`, with the words `args`, at most `HELPER_ARGS`: it looks at no more than it has.
+    fn helper_call(&mut self, h: Helper, operands: usize, args: &[ValueId], host: &Host<'_>) -> ValueId {
         let id = host.first + self.gen_.calls.len() as u64;
         self.gen_.calls.push(h);
-        self.gen_.arity.push(n);
-        self.int(Rep::I64, id)
+        self.gen_.arity.push(operands);
+        let id = self.int(Rep::I64, id);
+        let words: Vec<ValueId> = [self.context(), id].into_iter().chain(args.iter().copied()).collect();
+        self.call(host.helper, &words)
     }
 
-    /// The text of a call of helper `id` with the words `args`, at most `HELPER_ARGS`: it looks at no more than it has.
-    fn helper_text(&mut self, id: String, args: Vec<String>, host: &Host<'_>) -> String {
-        let mut words = alloc::vec![Self::CONTEXT.into(), id];
-        words.extend(args);
-        self.call_text(host.helper, &words)
+    /// `x % y` of floats: an integer remainder when `x` is an integer from +0 and `y` one from 1, both below 2^63, else the
+    /// runtime's. A remainder below zero may be -0, which no integer is.
+    fn remainder(&mut self, v: V, x: V, y: V, host: &Host<'_>) -> Lowering<()> {
+        const END: u64 = i64::MAX as u64;
+        let raw = self.word(x)?;
+        // Out of range the conversion gives an end of the integers, or (x86-64) the least one: neither is let through
+        let (a, exact) = self.whole(x, raw)?;
+        let small = self.icmp64(ICmpPredicate::Ult, a, END);
+        let mut fits = self.unit.binary(Binary::And, exact, small);
+        let by = self.word(y)?;
+        let b = match *self.g.op(y) {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an integer in range")]
+            Op::F64(k) if (1.0..9_007_199_254_740_992.0).contains(&k) && k.fract() == 0.0 => self.int(Rep::I64, k as u64),
+            _ => {
+                let (b, exact) = self.whole(y, by)?;
+                let less = self.plus(b, u64::MAX);
+                let small = self.icmp64(ICmpPredicate::Ult, less, END - 1);
+                let good = self.unit.binary(Binary::And, exact, small);
+                fits = self.unit.binary(Binary::And, fits, good);
+                b
+            }
+        };
+        let (fast, slow, done) = (self.unit.block(), self.unit.block(), self.unit.block());
+        self.split(fits, fast, slow);
+        self.aside(|me| {
+            me.unit.start(slow);
+            let w = me.helper_call(Helper::ModF, 2, &[raw, by], host);
+            let r = me.unit.convert(Convert::Bits, w, Ty::F64);
+            me.unit.br(done, alloc::vec![r]);
+            Ok(())
+        })?;
+        self.unit.start(fast);
+        let rem = self.unit.binary(Binary::RemS, a, b);
+        let r = self.unit.convert(Convert::SignedToFloat, rem, Ty::F64);
+        self.unit.br(done, alloc::vec![r]);
+        let r = self.unit.argument(done, Ty::F64);
+        self.unit.start(done);
+        self.define(v, r);
+        Ok(())
+    }
+
+    /// The float `x`, its bits in `raw`, as an `i64`, and whether it is that integer; -0 is none.
+    fn whole(&mut self, x: V, raw: ValueId) -> Lowering<(ValueId, ValueId)> {
+        let f = self.f64(x)?;
+        let i = self.unit.convert(Convert::FloatToSigned, f, Ty::I64);
+        let back = self.unit.convert(Convert::SignedToFloat, i, Ty::F64);
+        let back = self.bits(back);
+        Ok((i, self.unit.icmp(ICmpPredicate::Eq, back, raw)))
     }
 
     fn helper(&mut self, v: V, h: Helper, args: &[V], fs: Option<Fs>, host: &Host<'_>) -> Lowering<()> {
-        let id = self.helper_id(h, args.len(), host);
-        let mut words: Vec<String> = args.iter().map(|&x| self.word(x)).collect();
+        if let (Helper::ModF, &[x, y]) = (h, args) {
+            return self.remainder(v, x, y, host);
+        }
+        if let (Helper::GetKeyed(.., Element::Unknown | Element::Seen), &[o, k], Some(fs)) = (h, args, fs) {
+            return self.get_keyed(v, h, o, k, fs, host);
+        }
+        if let (Helper::SetKeyed(.., Element::Unknown | Element::Seen), &[o, k, x], Some(fs)) = (h, args, fs) {
+            return self.set_keyed(h, [o, k, x], fs, host);
+        }
+        let mut words = args.iter().map(|&x| self.word(x)).collect::<Lowering<Vec<_>>>()?;
         if words.len() > Host::HELPER_ARGS {
             if words.len() > ARGS_WORDS {
                 return Err("a helper call with too many operands".into());
             }
             for (i, w) in words.iter().enumerate() {
-                self.set_shared(Shared::ARGS + Self::words(i)?, w);
+                self.set_shared(Shared::ARGS + Self::words(i)?, *w);
             }
             words = alloc::vec![self.int(Rep::I64, args.len() as u64)];
         }
-        let call = self.helper_text(id, words, host);
-        self.define_word(v, &call);
+        let w = self.helper_call(h, args.len(), &words, host);
+        self.define_word(v, w);
         if let Some(fs) = fs
             && h.throws()
         {
@@ -821,38 +894,147 @@ impl<'g> Lower<'g> {
         Ok(())
     }
 
+    /// `o[k]`: an element of an array that is there is loaded, the runtime does the rest.
+    fn get_keyed(&mut self, v: V, h: Helper, o: V, k: V, fs: Fs, host: &Host<'_>) -> Lowering<()> {
+        let (slow, done) = (self.unit.block(), self.unit.block());
+        let cell = self.element(o, k, slow)?;
+        let w = self.load_at(cell, 0, Ty::I64);
+        self.unit.br(done, alloc::vec![w]);
+        self.aside(|me| {
+            me.unit.start(slow);
+            let words = [me.word(o)?, me.word(k)?];
+            let w = me.helper_call(h, 2, &words, host);
+            me.pending(fs);
+            me.unit.br(done, alloc::vec![w]);
+            Ok(())
+        })?;
+        let w = self.unit.argument(done, Ty::I64);
+        self.unit.start(done);
+        self.define_word(v, w);
+        Ok(())
+    }
+
+    /// `o[k] = x`: an element of an array that is there is replaced, the runtime does the rest.
+    fn set_keyed(&mut self, h: Helper, [o, k, x]: [V; 3], fs: Fs, host: &Host<'_>) -> Lowering<()> {
+        let (slow, done) = (self.unit.block(), self.unit.block());
+        let cell = self.element(o, k, slow)?;
+        let w = self.word(x)?;
+        self.store_word(cell, w, host)?;
+        self.unit.br(done, Vec::new());
+        self.aside(|me| {
+            me.unit.start(slow);
+            let words = [me.word(o)?, me.word(k)?, me.word(x)?];
+            me.helper_call(h, 3, &words, host);
+            me.pending(fs);
+            me.unit.br(done, Vec::new());
+            Ok(())
+        })?;
+        self.unit.start(done);
+        Ok(())
+    }
+
+    /// Goes on in a new block when `c`, which is rare, is not set; else to `rare`.
+    fn or_else(&mut self, c: ValueId, rare: BlockId) {
+        let on = self.unit.block();
+        self.unless(c, rare, on);
+        self.unit.start(on);
+    }
+
+    /// The address of the cell of element `k` of `o`; goes to `slow` when `o` is no array, has no such element or so many that they are in more than two levels.
+    fn element(&mut self, o: V, k: V, slow: BlockId) -> Lowering<ValueId> {
+        const FAN: u64 = Layout::STORE_FAN as u64;
+        let w = self.word(o)?;
+        let tag = self.tag(w);
+        let other = self.icmp64(ICmpPredicate::Ne, tag, OBJECT_TAG >> ValueBits::TAG_SHIFT);
+        self.or_else(other, slow);
+        let at = self.untag(w);
+        let class = self.byte(at, Layout::OBJECT_CLASS)?;
+        let bit = self.int(Rep::I32, u64::from(Layout::OBJECT_ARRAY_BIT));
+        let array = self.unit.binary(Binary::And, class, bit);
+        let other = self.icmp32(ICmpPredicate::Eq, array, 0);
+        self.or_else(other, slow);
+        let i = if matches!(self.g.rep(k), Rep::I32) {
+            // A negative one is past every length
+            let i = self.i32(k)?;
+            self.unit.convert(Convert::ZExt, i, Ty::I64)
+        } else {
+            let raw = self.word(k)?;
+            let other = self.icmp64(ICmpPredicate::Uge, raw, ValueBits::BOXED_MIN);
+            self.or_else(other, slow);
+            let (i, whole) = self.whole(k, raw)?;
+            let other = self.unit.inverse(whole).ok_or("a comparison without an inverse")?;
+            self.or_else(other, slow);
+            i
+        };
+        let len = self.load(at, Layout::ARRAY_LEN, Ty::I32)?;
+        let len = self.unit.convert(Convert::ZExt, len, Ty::I64);
+        let past = self.unit.icmp(ICmpPredicate::Uge, i, len);
+        self.or_else(past, slow);
+        let root = self.load(at, Layout::ARRAY_ROOT, Ty::I64)?;
+        let root = self.untag(root);
+        let head = self.load(root, 0, Ty::I64)?;
+        let (node, leaf) = (self.unit.block(), self.unit.block());
+        let many = self.icmp64(ICmpPredicate::Uge, head, Layout::STORE_NODE as u64);
+        self.unit.cond_br(many, (node, Vec::new()), (leaf, alloc::vec![root]));
+        self.unit.start(node);
+        let deeper = self.icmp64(ICmpPredicate::Ne, head, Layout::STORE_NODE as u64 + 1);
+        self.or_else(deeper, slow);
+        let bits = self.int(Rep::I64, u64::from(FAN.trailing_zeros()));
+        let kid = self.unit.binary(Binary::ShrU, i, bits);
+        let kid = self.cell(root, kid);
+        let kid = self.load_at(kid, 0, Ty::I64);
+        let none = self.icmp64(ICmpPredicate::Ult, kid, j8framework::paragc::WORD_POINTER_MIN);
+        self.or_else(none, slow);
+        let kid = self.untag(kid);
+        self.unit.br(leaf, alloc::vec![kid]);
+        let cells = self.unit.argument(leaf, Ty::I64);
+        self.unit.start(leaf);
+        let mask = self.int(Rep::I64, FAN - 1);
+        let i = self.unit.binary(Binary::And, i, mask);
+        Ok(self.cell(cells, i))
+    }
+
+    /// Where cell `i` of the leaf or node at `base` is.
+    fn cell(&mut self, base: ValueId, i: ValueId) -> ValueId {
+        let size = self.int(Rep::I64, u64::from(Layout::CELL.trailing_zeros()));
+        let off = self.unit.binary(Binary::Shl, i, size);
+        let at = self.unit.binary(Binary::Add, base, off);
+        self.plus(at, Layout::STORE_CELLS as u64)
+    }
+
     /// Stores a word in a heap cell: in place when neither the old one nor the new is a pointer, else through the
     /// collector's barrier.
     fn store_cell(&mut self, base: V, off: i32, w: V, host: &Host<'_>) -> Lowering<()> {
-        let (base, w) = (self.word(base), self.word(w));
-        let p = self.pointer(&base, off);
-        let old = self.temp(&format!("llvm.load {p} : !llvm.ptr -> i64"));
-        let any = self.temp(&format!("llvm.or {old}, {w} : i64"));
-        let barrier = self.icmp64("uge", &any, j8framework::paragc::WORD_POINTER_MIN);
-        let (slow, fast, done) = (self.label(), self.label(), self.label());
-        self.stmt(&format!("llvm.cond_br {barrier}, {slow}, {fast}"));
+        let (base, w) = (self.word(base)?, self.word(w)?);
+        let cell = self.plus(base, i64::from(off).cast_unsigned());
+        self.store_word(cell, w, host)
+    }
+
+    fn store_word(&mut self, cell: ValueId, w: ValueId, host: &Host<'_>) -> Lowering<()> {
+        let p = self.pointer(cell, 0);
+        let old = self.unit.load(p, Ty::I64, false);
+        let any = self.unit.binary(Binary::Or, old, w);
+        let barrier = self.icmp64(ICmpPredicate::Uge, any, j8framework::paragc::WORD_POINTER_MIN);
+        let (slow, fast, done) = (self.unit.block(), self.unit.block(), self.unit.block());
+        self.split(barrier, slow, fast);
         self.aside(|me| {
-            me.start(&slow);
-            let id = me.helper_id(Helper::StoreCell, 2, host);
-            let k = me.int(Rep::I64, i64::from(off).cast_unsigned());
-            let cell = me.temp(&format!("llvm.add {base}, {k} : i64"));
-            let call = me.helper_text(id, alloc::vec![cell, w.clone()], host);
-            me.temp(&call);
-            me.stmt(&format!("llvm.br {done}"));
+            me.unit.start(slow);
+            me.helper_call(Helper::StoreCell, 2, &[cell, w], host);
+            me.unit.br(done, Vec::new());
             Ok(())
         })?;
-        self.start(&fast);
-        self.stmt(&format!("llvm.store {w}, {p} : i64, !llvm.ptr"));
-        self.stmt(&format!("llvm.br {done}"));
-        self.start(&done);
+        self.unit.start(fast);
+        self.unit.store(w, p);
+        self.unit.br(done, Vec::new());
+        self.unit.start(done);
         Ok(())
     }
 
     /// Asks the runtime for an interrupt, a collection or a pause when the budget is spent.
     fn poll(&mut self, fs: Fs, host: &Host<'_>) -> Lowering<()> {
         let left = self.shared(Shared::BUDGET);
-        let spent = self.icmp64("sle", &left, 0);
-        self.slow(&spent, fs, Reason::Poll, |me| me.call_text(host.poll, &[Self::CONTEXT.into()]))
+        let spent = self.icmp64(ICmpPredicate::Sle, left, 0);
+        self.slow(spent, fs, Reason::Poll, |me| Ok(me.call(host.poll, &[me.context()])))
     }
 
     /// The frame against the end of the stack. The outermost frame always takes the slow way, where the runtime notes
@@ -862,24 +1044,24 @@ impl<'g> Lower<'g> {
             return Err("a stack check outside a native entry".into());
         }
         let floor = self.shared(Shared::STACK_FLOOR);
-        let deep = self.temp(&format!("llvm.icmp \"ult\" %frame, {floor} : i64"));
-        self.slow(&deep, fs, Reason::Depth, |me| me.call_text(host.enter, &[Self::CONTEXT.into(), "%frame".into()]))
+        let frame = self.stack()?;
+        let deep = self.unit.icmp(ICmpPredicate::Ult, frame, floor);
+        self.slow(deep, fs, Reason::Depth, |me| Ok(me.call(host.enter, &[me.context(), frame])))
     }
 
     /// When `c` is set, asks the runtime, and exits unless it answers 0.
-    fn slow(&mut self, c: &str, fs: Fs, reason: Reason, ask: impl FnOnce(&mut Self) -> String) -> Lowering<()> {
-        let (slow, done) = (self.label(), self.label());
-        self.stmt(&format!("llvm.cond_br {c}, {slow}, {done}"));
+    fn slow(&mut self, c: ValueId, fs: Fs, reason: Reason, ask: impl FnOnce(&mut Self) -> Lowering<ValueId>) -> Lowering<()> {
+        let (slow, done) = (self.unit.block(), self.unit.block());
+        self.split(c, slow, done);
         self.aside(|me| {
-            me.start(&slow);
-            let call = ask(me);
-            let r = me.temp(&call);
-            let stop = me.icmp64("ne", &r, 0);
-            me.exit_if(&stop, fs, reason);
-            me.stmt(&format!("llvm.br {done}"));
+            me.unit.start(slow);
+            let r = ask(me)?;
+            let stop = me.icmp64(ICmpPredicate::Ne, r, 0);
+            me.exit_if(stop, fs, reason);
+            me.unit.br(done, Vec::new());
             Ok(())
         })?;
-        self.start(&done);
+        self.unit.start(done);
         Ok(())
     }
 
@@ -888,37 +1070,34 @@ impl<'g> Lower<'g> {
         let cache = *host.globals.get(k as usize).ok_or("a global without a cache")?;
         let cache = self.int(Rep::I64, cache);
         let epoch = self.shared(Shared::EPOCH);
-        let seen = self.load(&cache, 0, "i64")?;
-        let hit = self.temp(&format!("llvm.icmp \"eq\" {epoch}, {seen} : i64"));
-        let (fast, slow, done) = (self.label(), self.label(), self.label());
-        self.stmt(&format!("llvm.cond_br {hit}, {fast}, {slow}"));
+        let seen = self.load(cache, 0, Ty::I64)?;
+        let hit = self.unit.icmp(ICmpPredicate::Eq, epoch, seen);
+        let (fast, slow, done) = (self.unit.block(), self.unit.block(), self.unit.block());
+        self.split(hit, fast, slow);
         self.aside(|me| {
-            me.start(&slow);
-            let id = me.helper_id(Helper::GlobalProbe(k), 1, host);
-            let call = me.helper_text(id, alloc::vec![cache.clone()], host);
-            let w = me.temp(&call);
+            me.unit.start(slow);
+            let w = me.helper_call(Helper::GlobalProbe(k), 1, &[cache], host);
             let miss = me.shared(Shared::MISS);
-            let missed = me.icmp64("ne", &miss, 0);
-            me.exit_if(&missed, fs, Reason::Func);
+            let missed = me.icmp64(ICmpPredicate::Ne, miss, 0);
+            me.exit_if(missed, fs, Reason::Func);
             me.pending(fs);
-            me.stmt(&format!("llvm.br {done}({w} : i64)"));
+            me.unit.br(done, alloc::vec![w]);
             Ok(())
         })?;
-        self.start(&fast);
-        let w = self.load(&cache, 8, "i64")?;
-        self.stmt(&format!("llvm.br {done}({w} : i64)"));
-        self.temps += 1;
-        let w = format!("%t{}", self.temps);
-        let _ = writeln!(self.out, "  {done}({w}: i64):");
-        self.same(v, &w);
+        self.unit.start(fast);
+        let w = self.load(cache, 8, Ty::I64)?;
+        self.unit.br(done, alloc::vec![w]);
+        let w = self.unit.argument(done, Ty::I64);
+        self.unit.start(done);
+        self.define_word(v, w);
         Ok(())
     }
 
     /// The branch on `c` from block `b`.
     pub(super) fn branch(&mut self, b: B, c: V, yes: B, no: B) -> Lowering<()> {
-        let c = self.flag(c);
+        let c = self.flag(c)?;
         let (yes, no) = (self.edge(b, yes)?, self.edge(b, no)?);
-        self.stmt(&format!("llvm.cond_br {c}, {yes}, {no}"));
+        self.unit.cond_br(c, yes, no);
         Ok(())
     }
 }

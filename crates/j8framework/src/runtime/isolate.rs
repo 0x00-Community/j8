@@ -3,6 +3,7 @@ use core::cell::{Cell, RefCell};
 use core::num::NonZeroUsize;
 
 use j8lockfree::Fifo;
+use paragc::{BYTES_PER_SU, SuEdge, SuMeasure, SuTrigger, SuUsage};
 
 use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -22,7 +23,7 @@ pub struct Shares<'i> {
 
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 impl<'i> Shares<'i> {
-    pub fn share<'scope, T>(&mut self, mc: &Mutation<'scope>, gc: ScopeLocal<'scope, T>) -> u64 {
+    pub fn share<'scope, T: crate::Trace>(&mut self, mc: &Mutation<'scope>, gc: ScopeLocal<'scope, T>) -> u64 {
         let ticket = self.next;
         self.next += 1;
         self.pending.push((ticket, mc.stash::<ErasedBrand>(erase(gc))));
@@ -77,6 +78,9 @@ impl CreateParams {
 }
 
 const COLLECT_FRACTION: usize = 2;
+
+/// The number of the heap's hook that interrupts what runs once the heap is past its limit.
+const LIMIT_WATCH: u32 = 0;
 
 pub type HeapLimitCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
 
@@ -134,6 +138,16 @@ impl HeapLimit<'_> {
             return current;
         }
         current.saturating_add(external.min(self.room.get()))
+    }
+
+    /// Has the heap interrupt what runs once its objects take more than `bound` bytes.
+    pub(crate) fn arm(gc: &crate::GcScope<'_>, bound: usize) {
+        gc.set_su_level(LIMIT_WATCH, 0, Some(Self::level(bound)));
+    }
+
+    /// The first storage unit past `bound` bytes.
+    fn level(bound: usize) -> NonZeroUsize {
+        NonZeroUsize::MIN.saturating_add(bound / BYTES_PER_SU)
     }
 
     /// Whether the heap, now using `used` bytes of which buffers hold `external`, may take `bytes` more outside it (a buffer's bytes). With a room callback
@@ -403,8 +417,15 @@ impl<'p> Isolate<'p> {
         }
     }
 
+    /// The bytes the heap's objects take, in it and outside (buffers), garbage not yet collected included. Free space between them is not counted: how much
+    /// there is depends on when collections could run.
     pub fn heap_used(&self) -> usize {
-        self.heap.used()
+        self.heap.effective()
+    }
+
+    /// The storage units the heap holds, and what its objects take of them.
+    pub fn su_current(&self) -> SuUsage {
+        self.heap.su_current()
     }
 
     /// Limit the heap to `limit` bytes, counting the bytes buffers own outside it (unless [`Isolate::set_heap_room`] gives them room of their own). Past the
@@ -440,8 +461,13 @@ impl<'p> Isolate<'p> {
         if let Some(limit) = &self.heap_limit {
             limit.admits(external, external, 0);
         }
-        self.heap.on_limit(interrupt);
-        self.heap.set_limit(self.heap_limit.as_ref().map(|limit| limit.bound(external)));
+        match &self.heap_limit {
+            Some(limit) => {
+                let trigger = SuTrigger { measure: SuMeasure::Effective, edge: SuEdge::Rising };
+                self.heap.watch_su(LIMIT_WATCH, trigger, &[HeapLimit::level(limit.bound(external))], move |_| interrupt());
+            }
+            None => _ = self.heap.unwatch_su(LIMIT_WATCH),
+        }
     }
 
     /// Give buffers room of their own beside the heap limit, granted by `rooms` from a budget the host keeps (see [`HeapRoomCallback`]): the limit is then
@@ -456,7 +482,7 @@ impl<'p> Isolate<'p> {
         *limit.rooms.borrow_mut() = rooms;
         let external = self.heap.external();
         limit.admits(external, external, 0);
-        self.heap.set_limit(Some(limit.bound(external)));
+        self.heap.set_su_level(LIMIT_WATCH, 0, Some(HeapLimit::level(limit.bound(external))));
     }
 
     fn rearm_heap_limit(&mut self) {
@@ -469,11 +495,10 @@ impl<'p> Isolate<'p> {
             }
         }
         let external = self.heap.external();
-        let bound = self.heap_limit.as_ref().map(|limit| {
+        if let Some(limit) = &self.heap_limit {
             limit.settle(external, false);
-            limit.bound(external)
-        });
-        self.heap.set_limit(bound);
+            self.heap.set_su_level(LIMIT_WATCH, 0, Some(HeapLimit::level(limit.bound(external))));
+        }
     }
 
     pub fn collect(&mut self) {

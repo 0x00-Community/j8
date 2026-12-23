@@ -164,13 +164,29 @@ impl Bytes {
         unsafe { &mut *self.data.get() }
     }
 
+    /// `n` zeros the system has not backed with memory yet where it can do that: a guest may ask for gigabytes and touch a page. None when it refuses.
+    fn zeroed(n: usize) -> Option<Vec<u8>> {
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let p = unsafe { alloc::alloc::alloc_zeroed(core::alloc::Layout::array::<u8>(n).ok()?) };
+        (!p.is_null()).then(|| unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, n)) }.into_vec())
+    }
+
     /// Grow to `len` bytes, counting the new ones with `more`. False, and nothing changed, when there is no memory for them.
     pub fn grow(&self, len: usize, more: ExternalCharge) -> bool {
         let data = unsafe { &mut *self.data.get() };
-        if len > data.len() && data.try_reserve_exact(len - data.len()).is_err() {
-            return false;
+        // Mostly new bytes: better copy the old ones than write zeros over the rest
+        if len / 2 > data.len() {
+            let Some(mut grown) = Self::zeroed(len) else { return false };
+            grown[..data.len()].copy_from_slice(data);
+            *data = grown;
+        } else {
+            if len > data.len() && data.try_reserve_exact(len - data.len()).is_err() {
+                return false;
+            }
+            data.resize(len, 0);
         }
-        data.resize(len, 0);
         unsafe { &mut *self.charge.get() }.merge(more);
         true
     }
@@ -186,17 +202,26 @@ pub struct WasmMemory<'scope> {
 }
 
 impl WasmMemory<'_> {
-    /// The bytes a memory of type `ty` starts with (None past the address space).
+    /// The most pages a memory of type `ty` can have, whatever its own maximum: as the JavaScript interface has it, 4 GiB with 32-bit addresses and 16 GiB with 64-bit ones.
+    pub fn most_pages(ty: WasmMemoryType) -> u64 {
+        match (ty.page_size_log2, ty.memory64) {
+            (16, false) => 65_536,
+            (16, true) => 262_144,
+            _ => u32::MAX.into(),
+        }
+    }
+
+    /// The bytes a memory of type `ty` starts with (None for more than it can have).
     pub fn initial_bytes(ty: WasmMemoryType) -> Option<usize> {
+        if ty.limits.min > Self::most_pages(ty) {
+            return None;
+        }
         usize::try_from(ty.limits.min.checked_mul(1 << ty.page_size_log2)?).ok()
     }
 
     /// A memory of type `ty`, its bytes counted by `charge` (for [`WasmMemory::initial_bytes`]); None when there is no memory for them.
     pub fn new(ty: WasmMemoryType, charge: ExternalCharge) -> Option<Self> {
-        let n = Self::initial_bytes(ty)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(n).ok()?;
-        data.resize(n, 0);
+        let data = Bytes::zeroed(Self::initial_bytes(ty)?)?;
         let bytes = Bytes { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) };
         Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
     }

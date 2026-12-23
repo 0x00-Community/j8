@@ -13,7 +13,10 @@ pub enum Reason {
     Hole,
     Poll,
     Throw,
+    /// Code that is not compiled comes next.
     Always,
+    /// The loop that was entered is over.
+    Left,
     Depth,
 }
 

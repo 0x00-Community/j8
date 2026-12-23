@@ -1,9 +1,9 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use functable::Executor;
+use functable::{Executor, MultiThreadExecutor};
 use j8framework::{Error, Platform, Scope, Task};
-use moremath::ThreadMulti;
+use j8lockfree::OnceBox;
 
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
@@ -12,7 +12,9 @@ const ZONEINFO: &str = "zoneinfo/";
 const LOCALTIME: &str = "/etc/localtime";
 
 pub struct DefaultPlatform {
-    pool: ThreadMulti,
+    threads: NonZeroUsize,
+    /// Started by the first work that is shared: most scripts have none, and a thread per processor takes longer to start than they run.
+    pool: OnceBox<MultiThreadExecutor>,
     start: Instant,
     host: Host,
 }
@@ -44,23 +46,23 @@ impl Host {
 
 impl Default for DefaultPlatform {
     fn default() -> Self {
-        Self { pool: ThreadMulti::default(), start: Instant::now(), host: Host::detect() }
+        Self::from(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
     }
 }
 
 impl From<NonZeroUsize> for DefaultPlatform {
     fn from(n: NonZeroUsize) -> Self {
-        Self { pool: ThreadMulti::from(n), start: Instant::now(), host: Host::detect() }
+        Self { threads: n, pool: OnceBox::new(), start: Instant::now(), host: Host::detect() }
     }
 }
 
 impl j8framework::Pool for DefaultPlatform {
     fn threads(&self) -> usize {
-        Executor::threads(&self.pool)
+        self.pool.get().map_or(self.threads.get(), Executor::threads)
     }
 
     fn run(&self, tasks: Vec<Task<'_>>) {
-        self.pool.execute(tasks);
+        self.pool.get_or_init(|| MultiThreadExecutor::from(self.threads)).execute(tasks);
     }
 }
 

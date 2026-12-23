@@ -88,6 +88,8 @@ pub enum FeedbackKind {
     Call,
     /// The operand and result types seen, and overflow.
     TypeHistory,
+    /// What the target of a keyed access was and whether it had the element.
+    Element,
     /// Back-edge counter for tier-up.
     LoopCounter,
     /// Initial shape and elements kind of a literal.

@@ -1,8 +1,8 @@
-use std::sync::Mutex;
 use std::time::Duration;
 
 use j8::frame::{Error, JsObject, Platform, Pool, Scope, Task, Value};
 use j8executor::Executor;
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 struct Probe;
@@ -23,7 +23,7 @@ j8::runtime! {
 #[derive(Default)]
 struct Recorder {
     inner: DefaultPlatform,
-    rejections: Mutex<Vec<String>>,
+    rejections: Chain<String>,
 }
 
 impl Pool for Recorder {
@@ -47,7 +47,7 @@ impl Platform for Recorder {
 
     fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, _: JsObject<'scope>, reason: Value<'scope>) {
         let text = scope.stack_text(reason).map_or_else(|_| String::from("<threw>"), |s| String::from(&**s));
-        self.rejections.lock().expect("not poisoned").push(text);
+        self.rejections.push(text);
     }
 }
 
@@ -166,7 +166,8 @@ late.then(null, () => {});";
         rt.eval(script, "async.js").expect("script runs");
         rt.run_until_idle().expect("loop runs");
     });
-    let seen = platform.inner().rejections.lock().expect("not poisoned").clone();
+    let mut seen: Vec<String> = platform.inner().rejections.iter().cloned().collect();
+    seen.reverse();
     assert_eq!(seen, ["Error: lost\n    at async.js:1:16", "TypeError: async\n    at work (async.js:5:9)"]);
 }
 

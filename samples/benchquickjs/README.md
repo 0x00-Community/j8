@@ -16,8 +16,8 @@ cargo run --release -- --runs 10            # runs per benchmark, the shortest i
 
 - j8 runs with its JIT (`J8_NOJIT=1`: the interpreter only)
 - Each engine runs in its own child process; timing covers compile + execute, each run in a fresh context
-- Every script's completion value is a checksum that must match across the engines (and V8 / JavaScriptCore, see
-  benchv8 / benchjsc)
+- Every script's completion value is checked against `../benchv8/bench/expected.tsv`; a wrong one, an error or a missing time fails the
+  run
 - A workspace of its own (excluded from the root workspace); building QuickJS needs a C compiler
 
 ## License

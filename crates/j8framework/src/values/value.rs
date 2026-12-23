@@ -361,7 +361,7 @@ impl Value<'_> {
     #[must_use]
     pub fn unwrapped(self) -> Self {
         match self.kind() {
-            ValueKind::Object(o) => match o.borrow().kind {
+            ValueKind::Object(o) if o.get().has_data() => match o.borrow().kind {
                 crate::ObjectKind::Primitive(v) => v,
                 _ => self,
             },

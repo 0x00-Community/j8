@@ -1,10 +1,11 @@
-use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use j8framework::ValueKind;
 
 use j8framework::{Error, ErrorKind, Hint, JsObject, ObjectKind, Property, Scope, Slot, Value};
 
+#[cfg(feature = "intl")]
+use crate::intl::Zone;
 use crate::{Args, Installer};
 
 struct Dates;
@@ -26,42 +27,23 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 const UTC_NAME: &str = "Coordinated Universal Time";
 
-struct LocalZone {
-    #[cfg(feature = "intl")]
-    zone: crate::intl::Zone,
-}
+/// Without `intl` there are no time zone data: the local time is UTC.
+#[cfg(not(feature = "intl"))]
+struct Zone;
 
-impl LocalZone {
-    #[cfg(feature = "intl")]
-    fn host(a: &Scope<'_, '_>) -> Self {
-        Self { zone: crate::intl::Zone::host(a.platform.time_zone()) }
+#[cfg(not(feature = "intl"))]
+#[expect(clippy::unused_self, reason = "the intl build reads the zone")]
+impl Zone {
+    fn local<'scope>(_: &Scope<'scope, '_>) -> &'scope Self {
+        &Self
     }
 
-    #[cfg(not(feature = "intl"))]
-    fn host(_: &Scope<'_, '_>) -> Self {
-        Self {}
+    fn offset_seconds(&self, _: f64) -> i32 {
+        0
     }
 
-    #[cfg(feature = "intl")]
-    fn offset(&self, t: f64) -> f64 {
-        f64::from(self.zone.offset_seconds(t)) * MS_PER_SECOND
-    }
-
-    #[cfg(not(feature = "intl"))]
-    #[expect(clippy::unused_self, reason = "the intl build reads the host zone through self")]
-    fn offset(&self, _: f64) -> f64 {
-        0.0
-    }
-
-    #[cfg(feature = "intl")]
-    fn name(&self, t: f64) -> Cow<'static, str> {
-        self.zone.abbreviation(t).map_or(Cow::Borrowed(UTC_NAME), Cow::Owned)
-    }
-
-    #[cfg(not(feature = "intl"))]
-    #[expect(clippy::unused_self, reason = "the intl build reads the host zone through self")]
-    fn name(&self, _: f64) -> Cow<'static, str> {
-        Cow::Borrowed(UTC_NAME)
+    fn abbreviation(&self, _: f64) -> Option<String> {
+        None
     }
 }
 
@@ -248,33 +230,34 @@ impl Dates {
         )
     }
 
+    fn offset_in(zone: &Zone, t: f64) -> f64 {
+        f64::from(zone.offset_seconds(t)) * MS_PER_SECOND
+    }
+
     fn zoned_time_part(a: &Scope<'_, '_>, t: f64) -> String {
-        let zone = LocalZone::host(a);
-        let offset = zone.offset(t);
-        Self::time_part(t + offset, offset, &zone.name(t))
+        let zone = Zone::local(a);
+        let offset = Self::offset_in(zone, t);
+        Self::time_part(t + offset, offset, zone.abbreviation(t).as_deref().unwrap_or(UTC_NAME))
     }
 
     fn to_date_string_of(a: &Scope<'_, '_>, t: f64) -> String {
         if t.is_nan() {
             return String::from("Invalid Date");
         }
-        let zone = LocalZone::host(a);
-        let offset = zone.offset(t);
-        let local = t + offset;
-        format!("{} {}", Self::date_part(local), Self::time_part(local, offset, &zone.name(t)))
+        format!("{} {}", Self::date_part(Self::local(a, t)), Self::zoned_time_part(a, t))
     }
 
     fn local(a: &Scope<'_, '_>, t: f64) -> f64 {
-        t + LocalZone::host(a).offset(t)
+        t + Self::offset_in(Zone::local(a), t)
     }
 
     fn utc(a: &Scope<'_, '_>, local: f64) -> f64 {
         if !local.is_finite() {
             return local;
         }
-        let zone = LocalZone::host(a);
-        let guess = local - zone.offset(local);
-        local - zone.offset(guess)
+        let zone = Zone::local(a);
+        let guess = local - Self::offset_in(zone, local);
+        local - Self::offset_in(zone, guess)
     }
 
     fn utc_string(t: f64) -> String {
@@ -432,45 +415,121 @@ impl Dates {
         Some((t - offset, absolute))
     }
 
+    /// Text that is all digits, as a number.
+    fn whole(s: &str) -> Option<f64> {
+        let mut at = 0;
+        Self::digits(s.as_bytes(), &mut at, s.len()).filter(|_| !s.is_empty())
+    }
+
+    /// A year as written: one or two digits stand for 1950 to 2049.
+    fn written_year(s: &str) -> Option<f64> {
+        let year = Self::whole(s.trim_start_matches(['+', '-']))?;
+        Some(match s.len() {
+            1 | 2 if year < 50.0 => year + 2000.0,
+            1 | 2 => year + 1900.0,
+            _ if s.starts_with('-') => -year,
+            _ => year,
+        })
+    }
+
+    /// `+07`, `+0730` or `+07:30`, in milliseconds.
+    fn offset(s: &str) -> Option<f64> {
+        let sign = match s.as_bytes().first()? {
+            b'+' => 1.0,
+            b'-' => -1.0,
+            _ => return None,
+        };
+        let (hours, minutes) = match s[1..].split_once(':') {
+            Some(parts) => parts,
+            None if s.len() <= 3 => (&s[1..], "0"),
+            None => s[1..].split_at_checked(s.len() - 3)?,
+        };
+        let (h, m) = (Self::whole(hours)?, Self::whole(minutes)?);
+        (h <= 23.0 && m <= 59.0).then_some((h * 60.0 + m) * MS_PER_MINUTE * sign)
+    }
+
+    /// `11:19`, `1:1:1` or `11:19:20.5`, in milliseconds.
+    fn clock(s: &str) -> Option<f64> {
+        let mut parts = s.split(':');
+        let (h, m) = (Self::whole(parts.next()?)?, Self::whole(parts.next()?)?);
+        let (sec, fraction) = parts.next().map_or(("0", None), |p| p.split_once('.').map_or((p, None), |(sec, f)| (sec, Some(f))));
+        let sec = Self::whole(sec)?;
+        let ms = match fraction {
+            Some(f) => {
+                Self::whole(f)?;
+                f.bytes().chain(*b"00").take(3).fold(0.0, |ms, d| ms * 10.0 + f64::from(d - b'0'))
+            }
+            None => 0.0,
+        };
+        let midnight = h == 24.0 && m == 0.0 && sec == 0.0 && ms == 0.0;
+        (parts.next().is_none() && (h < 24.0 || midnight) && m <= 59.0 && sec <= 59.0).then(|| Self::make_time(h, m, sec, ms))
+    }
+
+    /// `1997-3-8`, `3/8/1997` or `97/3/8`: the year, the month from 0 and the day.
+    fn numeric_date(w: &str) -> Option<(f64, f64, f64)> {
+        let sign = usize::from(w.starts_with(['+', '-']));
+        let slashes = w.contains('/');
+        let mut parts = w[sign..].split(if slashes { '/' } else { '-' });
+        let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() || (sign == 1 && a.len() != 6) {
+            return None;
+        }
+        let (year, month, day) = match Self::whole(a)? {
+            _ if !slashes => match a.len() {
+                4 | 6 => (&w[..sign + a.len()], b, c),
+                _ => return None,
+            },
+            first if first > 31.0 => (a, b, c),
+            _ => (c, a, b),
+        };
+        let month = Self::whole(month).filter(|m| (1.0..=12.0).contains(m))?;
+        Some((Self::written_year(year)?, month - 1.0, Self::whole(day)?))
+    }
+
+    /// The dates other than ISO ones that engines read: what `toString` and `toUTCString` write, and numeric dates with the time after a space.
     fn parse_text(s: &str) -> Option<(f64, bool)> {
         let s = s.split('(').next()?.trim();
-        let words: alloc::vec::Vec<&str> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+        let mut date = None;
         let mut month = None;
-        let mut nums = alloc::vec::Vec::new();
+        let mut numbers = Vec::new();
         let mut time = None;
-        let mut offset = 0.0;
-        let mut absolute = false;
-        for w in words {
-            if let Some(m) = MONTHS.iter().position(|m| w.len() >= 3 && m.eq_ignore_ascii_case(&w[..3])) {
+        let mut offset = None;
+        for w in s.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+            let named = |names: &[&str]| w.get(..3).and_then(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w)));
+            if let Some(m) = named(&MONTHS) {
                 #[expect(clippy::cast_precision_loss, reason = "month is less than 12")]
-                let mf = m as f64;
-                month = Some(mf);
-            } else if WEEKDAYS.iter().any(|d| w.len() >= 3 && d.eq_ignore_ascii_case(&w[..3])) {
-            } else if w.contains(':') {
-                let parts: alloc::vec::Vec<f64> = w.split(':').map(|p| p.parse::<f64>().ok()).collect::<Option<_>>()?;
-                time = Some(parts);
+                let m = m as f64;
+                month = Some(m);
+            } else if named(&WEEKDAYS).is_some() {
             } else if let Some(rest) = w.strip_prefix("GMT").or_else(|| w.strip_prefix("UTC")).or_else(|| w.strip_prefix('Z')) {
-                absolute = true;
-                if !rest.is_empty() {
-                    let (neg, digits) = match rest.as_bytes()[0] {
-                        b'+' => (false, &rest[1..]),
-                        b'-' => (true, &rest[1..]),
-                        _ => return None,
-                    };
-                    let v: f64 = digits.parse().ok()?;
-                    let mins = libm::floor(v / 100.0) * 60.0 + v % 100.0;
-                    offset = mins * MS_PER_MINUTE * if neg { -1.0 } else { 1.0 };
+                offset = Some(if rest.is_empty() { 0.0 } else { Self::offset(rest)? });
+            } else if time.is_some() && w.starts_with(['+', '-']) {
+                offset = Some(Self::offset(w)?);
+            } else if w.contains(':') {
+                let (clock, zone) = w.split_at(w.find(['+', '-', 'Z']).unwrap_or(w.len()));
+                time = Some(Self::clock(clock)?);
+                if !zone.is_empty() {
+                    offset = Some(if zone == "Z" { 0.0 } else { Self::offset(zone)? });
                 }
+            } else if w.trim_start_matches(['+', '-']).contains(['-', '/']) {
+                date = Some(Self::numeric_date(w)?);
             } else {
-                nums.push(w.parse::<f64>().ok()?);
+                numbers.push(w);
             }
         }
-        let month = month?;
-        let [a, b] = nums[..] else { return None };
-        let (day, year) = if a > 31.0 { (b, a) } else { (a, b) };
-        let t = time.unwrap_or_default();
-        let (h, m, sec) = (t.first().copied().unwrap_or(0.0), t.get(1).copied().unwrap_or(0.0), t.get(2).copied().unwrap_or(0.0));
-        Some((Self::make_date(Self::make_day(year, month, day), Self::make_time(h, m, sec, 0.0)) - offset, absolute))
+        let (year, month, day) = match (date, month, &numbers[..]) {
+            (Some(date), None, []) => date,
+            (None, Some(month), &[a, b]) => {
+                let (day, year) = if Self::whole(a).is_none_or(|a| a > 31.0) { (b, a) } else { (a, b) };
+                (Self::written_year(year)?, month, Self::whole(day)?)
+            }
+            _ => return None,
+        };
+        if !(1.0..=31.0).contains(&day) {
+            return None;
+        }
+        let t = Self::make_date(Self::make_day(year, month, day), time.unwrap_or(0.0));
+        Some((t - offset.unwrap_or(0.0), offset.is_some()))
     }
 
     fn date<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

@@ -1,10 +1,9 @@
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, Thread};
 
 use std::sync::Arc;
 
-use j8lockfree::{Chain, Deque, Fifo, Prefix, PushList, Roster, SegVec};
+use j8lockfree::{Chain, Deque, Fifo, OnceVec, Prefix, PushList, Roster, SegVec};
 
 #[cfg(not(miri))]
 const N: usize = 20_000;
@@ -15,6 +14,30 @@ const THREADS: usize = 4;
 
 fn tag(producer: usize, i: usize) -> usize {
     producer * N + i
+}
+
+/// Lets `left` threads go together: they sleep until the last of them is here.
+struct Start {
+    left: AtomicUsize,
+    here: Chain<Thread>,
+}
+
+impl Start {
+    fn new(threads: usize) -> Self {
+        Self { left: AtomicUsize::new(threads), here: Chain::default() }
+    }
+
+    fn wait(&self) {
+        self.here.push(thread::current());
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            for thread in self.here.iter() {
+                thread.unpark();
+            }
+        }
+        while self.left.load(Ordering::Acquire) != 0 {
+            thread::park();
+        }
+    }
 }
 
 fn exactly_once(seen: &[AtomicUsize]) {
@@ -54,6 +77,95 @@ fn fifo_mpmc() {
     });
     exactly_once(&seen);
     assert!(q.is_empty());
+}
+
+/// More takers than there is to take, so that they keep running into pushes under way and skip their slots.
+#[test]
+fn fifo_takers_that_overtake_a_push_lose_nothing() {
+    let q = Fifo::default();
+    let seen = counters(2 * N);
+    let taken = AtomicUsize::new(0);
+    let kept = Arc::new(());
+    thread::scope(|s| {
+        for p in 0..2 {
+            let (q, kept) = (&q, &kept);
+            s.spawn(move || {
+                for i in 0..N {
+                    q.push((tag(p, i), Arc::clone(kept)));
+                    if i % 8 == 0 {
+                        thread::yield_now();
+                    }
+                }
+            });
+        }
+        for _ in 0..THREADS * 2 {
+            s.spawn(|| {
+                let mut last = [None; 2];
+                while taken.load(Ordering::Acquire) < 2 * N {
+                    let Some((v, _kept)) = q.pop() else { continue };
+                    taken.fetch_add(1, Ordering::AcqRel);
+                    seen[v].fetch_add(1, Ordering::Relaxed);
+                    let (p, i) = (v / N, v % N);
+                    assert!(last[p].is_none_or(|l| l < i), "producer {p}'s elements out of order");
+                    last[p] = Some(i);
+                }
+            });
+        }
+    });
+    exactly_once(&seen);
+    assert!(q.is_empty() && q.pop().is_none());
+    assert_eq!(Arc::strong_count(&kept), 1, "every value was dropped, once");
+}
+
+/// A push that has returned is there for the only taker, whatever other pushes are still under way.
+#[test]
+fn fifo_never_hides_a_finished_push() {
+    let q = Fifo::default();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                q.push(usize::MAX);
+                thread::yield_now();
+            }
+        });
+        for i in 0..N {
+            q.push(i);
+            loop {
+                match q.pop() {
+                    Some(usize::MAX) => {}
+                    got => {
+                        assert_eq!(got, Some(i));
+                        break;
+                    }
+                }
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+}
+
+#[test]
+fn oncevec_keeps_the_first_value_of_a_place() {
+    const PLACES: usize = 200;
+    let v = OnceVec::default();
+    let won = AtomicUsize::new(0);
+    assert!(v.get(PLACES).is_none(), "nothing is there before it is put there");
+    thread::scope(|s| {
+        for t in 0..THREADS {
+            let (v, won) = (&v, &won);
+            s.spawn(move || {
+                for i in 0..PLACES {
+                    let i = if t % 2 == 0 { i } else { PLACES - 1 - i };
+                    let there = *v.get_or_init(i, || t);
+                    won.fetch_add(usize::from(there == t), Ordering::Relaxed);
+                    assert_eq!(v.get(i), Some(&there), "it never changes");
+                }
+            });
+        }
+    });
+    assert_eq!(won.load(Ordering::Relaxed), PLACES, "one of them put each value there");
+    assert!(v.get(PLACES).is_none());
 }
 
 #[test]
@@ -125,7 +237,7 @@ fn pushlist_push_and_take() {
 fn pushlist_seal() {
     let list = PushList::default();
     let seen = counters(THREADS * N);
-    let start = Barrier::new(THREADS + 1);
+    let start = Start::new(THREADS + 1);
     let sealed = AtomicBool::new(false);
     thread::scope(|s| {
         for p in 0..THREADS {
@@ -236,7 +348,7 @@ fn chain_concurrent_push() {
 #[test]
 fn prefix_one_extends_in_place() {
     let base = Prefix::new((0..3).collect::<Vec<usize>>());
-    let start = Barrier::new(THREADS);
+    let start = Start::new(THREADS);
     let grown: Vec<Arc<Prefix<usize>>> = thread::scope(|s| {
         let handles: Vec<_> = (0..THREADS)
             .map(|p| {
@@ -333,7 +445,7 @@ fn roster_keeps_the_order_and_prunes_only_what_is_over() {
 fn roster_guests_leave_exactly_once_under_pushes_walks_and_prunes() {
     let r = Roster::default();
     let seen = counters(N * THREADS);
-    let start = Barrier::new(THREADS * 2);
+    let start = Start::new(THREADS * 2);
     let pushing = AtomicUsize::new(THREADS);
     thread::scope(|s| {
         for p in 0..THREADS {

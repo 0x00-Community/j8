@@ -1,15 +1,15 @@
-use std::sync::Mutex;
-
-use j8::frame::{Scope, Error, ErrorKind};
-use rusqlite::types::{Value as Sql, ValueRef};
+use j8::frame::{Error, ErrorKind, Scope};
+use j8::lockfree::Fifo;
 use rusqlite::fallible_iterator::FallibleIterator as _;
+use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Batch, Connection};
 use serde_json::{Value as Json, json};
 
 #[derive(j8::Trace)]
 pub struct SqlStorage {
     #[collect(require_static)]
-    db: Mutex<Connection>,
+    /// The connection while no call uses it.
+    db: Fifo<Connection>,
 }
 
 struct Param(Sql);
@@ -45,7 +45,9 @@ impl SqlStorage {
     #[js(constructor)]
     fn open(a: &mut Scope<'_, '_>, path: &str) -> Result<Self, Error> {
         let db = Self::configure(path).map_err(|e| a.throw(ErrorKind::Error, &e))?;
-        Ok(Self { db: Mutex::new(db) })
+        let idle = Fifo::default();
+        idle.push(db);
+        Ok(Self { db: idle })
     }
 
     async fn prepare(path: String) -> Option<String> {
@@ -56,19 +58,27 @@ impl SqlStorage {
 
     fn exec(&self, a: &mut Scope<'_, '_>, query: &str, params: &str) -> Result<String, Error> {
         let params: Vec<Json> = serde_json::from_str(params).map_err(|e| a.throw(ErrorKind::Type, &format!("SQL bindings: {e}")))?;
-        let db = self.db.lock().map_err(|_| a.throw(ErrorKind::Error, "SQLite: the database is poisoned"))?;
-        Self::run(&db, query, params).map_err(|e| a.throw(ErrorKind::Error, &format!("SQLite: {e}")))
+        let ran = self.with(|db| Self::run(db, query, params)).ok_or_else(|| a.throw(ErrorKind::Error, "SQLite: the database is in use"))?;
+        ran.map_err(|e| a.throw(ErrorKind::Error, &format!("SQLite: {e}")))
     }
 
     #[js(getter)]
     #[expect(clippy::cast_precision_loss, reason = "a JS number; sizes stay far below 2^53")]
     fn database_size(&self) -> f64 {
-        let Ok(db) = self.db.lock() else { return 0.0 };
-        db.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get::<_, i64>(0)).map_or(0.0, |n| n as f64)
+        let size = self.with(|db| db.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get::<_, i64>(0)));
+        size.and_then(Result::ok).map_or(0.0, |n| n as f64)
     }
 }
 
 impl SqlStorage {
+    /// What `f` makes of the connection; `None` while another call has it.
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> Option<R> {
+        let db = self.db.pop()?;
+        let r = f(&db);
+        self.db.push(db);
+        Some(r)
+    }
+
     fn configure(path: &str) -> Result<Connection, String> {
         let db = if path.is_empty() { Connection::open_in_memory() } else { Connection::open(path) };
         let db = db.map_err(|e| format!("SQLite: open {path}: {e}"))?;

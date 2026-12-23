@@ -78,6 +78,8 @@ impl WasmCtx<'_, '_> {
     const CHUNK: i64 = 8192;
     /// The bytes an instruction on a stretch of memory moves for the price of one more instruction.
     pub(super) const BYTES: usize = 16;
+    /// The bytes such an instruction moves between two looks at what was used.
+    pub(super) const STRETCH: usize = 1 << 20;
     const INLINE_IO: usize = 16;
 }
 
@@ -252,7 +254,7 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-const TRAPS: [WasmTrap; 19] = [
+const TRAPS: [WasmTrap; 20] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
@@ -269,6 +271,7 @@ const TRAPS: [WasmTrap; 19] = [
     WasmTrap::NullI31,
     WasmTrap::CastFailure,
     WasmTrap::OutOfBoundsArray,
+    WasmTrap::OutOfMemory,
     WasmTrap::Exception,
     WasmTrap::Unsupported,
     WasmTrap::Terminated,

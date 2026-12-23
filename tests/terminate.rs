@@ -35,10 +35,11 @@ fn terminate_from_another_thread() {
     assert_eq!(text, "undefined undefined 2");
 }
 
-const SPINS: [(&str, &str); 4] = [
+const SPINS: [(&str, &str); 5] = [
     ("top level", "for (;;) {}"),
     ("in a function", "function spin() { for (;;) {} } spin()"),
     ("after an await", "async function spin() { await null; for (;;) {} } spin()"),
+    ("in two functions that call each other in turn", "const h = [(n) => n < 2 ? n : h[n & 1](n - 1) + h[n & 1](n - 2), (n) => n < 2 ? n : h[n & 1](n - 2) + h[n & 1](n - 1)]; h[0](90)"),
     ("in a promise callback", "Promise.resolve().then(() => { for (;;) {} })"),
 ];
 
@@ -80,7 +81,7 @@ const NATIVE_LOOPS: [(&str, &str); 5] = [
     ("includes on an array-like", "Array.prototype.includes.call({ length: 2 ** 53 - 1 }, 1)"),
     ("indexOf on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.indexOf(1)"),
     ("lastIndexOf on an array-like", "Array.prototype.lastIndexOf.call({ length: 2 ** 53 - 1 }, 1)"),
-    ("join on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a.join('')"),
+    ("join on a sparse array", "const a = []; a.length = 2 ** 32 - 1; a[4e9] = 1; a.join('')"),
     ("reverse on an array-like", "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })"),
 ];
 
@@ -101,16 +102,17 @@ fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
             let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
             let cx = isolate.create_context(&Builtins);
             let handle = isolate.handle();
-            let asked = std::sync::Mutex::new(None);
-            let r = std::thread::scope(|s| {
-                s.spawn(|| {
+            let (r, asked) = std::thread::scope(|s| {
+                let stop = s.spawn(|| {
                     std::thread::sleep(SPIN);
-                    *asked.lock().expect("the clock") = Some(std::time::Instant::now());
+                    let asked = std::time::Instant::now();
                     handle.terminate();
+                    asked
                 });
-                executor.eval(&mut isolate, &cx, &Source { text: &text, file: "regexp.js" })
+                let r = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "regexp.js" });
+                (r, stop.join().expect("termination was asked"))
             });
-            let late = asked.lock().expect("the clock").map(|t| t.elapsed());
+            let late = asked.elapsed();
             let after = executor.eval(&mut isolate, &cx, &Source { text: "`${typeof caught} ${1 + 1}`", file: "after.js" }).map(|v| {
                 isolate.enter(&cx, &executor, |a| {
                     let v = a.local(&v);
@@ -123,7 +125,6 @@ fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
             failed.push(format!("{what}: still running {patience:?} after it started"));
             continue;
         };
-        let late = late.expect("termination was asked");
         eprintln!("{} {what}: stopped {late:?} after termination was asked", if jit { "compiled" } else { "interpreted" });
         if error != "Some(Terminated)" || late >= Duration::from_millis(500) || after != "Ok(\"undefined 2\")" {
             failed.push(format!("{what}: {error}, stopped {late:?} after termination was asked, then {after}"));

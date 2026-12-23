@@ -31,7 +31,7 @@ impl Strings {
         Ok(Self::this(a, this)?.encode_utf16().collect())
     }
 
-    fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
+    pub(crate) fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
         match s.units() {
             Units::Ascii(b) => {
                 let end = r.end.min(b.len());

@@ -649,7 +649,8 @@ impl Typed {
         }
         if f == Value::Undefined && v.iter().all(|x| x.is_number()) {
             let mut xs: Vec<f64> = v.iter().map(|x| x.as_number().unwrap_or(0.0)).collect();
-            a.par().sort_by(&mut xs, &|x, y| Self::numeric_order(*x, *y));
+            a.par().sort_by(&mut xs, &|x, y| Self::numeric_order(*x, *y), &|| a.stop.is_terminating());
+            a.check_stop()?;
             return Ok(xs.into_iter().map(Value::Number).collect());
         }
         let mut right = v;

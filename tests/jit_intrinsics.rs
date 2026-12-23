@@ -115,6 +115,11 @@ const CASES: &[Case] = &[
         want: "9997:4",
     },
     Case {
+        what: "Math floor, ceil, trunc and round of halves, zeros of both signs, the smallest and the largest numbers, and what is no number",
+        text: "function g(x) { const a = Math.floor(x), b = Math.ceil(x), c = Math.trunc(x), d = Math.round(x); return [a, b, c, d]; } function f() { const xs = [0, -0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994, 1e-320, -1e-320, 4503599627370495.5, -4503599627370495.5, 9007199254740991, 1e300, -1e300, Infinity, -Infinity, NaN]; let out; for (let i = 0; i < 300; i++) out = xs.map(g); return out.map((r) => r.map((v) => (Object.is(v, -0) ? '-0' : String(v))).join()).join(':'); } f()",
+        want: "0,0,0,0:-0,-0,-0,-0:0,1,0,1:-1,-0,-0,-0:1,2,1,2:-2,-1,-1,-1:2,3,2,3:-3,-2,-2,-2:0,1,0,0:-1,-0,-0,-0:0,1,0,0:-1,-0,-0,-0:4503599627370495,4503599627370496,4503599627370495,4503599627370496:-4503599627370496,-4503599627370495,-4503599627370495,-4503599627370495:9007199254740991,9007199254740991,9007199254740991,9007199254740991:1e+300,1e+300,1e+300,1e+300:-1e+300,-1e+300,-1e+300,-1e+300:Infinity,Infinity,Infinity,Infinity:-Infinity,-Infinity,-Infinity,-Infinity:NaN,NaN,NaN,NaN",
+    },
+    Case {
         what: "Math abs, floor, ceil, sqrt, min and max on numbers, and valueOf otherwise",
         text: "function f() { let s = 0; for (let i = 0; i < 3000; i++) s += Math.abs(i - 1500) + Math.floor(i / 7) + Math.ceil(i / 7) + Math.sqrt(i) + Math.max(i, 1000) + Math.min(i, 99); let n = 0; const o = { valueOf() { n++; return -4; } }; const r = Math.abs(o) + Math.floor(o) + Math.min(o, 1) + Math.max(2, o); let amin = 1, amax = 1, nan = 1; for (let i = 0; i < 100; i++) { amin = 1 / Math.min(-0, 0); amax = 1 / Math.max(-0, 0); nan = Math.min(nan, NaN); } return s + ':' + r + ':' + n + ':' + amin + ':' + amax + ':' + (1 / Math.abs(-0)) + ':' + String(nan); } f()",
         want: "8935853.918247666:-2:4:-Infinity:Infinity:Infinity:NaN",

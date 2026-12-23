@@ -13,8 +13,8 @@ use core::ptr::NonNull;
 use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{
-    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property, Resume, Scope,
-    ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
+    Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
 };
 use j8lockfree::SegVec;
 
@@ -35,7 +35,7 @@ pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
@@ -93,11 +93,13 @@ struct ExecutionData {
     generator: Option<u16>,
     /// Instructions a debugger breaks at.
     armed: Box<[Cell<bool>]>,
-    /// Each instruction's handler (direct threading), rewritten in place: see `record_types`.
-    handlers: Box<[Cell<interp::Handler>]>,
-    /// The handlers record type histories. Only a tier reads them, so the handlers start without and an executor with
-    /// a tier rewrites them before it interprets the code ([`ExecutionData::record_types`]).
-    records: Cell<bool>,
+    /// The instructions with their handlers (direct threading), and one more for the end.
+    steps: Box<[interp::Step]>,
+    /// How many registers a frame has.
+    registers: usize,
+    /// The mode the handlers are for: an executor sets its own before it interprets the code
+    /// ([`ExecutionData::set_mode`]).
+    mode: Cell<interp::Mode>,
 }
 
 impl ExecutionData {
@@ -116,7 +118,7 @@ impl ExecutionData {
                 Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
                 Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
                 Some(op) => match op.spec().feedback() {
-                    FeedbackKind::TypeHistory => next(&mut types),
+                    FeedbackKind::TypeHistory | FeedbackKind::Element => next(&mut types),
                     FeedbackKind::LoopCounter => next(&mut loops),
                     _ => NO_IC,
                 },
@@ -131,6 +133,9 @@ impl ExecutionData {
             .map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default()))
             .collect();
         let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));
+        let registers = Self::registers(code);
+        // What an executor without a tier or a debugger runs
+        let mode = interp::Mode { record: false, quick: true };
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
             feedback,
@@ -143,19 +148,47 @@ impl ExecutionData {
             keeps_args,
             generator,
             armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
-            handlers: code.insns.iter().map(|&w| Cell::new(interp::handler_of(w, false))).collect(),
-            records: Cell::new(false),
+            steps: interp::Step::all(code, registers, mode),
+            registers,
+            mode: Cell::new(mode),
         }
     }
 
-    /// From now on the instructions record their type histories, for a tier.
+    /// The bytes of its tables.
+    fn bytes(&self) -> usize {
+        let feedback = size_of_val(&*self.feedback) + size_of_val(&*self.ics) + size_of_val(&*self.globals) + size_of_val(&*self.types) + size_of_val(&*self.loops) + size_of_val(&*self.calls);
+        feedback + size_of_val(&*self.literals) + size_of_val(&*self.armed) + size_of_val(&*self.steps)
+    }
+
+    /// The registers of a frame of `code`: at least the callee, the receiver and the parameters.
+    fn registers(code: &j8bytecode::Code) -> usize {
+        usize::from(code.registers).max(2 + usize::from(code.params))
+    }
+
+    /// From now on the instructions run by the handlers for `mode`.
     #[inline]
-    fn record_types(&self, code: &j8bytecode::Code) {
-        if !self.records.replace(true) {
-            for (h, &w) in self.handlers.iter().zip(&code.insns) {
-                h.set(interp::handler_of(w, true));
-            }
+    fn set_mode(&self, mode: interp::Mode) {
+        if self.mode.get() != mode {
+            self.mode.set(mode);
+            interp::Step::set_mode(&self.steps, self.registers, mode);
         }
+    }
+
+    /// Has every instruction record again what it sees.
+    fn relearn(&self) {
+        self.types.iter().for_each(ic::TypeHistory::unsettle);
+        interp::Step::set_mode(&self.steps, self.registers, self.mode.get());
+    }
+
+    /// The step at `at`, which is below `steps.len()`; the others can be reached from it.
+    #[inline]
+    fn step(&self, at: usize) -> *const interp::Step {
+        self.steps.as_ptr().wrapping_add(at)
+    }
+
+    #[inline]
+    fn is_armed(&self, at: usize) -> bool {
+        self.armed.get(at).is_some_and(Cell::get)
     }
 
     #[inline]
@@ -168,7 +201,7 @@ impl ExecutionData {
         &self.globals[self.feedback[pc] as usize]
     }
 
-    /// The type history of the arithmetic or compare instruction `pc`.
+    /// The type history of the arithmetic, compare or keyed instruction `pc`.
     #[inline]
     fn type_history(&self, pc: usize) -> &ic::TypeHistory {
         &self.types[self.feedback[pc] as usize]
@@ -218,6 +251,8 @@ struct Loaded {
     /// Shapes and code the tier's code for the function relies on.
     jit_shapes: RefCell<Vec<ShapeKey>>,
     jit_codes: RefCell<Vec<Code>>,
+    /// What the function takes outside the heap counts in its use: a script can make functions without end.
+    charge: RefCell<ExternalCharge>,
 }
 
 impl Loaded {
@@ -233,7 +268,7 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>) -> Self {
+    fn new(base: u32, id: FuncId, func: j8bytecode::Function, table: &SegVec<ContextShape>, charge: ExternalCharge) -> Self {
         let shapes = func
             .code
             .constants
@@ -293,13 +328,21 @@ impl Loaded {
             tier: Cell::new(0),
             jit_shapes: RefCell::new(Vec::new()),
             jit_codes: RefCell::new(Vec::new()),
+            charge: RefCell::new(charge),
             func,
         }
     }
 
+    #[cold]
+    fn prepare(&self) -> ExecutionData {
+        let data = ExecutionData::new(&self.func.code);
+        self.charge.borrow_mut().grow(data.bytes());
+        data
+    }
+
     #[inline]
     fn prepared(&self) -> &ExecutionData {
-        self.prepared.get_or_init(|| ExecutionData::new(&self.func.code))
+        self.prepared.get_or_init(|| self.prepare())
     }
 
     #[inline]
@@ -481,6 +524,13 @@ impl<'scope> State<'scope> {
         self.frames.last_mut().expect("a running frame")
     }
 
+    /// The running frame's registers. They move when `regs` grows.
+    #[inline]
+    fn window(&mut self) -> *mut Value<'scope> {
+        let base = self.f().base;
+        self.regs.as_mut_ptr().wrapping_add(base)
+    }
+
     /// Pops the running frame; false when it was the bottom one.
     #[inline]
     fn pop_frame(&mut self) -> Option<Frame> {
@@ -496,7 +546,7 @@ impl<'scope> State<'scope> {
         match self.pop_frame() {
             Some(done) => {
                 self.regs[done.ret] = v;
-                Flow::Frame
+                Flow::Switched
             }
             None => Flow::Done(Outcome::Return(v)),
         }
@@ -530,7 +580,14 @@ enum Args<'a, 'scope> {
     Regs { first: usize, count: usize },
 }
 
-impl<'scope> Args<'_, 'scope> {
+impl<'a, 'scope> Args<'a, 'scope> {
+    fn slice(self, regs: &'a [Value<'scope>]) -> &'a [Value<'scope>] {
+        match self {
+            Args::Values(v) => v,
+            Args::Regs { first, count } => &regs[first..first + count],
+        }
+    }
+
     fn len(self) -> usize {
         match self {
             Args::Values(v) => v.len(),
@@ -565,8 +622,7 @@ enum Argv<'a, 'scope> {
 impl<'scope> Argv<'_, 'scope> {
     fn slice<'r>(&'r self, regs: &'r [Value<'scope>]) -> &'r [Value<'scope>] {
         match self {
-            Argv::Same(Args::Values(v)) => v,
-            Argv::Same(Args::Regs { first, count }) => &regs[*first..*first + *count],
+            Argv::Same(args) => args.slice(regs),
             Argv::Owned(v) => v,
         }
     }
@@ -669,6 +725,13 @@ impl<'s> Budget<'s> {
         true
     }
 
+    /// Whether the execution may run on without a check.
+    #[cfg(tail_calls)]
+    #[inline]
+    fn runs_on(&self) -> bool {
+        self.tick > 0 && !self.interrupted
+    }
+
     #[inline]
     fn spent(&mut self) -> bool {
         self.tick <= 0 && self.refill()
@@ -714,6 +777,8 @@ pub struct Executor<'p> {
     resolving: Cell<bool>,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
+    /// The tier's threshold.
+    warm: u32,
     meter: Option<meter::Metering<'p>>,
 }
 
@@ -746,8 +811,10 @@ struct RawFrame<'e> {
 
 impl Drop for RawFrame<'_> {
     fn drop(&mut self) {
-        self.raw.set(self.raw.get() - 1);
-        if self.deferred.take() {
+        let left = self.raw.get() - 1;
+        self.raw.set(left);
+        // Only code that nothing else is raw around can leave for the collection: asked for any deeper, it would stop each call there in vain
+        if left <= 1 && self.deferred.take() {
             self.stop.request_collect();
         }
     }
@@ -761,7 +828,9 @@ const _: () = {
 enum Flow<'scope> {
     /// The next instruction of the same frame.
     Next,
-    /// Another frame runs, or the code may have moved: reload it.
+    /// Another frame runs, and nothing else happened: a call or a return.
+    Switched,
+    /// Back to [`Executor::run`]: something may wait to be served, or the code may have moved.
     Frame,
     /// The budget ran out: pause the execution.
     Pause,
@@ -771,6 +840,7 @@ enum Flow<'scope> {
 impl Executor<'_> {
     #[must_use]
     pub fn with_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
+        self.warm = tier.threshold();
         self.tier = Some(Box::new(tier));
         self
     }
@@ -835,7 +905,10 @@ impl Executor<'_> {
         let mut codes = Vec::with_capacity(unit.functions.len());
         for func in unit.functions {
             let id = FuncId(u32::try_from(self.code.len()).expect("fewer than 2^32 functions"));
-            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes));
+            // The first is there as long as any of them, and so is the text
+            let text = if codes.is_empty() { text.len() } else { 0 };
+            let charge = m.charge_held(text + func.code.bytes());
+            let h = m.alloc_handle(Loaded::new(base, id, func, &self.context_shapes, charge));
             h.this.set(h.id());
             codes.push(Code::new(h));
             self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
@@ -911,19 +984,20 @@ impl Executor<'_> {
             }
         }
         let params = usize::from(code.params);
-        let top = base + usize::from(code.registers).max(2 + params);
-        let in_place = matches!(args, Args::Regs { first, .. } if first == base + 2);
+        let top = base + ExecutionData::registers(code);
         let passed = argc.min(params);
-        let copied: Vec<Value<'scope>> = if in_place { Vec::new() } else { (0..passed).map(|i| args.get(&st.regs, i)).collect() };
         if st.regs.len() < top {
             st.regs.resize(top, Value::Undefined);
+        }
+        // Before the rest is written or cut off: the arguments may be in it
+        match args {
+            Args::Values(v) => st.regs[base + 2..base + 2 + passed].copy_from_slice(&v[..passed]),
+            Args::Regs { first, .. } if first == base + 2 => {}
+            Args::Regs { first, .. } => st.regs.copy_within(first..first + passed, base + 2),
         }
         st.regs.truncate(top);
         st.regs[base] = callee;
         st.regs[base + 1] = receiver;
-        for (r, v) in st.regs[base + 2..].iter_mut().zip(copied) {
-            *r = v;
-        }
         st.regs[base + 2 + passed..top].fill(Value::Undefined);
         Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) }
     }
@@ -1536,9 +1610,9 @@ impl Executor<'_> {
     }
 
     fn run_script_from<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId, safe: bool) -> Result<Value<'scope>, Error> {
-        let st = self.script_state(a, main)?;
+        let mut st = self.script_state(a, main)?;
         self.safe_next.set(safe);
-        self.execute(a, st, &mut None).map(Outcome::returned)
+        self.execute(a, &mut st, &mut None).map(Outcome::returned)
     }
 
     /// Finds the handler of an exception thrown by the running instruction: the exception goes into the handler's
@@ -1559,14 +1633,15 @@ impl Executor<'_> {
         }
     }
 
-    fn execute<'scope>(&self, a: &mut Scope<'scope, '_>, mut st: State<'scope>, budget: &mut Option<usize>) -> Result<Outcome<'scope>, Error> {
+    /// Runs `st` until it returns, throws or pauses, and takes it: what is left in its place is empty.
+    fn execute<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>) -> Result<Outcome<'scope>, Error> {
         if self.debug.is_some() {
             self.debug_new_code(a);
         }
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
-        let running = Running { state: NonNull::from(&st).cast(), outer: self.active.0.get() };
+        let running = Running { state: NonNull::from(&*st).cast(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
         let mut b = Budget::new(a.stop, *budget);
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
@@ -1576,7 +1651,7 @@ impl Executor<'_> {
             m.open().set(open.saturating_add(around));
         }
         let r = loop {
-            match self.run(a, &mut st, &mut b) {
+            match self.run(a, st, &mut b) {
                 Ok(None | Some(Outcome::Paused(_))) if b.terminated => break Err(Error::Terminated),
                 Ok(Some(v)) => break Ok(Some(v)),
                 Ok(None) => break Ok(None),
@@ -1586,7 +1661,7 @@ impl Executor<'_> {
                     if !reported {
                         self.debug_throw(a, v, st.level());
                     }
-                    if !Self::unwind(&mut st, v) {
+                    if !Self::unwind(st, v) {
                         break Err(a.rethrow(v));
                     }
                 }
@@ -1595,7 +1670,7 @@ impl Executor<'_> {
         };
         self.active.0.set(running.outer);
         let r = match r {
-            Ok(None) => Ok(Outcome::Paused(Box::new(st))),
+            Ok(None) => Ok(Outcome::Paused(Box::new(core::mem::take(st)))),
             r => {
                 self.recycle(a, st);
                 r.map(|v| v.expect("an outcome"))
@@ -1621,29 +1696,32 @@ impl Executor<'_> {
             let generation = a.mc.generation();
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let prepared = loaded.prepared();
-            if self.tier.is_some() {
-                prepared.record_types(&loaded.func.code);
-            }
-            let insns = &loaded.func.code.insns;
+            prepared.set_mode(self.mode());
             loop {
                 let f = st.f_mut();
                 let at = f.pc;
                 f.insn = at;
                 f.pc = at + 1;
-                let Some(&w) = insns.get(at) else { return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
-                if self.debug.is_some() && prepared.armed[at].get() {
+                let Some(h) = prepared.steps.get(at).map(interp::Step::handler) else { return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
+                if self.debug.is_some() && prepared.is_armed(at) {
                     self.debug_break(a, st, st.level(), false);
                 }
                 budget.tick -= 1;
-                let Some(h) = prepared.handlers.get(at).map(Cell::get) else { unreachable!("one handler per instruction") };
-                match h(self, a, st, loaded, prepared, w, budget, generation)? {
+                let regs = st.window();
+                match h(self, a, st, loaded, prepared, prepared.step(at), budget, regs)? {
                     Flow::Next if a.mc.generation() == generation => {}
-                    Flow::Next | Flow::Frame => break,
+                    Flow::Next | Flow::Switched | Flow::Frame => break,
                     Flow::Pause => return Ok(None),
                     Flow::Done(o) => return Ok(Some(o)),
                 }
             }
         }
+    }
+
+    /// The handlers this executor runs code by.
+    #[inline]
+    fn mode(&self) -> interp::Mode {
+        interp::Mode { record: self.tier.is_some(), quick: self.debug.is_none() }
     }
 
     /// Notes `n` bytecode instructions, or work worth as many, for the running execution to pay at its next check.
@@ -1691,7 +1769,7 @@ impl Executor<'_> {
             let used = budget.unpaid();
             m.open().set(m.open().get().saturating_add(used - budget.opened));
             budget.opened = used;
-            m.check(a.stop, || a.heap_used(), 0, false);
+            m.check(a.stop, || a.su_current(), 0, false);
         }
     }
 
@@ -1699,7 +1777,7 @@ impl Executor<'_> {
     pub fn owe_nested(&self, a: &Scope<'_, '_>, n: usize) {
         self.owe(n);
         if let Some(m) = &self.meter {
-            m.check(a.stop, || a.heap_used(), self.owed.get(), false);
+            m.check(a.stop, || a.su_current(), self.owed.get(), false);
         }
     }
 
@@ -1837,12 +1915,52 @@ impl Executor<'_> {
         base: usize,
         ret: usize,
     ) -> Result<Flow<'scope>, Error> {
+        if let Some(o) = callee.as_object() {
+            if let Some(closure) = o.closure() {
+                let loaded = self.code(&closure);
+                if !loaded.class_constructor {
+                    Self::within(a, st.level() + 1)?;
+                    let next = Self::open(a, st, loaded, closure, callee, this, args, Opening::Call, base, ret);
+                    st.frames.push(next);
+                    return Ok(Flow::Switched);
+                }
+            }
+            if let Some(n) = o.native()
+                && n.forward == j8framework::Forward::No
+            {
+                return self.native_from(a, st, n, this, args, ret);
+            }
+        }
+        self.other_from(a, st, callee, this, args, base, ret)
+    }
+
+    /// [`Self::call_from`] of a native. Code recurses through natives (a callback, a getter), so this keeps to a small frame.
+    #[inline(never)]
+    fn native_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, n: j8framework::Native, this: Value<'scope>, args: Args<'_, 'scope>, ret: usize) -> Result<Flow<'scope>, Error> {
+        let level = Self::within(a, st.level() + 1)?;
+        let v = self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(&st.regs)))?;
+        st.regs[ret] = v;
+        Ok(Flow::Next)
+    }
+
+    /// [`Self::call_from`] of anything else.
+    #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
+    fn other_from<'scope>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        callee: Value<'scope>,
+        this: Value<'scope>,
+        args: Args<'_, 'scope>,
+        base: usize,
+        ret: usize,
+    ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         match self.resolve(a, &st.regs, callee, this, args, level)? {
             Callee::Closure { closure, callee, this, args } => {
                 let next = Self::open(a, st, self.code(&closure), closure, callee, this, args.args(), Opening::Call, base, ret);
                 st.frames.push(next);
-                Ok(Flow::Frame)
+                Ok(Flow::Switched)
             }
             Callee::Done(v) => {
                 st.regs[ret] = v;
@@ -1867,7 +1985,7 @@ impl Executor<'_> {
         match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
                 st.frames.push(next);
-                Ok(Flow::Frame)
+                Ok(Flow::Switched)
             }
             Prepared::Done(v) => {
                 st.regs[ret] = v;
@@ -2248,7 +2366,9 @@ impl Executor<'_> {
         let frames = self.spare_frames.borrow_mut().pop().unwrap_or_else(|| Vec::with_capacity(FRAMES_RESERVED));
         let mut regs = a.take_regs();
         regs.clear();
-        State { regs, side: Vec::new(), frames, ..State::default() }
+        let mut side = a.take_regs();
+        side.clear();
+        State { regs, side, frames, ..State::default() }
     }
 
     /// An execution of `closure`, called (or resumed) with `this` and `args`.
@@ -2294,9 +2414,11 @@ impl Executor<'_> {
         })
     }
 
-    fn recycle<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>) {
-        let State { regs, mut frames, .. } = st;
-        a.give_regs(regs);
+    /// Keeps the room `st` took for the next execution.
+    fn recycle<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>) {
+        a.give_regs(core::mem::take(&mut st.side));
+        a.give_regs(core::mem::take(&mut st.regs));
+        let mut frames = core::mem::take(&mut st.frames);
         frames.clear();
         let mut spare = self.spare_frames.borrow_mut();
         if spare.len() < SPARE_FRAMES {
@@ -2355,12 +2477,12 @@ impl Executor<'_> {
     fn resume_held<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
-            Resumed::Frame(st, level) => {
+            Resumed::Frame(mut st, level) => {
                 let mut held = [Value::Object(co)];
                 let (r, _) = a.holding(&mut held, |a| {
                     a.gc_safe.set(false);
                     self.safe_next.set(true);
-                    self.run_frame(a, st, level)
+                    self.run_frame(a, &mut st, level)
                 });
                 let Some(co) = held[0].as_object() else { unreachable!("a coroutine") };
                 self.resume_close(a, co, r)
@@ -2404,7 +2526,7 @@ impl Executor<'_> {
         states.flat_map(|st| st.frames.iter().rev().map(move |f| (st, f)))
     }
 
-    fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>, level: usize) -> Result<Value<'scope>, Error> {
+    fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, level: usize) -> Result<Value<'scope>, Error> {
         self.deep(level, || self.execute(a, st, &mut None).map(Outcome::returned))
     }
 }
@@ -2437,6 +2559,26 @@ enum Found<'scope> {
 /// Names an executor to `Invoke::find`.
 struct ExecutorBrand;
 
+impl Executor<'_> {
+    /// [`Invoke::call`] of anything but a plain closure.
+    fn call_other<'scope>(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], level: usize, safe: bool) -> Result<Value<'scope>, Error> {
+        // A native callee runs inside `resolve`. Its Rust caller keeps values across a plain call, so the native is a raw
+        // frame unless the call is a safe one: a safe call the native makes (Array iteration, an embedder's
+        // eval_code_safe) then waits, as it does beneath an execute entered with a plain call.
+        let raw = (!safe).then(|| self.raw_frame(a.stop));
+        let r = self.resolve(a, &[], callee, this, Args::Values(args), level);
+        drop(raw);
+        match r? {
+            Callee::Done(v) => Ok(v),
+            Callee::Closure { closure, callee, this, args } => {
+                let mut st = self.state_for(a, self.code(&closure), closure, callee, this, args.args(), Opening::Call);
+                self.safe_next.set(safe);
+                self.run_frame(a, &mut st, level)
+            }
+        }
+    }
+}
+
 impl<'scope> Invoke<'scope> for Executor<'_> {
     fn spend(&self, a: &Scope<'scope, '_>, units: usize) {
         self.owe_nested(a, units);
@@ -2450,31 +2592,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let direct = callee.as_object().and_then(|o| o.closure()).filter(|c| !self.code(c).class_constructor);
-        let resolved;
-        let (closure, callee, this, args) = match direct {
-            Some(c) => (c, callee, this, Args::Values(args)),
-            None => {
-                // A native callee runs inside `resolve`. Its Rust caller keeps values across a plain call, so the
-                // native is a raw frame unless the call is a safe one: a safe call the native makes (Array iteration,
-                // an embedder's eval_code_safe) then waits, as it does beneath an execute entered with a plain call.
-                let raw = (!safe).then(|| self.raw_frame(a.stop));
-                let r = self.resolve(a, &[], callee, this, Args::Values(args), level);
-                drop(raw);
-                resolved = r?;
-                match &resolved {
-                    Callee::Done(v) => return Ok(*v),
-                    Callee::Closure { closure, callee, this, args } => (*closure, *callee, *this, args.args()),
-                }
+        match callee.as_object().and_then(|o| o.closure()).filter(|c| !self.code(c).class_constructor) {
+            Some(closure) => {
+                let mut st = self.state_for(a, self.code(&closure), closure, callee, this, Args::Values(args), Opening::Call);
+                self.safe_next.set(safe);
+                self.run_frame(a, &mut st, level)
             }
-        };
-        let st = self.state_for(a, self.code(&closure), closure, callee, this, args, Opening::Call);
-        self.safe_next.set(safe);
-        self.run_frame(a, st, level)
+            None => self.call_other(a, callee, this, args, level, safe),
+        }
     }
 
-    fn callback(&self, _: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        j8framework::Callback::from((callee, this))
+    fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
+        // A debugger looks at frames of the interpreter
+        let tier = self.tier.as_ref().filter(|_| self.debug.is_none());
+        tier.and_then(|t| t.callback(self, a, callee, this)).unwrap_or_else(|| j8framework::Callback::from((callee, this)))
     }
 
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {
@@ -2525,8 +2656,8 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         }
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
-            Resumed::Frame(st, level) => {
-                let r = self.run_frame(a, st, level);
+            Resumed::Frame(mut st, level) => {
+                let r = self.run_frame(a, &mut st, level);
                 self.resume_close(a, co, r)
             }
         }
@@ -2543,10 +2674,10 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         match prepared {
             Ok(Prepared::Frame(f)) => {
                 st.frames.push(f);
-                self.run_frame(a, st, level)
+                self.run_frame(a, &mut st, level)
             }
             r => {
-                self.recycle(a, st);
+                self.recycle(a, &mut st);
                 match r? {
                     Prepared::Done(v) => Ok(v),
                     Prepared::Frame(_) => unreachable!("handled above"),
@@ -2764,10 +2895,10 @@ impl<'p> Executor<'p> {
                 Next::Done => return Self::conclude(a, job).map(|()| Some(true)),
             },
         };
-        let Execution { state, after } = running;
+        let Execution { mut state, after } = running;
         let mark = a.handles.len();
         let held = after.hold(a);
-        let r = self.execute(a, state, budget);
+        let r = self.execute(a, &mut state, budget);
         let after = held.restore(a, mark);
         let r = match r {
             Ok(Outcome::Paused(state)) => {

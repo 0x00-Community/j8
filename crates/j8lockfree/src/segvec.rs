@@ -1,8 +1,20 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::fifo::Slot;
 use crate::segments::Segments;
+
+struct Slot<T> {
+    full: AtomicBool,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { full: AtomicBool::new(false), value: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+}
 
 pub struct SegVec<T> {
     len: AtomicUsize,

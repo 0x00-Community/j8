@@ -95,7 +95,7 @@ fn unary(rw: &mut Rewriter<'_, '_>, op: OpId, x: ValueId, k: Unary) -> bool {
     let Some(rn) = at.get(x) else { return false };
     let v = match k {
         Unary::Sqrt => at.v(&Fsqrt { rn, rd: FloatReg { size, num: None }, ..Default::default() }),
-        Unary::Round(round) => at.v(&Frint { rn, rd: Fpr { size, num: None }, round }),
+        Unary::Round(round) => at.v(&Frint { rn, rd: Fpr { size, num: None }, round, ..Default::default() }),
     };
     at.done(v)
 }

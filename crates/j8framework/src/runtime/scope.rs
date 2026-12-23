@@ -95,17 +95,18 @@ pub type CallbackRun = for<'scope, 'x> unsafe fn(&mut Scope<'scope, 'x>, &Callba
 pub struct Callback<'scope> {
     pub callee: Value<'scope>,
     pub this: Value<'scope>,
+    /// Runs it another way than `Invoke::call`, or declines this time.
     pub run: Option<CallbackRun>,
-    pub code: usize,
     pub arity: usize,
     pub env: *mut (),
     pub release: Option<unsafe fn(*mut ())>,
+    /// Nothing but this callback has run since it last returned.
     pub quiet: core::cell::Cell<bool>,
 }
 
 impl<'scope> From<(Value<'scope>, Value<'scope>)> for Callback<'scope> {
     fn from((callee, this): (Value<'scope>, Value<'scope>)) -> Self {
-        Self { callee, this, run: None, code: 0, arity: 0, env: core::ptr::null_mut(), release: None, quiet: core::cell::Cell::new(false) }
+        Self { callee, this, run: None, arity: 0, env: core::ptr::null_mut(), release: None, quiet: core::cell::Cell::new(false) }
     }
 }
 
@@ -195,6 +196,12 @@ impl<'scope> Scope<'scope, '_> {
     /// Pays for work of a native worth `units` bytecode instructions, before doing it: fails when the isolate is terminating.
     pub fn work(&self, units: usize) -> Result<(), Error> {
         self.invoke.spend(self, units);
+        self.check_stop()
+    }
+
+    /// Fails when the isolate is terminating: for the steps of work that was paid for as a whole.
+    #[inline]
+    pub fn check_stop(&self) -> Result<(), Error> {
         if self.stop.observe() { Err(Error::Terminated) } else { Ok(()) }
     }
 
@@ -214,19 +221,30 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// As [`crate::Isolate::heap_used`].
     pub fn heap_used(&self) -> usize {
-        self.mc.gc_scope().used()
+        self.mc.gc_scope().effective()
+    }
+
+    /// As [`crate::Isolate::su_current`].
+    pub fn su_current(&self) -> paragc::SuUsage {
+        self.mc.gc_scope().su_current()
+    }
+
+    /// How many bytes the heap may take now, when that is limited.
+    pub fn heap_limit(&self) -> Option<usize> {
+        self.heap_limit.map(crate::HeapLimit::current)
     }
 
     pub fn check_heap_limit(&self) {
         let Some(limit) = self.heap_limit else { return };
         let gc = self.mc.gc_scope();
         let bound = limit.bound(gc.external());
-        if gc.used() > bound {
+        if gc.effective() > bound {
             limit.pending().set(true);
             self.stop.request_collect();
         } else {
-            gc.set_limit(Some(bound));
+            crate::HeapLimit::arm(gc, bound);
         }
     }
 
@@ -264,7 +282,7 @@ impl<'scope> Scope<'scope, '_> {
         let gc = self.mc.gc_scope();
         let Some(limit) = self.heap_limit else { return Some(gc.charge_external(bytes)) };
         let external = gc.external();
-        if !limit.admits(gc.used(), external, bytes) {
+        if !limit.admits(gc.effective(), external, bytes) {
             if collect_if_refused {
                 limit.pending().set(true);
                 self.stop.request_collect();
@@ -273,14 +291,21 @@ impl<'scope> Scope<'scope, '_> {
         }
         let bound = limit.bound(external.saturating_add(bytes));
         if !limit.pending().get() {
-            gc.set_limit(Some(bound));
+            crate::HeapLimit::arm(gc, bound);
         }
         let charge = gc.charge_external(bytes);
-        if gc.taken_since_collection() >= bound.saturating_sub(gc.used()) {
+        if gc.taken_since_collection() >= bound.saturating_sub(gc.effective()) {
             limit.pending().set(true);
             self.stop.request_collect();
         }
         Some(charge)
+    }
+
+    /// Whether an object of `bytes` fits where nothing can be collected (a WebAssembly array): not when the heap would go past twice its limit with it, where
+    /// [`Scope::defer_heap_limit`] stops what grows it in small steps.
+    pub fn has_heap_room(&self, bytes: usize) -> bool {
+        let gc = self.mc.gc_scope();
+        self.heap_limit.is_none_or(|limit| gc.effective().saturating_add(bytes) <= limit.bound(gc.external()).saturating_add(limit.current()))
     }
 
     pub fn heap_limit_pending(&self) -> bool {
@@ -306,10 +331,10 @@ impl<'scope> Scope<'scope, '_> {
         }
         let gc = self.mc.gc_scope();
         let doubled = limit.bound(gc.external()).saturating_add(limit.current());
-        if gc.used() > doubled {
+        if gc.effective() > doubled {
             self.recheck_heap_limit();
         } else {
-            gc.set_limit(Some(doubled));
+            crate::HeapLimit::arm(gc, doubled);
         }
     }
 
@@ -320,11 +345,11 @@ impl<'scope> Scope<'scope, '_> {
         }
         let gc = self.mc.gc_scope();
         let external = gc.external();
-        if limit.exceeded(gc.used(), external) {
+        if limit.exceeded(gc.effective(), external) {
             limit.stopped().set(true);
             self.stop.request();
         } else {
-            gc.set_limit(Some(limit.bound(external)));
+            crate::HeapLimit::arm(gc, limit.bound(external));
         }
     }
 

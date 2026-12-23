@@ -30,6 +30,46 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        what: "numeric dates are read with a space before the time",
+        text: r"const t = (s) => new Date(s).getTime(); const same = (a, b) => t(a) === t(b) && t(a) === t(a); [same('1997-3-8 1:1:1.5', '1997-03-08T01:01:01.500'), same('+001997-3-8 11:19', '1997-03-08T11:19'), same('1997-03-08 11:19:10-07', '1997-03-08T11:19:10-07:00'), same('3/8/1997', '1997-03-08T00:00'), same('97/3/8', '1997-03-08T00:00'), same('3/8/97', '1997-03-08T00:00'), same('may 1 5', '2005-05-01T00:00'), same('Mar 8 1997 10:00:00 GMT+0530', '1997-03-08T10:00:00+05:30')].join('|')",
+        want: "true|true|true|true|true|true|true|true",
+    },
+    Case {
+        what: "dates that no reading fits are not dates",
+        text: r"['1997-3-8T11:19:20', '1997-03-08T1:19', '1997-03-08 11', '99/1/99', '13/13/13', '0/10/0', 'may 1999 1999', 'may 0 0', '25/1/1', '3/8/1997 25:00', '3/8/1997 1:60', 'may 1 NaN', 'may 1 1e3', 'may', ''].filter((s) => !Number.isNaN(new Date(s).getTime())).length",
+        want: "0",
+    },
+    Case {
+        what: "a date reads back what it writes, early years too",
+        text: r"[-1, 5, 49, 50, 99, 100, 1997, 9999, 12345].map((y) => { const d = new Date(2000, 4, 6, 7, 8, 9); d.setFullYear(y); return [d.toUTCString(), d.toISOString(), ...(y > 1990 ? [d.toString()] : [])].every((s) => new Date(s).getTime() === d.getTime()); }).join('|')",
+        want: "true|true|true|true|true|true|true|true|true",
+    },
+    Case {
+        what: "substr takes code units, from the end too",
+        text: r"const s = 'a中😀b'; [s.substr(1, 1), s.substr(-1), s.substr(2, 2) === '😀', s.substr(2, 1).charCodeAt(0), s.substr(9), s.substr(1, 0), s.substr(-3, 2) === '😀', 'abcdef'.substr(2, 3), 'abc'.substr(NaN, 2)].join('|')",
+        want: "中|b|true|55357|||true|cde|ab",
+    },
+    Case {
+        what: "codePointAt joins a pair, and only a whole one",
+        text: r"const s = 'a中😀\ud83d'; [0, 1, 2, 3, 4, 5, -1].map((i) => s.codePointAt(i)).join('|')",
+        want: "97|20013|128512|56832|55357||",
+    },
+    Case {
+        what: "text built from pieces that are not ASCII reads as one text",
+        text: r"let s = 'é', n = 1; const p = ['ab', '中文', '😀', '\udc00', '\ud800', '-']; for (let i = 0; i < 5000; i++) { s += p[i % 6]; n += p[i % 6].length; } let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; [s.length === n, h, [...s].length, s.isWellFormed(), s.slice(0, 12).length, s.indexOf('中', 9000)].join('|')",
+        want: "true|-1979050239|6669|false|12|-1",
+    },
+    Case {
+        what: "two texts grown from the same one stay apart",
+        text: r"let b = 'é'.repeat(200); b += '!'; const x = b + '中', y = b + 'z', z = b + '中'; [x === z, x === y, x.length, y.at(-1), b.length, b.at(-1), '\ud800'.repeat(200) + 'a' === '\ud800'.repeat(200) + 'a'].join('|')",
+        want: "true|false|202|z|201|!|true",
+    },
+    Case {
+        what: "halves that meet become one character, also when compared and used as a key",
+        text: r"const a = '中'.repeat(100) + '\ud83d', b = a + '\ude00', c = '中'.repeat(100) + '😀'; const m = new Map([[b, 1]]); [b === c, m.get(c), b.isWellFormed(), a.isWellFormed(), [...b].length, ({ [c]: 2 })[b]].join('|')",
+        want: "true|1|true|false|101|2",
+    },
+    Case {
         what: "in a language without rules of its own every character maps as in none",
         text: "let bad = 0; for (let c = 0; c < 0x110000; c += 256) { const s = Array.from({ length: 256 }, (_, i) => String.fromCodePoint(c + i)).join('|'); for (const l of ['de', 'ja']) if (s.toUpperCase() !== s.toLocaleUpperCase(l) || s.toLowerCase() !== s.toLocaleLowerCase(l)) bad++; } bad",
         want: "0",

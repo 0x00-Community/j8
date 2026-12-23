@@ -10,8 +10,8 @@ repository.workspace = true
 [dependencies]
 dunce.workspace = true
 j8framework.workspace = true
-functable.workspace = true
-moremath = { workspace = true, features = ["std"] }
+j8lockfree.workspace = true
+functable = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

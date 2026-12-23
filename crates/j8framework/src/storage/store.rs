@@ -145,6 +145,7 @@ impl<'scope> Store<'scope> {
     }
 
     pub(crate) const NODE_MARK: usize = NODE;
+    pub(crate) const FAN: usize = FAN;
     pub(crate) const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
     pub(crate) const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
 
@@ -285,6 +286,18 @@ impl<'scope> Store<'scope> {
 pub struct ValueArray<'scope> {
     root: GcSlot<'scope, Erased>,
     len: IsoCell<u32>,
+    pub(crate) marks: Marks,
+}
+
+/// What an object is and may do, beside the length of its elements so that machine code reads both at once.
+#[derive(Default)]
+#[repr(C)]
+#[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
+pub(crate) struct Marks {
+    pub(crate) class: IsoCell<u8>,
+    pub(crate) non_extensible: IsoCell<bool>,
+    pub(crate) length_readonly: IsoCell<bool>,
+    pub(crate) flags: IsoCell<u8>,
 }
 
 unsafe impl crate::Trace for ValueArray<'_> {
@@ -323,6 +336,8 @@ impl<'scope> ElementRun<'scope> {
 impl<'scope> ValueArray<'scope> {
     pub(crate) const LEN_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, len);
     pub(crate) const ROOT_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, root);
+    pub(crate) const CLASS_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, marks) + core::mem::offset_of!(Marks, class);
+    pub(crate) const FLAGS_OFFSET: usize = core::mem::offset_of!(ValueArray<'static>, marks) + core::mem::offset_of!(Marks, flags);
 
     #[inline]
     pub fn len(&self) -> usize {
@@ -526,7 +541,7 @@ impl<'scope> ValueArray<'scope> {
 }
 
 const _: () = assert!(core::mem::size_of::<ValueArray<'static>>() == 24);
-const _: () = assert!(ValueArray::ROOT_OFFSET == 0 && ValueArray::LEN_OFFSET == 16);
+const _: () = assert!(ValueArray::ROOT_OFFSET == 0 && ValueArray::LEN_OFFSET == 16 && ValueArray::CLASS_OFFSET == 20);
 const _: () = assert!(Store::TAIL_META == 8 + 128 * 16 && Store::TAIL_SLOT == Store::TAIL_META + 8);
 const _: () = assert!(Store::NODE_MARK == 1 << 16);
 

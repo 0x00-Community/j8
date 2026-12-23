@@ -217,7 +217,7 @@ const SLOT_TARGET: usize = 1;
 const INSTANCE_EXPORTS: usize = 0;
 const PAGE_LOG2: u32 = 16;
 const MAX_PAGES32: u64 = 65_536;
-const MAX_PAGES64: u64 = 1 << 37;
+const MAX_PAGES64: u64 = (1 << 37) - 1;
 const TABLE_MAX: u64 = 10_000_000;
 const I31_MIN: f64 = -1_073_741_824.0;
 const I31_MAX: f64 = 1_073_741_823.0;
@@ -484,10 +484,16 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         if let Some(e) = Executor::running(self.a.invoke) {
             e.owe_nested(self.a, n);
         }
+        // Nothing can be collected until WebAssembly returns
+        self.a.defer_heap_limit();
     }
 
     fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
         self.a.try_charge_external(bytes)
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        self.a.has_heap_room(bytes)
     }
 }
 
@@ -899,7 +905,7 @@ impl Js {
             let v = Self::extern_value(a, realm, ext);
             o.define(a.mc, &e.name, Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
-        o.set_non_extensible(a.mc, true);
+        o.set_non_extensible(true);
         o
     }
 
@@ -1179,7 +1185,7 @@ impl Js {
                     let mc = a.mc;
                     Self::cached(a, o.js(), || {
                         let x = Self::wrap(mc, Kind::Object, w, None, &[], None);
-                        x.set_non_extensible(mc, true);
+                        x.set_non_extensible(true);
                         x
                     })
                 }

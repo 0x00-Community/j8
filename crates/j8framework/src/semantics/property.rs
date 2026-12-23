@@ -326,7 +326,7 @@ impl<'scope> Scope<'scope, '_> {
             let cur = length_prop(self)?;
             return Ok(match validate(true, &desc, Some(cur)) {
                 Some(p) => {
-                    o.set_length_readonly(self.mc, !p.writable);
+                    o.set_length_readonly(!p.writable);
                     true
                 }
                 None => false,
@@ -347,16 +347,15 @@ impl<'scope> Scope<'scope, '_> {
             nd.writable = Some(true);
         }
         let Some(p) = validate(true, &nd, Some(cur)) else { return Ok(false) };
-        let d = o.borrow_mut(self.mc);
         if new_len >= old_len {
             o.set_array_length(self.mc, new_len);
-            o.set_length_readonly(self.mc, !p.writable);
+            o.set_length_readonly(!p.writable);
             return Ok(true);
         }
-        let blocker = d.object().props().entries().into_iter().filter(|(_, p)| !p.configurable).filter_map(|(k, _)| index_of_str(&k)).filter(|&i| i >= new_len).max();
+        let blocker = o.last_fixed_index(new_len);
         let ok = blocker.is_none();
         o.set_array_length(self.mc, blocker.map_or(new_len, |i| i + 1));
-        o.set_length_readonly(self.mc, !new_writable);
+        o.set_length_readonly(!new_writable);
         Ok(ok)
     }
 
@@ -463,7 +462,7 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_prevent_extensions(t, h);
         }
-        o.set_non_extensible(self.mc, true);
+        o.set_non_extensible(true);
         Ok(true)
     }
 

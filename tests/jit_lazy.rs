@@ -1,11 +1,11 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use j8builtins::Builtins;
 use j8executor::{Entry, Executor, Tier as ExecutorTier, Tiered};
 use j8framework::{CreateParams, FuncId, Isolate, Source};
+use j8lockfree::Chain;
 use j8platform::DefaultPlatform;
 
 #[derive(Clone, Copy)]
@@ -101,18 +101,18 @@ fn lazy_name_matches_the_interpreter() {
 
 struct SpyTier {
     inner: j8jit::Jit,
-    executed_compiled: Arc<Mutex<BTreeSet<FuncId>>>,
+    executed_compiled: Arc<Chain<FuncId>>,
 }
 
 impl SpyTier {
-    fn new(inner: j8jit::Jit) -> (Self, Arc<Mutex<BTreeSet<FuncId>>>) {
-        let log = Arc::new(Mutex::new(BTreeSet::new()));
+    fn new(inner: j8jit::Jit) -> (Self, Arc<Chain<FuncId>>) {
+        let log = Arc::new(Chain::default());
         (Self { inner, executed_compiled: Arc::clone(&log) }, log)
     }
 
     fn record(&self, id: FuncId, r: &Tiered) {
-        if matches!(r, Tiered::Resumed) {
-            self.executed_compiled.lock().expect("lock").insert(id);
+        if matches!(r, Tiered::Resumed) && self.executed_compiled.iter().all(|&f| f != id) {
+            self.executed_compiled.push(id);
         }
     }
 }
@@ -170,8 +170,8 @@ fn mixed_site_function_compiles_and_matches_interpreter() {
                 (Tier::Interpreter, None) => assert_eq!(mix_jit.tier_word().get(), 0),
                 (Tier::Immediate | Tier::Default, Some(log)) => {
                     assert_ne!(mix_jit.tier_word().get(), 0, "expected `mix` to compile under {}", tier.label());
-                    assert!(log.lock().expect("lock").contains(&mix_jit.id()), "expected `mix` to execute compiled JIT code under {}", tier.label());
-                    assert!(!log.lock().expect("lock").contains(&unused_jit.id()));
+                    assert!(log.iter().any(|&f| f == mix_jit.id()), "expected `mix` to execute compiled JIT code under {}", tier.label());
+                    assert!(log.iter().all(|&f| f != unused_jit.id()));
                 }
                 _ => unreachable!(),
             }

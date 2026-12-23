@@ -142,8 +142,8 @@ unsafe impl Trace for Erased {
 }
 
 #[inline]
-pub(crate) fn erase<T>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
-    unsafe { gc_from_raw(g.as_ptr().cast()) }
+pub(crate) fn erase<T: Trace>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
+    unsafe { g.cast() }
 }
 
 #[derive(Default)]
@@ -200,6 +200,18 @@ struct Snap<T> {
 
 unsafe impl<T: Send + Sync> Sync for Snap<T> {}
 
+impl<T> Snap<T> {
+    fn new(mc: &Mutation<'_>, t: T) -> Self {
+        Self { generation: mc.generation(), moved: IsoCell::new(false), data: UnsafeCell::new(ManuallyDrop::new(t)) }
+    }
+
+    /// Takes what is in it, which is not looked at here again.
+    fn take(&self) -> T {
+        self.moved.set(true);
+        unsafe { ManuallyDrop::take(&mut *self.data.get()) }
+    }
+}
+
 impl<T> Drop for Snap<T> {
     fn drop(&mut self) {
         if !*self.moved.get_mut() {
@@ -226,6 +238,46 @@ unsafe impl<T: Trace> Trace for Snap<T> {
 
 const WRITING: usize = 1 << (usize::BITS - 1);
 
+/// What a [`GcCell`] holds, as a part of an object: it is written only until the next collection, and the object made anew after that (see [`Held::renew`]).
+pub(crate) struct Held<T> {
+    state: IsoCell<usize>,
+    snap: Snap<T>,
+}
+
+impl<T> Held<T> {
+    pub(crate) fn new(mc: &Mutation<'_>, t: T) -> Self {
+        Self { state: IsoCell::new(0), snap: Snap::new(mc, t) }
+    }
+
+    pub(crate) fn is_current(&self, mc: &Mutation<'_>) -> bool {
+        self.snap.generation == mc.generation()
+    }
+
+    /// The same for the object that takes the place of this one. None while it is borrowed.
+    pub(crate) fn renew(&self, mc: &Mutation<'_>) -> Option<Self> {
+        (self.state.get() == 0).then(|| Self::new(mc, self.snap.take()))
+    }
+
+    pub(crate) fn try_borrow(&self) -> Option<CellRef<'_, T>> {
+        CellRef::of(&self.state, &self.snap)
+    }
+
+    pub(crate) fn try_borrow_mut(&self, mc: &Mutation<'_>) -> Option<CellMut<'_, T>> {
+        debug_assert!(self.is_current(mc), "written after a collection that may still look at it");
+        CellMut::of(&self.state, &self.snap)
+    }
+}
+
+unsafe impl<T: Trace> Trace for Held<T> {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        self.snap.trace(t);
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        self.snap.relocate(t);
+    }
+}
+
 #[repr(C)]
 pub struct GcCell<'scope, T> {
     state: IsoCell<usize>,
@@ -241,30 +293,15 @@ unsafe impl<T: Send + Sync> paragc::Shared for GcCell<'_, T> {
 
 impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     pub fn new(mc: &Mutation<'scope>, t: T) -> Self {
-        let snap = mc.alloc(Snap { generation: mc.generation(), moved: IsoCell::new(false), data: UnsafeCell::new(ManuallyDrop::new(t)) });
-        Self { state: IsoCell::new(0), snap: Slot::from(snap) }
-    }
-
-    pub fn empty() -> Self {
-        Self { state: IsoCell::new(0), snap: Slot::default() }
-    }
-
-    #[inline]
-    pub(crate) fn has_value(&self) -> bool {
-        self.snap.get().is_some()
+        Self { state: IsoCell::new(0), snap: Slot::from(mc.alloc(Snap::new(mc, t))) }
     }
 
     fn current(&self) -> ScopeLocal<'scope, Snap<T>> {
-        self.snap.get().expect("borrowed an empty GcCell (check has_value first)")
+        self.snap.get().expect("a GcCell has a value")
     }
 
     pub fn try_borrow(&self) -> Option<CellRef<'_, T>> {
-        let s = self.state.get();
-        if s & WRITING != 0 {
-            return None;
-        }
-        self.state.set(s + 1);
-        Some(CellRef { state: &self.state, data: unsafe { &*self.current().get().data.get() } })
+        CellRef::of(&self.state, self.current().get())
     }
 
     pub fn borrow(&self) -> CellRef<'_, T> {
@@ -272,26 +309,12 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     }
 
     pub fn try_borrow_mut<'c>(&'c self, mc: &Mutation<'scope>) -> Option<CellMut<'c, T>> {
-        self.try_borrow_mut_or(mc, || unreachable!("borrowed an empty GcCell mutably without an initial value"))
-    }
-
-    pub(crate) fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
-        if self.state.get() != 0 {
-            return None;
-        }
-        self.state.set(WRITING);
-        let Some(mut snap) = self.snap.get() else {
-            let snap = mc.alloc(Snap { generation: mc.generation(), moved: IsoCell::new(false), data: UnsafeCell::new(ManuallyDrop::new(init())) });
-            self.snap.set(mc.gc_scope(), Some(snap));
-            return Some(CellMut { state: &self.state, data: unsafe { &mut *snap.get().data.get() } });
-        };
-        if snap.generation != mc.generation() {
-            let data = unsafe { ManuallyDrop::take(&mut *snap.data.get()) };
-            snap.moved.set(true);
-            snap = mc.alloc(Snap { generation: mc.generation(), moved: IsoCell::new(false), data: UnsafeCell::new(ManuallyDrop::new(data)) });
+        let mut snap = self.current();
+        if self.state.get() == 0 && snap.generation != mc.generation() {
+            snap = mc.alloc(Snap::new(mc, snap.take()));
             self.snap.set(mc.gc_scope(), Some(snap));
         }
-        Some(CellMut { state: &self.state, data: unsafe { &mut *snap.get().data.get() } })
+        CellMut::of(&self.state, snap.get())
     }
 
     pub fn borrow_mut<'c>(&'c self, mc: &Mutation<'scope>) -> CellMut<'c, T> {
@@ -316,9 +339,6 @@ unsafe impl<'scope, T: Trace + 'scope> Trace for GcCell<'scope, T> {
 
 impl<'scope, T: Trace + fmt::Debug + 'scope> fmt::Debug for GcCell<'scope, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.has_value() {
-            return f.write_str("GcCell(<empty>)");
-        }
         match self.try_borrow() {
             Some(r) => fmt::Debug::fmt(&*r, f),
             None => f.write_str("GcCell(<borrowed>)"),
@@ -329,6 +349,17 @@ impl<'scope, T: Trace + fmt::Debug + 'scope> fmt::Debug for GcCell<'scope, T> {
 pub struct CellRef<'c, T> {
     state: &'c IsoCell<usize>,
     data: &'c T,
+}
+
+impl<'c, T> CellRef<'c, T> {
+    fn of(state: &'c IsoCell<usize>, snap: &'c Snap<T>) -> Option<Self> {
+        let s = state.get();
+        if s & WRITING != 0 {
+            return None;
+        }
+        state.set(s + 1);
+        Some(Self { state, data: unsafe { &*snap.data.get() } })
+    }
 }
 
 impl<T> Deref for CellRef<'_, T> {
@@ -348,6 +379,16 @@ impl<T> Drop for CellRef<'_, T> {
 pub struct CellMut<'c, T> {
     state: &'c IsoCell<usize>,
     data: &'c mut T,
+}
+
+impl<'c, T> CellMut<'c, T> {
+    fn of(state: &'c IsoCell<usize>, snap: &'c Snap<T>) -> Option<Self> {
+        if state.get() != 0 {
+            return None;
+        }
+        state.set(WRITING);
+        Some(Self { state, data: unsafe { &mut *snap.data.get() } })
+    }
 }
 
 impl<T> Deref for CellMut<'_, T> {

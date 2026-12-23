@@ -45,6 +45,11 @@ pub struct Code {
 }
 
 impl Code {
+    /// The bytes of its tables.
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.insns) + size_of_val(&*self.constants) + size_of_val(&*self.handlers) + size_of_val(&*self.positions) + size_of_val(&*self.kinds)
+    }
+
     /// The kind of register `r` at the safepoint `pc`.
     pub fn kind(&self, pc: u32, r: u16) -> Kind {
         match self.kinds.binary_search_by_key(&pc, |m| m.pc) {

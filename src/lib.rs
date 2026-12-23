@@ -1,5 +1,12 @@
 #![doc = include_str!("../EMBEDDING.md")]
 
+#[cfg(all(
+    feature = "jit",
+    any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv"),
+    not(any(all(feature = "arch-x86", target_arch = "x86_64"), all(feature = "arch-arm", target_arch = "aarch64"), all(feature = "arch-riscv", target_arch = "riscv64")))
+))]
+compile_error!("the features arch-* name other architectures than the one this is built for: name it too, or none");
+
 #[cfg(feature = "json")]
 pub use j8binding::Json;
 pub use j8binding::{ArrayBuffer, Backing, BufferRef, External, Shared, SharedMemory, Transfer};

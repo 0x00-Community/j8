@@ -44,6 +44,8 @@ pub enum WasmTrap {
     NullI31,
     CastFailure,
     OutOfBoundsArray,
+    /// No room for an object
+    OutOfMemory,
     Exception,
     Unsupported,
     /// The agent is being terminated: no handler catches it.
@@ -69,6 +71,7 @@ impl WasmTrap {
             Self::NullI31 => "null i31 reference",
             Self::CastFailure => "cast failure",
             Self::OutOfBoundsArray => "out of bounds array access",
+            Self::OutOfMemory => "no memory for an object",
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
             Self::Terminated => "terminated",
@@ -219,6 +222,11 @@ pub trait WasmHost<'scope> {
     fn charge(&mut self, mc: &Mutation<'scope>, bytes: usize) -> Option<ExternalCharge> {
         Some(mc.gc_scope().charge_external(bytes))
     }
+
+    /// Whether the host's heap limit has room for an object of `bytes`.
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
+    }
 }
 
 struct Activation<'scope> {
@@ -229,7 +237,6 @@ struct Activation<'scope> {
 }
 
 const MAX_DEPTH: usize = 50_000;
-const MAX_PAGES: u64 = 65_536;
 const MAX_TABLE: u64 = 10_000_000;
 
 impl WasmTypes {
@@ -250,11 +257,13 @@ pub struct WasmStore<'a, 'scope> {
     /// What other threads stop running code by.
     stop: Option<&'a Termination>,
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
+    /// Bytes of objects made since the host last looked at the heap
+    made: usize,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx() }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx(), made: 0 }
     }
 
     /// Has code look at `stop` every `WasmCtx::CHUNK` instructions, at a call or a back edge (see `WasmHost::halted`).
@@ -274,6 +283,19 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn settle(&mut self) {
         let n = self.ctx.take_used();
         self.host.spent(n);
+    }
+
+    /// How many bytes of objects are made until the host looks at the heap, however few instructions they take: a guest exceeds the limit by no more.
+    const LOOKED_AT: usize = 1 << 20;
+
+    /// An object of `bytes` is about to be made.
+    fn makes(&mut self, bytes: usize) -> Result<(), WasmTrap> {
+        self.made = self.made.saturating_add(bytes);
+        if self.made < Self::LOOKED_AT {
+            return Ok(());
+        }
+        self.made = 0;
+        self.spent()
     }
 
     #[cold]
@@ -685,7 +707,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
         let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
+        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(WasmMemory::most_pages(memory.ty.0));
         match old.checked_add(delta) {
             Some(n) if n <= limit => {
                 let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };
@@ -1176,12 +1198,17 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let m = f.instance.memory(usize::from(w.d()));
                     let (dd, v, n) = (m.index(self.stack[b]), self.stack[b + 1] as u8, m.index(self.stack[b + 2]));
                     let (dd, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    let mem = m.data();
-                    if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
-                        return Err(WasmTrap::OutOfBoundsMemory);
+                    let Some(end) = dd.checked_add(n).filter(|&e| e <= m.data().len()) else { return Err(WasmTrap::OutOfBoundsMemory) };
+                    let mut at = dd;
+                    while end - at > WasmCtx::STRETCH {
+                        m.data()[at..at + WasmCtx::STRETCH].fill(v);
+                        at += WasmCtx::STRETCH;
+                        self.ctx.work(WasmCtx::STRETCH / WasmCtx::BYTES);
+                        // An interrupt may move the memory; it does not shrink
+                        self.poll()?;
                     }
-                    self.ctx.work(n / WasmCtx::BYTES);
-                    mem[dd..dd + n].fill(v);
+                    self.ctx.work((end - at) / WasmCtx::BYTES);
+                    m.data()[at..end].fill(v);
                 }
                 Op::MemorySize => self.stack[d] = f.instance.memory(w.imm32() as usize).pages(),
                 Op::MemoryGrow => {

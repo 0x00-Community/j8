@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -183,7 +183,7 @@ fn one_quota_by_weight() {
 struct Delayed {
     after: Duration,
     started: Option<Arc<AtomicBool>>,
-    ready_at: Arc<OnceLock<Instant>>,
+    ready_at: std::sync::mpsc::Sender<Instant>,
 }
 
 impl Future for Delayed {
@@ -192,7 +192,7 @@ impl Future for Delayed {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &self.started {
             Some(done) if done.load(Ordering::Acquire) => {
-                let _ = self.ready_at.set(Instant::now());
+                let _ = self.ready_at.send(Instant::now());
                 Poll::Ready(Box::new(|_| Ok(j8framework::Value::from(7.0))))
             }
             Some(_) => Poll::Pending,
@@ -221,8 +221,8 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         let measured = Instant::now();
         lp.eval(&Source { text: &format!("{{ {} }}", long(0)), file: "measure.js" }, ScriptKind::Classic).expect("runs");
         let after = measured.elapsed() / 5;
-        let ready_at = Arc::new(OnceLock::new());
-        let delayed = Delayed { after, started: None, ready_at: Arc::clone(&ready_at) };
+        let (ready_at, ready) = std::sync::mpsc::channel();
+        let delayed = Delayed { after, started: None, ready_at };
         lp.enter(move |a| {
             let promise = a.new_promise();
             let (resolve, reject) = a.promise_resolvers(promise);
@@ -238,7 +238,7 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         let g = lp.wait(t).expect("runs");
         let finished = Instant::now();
         assert_eq!(text(&lp, &g), long_value(0));
-        let ready = *ready_at.get().expect("the future was polled ready");
+        let ready = ready.try_recv().expect("the future was polled ready");
         assert!(ready < finished && finished - ready > (finished - started) / 4, "polled at {:?} of a {:?} script", ready - started, finished - started);
         lp.run().expect("settles");
         let log = lp.eval(&Source { text: "log.join(' | ')", file: "b.js" }, ScriptKind::Classic).expect("runs");
@@ -481,4 +481,96 @@ fn an_exit_is_for_good_and_a_termination_can_be_cancelled() {
             assert!(matches!(ran, Err(j8framework::Error::Terminated)), "nothing runs after an exit: {ran:?}");
         }
     });
+}
+
+/// Whoever has the answer of a script reads all that it took, the last slice included. More event loops than processors, so
+/// that a loop's thread is often held up right after it answered.
+#[test]
+fn what_a_script_took_is_known_with_its_answer() {
+    let took = |js: &EventLoop<'_>, text: &str| {
+        let before = js.spent();
+        js.eval(&Source { text, file: "spent.js" }, ScriptKind::Classic).expect("the script runs");
+        js.spent() - before
+    };
+    std::thread::scope(|s| {
+        for _ in 0..3 * std::thread::available_parallelism().map_or(4, NonZeroUsize::get) {
+            s.spawn(|| {
+                let platform = DefaultPlatform::default();
+                EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+                    let js = set.spawn(Executor::default(), &Builtins);
+                    for i in 0..1000 {
+                        let (short, long) = (took(&js, "1"), took(&js, "for (let i = 0; i < 1000; i++);"));
+                        assert!(short > 0 && short < 100 && long > 1000, "round {i}: {short} and {long} steps");
+                    }
+                    assert_eq!(set.spent().iter().sum::<u64>(), js.spent(), "the thread's count has it too");
+                });
+            });
+        }
+    });
+}
+
+/// Threads added at once from several places all come up: each has its number, is counted, and serves.
+#[test]
+fn threads_added_at_the_same_time_all_serve() {
+    const ADDERS: usize = 4;
+    const EACH: usize = 4;
+    let platform = DefaultPlatform::default();
+    for _ in 0..20 {
+        EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let mut new: Vec<usize> = std::thread::scope(|s| {
+                let adders: Vec<_> = (0..ADDERS).map(|_| s.spawn(|| (0..EACH).map(|_| set.split(0)).collect::<Vec<_>>())).collect();
+                adders.into_iter().flat_map(|a| a.join().expect("adder")).collect()
+            });
+            new.sort_unstable();
+            assert_eq!(new, (1..=ADDERS * EACH).collect::<Vec<_>>());
+            assert_eq!(set.threads(), ADDERS * EACH + 1);
+            let loops: Vec<_> = (0..set.threads()).map(|_| set.spawn(Executor::default(), &Builtins)).collect();
+            let mut homes: Vec<usize> = loops.iter().map(EventLoop::thread).collect();
+            homes.sort_unstable();
+            homes.dedup();
+            assert!(homes.len() > 1, "more than one of them serves");
+            for l in &loops {
+                l.eval(&Source { text: "1 + 1", file: "one.js" }, ScriptKind::Classic).expect("eval");
+            }
+        });
+    }
+}
+
+/// When a thread of the set cannot be started, `scope` fails; it does not wait forever for the threads that were started before.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_thread_that_cannot_start_does_not_leave_the_scope_waiting() {
+    let me = std::env::current_exe().expect("this test program");
+    // Room for some of the threads, not for all of them.
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 4000000 && exec \"$0\" --exact --ignored more_threads_than_fit"])
+        .arg(me)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sh");
+    let until = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child") {
+            break status;
+        }
+        if Instant::now() > until {
+            child.kill().expect("kill the child");
+            child.wait().expect("the child");
+            panic!("the scope waits for threads nobody told to end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(101), "the child fails, as not all threads fit");
+}
+
+#[test]
+#[ignore = "run by a_thread_that_cannot_start_does_not_leave_the_scope_waiting, with little memory"]
+fn more_threads_than_fit() {
+    // One thread for the platform itself, or its pool would take all the room.
+    let platform = DefaultPlatform::from(NonZeroUsize::MIN);
+    // Stacks this large are what does not fit: it is a stack that fails, and what is left is enough for the C library, which aborts the process when it
+    // cannot note what a thread is to drop.
+    let stack = NonZeroUsize::new(64 << 20).expect("not zero");
+    EventLoopSet::scope_with_stack(&platform, NonZeroUsize::new(200).expect("not zero"), stack, |_| ());
 }

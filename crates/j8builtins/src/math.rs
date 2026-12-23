@@ -62,7 +62,8 @@ impl Math {
     fn round<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let x = a.to_number(args.at(0))?;
         let f = libm::floor(x);
-        Ok((if x - f >= 0.5 { f + 1.0 } else { f }).into())
+        // From -0.5 up to 0 it is -0
+        Ok(libm::copysign(if x - f >= 0.5 { f + 1.0 } else { f }, x).into())
     }
 
     fn pow<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

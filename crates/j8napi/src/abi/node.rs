@@ -2,10 +2,11 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering, fence};
+use std::thread::Thread;
 
 use j8framework::{AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, Scope, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
-use j8lockfree::{Fifo, Oneshot, Sender};
+use j8lockfree::{Fifo, Oneshot, PushList, Sender};
 
 use crate::convert::Ffi;
 use crate::{CleanupHook, Env, Finalize, Handle, NodeVersion, Status, napi};
@@ -160,6 +161,8 @@ pub struct Tsfn {
     aborted: AtomicBool,
     refed: AtomicBool,
     armed: AtomicPtr<Sender<()>>,
+    /// Threads asleep in a blocking call until the queue has room.
+    blocked: PushList<Thread>,
     context: *mut c_void,
     js: *mut c_void,
 }
@@ -201,6 +204,7 @@ impl Tsfn {
         env.enter(a, |env| {
             while let Some(Raw(data)) = self.queue.pop() {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
+                self.wake_blocked();
                 if aborted {
                     continue;
                 }
@@ -236,6 +240,34 @@ impl Tsfn {
     fn set_ref(&self, refed: bool) {
         if self.refed.swap(refed, Ordering::AcqRel) != refed {
             self.trigger();
+        }
+    }
+
+    fn wake_blocked(&self) {
+        // Either this sees who is about to sleep, or they see what this wakes them for.
+        fence(Ordering::SeqCst);
+        self.blocked.take().for_each(|t| t.unpark());
+    }
+
+    /// Sleeps until the queue may have room or the function is closing.
+    fn sleep_while_full(&self) {
+        // Never sealed, so it always goes in. A name left behind only causes a wake-up too many.
+        let _ = self.blocked.push(std::thread::current());
+        fence(Ordering::SeqCst);
+        if self.queued.load(Ordering::Acquire) >= self.max && !self.closing.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+    }
+
+    /// Keeps the function's memory while a call that may outlast it is at work.
+    fn hold(p: *const Self) -> Result<Arc<Self>, Status> {
+        if p.is_null() {
+            return Err(Status::InvalidArg);
+        }
+        // `p` came from `Arc::into_raw`, and a caller only passes a function that is not finalized yet.
+        unsafe {
+            Arc::increment_strong_count(p);
+            Ok(Arc::from_raw(p))
         }
     }
 
@@ -409,6 +441,7 @@ napi! {
             aborted: AtomicBool::new(false),
             refed: AtomicBool::new(true),
             armed: AtomicPtr::new(core::ptr::null_mut()),
+            blocked: PushList::default(),
             context,
             js,
         });
@@ -437,7 +470,7 @@ napi! {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_call_threadsafe_function(func: *const Tsfn, data: *mut c_void, is_blocking: i32) -> Status {
-    let (Ok(t), Ok(is_blocking)) = (Tsfn::of(func), CallMode::try_from(is_blocking)) else { return Status::InvalidArg };
+    let (Ok(t), Ok(is_blocking)) = (Tsfn::hold(func), CallMode::try_from(is_blocking)) else { return Status::InvalidArg };
     if t.closing.load(Ordering::Acquire) {
         return Status::Closing;
     }
@@ -454,7 +487,7 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(func: *const Tsfn, data: 
             } else if is_blocking == CallMode::NonBlocking {
                 return Status::QueueFull;
             } else {
-                std::thread::yield_now();
+                t.sleep_while_full();
                 queued = t.queued.load(Ordering::Acquire);
             }
             if t.closing.load(Ordering::Acquire) {
@@ -479,7 +512,7 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(func: *const Tsfn) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_release_threadsafe_function(func: *const Tsfn, mode: i32) -> Status {
-    let (Ok(t), Ok(mode)) = (Tsfn::of(func), ReleaseMode::try_from(mode)) else { return Status::InvalidArg };
+    let (Ok(t), Ok(mode)) = (Tsfn::hold(func), ReleaseMode::try_from(mode)) else { return Status::InvalidArg };
     let left = t.threads.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     let Ok(before) = left else { return Status::InvalidArg };
     if mode == ReleaseMode::Abort {
@@ -487,6 +520,7 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(func: *const Tsfn, mod
     }
     if before == 1 || mode == ReleaseMode::Abort {
         t.closing.store(true, Ordering::Release);
+        t.wake_blocked();
         t.trigger();
     }
     Status::Ok

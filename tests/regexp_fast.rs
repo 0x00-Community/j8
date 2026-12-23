@@ -213,6 +213,56 @@ const CASES: &[(&str, &str)] = &[
         "let n = 0; let r = /a/g; r.lastIndex = 4; let lim = { valueOf() { n++; r.compile('z', 'g'); return 2; } }; let s = 'a-b-a'.split(r, lim); [s.join(','), n, r.lastIndex, r.source].join('|')",
         ",-b-|1|0|z",
     ),
+    (
+        r"const r = /(b)(c)?/y; const out = []; for (const at of [0, 1, 2]) { r.lastIndex = at; const m = r.exec('abcb'); out.push(m ? [m.length, m[0], m[1], m[2], m.index, r.lastIndex].join() : 'null' + r.lastIndex); } out.join('|')",
+        "null0|3,bc,b,c,1,3|null0",
+    ),
+    (
+        r"const r = /(b)(c)?/y; const out = []; for (const at of [0, 1, 3]) { r.lastIndex = at; const m = r.exec('中bc中'); out.push(m ? [m.length, m[0], m[1], m[2], m.index, r.lastIndex].join() : 'null' + r.lastIndex); } out.join('|')",
+        "null0|3,bc,b,c,1,3|null0",
+    ),
+    (
+        r"const f = (r, s, at) => { r.lastIndex = at; const m = r.exec(s); return m ? m[0] + '@' + m.index + '#' + m.length : 'null'; }; [f(/x*/y, 'aab', 1), f(/a|ab/y, 'cab', 1), f(/(.)\1/y, 'abb', 1), f(/(.)\1/y, 'abb', 0), f(/(?<=a)b/y, 'ab', 1), f(/(?<=a)b/y, 'bb', 1), f(/$/y, 'ab', 2), f(/$/y, 'ab', 1), f(/^b/y, 'ab', 1), f(/^b/my, 'a\nb', 2)].join('|')",
+        "@1#1|a@1#1|bb@1#2|null|b@1#1|null|@2#1|null|null|b@2#1",
+    ),
+    (
+        r"const r = /(?<n>\d)|(?<w>[a-z])/yd; r.lastIndex = 1; const m = r.exec('-7'); [m.groups.n, m.groups.w, Object.keys(m.groups).join(), m.indices.length, m.indices[1].join()].join('|')",
+        "7||n,w|3|1,2",
+    ),
+    (
+        r"const s = 'aab aa'; const r = /a/y; r.lastIndex = 2; [r.test(s), r.lastIndex, s.search(/b/y), s.search(/a/y), s.match(/a/gy).join(), String(s.match(/b/gy)), [...s.matchAll(/a/gy)].length, s.replace(/a/y, 'X'), s.replace(/a/gy, 'X'), s.replace(/b/gy, 'X'), s.split(/a/y).length].join('|')",
+        "false|0|-1|0|a,a|null|2|Xab aa|XXb aa|aab aa|5",
+    ),
+    (
+        r"const s = 'ééb éé'; const r = /é/y; r.lastIndex = 2; [r.test(s), r.lastIndex, s.search(/b/y), s.search(/é/y), s.match(/é/gy).join(), String(s.match(/b/gy)), [...s.matchAll(/é/gy)].length, s.replace(/é/y, 'X'), s.replace(/é/gy, '[$&]'), s.replace(/b/gy, 'X'), s.split(/é/y).length].join('|')",
+        "false|0|-1|0|é,é|null|2|Xéb éé|[é][é]b éé|ééb éé|5",
+    ),
+    (
+        r"const s = '😀a'; const f = (r, at) => { r.lastIndex = at; const m = r.exec(s); return m ? m[0].length + '@' + m.index : 'null'; }; [f(/./y, 0), f(/./uy, 0), f(/a/uy, 2), f(/a/uy, 0), f(/\ud83d/y, 0), f(/\ud83d/uy, 0), f(/(?:)/uy, 2)].join('|')",
+        "1@0|2@0|1@2|null|1@0|null|0@2",
+    ),
+    (
+        r"const s = '键=值;k=v'; const r = /([^=;]+)=([^;]*)/g; const out = []; let m; while ((m = r.exec(s))) out.push([m[1], m[2], m.index, m.input === s].join()); out.join('|')",
+        "键,值,0,true|k,v,4,true",
+    ),
+    (r"const s = 'x'.repeat(200000) + 'é'; const r = /y\d+/y; let n = 0; for (let i = 0; i < 20000; i++) { r.lastIndex = i; if (r.exec(s) === null) n++; } n", "20000"),
+    (
+        r"['aa','bb','ab','aabb','abab'].map((s) => { const m = /(?:(?<x>a)|(?<x>b))\k<x>/.exec(s); return m ? [m[0], m[1], m[2], m.groups.x].join() : 'null'; }).join('|')",
+        "aa,a,,a|bb,,b,b|null|aa,a,,a|null",
+    ),
+    (
+        r"[/^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xz'), /^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.test('xzx'), /(?:(?<\u{61}>x)|(?<a>y))\k<a>/u.test('yy'), /(?<b>q)(?:(?<a>x)|(?<a>y))\k<a>\k<b>/.test('qyyq'), /(?<a>x)\k<a>/.test('xx'), /(?<a>x)\k<a>/.test('xy')].join('|')",
+        "true|false|true|true|true|false",
+    ),
+    (r"['\u00A0', ' ', '\u2003', '\uFEFF', '\t', '\u2028'].map((c) => RegExp.escape(c)).join('|')", r"\xa0|\x20|\u2003|\ufeff|\t|\u2028"),
+    (
+        r"['a1b22c', 'é1b22é', '😀1😀'].map((s) => [s.split(/\d/y), s.split(/(\d)/y), s.split(/\d+/uy, 2), s.split(/(?:)/uy).length, s.split(/é/y).length, s.split(/b/y).length].join(';')).join('|')",
+        "a,b,,c;a,1,b,2,,2,c;a,b;6;1;2|é,b,,é;é,1,b,2,,2,é;é,b;6;3;2|😀,😀;😀,1,😀;😀,😀;3;1;1",
+    ),
+    (
+        r"const f = (r, s, at) => { r.lastIndex = at; const m = r.exec(s); return m ? [m.index, r.lastIndex, ...m].map((v) => v === undefined ? 'undefined' : JSON.stringify(v)).join() : 'null' + r.lastIndex; }; ['axa', 'éxé'].map((s) => [f(/(x*)/y, s, 0), f(/(x*)/y, s, 1), f(/()/y, s, 0), f(/(x)?/y, s, 0), f(/(x)?/y, s, 1), f(/(x)|(y*)/y, s, 0), f(/(?=(x))/y, s, 1), f(/(?=(x))/y, s, 0), f(/x*/y, s, 0), f(/x*/y, s, 3), f(/(x)/y, s, 0)].join(';')).join('|')",
+        r#"0,0,"","";1,2,"x","x";0,0,"","";0,0,"",undefined;1,2,"x","x";0,0,"",undefined,"";1,1,"","x";null0;0,0,"";3,3,"";null0|0,0,"","";1,2,"x","x";0,0,"","";0,0,"",undefined;1,2,"x","x";0,0,"",undefined,"";1,1,"","x";null0;0,0,"";3,3,"";null0"#,
+    ),
 ];
 
 #[test]
@@ -234,4 +284,37 @@ fn regexp_literals_in_two_realms() {
         assert_eq!(a.text(&va), "3|ab|g|i|true");
         assert_eq!(b.text(&vb), "3|ab|g|i|true");
     });
+}
+
+/// A pattern nested as deeply as the engine takes is not wrapped (see `Program` in regexp.rs), and a sticky one of it matches only where it stands all the same.
+#[test]
+fn a_sticky_regex_as_deep_as_the_engine_takes_stays_where_it_stands() {
+    let script = r"
+        const nested = (n) => '(?:'.repeat(n) + '(b)' + ')'.repeat(n);
+        const takes = (n) => { try { new RegExp(nested(n)); return true; } catch { return false; } };
+        let n = 1;
+        while (n < 100000 && takes(n * 2)) n *= 2;
+        for (let step = n; step >= 1; step = step >> 1) if (takes(n + step)) n += step;
+        const seen = new Set();
+        for (let depth = n - 3; depth <= n; depth++) {
+            for (const s of ['abab', 'éböb']) {
+                const at = (flags, i) => { const r = new RegExp(nested(depth), flags); r.lastIndex = i; return r; };
+                const show = (r, v) => JSON.stringify(v) + '@' + r.lastIndex;
+                const all = [];
+                for (const i of [0, 1, 5]) for (const flags of ['y', 'gy', 'uy']) {
+                    for (const f of [(r) => r.test(s), (r) => r.exec(s)?.index ?? null, (r) => s.replace(r, 'x').length, (r) => s.replace(r, '<$1>').length, (r) => s.match(r)?.length ?? null, (r) => s.search(r), (r) => s.split(r).length]) {
+                        const r = at(flags, i);
+                        all.push(show(r, f(r)));
+                    }
+                }
+                seen.add(all.join());
+            }
+        }
+        [n > 10, takes(n + 1), seen.size, [...seen][0]].join(' ')";
+    let want = "true false 1 ";
+    let got = eval(script);
+    assert!(got.starts_with(want), "{got}");
+    let near =
+        eval(&script.replace("depth = n - 3", "depth = 1").replace("depth <= n", "depth <= 1").replace("[n > 10, takes(n + 1), seen.size, [...seen][0]].join(' ')", "'true false 1 ' + [...seen][0]"));
+    assert_eq!(got, near, "as one that is not deep");
 }

@@ -3,13 +3,14 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(target_arch = "aarch64")]
 mod a64;
 
 use crate::codegen::Generated;
-use crate::lower::{Host, Lower};
+use crate::lower::{Host, Lower, Unit};
 use j8ir::Graph;
 use mliruno::context::Context;
 use mliruno::format::dialects::builtin::BuiltinDialect;
@@ -22,65 +23,101 @@ use mliruno::pass::{Canonicalize, CommonSubexpressionElimination, LoopHoist, P64
 const LOOP_ALIGN: usize = 16;
 const LOOP_MAX_PAD: usize = 8;
 
+/// What is known of the host's instructions. It takes long to put together (tens of milliseconds for x86) and is only read then: every backend of a process
+/// can have the same.
+#[derive(Clone)]
+pub struct Isa(Arc<Dialects>);
+
 /// The dialects, context and pipeline: built once, used for every function.
 pub struct NativeBackend {
-    dialects: Dialects,
+    dialects: Arc<Dialects>,
     ctx: Context,
     pipeline: PassManager,
 }
 
-impl Default for NativeBackend {
-    /// The host's backend.
+impl Default for Isa {
     fn default() -> Self {
         let mut dialects = Dialects::new();
-        let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
         #[cfg(target_arch = "aarch64")]
-        let pipeline = {
-            dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
-            let mut lower = mliruno::pass::LlvmToAarch64::new();
-            a64::register(lower.rules_mut());
-            pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
-        };
+        dialects.add(mliruno::format::dialects::aarch64::Aarch64::default());
         #[cfg(target_arch = "x86_64")]
-        let pipeline = {
-            dialects.add(<mliruno::format::dialects::x86::X86>::default());
-            pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new())
-        };
+        dialects.add(<mliruno::format::dialects::x86::X86>::default());
+        #[cfg(target_arch = "riscv64")]
+        {
+            let mut isa = mliruno::format::dialects::riscv::Riscv::<mliruno::format::dialects::riscv::Rv64>::default();
+            isa.register_c();
+            dialects.add(isa);
+        }
         let mut f = FuncDialect::default();
         f.register_op::<FuncOp>();
         dialects.add(f);
         dialects.add(BuiltinDialect::all());
         dialects.add(LlvmDialect::all());
+        Self(Arc::new(dialects))
+    }
+}
+
+impl Isa {
+    /// A backend of its own for the thread that compiles.
+    pub fn backend(&self) -> NativeBackend {
+        let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
+        #[cfg(target_arch = "aarch64")]
+        let pipeline = {
+            let mut lower = mliruno::pass::LlvmToAarch64::new();
+            a64::register(lower.rules_mut());
+            pipeline.add(lower).add(mliruno::pass::Aarch64RegAlloc::new())
+        };
+        #[cfg(target_arch = "x86_64")]
+        let pipeline = pipeline.add(mliruno::pass::LlvmToX86::new()).add(mliruno::pass::X86ExtElim::new()).add(mliruno::pass::X86RegAlloc::new());
+        // RV64GC, LP64D
+        #[cfg(target_arch = "riscv64")]
+        let pipeline = pipeline.add(<mliruno::pass::LlvmToRiscv>::rv64()).add(<mliruno::pass::RiscvRegAlloc>::new());
+        let dialects = Arc::clone(&self.0);
         let mut ctx = Context::new();
         dialects.declare_traits(&mut ctx);
-        Self { dialects, ctx, pipeline }
+        NativeBackend { dialects, ctx, pipeline }
+    }
+}
+
+impl Default for NativeBackend {
+    /// The host's backend.
+    fn default() -> Self {
+        Isa::default().backend()
     }
 }
 
 impl NativeBackend {
+    /// Whether code is generated for the architecture this is built for: it is one of those named by a feature, or none is.
+    const HOST: bool = cfg!(any(
+        all(feature = "arch-x86", target_arch = "x86_64"),
+        all(feature = "arch-arm", target_arch = "aarch64"),
+        all(feature = "arch-riscv", target_arch = "riscv64"),
+        all(not(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
+    ));
+
     /// The machine code of each of a WebAssembly function's graphs.
     pub fn wasm(&self, graphs: &[Graph]) -> Result<Vec<Vec<u8>>, String> {
-        let functions = graphs.iter().enumerate().map(|(i, g)| Lower::wasm(&format!("f{i}"), g)).collect::<Result<Vec<_>, _>>()?;
-        self.compile(&functions.concat())
+        let mut unit = Unit::new(&self.ctx, &self.dialects);
+        for (i, g) in graphs.iter().enumerate() {
+            unit = Lower::wasm(&format!("f{i}"), g, unit)?;
+        }
+        self.compile(unit.finish())
     }
 
     /// The machine code of a JavaScript function's graph, its exits and its helper calls.
     pub fn js(&self, g: &Graph, host: &Host<'_>) -> Result<Generated, String> {
-        let (function, mut out) = Lower::js("js", g, host)?;
-        out.bytes = self.compile(&function)?.pop().ok_or("no code")?;
+        let (unit, mut out) = Lower::js("js", g, host, Unit::new(&self.ctx, &self.dialects))?;
+        out.bytes = self.compile(unit.finish())?.pop().ok_or("no code")?;
         Ok(out)
     }
 
-    /// The machine code of each `llvm.func` of `functions`.
-    fn compile(&self, functions: &str) -> Result<Vec<Vec<u8>>, String> {
-        let module = format!("module {{\n{functions}}}\n");
-        self.assemble(&module).map_err(|e| format!("{e}\n{module}"))
-    }
-
-    fn assemble(&self, module: &str) -> Result<Vec<Vec<u8>>, String> {
-        let exec = moremath::ThreadSingle;
-        let mut ssa = self.dialects.parse(&self.ctx, module, &exec).map_err(|e| format!("parse: {e}"))?;
-        self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}"))?;
+    /// The machine code of each `llvm.func` of the module.
+    fn compile(&self, mut ssa: SsaCfg<'_>) -> Result<Vec<Vec<u8>>, String> {
+        if !Self::HOST {
+            return Err(format!("no code is generated for {}", std::env::consts::ARCH));
+        }
+        let exec = functable::SingleThreadExecutor;
+        self.pipeline.run(PassCx::new(&self.ctx, &self.dialects), &mut ssa, &exec).map_err(|e| format!("{e}\n{}", self.dialects.print(&self.ctx, &ssa, false, &exec)))?;
         let mut out = Vec::new();
         for (name, region) in Self::functions(&ssa) {
             let (bytes, fixups) = self.dialects.print_mc(&self.ctx, &ssa, region, LOOP_ALIGN, LOOP_MAX_PAD).map_err(|e| format!("@{name}: {e}"))?.into_parts();
@@ -118,10 +155,26 @@ impl NativeBackend {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+
     use super::NativeBackend;
+
+    fn assemble(b: &NativeBackend, module: &str) -> Result<Vec<Vec<u8>>, String> {
+        b.compile(b.dialects.parse(&b.ctx, module, &functable::SingleThreadExecutor).map_err(|e| e.to_string())?)
+    }
+
+    #[test]
+    fn code_needs_the_feature_of_the_host() {
+        let made = assemble(&NativeBackend::default(), "module {\n}\n");
+        assert_eq!(made.is_ok(), NativeBackend::HOST, "{made:?}");
+    }
 
     #[test]
     fn a_loop_runs() {
+        if !NativeBackend::HOST {
+            return;
+        }
         let b = NativeBackend::default();
         let m = r#"module {
   llvm.func @sum(%n: i64) -> i64 {
@@ -149,7 +202,7 @@ mod tests {
   }
 }
 "#;
-        let fs = b.assemble(m).unwrap_or_else(|e| panic!("{e}"));
+        let fs = assemble(&b, m).unwrap_or_else(|e| panic!("{e}"));
         let f = &fs[0];
         let mut arena = crate::arena::Arena::default();
         let at = arena.place(f).expect("placed");

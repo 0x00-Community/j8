@@ -40,7 +40,7 @@ j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nigh
 
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
-cargo add j8 --features jit                     # plus the JIT (x86-64 Unix / Windows, AArch64 Linux)
+cargo add j8 --features jit                     # plus the JIT, for the architecture you build for
 cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X data, about 7 MB)
 cargo add j8 --features crossheap               # Linux: share heap objects across processes
 cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only
@@ -64,6 +64,10 @@ isolate.enter(&cx, &executor, |scope| {
 
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
+
+## Known issues in 0.7.1
+
+On x86-64 Linux seven tests of metering, termination and heap limits fail in CI; the cause is not known yet. Work may be charged differently by the tiers, and long builtins (`sort`, `JSON.parse`, `JSON.stringify`) may be terminated late. test262 passes there in full. `arch-riscv` compiles, but has never been run.
 
 ## Quick start
 

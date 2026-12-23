@@ -5,7 +5,7 @@ A `Platform` is what the host lends the engine: a thread pool, clocks, where `co
 
 ## DefaultPlatform
 
-- **Thread pool**: [moremath](https://crates.io/crates/moremath)'s `ThreadMulti`, started once and reused; tasks may
+- **Thread pool**: [functable](https://crates.io/crates/functable)'s `MultiThreadExecutor`, started once and reused; tasks may
   borrow the caller's data (through `j8framework::Pool`). Background tasks and parallel built-ins run on it. The GC heap
   has collector threads of its own.
 - **Clocks**: `Instant` for the monotonic clock, `SystemTime` for `Date`.

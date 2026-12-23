@@ -40,7 +40,7 @@ j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-
 
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
-cargo add j8 --features jit                     # 加 JIT (x86-64 Unix / Windows、AArch64 Linux)
+cargo add j8 --features jit                     # 加 JIT, 自动认目标架构
 cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 数据, 约 7 MB)
 cargo add j8 --features crossheap               # Linux: 跨进程共享堆对象
 cargo add j8 --no-default-features --features compiler   # 只要 JS ⇒ 字节码
@@ -64,6 +64,10 @@ isolate.enter(&cx, &executor, |scope| {
 
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
+
+## 0.7.1 已知问题
+
+x86-64 Linux 的 CI 上有 7 条计费、终止和堆上限的测试失败, 原因还没查清. 解释器与 JIT 的计费可能不一致, 耗时长的内建函数 (`sort`, `JSON.parse`, `JSON.stringify`) 可能很晚才终止. test262 在那里全部通过. `arch-riscv` 能编译, 但从没运行过.
 
 ## 快速开始
 
