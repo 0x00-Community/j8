@@ -12,39 +12,41 @@ use j8platform::DefaultPlatform;
 
 const MIB: usize = 1 << 20;
 const LIMIT: usize = 32 * MIB;
+/// Less than the garbage each script makes, and more than starting up leaves.
+const SMALL: usize = 4 * MIB;
 
-/// Each calls a function with a loop of its own, which is called rather than inlined, and makes 100 MB of garbage.
+/// Each calls a function with a loop of its own, which is called rather than inlined, and makes megabytes of garbage.
 const GARBAGE: [(&str, &str); 4] = [
     (
         "machine code calls machine code",
         "function each(a, i) { let last; for (let k = 0; k < 4; k++) { a[k] = i; last = [i, { k }]; } return last[0]; }
          function all(n) { const a = new Uint8Array(8); let sum = 0; for (let i = 0; i < n; i++) sum += each(a, i) & 1; return sum; }
-         if (all(400000) !== 200000) throw new Error('wrong sum');",
+         if (all(12000) !== 6000) throw new Error('wrong sum');",
     ),
     (
         "the interpreter calls machine code",
         "function each(a, i, n) { let last; for (let k = 0; k < n; k++) { a[k & 7] = i; last = [i, { k }]; } return last[0]; }
          const a = new Uint8Array(8); let sum = 0;
-         for (let i = 0; i < 40; i++) sum += each(a, i, 40000) & 1;
+         for (let i = 0; i < 40; i++) sum += each(a, i, 1200) & 1;
          if (sum !== 20) throw new Error('wrong sum');",
     ),
     (
         "machine code runs a generator",
         "function* each(a, i) { let last; for (let k = 0; k < 4; k++) { a[k] = i; last = [i, { k }]; } return last[0]; }
          function all(n) { const a = new Uint8Array(8); let sum = 0; for (let i = 0; i < n; i++) sum += each(a, i).next().value & 1; return sum; }
-         if (all(400000) !== 200000) throw new Error('wrong sum');",
+         if (all(12000) !== 6000) throw new Error('wrong sum');",
     ),
     (
         "three functions deep",
         "function inner(i) { let last; for (let k = 0; k < 4; k++) last = [i, { k }]; return last[0]; }
          function each(i) { let last; for (let k = 0; k < 2; k++) last = inner(i); return last; }
          function all(n) { let sum = 0; for (let i = 0; i < n; i++) sum += each(i) & 1; return sum; }
-         if (all(200000) !== 100000) throw new Error('wrong sum');",
+         if (all(6000) !== 3000) throw new Error('wrong sum');",
     ),
 ];
 const NO_GARBAGE: &str = "function each(a, i) { let last; for (let k = 0; k < 4; k++) { a[k] = i; last = a[k]; } return last; }
     function all(n) { const a = new Uint8Array(8); let sum = 0; for (let i = 0; i < n; i++) sum += each(a, i) & 1; return sum; }
-    if (all(400000) !== 200000) throw new Error('wrong sum');";
+    if (all(12000) !== 6000) throw new Error('wrong sum');";
 
 /// `down` never comes back to the loop that called it.
 const KEEP_BELOW: &str = "function fill(keep) { for (let k = 0; k < 4; k++) keep.push([k, { k }]); return keep.length; }
@@ -64,13 +66,13 @@ const SECTION: &str = "class Bytes {
       put(v) { this.room(5); for (let i = 0; i < 5; i++) { const low = v & 0xff; v >>>= 7; if (v === 0) { this.buffer[this.length++] = low; return; } this.buffer[this.length++] = low | 0x80; } }
       text(s) { this.put(s.length); for (let i = 0; i < s.length; i++) this.put(s.charCodeAt(i)); }
     }
-    const names = []; for (let i = 0; i < 100000; i++) names.push({ name: 'f' + i, index: i });
+    const names = []; for (let i = 0; i < 30000; i++) names.push({ name: 'f' + i, index: i });
     function section(f) { const s = new Bytes; f(s); return s.length; }
     const length = section(s => { for (const e of names) { s.text(e.name); s.put(e.index); } });
-    if (length !== 972378) throw new Error('wrong length ' + length);";
+    if (length !== 272378) throw new Error('wrong length ' + length);";
 const SECTION_ENV: &str = "J8_TEST_SECTION";
 const BUILDER: &str = include_str!("wasm-jsapi/wasm-module-builder.js");
-const NUMBERS: &str = "var out = new Binary; for (let i = 0; i < 500000; i++) out.emit_u32v(i);";
+const NUMBERS: &str = "var out = new Binary; for (let i = 0; i < 150000; i++) out.emit_u32v(i);";
 
 fn with_loop<R>(jit: bool, limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
@@ -86,14 +88,22 @@ fn run(js: &EventLoop<'_>, text: &str) -> Result<(), Error> {
     js.eval(&Source { text, file: "collect.js" }, ScriptKind::Classic).and_then(|_| js.run())
 }
 
+/// A collection is due after every 256 KiB.
+fn often() -> CreateParams {
+    CreateParams { collect_threshold: NonZeroUsize::new(MIB / 4), ..CreateParams::default() }
+}
+
 /// How many collections ran while `text` did.
 fn collections(what: &str, text: &str, jit: bool) -> u64 {
-    with_loop(jit, 0, |js| {
-        let before = js.enter(|a| a.mc.generation());
-        let done = run(js, text);
-        assert!(done.is_ok(), "{what}, jit {jit}: {:?}", done.err());
-        js.enter(|a| a.mc.generation()) - before
-    })
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, often());
+    let executor = Executor::default();
+    let executor = if jit { executor.with_tier(Jit::from(64)) } else { executor };
+    let context = isolate.create_context(&Builtins);
+    let before = isolate.gc_cycles();
+    let done = executor.eval(&mut isolate, &context, &Source { text, file: "collect.js" });
+    assert!(done.is_ok(), "{what}, jit {jit}: {:?}", done.err());
+    isolate.gc_cycles() - before
 }
 
 #[test]
@@ -125,7 +135,7 @@ fn a_collection_that_waits_does_not_stop_every_call() {
 /// How often the host had its turn while `text` ran.
 fn turns(text: &str, jit: Option<u32>) -> usize {
     let platform = DefaultPlatform::default();
-    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let mut isolate = Isolate::new(&platform, often());
     let executor = Executor::default();
     let executor = if let Some(threshold) = jit { executor.with_tier(Jit::from(threshold)) } else { executor };
     let context = isolate.create_context(&Builtins);
@@ -155,7 +165,7 @@ fn a_callee_that_makes_no_garbage_is_not_stopped_for_a_collection() {
 fn garbage_in_a_callee_stays_under_the_heap_limit() {
     for (what, text) in GARBAGE {
         for jit in [false, true] {
-            let done = with_loop(jit, LIMIT, |js| run(js, text));
+            let done = with_loop(jit, SMALL, |js| run(js, text));
             assert!(done.is_ok(), "{what}, jit {jit}: {:?}", done.err());
         }
     }
