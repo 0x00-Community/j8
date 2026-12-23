@@ -39,13 +39,22 @@ pub struct Ctx {
     outermost: u64,
     /// What the budget was when what machine code used was last settled.
     granted: i64,
+    /// What machine code used since it was entered, as far as it is settled.
+    used: i64,
 }
 
 impl Ctx {
     /// Hands what machine code used to the executor, which charges it to the running execution.
     pub fn settle(&mut self, exe: &Executor) {
-        exe.owe(usize::try_from(self.granted - self.budget).unwrap_or(0));
+        let used = self.granted - self.budget;
+        exe.owe(usize::try_from(used).unwrap_or(0));
+        self.used += used;
         self.granted = self.budget;
+    }
+
+    /// The steps machine code took since it was entered, once they are settled.
+    pub fn steps(&self) -> u64 {
+        u64::try_from(self.used).unwrap_or(0)
     }
 
     fn grant(&mut self) {
@@ -72,6 +81,7 @@ impl Ctx {
         let agent: *mut core::ffi::c_void = core::ptr::from_mut(a).cast();
         if let Some(mut c) = jit.spare_ctx() {
             c.grant();
+            c.used = 0;
             c.pending = 0;
             c.refresh_ptrs(a);
             c.acc = ValueBits::UNDEFINED;
@@ -117,6 +127,7 @@ impl Ctx {
             resumed: false,
             outermost: 0,
             granted: BUDGET_CHUNK,
+            used: 0,
         });
         c.refresh_ptrs(a);
         c
@@ -532,7 +543,6 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let d = jit.deopt(ctx.exit);
-    let progress = ctx.budget != BUDGET_CHUNK;
     let mut entry = (!ctx.entry.is_null()).then(|| unsafe { ctx.entry() });
     let handed = entry.as_ref().is_some_and(|e| e.has_handed());
     assert!(!handed || d.reason == Reason::Throw, "only a call hands over");
@@ -540,7 +550,7 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     // An instruction that threw or called has run; one that machine code leaves at runs again and is charged then.
     ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
-    jit.learn(exe, &d, reason, progress);
+    jit.learn(exe, &d, reason);
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
     let throw = if reason == Reason::Throw { ctx.error.take() } else { None };
