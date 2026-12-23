@@ -6,12 +6,12 @@
 //! values are stored in one order, the newest first, and exits that agree on the older ones go on together (`Saves`). No collection runs below machine
 //! code, so nothing says where values are at a call.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::vec::Vec;
 
 use j8framework::{Layout, Value, ValueBits};
-use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, Element, FloatOp, Fs, Graph, Helper, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
+use j8ir::{ARGS_WORDS, B, BUF_WORDS, Cond, Element, FloatOp, Fs, Graph, Helper, INT_TAG, IntOp, Kind, OBJECT_TAG, Op, Rep, STRING_TAG, Shared, Slot, V};
 
 use mliruno::context::{BlockId, Ty, ValueId};
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
@@ -124,6 +124,8 @@ impl<'g, 'c> Lower<'g, 'c> {
         if host.native() {
             me.stack = Some(me.unit.stack(1));
         }
+        me.plain = me.read_as_words();
+        me.late = me.read_by_exits();
         let mut order = me.fill()?;
         me.leave(host)?;
         order.extend(me.unit.laid().hot);
@@ -209,6 +211,121 @@ impl<'g, 'c> Lower<'g, 'c> {
     fn plus(&mut self, w: ValueId, k: u64) -> ValueId {
         let k = self.int(Rep::I64, k);
         self.unit.binary(Binary::Add, w, k)
+    }
+
+    // ---- what machine code passes to machine code ----
+
+    /// Which nodes something reads that takes no `INT_TAG`.
+    fn read_as_words(&self) -> Vec<bool> {
+        let mut plain = alloc::vec![false; self.g.insts.len()];
+        let mut inputs = Vec::new();
+        for &v in self.g.blocks.iter().flat_map(|b| &b.insts) {
+            let op = self.g.op(v);
+            match op {
+                Op::UnboxInt(..) | Op::CheckObject(..) | Op::CheckString(..) | Op::CallJit(..) => continue,
+                Op::Return(..) if self.host.is_some_and(Host::native) => continue,
+                _ => op.inputs(&mut inputs),
+            }
+            for &x in &inputs {
+                plain[x as usize] = true;
+            }
+        }
+        plain
+    }
+
+    /// What can be worked out again at an exit and nothing else reads: the callee's environment, addresses.
+    fn read_by_exits(&self) -> BTreeSet<V> {
+        let insts = || self.g.blocks.iter().flat_map(|b| &b.insts).copied();
+        let mut late = BTreeSet::new();
+        // What calls a function and its environment stay the same as long as it lives
+        let mut callee = BTreeSet::new();
+        for v in insts() {
+            let own = match *self.g.op(v) {
+                Op::CheckObject(x, _) => self.host.is_some_and(Host::native) && matches!(self.g.op(x), Op::Callee),
+                Op::LoadPtr(x, off) => callee.contains(&x) && usize::try_from(off) == Ok(Layout::OBJECT_CALL),
+                Op::LoadRaw(x, off) => callee.contains(&x) && usize::try_from(off) == Ok(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV),
+                _ => false,
+            };
+            if own {
+                callee.insert(v);
+            }
+            if own || matches!(self.g.op(v), Op::Untag(_)) {
+                late.insert(v);
+            }
+        }
+        let mut inputs = Vec::new();
+        loop {
+            let before = late.len();
+            for v in insts() {
+                if !late.contains(&v) {
+                    self.g.op(v).inputs(&mut inputs);
+                    for x in &inputs {
+                        late.remove(x);
+                    }
+                }
+            }
+            if late.len() == before {
+                return late;
+            }
+        }
+    }
+
+    /// The word an exit keeps of `v`.
+    fn saved(&mut self, v: V) -> Lowering<ValueId> {
+        if !self.late.contains(&v) {
+            return self.word(v);
+        }
+        match *self.g.op(v) {
+            Op::Untag(x) | Op::CheckObject(x, _) => {
+                let x = self.saved(x)?;
+                Ok(self.untag(x))
+            }
+            Op::LoadPtr(x, off) => {
+                let x = self.saved(x)?;
+                let w = self.load_at(x, off, Ty::I64);
+                Ok(self.untag(w))
+            }
+            Op::LoadRaw(x, off) => {
+                let x = self.saved(x)?;
+                Ok(self.load_at(x, off, Ty::I64))
+            }
+            _ => Err("a node no exit can work out".into()),
+        }
+    }
+
+    /// The word `w` that machine code passed is `v`.
+    fn define_passed(&mut self, v: V, w: ValueId) {
+        self.passed.insert(v, w);
+        let word = if self.plain[v as usize] {
+            let int = self.is_int(w);
+            let i = self.unit.convert(Convert::Trunc, w, Ty::I32);
+            let f = self.unit.convert(Convert::SignedToFloat, i, Ty::F64);
+            let f = self.bits(f);
+            self.unit.select(int, f, w)
+        } else {
+            w
+        };
+        self.define(v, word);
+    }
+
+    fn is_int(&mut self, w: ValueId) -> ValueId {
+        let tag = self.tag(w);
+        self.icmp64(ICmpPredicate::Eq, tag, INT_TAG >> ValueBits::TAG_SHIFT)
+    }
+
+    /// `v` as machine code passes it on.
+    fn pass(&mut self, v: V) -> Lowering<ValueId> {
+        let v = if let Op::BoxInt(x) = *self.g.op(v) { x } else { v };
+        if let Some(&w) = self.passed.get(&v) {
+            return Ok(w);
+        }
+        if self.g.rep(v) != Rep::I32 {
+            return self.boxed(v);
+        }
+        let i = self.value(v)?;
+        let w = self.unit.convert(Convert::ZExt, i, Ty::I64);
+        let tag = self.int(Rep::I64, INT_TAG);
+        Ok(self.unit.binary(Binary::Or, w, tag))
     }
 
     /// `v`, when it is a value, is the word `w`.
@@ -314,7 +431,7 @@ impl<'g, 'c> Lower<'g, 'c> {
     fn exit_if(&mut self, c: ValueId, fs: Fs, reason: Reason) {
         let exit = self.exit(fs, reason);
         let stay = self.unit.block();
-        self.split(c, exit, stay);
+        self.unless(c, exit, stay);
         self.unit.start(stay);
     }
 
@@ -358,7 +475,7 @@ impl<'g, 'c> Lower<'g, 'c> {
             let mut next = None;
             for n in run {
                 let node = &saves.nodes[n];
-                let w = self.word(node.value)?;
+                let w = self.saved(node.value)?;
                 self.set_shared(Shared::BUF + Self::words(node.slot)?, w);
                 next = node.older;
             }
@@ -415,6 +532,8 @@ impl<'g, 'c> Lower<'g, 'c> {
                     let (base, at) = if i < g.entry_regs { (self.args[1], i) } else { (self.args[2], i - g.entry_regs) };
                     let w = self.load_at(base, Self::words(at)?, Ty::I64);
                     self.define_word(v, w);
+                } else if let Some(&w) = host.argument(g.op(v)).and_then(|i| self.args.get(i)) {
+                    self.define_passed(v, w);
                 }
             }
             Op::I32(x) if g.rep(v) == Rep::Bool => {
@@ -493,15 +612,31 @@ impl<'g, 'c> Lower<'g, 'c> {
                 self.define(v, p);
             }
             Op::UnboxInt(x, fs) => {
-                let x = self.word(*x)?;
-                self.number(x, *fs);
-                let f = self.unit.convert(Convert::Bits, x, Ty::F64);
-                self.integral(v, f, x, *fs);
+                let Some(&w) = self.passed.get(x) else {
+                    let x = self.word(*x)?;
+                    let i = self.unbox_int(x, *fs);
+                    self.define(v, i);
+                    return Ok(());
+                };
+                let int = self.is_int(w);
+                let i = self.unit.convert(Convert::Trunc, w, Ty::I32);
+                let (float, done) = (self.unit.block(), self.unit.block());
+                self.unit.cond_br(int, (done, alloc::vec![i]), (float, Vec::new()));
+                self.aside(|me| {
+                    me.unit.start(float);
+                    let i = me.unbox_int(w, *fs);
+                    me.unit.br(done, alloc::vec![i]);
+                    Ok(())
+                })?;
+                let i = self.unit.argument(done, Ty::I32);
+                self.unit.start(done);
+                self.define(v, i);
             }
             Op::FloatToInt(x, fs) => {
                 let f = self.f64(*x)?;
                 let raw = self.bits(f);
-                self.integral(v, f, raw, *fs);
+                let i = self.integral(f, raw, *fs);
+                self.define(v, i);
             }
             Op::UnboxFloat(x, fs) => {
                 let x = self.word(*x)?;
@@ -637,21 +772,21 @@ impl<'g, 'c> Lower<'g, 'c> {
                 }
                 let mut words = alloc::vec![self.context()];
                 for x in [callee, this].into_iter().chain(args) {
-                    words.push(self.boxed(*x)?);
+                    words.push(self.pass(*x)?);
                 }
                 while words.len() < 3 + Host::ARGS {
                     words.push(self.int(Rep::I64, ValueBits::UNDEFINED));
                 }
                 let target = *host.targets.get(*k as usize).ok_or("a call to no target")?;
                 let w = self.call(target, &words);
-                self.define_word(v, w);
+                self.define_passed(v, w);
                 self.pending(*fs);
             }
             Op::Return(w, pc) => {
-                let w = self.word(*w)?;
                 let r = if host.native() {
-                    w
+                    self.pass(*w)?
                 } else {
+                    let w = self.word(*w)?;
                     self.set_shared(Shared::RET, w);
                     let pc = self.int(Rep::I64, u64::from(*pc));
                     self.set_shared(Shared::RET_PC, pc);
@@ -714,9 +849,8 @@ impl<'g, 'c> Lower<'g, 'c> {
     }
 
     /// The float `f` (its bits in `raw`) as an `i32`; exits when it is none, -0 included.
-    fn integral(&mut self, v: V, f: ValueId, raw: ValueId, fs: Fs) {
+    fn integral(&mut self, f: ValueId, raw: ValueId, fs: Fs) -> ValueId {
         let i = self.unit.convert(Convert::FloatToSigned, f, Ty::I32);
-        self.define(v, i);
         let back = self.unit.convert(Convert::SignedToFloat, i, Ty::F64);
         let inexact = self.unit.fcmp(FCmpPredicate::Une, f, back);
         self.exit_if(inexact, fs, Reason::Int);
@@ -724,6 +858,14 @@ impl<'g, 'c> Lower<'g, 'c> {
         let signed = self.icmp64(ICmpPredicate::Ne, raw, 0);
         let minus = self.unit.binary(Binary::And, zero, signed);
         self.exit_if(minus, fs, Reason::Int);
+        i
+    }
+
+    /// The number in the word `x` as an `i32`; exits when there is none.
+    fn unbox_int(&mut self, x: ValueId, fs: Fs) -> ValueId {
+        self.number(x, fs);
+        let f = self.unit.convert(Convert::Bits, x, Ty::F64);
+        self.integral(f, x, fs)
     }
 
     fn signed(c: Cond) -> ICmpPredicate {
@@ -1016,7 +1158,7 @@ impl<'g, 'c> Lower<'g, 'c> {
         let any = self.unit.binary(Binary::Or, old, w);
         let barrier = self.icmp64(ICmpPredicate::Uge, any, j8framework::paragc::WORD_POINTER_MIN);
         let (slow, fast, done) = (self.unit.block(), self.unit.block(), self.unit.block());
-        self.split(barrier, slow, fast);
+        self.unless(barrier, slow, fast);
         self.aside(|me| {
             me.unit.start(slow);
             me.helper_call(Helper::StoreCell, 2, &[cell, w], host);
@@ -1052,7 +1194,7 @@ impl<'g, 'c> Lower<'g, 'c> {
     /// When `c` is set, asks the runtime, and exits unless it answers 0.
     fn slow(&mut self, c: ValueId, fs: Fs, reason: Reason, ask: impl FnOnce(&mut Self) -> Lowering<ValueId>) -> Lowering<()> {
         let (slow, done) = (self.unit.block(), self.unit.block());
-        self.split(c, slow, done);
+        self.unless(c, slow, done);
         self.aside(|me| {
             me.unit.start(slow);
             let r = ask(me)?;

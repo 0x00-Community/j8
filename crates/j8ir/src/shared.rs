@@ -6,6 +6,8 @@ pub const ARGS_WORDS: usize = 16;
 
 pub const OBJECT_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::OBJECT as u64 + 1) << 48);
 pub const CONTEXT_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::CONTEXT as u64 + 1) << 48);
+/// An `i32`, as machine code passes it to machine code and gets it back: a number is a float everywhere else.
+pub const INT_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::NUMBER as u64 + 1) << 48);
 pub const STRING_TAG: u64 = 0xFFF0_0000_0000_0000 | ((j8framework::ValueTag::STRING as u64 + 1) << 48);
 
 /// Where a piece of machine code is entered.

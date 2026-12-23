@@ -4,6 +4,7 @@
 mod js;
 mod unit;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,10 +33,18 @@ pub struct Lower<'g, 'c> {
     unit: Unit<'c>,
     /// The function's arguments, the context first.
     args: Vec<ValueId>,
+    /// The first argument as a pointer.
+    context: Option<ValueId>,
     /// The address of what the function has on the stack: a WebAssembly function's file, a native entry's frame.
     stack: Option<ValueId>,
     /// The value of each node so far.
     values: Vec<Option<ValueId>>,
+    /// What came from other machine code as it came: an integer may have `INT_TAG`.
+    passed: BTreeMap<V, ValueId>,
+    /// Which nodes are read as words of the language: the others may stay as they were passed.
+    plain: Vec<bool>,
+    /// The nodes only exits read, which work them out themselves.
+    late: BTreeSet<V>,
     /// The block of each block of the graph that is reached.
     blocks: Vec<Option<BlockId>>,
     /// The block of each exit.
@@ -49,7 +58,23 @@ pub struct Lower<'g, 'c> {
 impl<'g, 'c> Lower<'g, 'c> {
     fn new(g: &'g Graph, host: Option<&'g Host<'g>>, mut unit: Unit<'c>, name: &str, words: usize) -> Self {
         let args = unit.function(name, words);
-        Lower { g, host, unit, args, stack: None, values: alloc::vec![None; g.insts.len()], blocks: alloc::vec![None; g.blocks.len()], exits: Vec::new(), cur: 0, gen_: Generated::default() }
+        let context = args.first().map(|&c| unit.pointer(c));
+        Lower {
+            g,
+            host,
+            unit,
+            args,
+            context,
+            stack: None,
+            values: alloc::vec![None; g.insts.len()],
+            passed: BTreeMap::new(),
+            plain: Vec::new(),
+            late: BTreeSet::new(),
+            blocks: alloc::vec![None; g.blocks.len()],
+            exits: Vec::new(),
+            cur: 0,
+            gen_: Generated::default(),
+        }
     }
 
     /// Adds to `unit` the `llvm.func @name` of a WebAssembly function's graph, which takes `Graph::entry_regs` words and
@@ -89,7 +114,7 @@ impl<'g, 'c> Lower<'g, 'c> {
                 let Some(block) = self.blocks[b as usize] else { continue };
                 self.unit.start(block);
             }
-            for &v in &g.blocks[b as usize].insts {
+            for &v in g.blocks[b as usize].insts.iter().filter(|&v| !self.late.contains(v)).collect::<Vec<_>>() {
                 self.cur = v;
                 self.node(b, v)?;
             }
@@ -183,11 +208,7 @@ impl<'g, 'c> Lower<'g, 'c> {
             (Op::Param(i), None) => Some(*i as usize),
             _ => None,
         };
-        match argument {
-            Some(i) => self.args.get(i).copied(),
-            None => self.values[v as usize],
-        }
-        .ok_or_else(|| format!("v{v} has no value yet"))
+        self.values[v as usize].or_else(|| self.args.get(argument?).copied()).ok_or_else(|| format!("v{v} has no value yet"))
     }
 
     fn define(&mut self, v: V, x: ValueId) {
@@ -243,13 +264,11 @@ impl<'g, 'c> Lower<'g, 'c> {
     }
 
     fn pointer(&mut self, base: ValueId, off: i32) -> ValueId {
-        let at = if off == 0 {
-            base
-        } else {
-            let k = self.int(Rep::I64, i64::from(off).cast_unsigned());
-            self.unit.binary(Binary::Add, base, k)
+        let base = match self.context {
+            Some(context) if base == self.context() => context,
+            _ => self.unit.pointer(base),
         };
-        self.unit.pointer(at)
+        self.unit.offset(base, off)
     }
 
     // ---- nodes ----

@@ -8,8 +8,8 @@ use mliruno::context::{Attribute, BlockId, Context, Extended, Op, RegionId, Ty, 
 use mliruno::format::dialects::builtin::ModuleOp;
 use mliruno::format::dialects::llvm::{
     AShrOp, AddOp, AllocaOp, AndOp, BitcastOp, BrOp, CallOp, CondBrOp, ConstantOp, CountLeadingZerosOp, CountTrailingZerosOp, FAddOp, FCeilOp, FCmpOp, FCmpPredicate, FDivOp, FFloorOp, FMulOp,
-    FPExtOp, FPToSIOp, FPToUIOp, FPTruncOp, FSubOp, FTruncOp, ICmpOp, ICmpPredicate, IntToPtrOp, LLVMFuncOp, LShrOp, LoadOp, MaximumOp, MinimumOp, MulOp, OrOp, PtrToIntOp, ReturnOp, RoundEvenOp,
-    SDivOp, SExtOp, SIToFPOp, SRemOp, SelectOp, ShlOp, SqrtOp, StoreOp, SubOp, TruncOp, UDivOp, UIToFPOp, URemOp, XOrOp, ZExtOp,
+    FPExtOp, FPToSIOp, FPToUIOp, FPTruncOp, FSubOp, FTruncOp, GEPOp, ICmpOp, ICmpPredicate, IntToPtrOp, LLVMFuncOp, LShrOp, LoadOp, MaximumOp, MinimumOp, MulOp, OrOp, PtrToIntOp, ReturnOp,
+    RoundEvenOp, SDivOp, SExtOp, SIToFPOp, SRemOp, SelectOp, ShlOp, SqrtOp, StoreOp, SubOp, TruncOp, UDivOp, UIToFPOp, URemOp, XOrOp, ZExtOp,
 };
 use mliruno::format::{At, Dialects, SsaCfg};
 
@@ -253,6 +253,15 @@ impl<'c> Unit<'c> {
     /// The word `address` as a pointer.
     pub fn pointer(&mut self, address: ValueId) -> ValueId {
         self.value(&IntToPtrOp { arg: address, res: self.pointer, ..Default::default() })
+    }
+
+    /// The pointer `off` bytes past `base`.
+    pub fn offset(&mut self, base: ValueId, off: i32) -> ValueId {
+        if off == 0 {
+            return base;
+        }
+        let raw_constant_indices = Attribute::DenseArray { ty: Type::int(32), values: alloc::vec![i64::from(off)].into() };
+        self.value(&GEPOp { base, raw_constant_indices, elem_type: Attribute::Type(Type::int(8)), res: self.pointer, ..Default::default() })
     }
 
     /// The address of `count` words on the stack.

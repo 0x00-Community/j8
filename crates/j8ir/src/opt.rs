@@ -5,8 +5,9 @@ use crate::{B, Graph, Helper, Op, Slot, V};
 
 pub fn simplify(g: &mut Graph) {
     trivial_phis(g);
-    dead(g);
     hoist(g);
+    // Last: what a hoisted check resumes with, the state at the head of the loop, is used from then on
+    dead(g);
 }
 
 fn rpo(g: &Graph) -> (Vec<B>, Vec<Vec<B>>) {
@@ -124,6 +125,7 @@ fn hoistable(op: &Op) -> bool {
             | Op::UnboxInt(..)
             | Op::UnboxFloat(..)
             | Op::Check(..)
+            | Op::Global(..)
     )
 }
 
@@ -224,7 +226,8 @@ fn set_frame_state(op: &mut Op, to: crate::Fs) {
         | Op::CheckFunc(_, _, fs)
         | Op::CheckNative(_, _, fs)
         | Op::CheckShape(_, _, fs)
-        | Op::Check(_, _, fs) => *fs = to,
+        | Op::Check(_, _, fs)
+        | Op::Global(_, _, fs) => *fs = to,
         _ => {}
     }
 }

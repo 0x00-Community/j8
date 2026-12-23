@@ -7,7 +7,7 @@ use j8executor::Executor;
 use j8framework::{Callback, Error, FuncId, Scope, Value, ValueBits};
 
 use crate::js::Jit;
-use crate::runtime::{Ctx, NativeFn};
+use crate::runtime::{self, Ctx, NativeFn};
 
 pub struct NativeCallback {
     jit: *const Jit,
@@ -95,6 +95,6 @@ impl NativeCallback {
             // No execution that would look is around the calls
             exe.owe_nested(a, 0);
         }
-        Some(if ctx.pending == 0 { Ok(unsafe { Value::from_bits(r) }) } else { Err(ctx.error.take().unwrap_or(Error::Terminated)) })
+        Some(if ctx.pending == 0 { Ok(unsafe { runtime::passed(r) }) } else { Err(ctx.error.take().unwrap_or(Error::Terminated)) })
     }
 }

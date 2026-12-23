@@ -697,7 +697,7 @@ impl Jit {
         if let Some(err) = threw {
             return Tiered::Threw(err);
         }
-        e.returned(ret, unsafe { Value::from_bits(r) });
+        e.returned(ret, unsafe { runtime::passed(r) });
         Tiered::Resumed
     }
 
