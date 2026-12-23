@@ -117,6 +117,10 @@ fn child() {
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let executor = Way::ALL.into_iter().find(|w| format!("{w:?}") == var(WAY)).expect("a way to run").executor();
         let js = set.spawn(executor, &WebAssembly::from(Builtins));
+        if var(STOP) == "1" {
+            // The first compilation on this thread also sets the compiler up, which takes a debug build a quarter of a second, and far more on a full machine
+            js.eval(&Source { text: "for (let i = 0; i < 3; i++);", file: "warm.js" }, ScriptKind::Classic).expect("a loop runs");
+        }
         js.eval(&Source { text: &var(SETUP), file: "setup.js" }, ScriptKind::Classic).expect("the setup runs");
         js.set_heap_limit(var(LIMIT).parse().ok().and_then(NonZeroUsize::new), None);
         let handle = js.handle();
