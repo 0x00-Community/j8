@@ -4,7 +4,7 @@ use j8bytecode::{Constant, Context, ContextVariable, Op, ScopeInfo, ScopeType, V
 use j8framework::Error;
 
 use super::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved};
-use crate::emit::Reg;
+use crate::emit::{Label, Reg};
 use crate::names::Names;
 use crate::scope::{Decl, DeclKind, Decls, THIS};
 
@@ -22,13 +22,15 @@ impl<'a> Compiler<'a, '_> {
                 slots += 1;
                 let mode = match d.kind {
                     DeclKind::Let => VariableMode::Let,
+                    // That of a block is in the way of a `var` of an eval
+                    DeclKind::Function(..) if scope_type == ScopeType::BlockScope => VariableMode::Let,
                     DeclKind::Const | DeclKind::SelfName => VariableMode::Const,
                     _ => VariableMode::Var,
                 };
-                let role = match d.kind {
-                    DeclKind::Param(i) => VariableRole::Parameter(i),
-                    DeclKind::SelfName => VariableRole::FunctionName,
-                    _ => VariableRole::Local,
+                let role = match d.parameter() {
+                    Some(i) => VariableRole::Parameter(i),
+                    None if matches!(d.kind, DeclKind::SelfName) => VariableRole::FunctionName,
+                    None => VariableRole::Local,
                 };
                 variables.push(ContextVariable { name: d.name.into(), mode, role });
                 Binding::Context(Context::MIN_SLOTS + slots - 1)
@@ -79,7 +81,12 @@ impl<'a> Compiler<'a, '_> {
                 DeclKind::This => Some(Reg::THIS),
                 DeclKind::SelfName => Some(Reg::CALLEE),
                 DeclKind::Param(i) => Some(Reg::param(i)),
-                DeclKind::Function(f) => {
+                // Those of a body come after what its parameters start as, which may write the same names
+                DeclKind::Function(f, _) if scope_type == ScopeType::FunctionScope && !self.frame().simple_params => {
+                    self.frame().functions.push((f, b));
+                    d.parameter().map(Reg::param)
+                }
+                DeclKind::Function(f, _) => {
                     let n = self.function_declaration(f)?;
                     self.closure(hole, n);
                     self.init_binding(b, hole);
@@ -107,11 +114,25 @@ impl<'a> Compiler<'a, '_> {
                 }
                 DeclKind::Var | DeclKind::Let | DeclKind::Const | DeclKind::NewTarget | DeclKind::Arguments => None,
             };
-            if let (Some(r), Binding::Context(_)) = (fixed, b) {
+            if let Some(r) = fixed
+                && !matches!(b, Binding::Reg(own) if own == r)
+            {
                 self.init_binding(b, r);
             }
         }
         self.release(hole);
+        Ok(())
+    }
+
+    /// The functions of a body whose parameters are not simple.
+    pub(super) fn body_functions(&mut self) -> Result<(), Error> {
+        let v = self.temp();
+        for (f, b) in core::mem::take(&mut self.frame().functions) {
+            let n = self.function_declaration(f)?;
+            self.closure(v, n);
+            self.init_binding(b, v);
+        }
+        self.release(v);
         Ok(())
     }
 
@@ -161,7 +182,8 @@ impl<'a> Compiler<'a, '_> {
         let cur = self.frames.len() - 1;
         let mut depth = 0;
         for l in self.levels.iter().rev() {
-            if let Some(n) = l.names.get(name) {
+            // What a function calls itself is outside the `var`s an eval gives it
+            if let Some(n) = l.names.get(name).filter(|n| !(n.self_name && l.dynamic)) {
                 let (place, in_context) = match n.binding {
                     Binding::Reg(_) if l.func != cur && name == THIS && l.func == 0 && self.frames.first().is_some_and(|f| !f.eval) => (Place::Global(THIS), false),
                     Binding::Reg(r) => {
@@ -297,7 +319,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn is_self_name(&self, name: &str) -> bool {
-        self.levels.iter().rev().find_map(|l| l.names.get(name)).is_some_and(|n| n.self_name)
+        self.levels.iter().rev().find_map(|l| l.names.get(name).map(|n| n.self_name && !l.dynamic)).unwrap_or(false)
     }
 
     /// `store_at` for a `v` that is dead afterwards: a variable in a register is written by the instruction that
@@ -359,24 +381,18 @@ impl<'a> Compiler<'a, '_> {
             return;
         }
         let name = id.name.as_str();
+        let mut skip = Label::default();
+        if let Some(&(_, did)) = self.frame().hoists.iter().find(|h| h.0 == name) {
+            self.branch_if(Op::JumpIfFalse, did, &mut skip);
+        }
         let v = self.temp();
         self.load(name, v);
         let (var_level, eval) = (self.frame().var_level, self.frame().eval);
         match var_level {
             Some(level) => {
-                let mut depth = 0;
-                let mut found = None;
-                for (i, l) in self.levels.iter().enumerate().rev() {
-                    if i <= level
-                        && let Some(n) = l.names.get(name)
-                    {
-                        found = Some(n.binding);
-                        break;
-                    }
-                    if l.context.is_some() {
-                        depth += 1;
-                    }
-                }
+                // An `arguments` that nothing reads is not there
+                let found = self.levels[level].names.get(name).map(|n| n.binding);
+                let depth: u32 = self.levels[level + 1..].iter().map(|l| u32::from(l.context.is_some())).sum();
                 match found {
                     Some(Binding::Reg(r)) => self.mov(r, v),
                     Some(Binding::Context(slot)) => {
@@ -395,5 +411,6 @@ impl<'a> Compiler<'a, '_> {
             }
         }
         self.release(v);
+        self.bind(&mut skip);
     }
 }

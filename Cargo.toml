@@ -170,6 +170,11 @@ name = "realms"
 path = "tests/realms.rs"
 
 [[test]]
+name = "declarations"
+path = "tests/declarations.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "code_gc"
 path = "tests/code_gc.rs"
 

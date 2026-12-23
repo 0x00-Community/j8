@@ -21360,6 +21360,7 @@ language/eval-code/direct/arrow-fn-a-following-parameter-is-named-arguments-arro
 language/eval-code/direct/arrow-fn-a-following-parameter-is-named-arguments-arrow-func-declare-arguments-assign.js
 language/eval-code/direct/arrow-fn-a-preceding-parameter-is-named-arguments-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js
 language/eval-code/direct/arrow-fn-a-preceding-parameter-is-named-arguments-arrow-func-declare-arguments-assign.js
+language/eval-code/direct/arrow-fn-body-cntns-arguments-func-decl-arrow-func-declare-arguments-assign.js
 language/eval-code/direct/arrow-fn-body-cntns-arguments-lex-bind-arrow-func-declare-arguments-assign.js
 language/eval-code/direct/arrow-fn-body-cntns-arguments-var-bind-arrow-func-declare-arguments-assign.js
 language/eval-code/direct/arrow-fn-no-pre-existing-arguments-bindings-are-present-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js
@@ -23883,6 +23884,7 @@ language/expressions/call/eval-strictness-inherit-strict.js
 language/expressions/call/scope-lex-close.js
 language/expressions/call/scope-lex-open.js
 language/expressions/call/scope-var-close.js
+language/expressions/call/scope-var-open.js
 language/expressions/call/spread-err-mult-err-expr-throws.js
 language/expressions/call/spread-err-mult-err-iter-get-value.js
 language/expressions/call/spread-err-mult-err-itr-get-call.js
@@ -32845,6 +32847,8 @@ language/function-code/10.4.3-1-99gs.js
 language/function-code/10.4.3-1-9gs.js
 language/function-code/S10.1.6_A1_T1.js
 language/function-code/S10.2.1_A1.js
+language/function-code/S10.2.1_A2.js
+language/function-code/S10.2.1_A3.js
 language/function-code/S10.2.1_A4_T1.js
 language/function-code/S10.2.1_A4_T2.js
 language/function-code/S10.2.1_A5.1_T1.js
@@ -42222,6 +42226,7 @@ language/statements/function/S13_A14_T1.js
 language/statements/function/S13_A15_T1.js
 language/statements/function/S13_A15_T2.js
 language/statements/function/S13_A15_T3.js
+language/statements/function/S13_A15_T4.js
 language/statements/function/S13_A15_T5.js
 language/statements/function/S13_A17_T1.js
 language/statements/function/S13_A17_T2.js
@@ -43229,6 +43234,8 @@ language/statements/try/completion-values-fn-finally-normal.js
 language/statements/try/completion-values-fn-finally-return.js
 language/statements/try/cptn-catch-empty-break.js
 language/statements/try/cptn-catch-empty-continue.js
+language/statements/try/cptn-catch-finally-empty-break.js
+language/statements/try/cptn-catch-finally-empty-continue.js
 language/statements/try/cptn-catch.js
 language/statements/try/cptn-finally-from-catch.js
 language/statements/try/cptn-finally-skip-catch.js
@@ -45014,10 +45021,13 @@ staging/sm/global/parseInt-default-to-decimal.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-eval.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-generators.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-if.js
+staging/sm/lexical-environment/block-scoped-functions-annex-b-label.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-notapplicable.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-parameter.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b-same-name.js
+staging/sm/lexical-environment/block-scoped-functions-annex-b-with.js
 staging/sm/lexical-environment/block-scoped-functions-annex-b.js
+staging/sm/lexical-environment/block-scoped-functions-deprecated-redecl.js
 staging/sm/lexical-environment/block-scoped-functions-hoisted-tdz.js
 staging/sm/lexical-environment/block-scoped-functions-strict.js
 staging/sm/lexical-environment/bug-1216623.js

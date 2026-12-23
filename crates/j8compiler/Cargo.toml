@@ -12,6 +12,7 @@ j8framework.workspace = true
 j8bytecode.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
 oxc_parser.workspace = true
 oxc_span.workspace = true
 oxc_str.workspace = true
@@ -20,9 +21,6 @@ oxc_syntax.workspace = true
 wasmparser.workspace = true
 ryu-js.workspace = true
 rustc-hash.workspace = true
-
-[dev-dependencies]
-oxc_ast_visit.workspace = true
 
 [lints]
 workspace = true

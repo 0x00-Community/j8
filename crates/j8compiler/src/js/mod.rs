@@ -36,6 +36,7 @@ use crate::flavor::Flavor;
 use crate::layout::{Layout, ModuleName};
 use crate::names::{Named, Names};
 use crate::nesting::Nesting;
+use crate::redeclare::Redeclarations;
 use crate::scope::{Decls, Key, Resolver};
 
 /// Whether to keep what a debugger needs: statement positions and local names.
@@ -200,7 +201,10 @@ struct Frame<'a> {
     eval_caller: EvalCaller,
     async_generator: bool,
     strict: bool,
+    functions: Vec<(&'a oxc_ast::ast::Function<'a>, Binding)>,
     annexb: Vec<u32>,
+    /// Of the `var`s they are as well, those a script or an eval declares if it can: whether it did.
+    hoists: Vec<(&'a str, Reg)>,
     var_level: Option<usize>,
     eval: bool,
     prologue: bool,
@@ -235,7 +239,9 @@ impl Frame<'_> {
             eval_caller: EvalCaller::Script,
             async_generator: false,
             strict,
+            functions: Vec::new(),
             annexb: Vec::new(),
+            hoists: Vec::new(),
             var_level: None,
             eval: false,
             prologue: false,
@@ -406,7 +412,7 @@ impl Compiler<'_, '_> {
         }
         let program = &program;
         let checked = SemanticBuilder::new().with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
-        caller.check(src.file, &checked)?;
+        caller.check(src.file, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = Flavor::use_strict(&program.directives);
@@ -445,9 +451,10 @@ impl Compiler<'_, '_> {
         }
         let program = &ret.program;
         let checked = SemanticBuilder::new().with_check_syntax_error(true).build(program);
-        if let Some(d) = checked.diagnostics.errors().next() {
+        if let Some(d) = checked.diagnostics.errors().find(|d| !Redeclarations::is_about(&d.message)) {
             return Err(Error::Syntax(format!("{}: {d}", src.file)));
         }
+        Redeclarations::check(src.file, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Layout::of(program);

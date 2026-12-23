@@ -40,7 +40,8 @@ pub(crate) enum DeclKind<'a> {
     Var,
     Let,
     Const,
-    Function(&'a Function<'a>),
+    /// And the parameter with its name
+    Function(&'a Function<'a>, Option<u16>),
     NewTarget,
     Arguments,
 }
@@ -51,6 +52,21 @@ pub(crate) struct Decl<'a> {
     pub key: Key,
     pub kind: DeclKind<'a>,
     pub ready: Option<u32>,
+}
+
+impl Decl<'_> {
+    /// Whether only a function of a block makes it a `var`.
+    pub fn hoisted(&self) -> bool {
+        self.key & !POSITION_MASK == ANNEXB_KEY
+    }
+
+    pub fn parameter(&self) -> Option<u16> {
+        match self.kind {
+            DeclKind::Param(i) => Some(i),
+            DeclKind::Function(_, i) => i,
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Named<'a> for Decl<'a> {
@@ -73,7 +89,9 @@ impl<'a> Decls<'a> {
 
     fn add(&mut self, d: Decl<'a>) {
         match self.0.get_mut(d.name) {
-            Some(e) if matches!(d.kind, DeclKind::Function(_)) => e.kind = d.kind,
+            Some(e) if let DeclKind::Function(f, _) = d.kind => e.kind = DeclKind::Function(f, e.parameter()),
+            // The last of the parameters with one name is what it names
+            Some(e) if matches!(d.kind, DeclKind::Param(_)) => *e = d,
             Some(_) => {}
             None => self.0.push(d),
         }
@@ -171,14 +189,21 @@ impl<'a> Decls<'a> {
         }
     }
 
+    fn unlabeled(mut s: &'a Statement<'a>) -> &'a Statement<'a> {
+        while let Statement::LabeledStatement(l) = s {
+            s = &l.body;
+        }
+        s
+    }
+
     pub fn lexical(&mut self, stmts: &'a [Statement<'a>]) {
         for s in stmts {
-            match s {
+            match Self::unlabeled(s) {
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Let => self.declarators(d, DeclKind::Let),
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Const => self.declarators(d, DeclKind::Const),
                 Statement::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
-                        self.add(Self::ident(id, DeclKind::Function(f)));
+                        self.add(Self::ident(id, DeclKind::Function(f, None)));
                     }
                 }
                 Statement::ClassDeclaration(c) => {
@@ -200,18 +225,19 @@ impl<'a> Decls<'a> {
         out
     }
 
-    fn annexb_vars(&mut self, stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>) {
-        for f in Self::annexb_functions(stmts, params) {
+    fn annexb_vars(&mut self, stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>, arrow: bool) {
+        for f in Self::annexb_functions(stmts, params, arrow) {
             if let (Some(id), Some(key)) = (&f.id, Self::annexb_key(f)) {
                 self.add(Decl { name: id.name.as_str(), key, kind: DeclKind::Var, ready: None });
             }
         }
     }
 
-    pub fn annexb_functions(stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>) -> Vec<&'a Function<'a>> {
+    /// The functions of blocks that are `var`s of the code around them as well. Only an `arrow`, a script and an eval have no `arguments` in the way.
+    pub fn annexb_functions(stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>, arrow: bool) -> Vec<&'a Function<'a>> {
         let mut top = Self::default();
         top.lexical(stmts);
-        let mut outer: Vec<&'a str> = top.0.iter().filter(|d| !matches!(d.kind, DeclKind::Function(_))).map(|d| d.name).collect();
+        let mut outer: Vec<&'a str> = top.0.iter().filter(|d| !matches!(d.kind, DeclKind::Function(..))).map(|d| d.name).collect();
         let mut ps = Self::default();
         for p in params.into_iter().flat_map(|p| p.items.iter()) {
             ps.pattern(&p.pattern, DeclKind::Var, None);
@@ -220,9 +246,10 @@ impl<'a> Decls<'a> {
             ps.pattern(&r.rest.argument, DeclKind::Var, None);
         }
         outer.extend(ps.0.iter().map(|d| d.name));
-        let mut found = Self::annexb(stmts, outer);
-        found.retain(|f| f.id.as_ref().is_some_and(|id| id.name != ARGUMENTS));
-        found
+        if !arrow && top.0.get(ARGUMENTS).is_none() {
+            outer.push(ARGUMENTS);
+        }
+        Self::annexb(stmts, outer)
     }
 
     pub fn annexb_globals(&mut self, hoisted: &[&'a Function<'a>]) {
@@ -265,6 +292,7 @@ impl<'a> Decls<'a> {
             Statement::ForInStatement(f) => Self::annexb_loop(&f.left, &f.body, stack, out),
             Statement::ForOfStatement(f) => Self::annexb_loop(&f.left, &f.body, stack, out),
             Statement::LabeledStatement(l) => Self::annexb_stmt(&l.body, stack, out),
+            Statement::WithStatement(w) => Self::annexb_stmt(&w.body, stack, out),
             Statement::SwitchStatement(sw) => {
                 let cases: Vec<&'a [Statement<'a>]> = sw.cases.iter().map(|c| c.consequent.as_slice()).collect();
                 Self::annexb_block(&cases, stack, out);
@@ -307,13 +335,13 @@ impl<'a> Decls<'a> {
         for p in parts {
             lexical.lexical(p);
         }
-        for f in parts.iter().flat_map(|p| p.iter()).filter_map(|s| match s {
+        for f in parts.iter().flat_map(|p| p.iter()).filter_map(|s| match Self::unlabeled(s) {
             Statement::FunctionDeclaration(f) if !f.generator && !f.r#async => Some(f),
             _ => None,
         }) {
             let Some(id) = &f.id else { continue };
             let name = id.name.as_str();
-            let other_lexical = lexical.0.iter().any(|d| d.name == name && !matches!(d.kind, DeclKind::Function(_)));
+            let other_lexical = lexical.0.iter().any(|d| d.name == name && !matches!(d.kind, DeclKind::Function(..)));
             if !other_lexical && !stack.iter().flatten().any(|n| *n == name) {
                 out.push(f);
             }
@@ -435,9 +463,6 @@ impl<'a> Decls<'a> {
             d.add(Decl { name: THIS, key, kind: DeclKind::This, ready: None });
             d.add(Decl { name: NEW_TARGET, key: NEW_TARGET_KEY | (key & POSITION_MASK), kind: DeclKind::NewTarget, ready: None });
         }
-        if let Some(id) = self_name {
-            d.add(Self::ident(id, DeclKind::SelfName));
-        }
         for (i, p) in params.into_iter().flat_map(|p| p.items.iter()).enumerate() {
             match &p.pattern {
                 BindingPattern::BindingIdentifier(id) => d.add(Self::ident(id, DeclKind::Param(u16::try_from(i).unwrap_or(u16::MAX)))),
@@ -447,13 +472,22 @@ impl<'a> Decls<'a> {
         if let Some(r) = params.and_then(|p| p.rest.as_ref()) {
             d.pattern(&r.rest.argument, DeclKind::Var, None);
         }
+        let named = d.0.get(ARGUMENTS).is_some();
         d.vars(stmts);
         d.lexical(stmts);
         if sloppy {
-            d.annexb_vars(stmts, params);
+            d.annexb_vars(stmts, params, this.is_none());
         }
         if let Some(key) = this {
-            d.add(Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None });
+            let arguments = Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None };
+            match d.0.get_mut(ARGUMENTS) {
+                // A `var` of the body starts as what the name is without it
+                Some(var) if !named && matches!(var.kind, DeclKind::Var) => *var = arguments,
+                _ => d.add(arguments),
+            }
+        }
+        if let Some(id) = self_name {
+            d.add(Self::ident(id, DeclKind::SelfName));
         }
         d
     }
@@ -667,7 +701,7 @@ impl<'a> Resolver<'a> {
         let simple = f.params.rest.is_none() && f.params.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)));
         let args_key = ARGUMENTS_KEY | (Decls::this_key(f.span) & POSITION_MASK);
         if !self.strict && simple && self.used.contains(&args_key) {
-            for d in d.0.iter().filter(|d| matches!(d.kind, DeclKind::Param(_))) {
+            for d in d.0.iter().filter(|d| d.parameter().is_some()) {
                 self.captured.insert(d.key);
             }
         }
@@ -781,7 +815,8 @@ impl<'a> Resolver<'a> {
 
     fn pattern(&mut self, p: &'a BindingPattern<'a>) {
         match p {
-            BindingPattern::BindingIdentifier(_) => {}
+            // Its initializer writes to what the name is there, which a `with` between may decide
+            BindingPattern::BindingIdentifier(id) => self.reference(id.name.as_str()),
             BindingPattern::ObjectPattern(o) => {
                 for b in &o.properties {
                     if b.computed

@@ -63,10 +63,12 @@ impl<'a> Compiler<'a, '_> {
             _ => &[],
         };
         let sloppy_eval = params.is_some_and(|p| !strict && self.eval_fns.contains(&p.span.start));
-        let mut decls = Decls::function(this, self_name, params, stmts, !strict, None);
+        // An arrow may declare nothing, and yet needs a context for the `var`s of an eval
+        let vars = params.filter(|_| sloppy_eval && this.is_none()).map(|p| Hidden::eval_vars(self.alloc, p));
+        let mut decls = Decls::function(this, self_name, params, stmts, !strict, vars);
         if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.used.contains(&d.key)) {
             for d in &decls.0 {
-                if let DeclKind::Param(_) = d.kind {
+                if d.parameter().is_some() {
                     self.captured.insert(d.key);
                 }
             }
@@ -124,7 +126,7 @@ impl<'a> Compiler<'a, '_> {
         }
         if !strict {
             self.frame().var_level = Some(self.levels.len() - 1);
-            self.frame().annexb = Decls::annexb_functions(stmts, params).iter().map(|f| f.span.start).collect();
+            self.frame().annexb = Decls::annexb_functions(stmts, params, this.is_none()).iter().map(|f| f.span.start).collect();
         }
         if derived && let Some(t) = self.levels.last_mut().and_then(|l| l.names.get_mut(THIS)) {
             t.ready = Some(u32::MAX);
@@ -310,7 +312,7 @@ impl<'a> Compiler<'a, '_> {
             self.release(t);
         }
         self.frame().eval_parameter_scope = None;
-        Ok(())
+        self.body_functions()
     }
 
     pub(super) fn exit_plan(&self, target: Option<(Option<&'a str>, bool)>) -> Exit {

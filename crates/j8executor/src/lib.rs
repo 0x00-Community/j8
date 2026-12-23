@@ -10,7 +10,7 @@ use core::any::TypeId;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
+use j8bytecode::{Constant, Context, EvalDeclaration, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{
     Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
@@ -1502,7 +1502,7 @@ impl Executor<'_> {
         a.context.global
     }
 
-    fn check_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: j8bytecode::EvalDeclaration) -> Result<(), Error> {
+    fn check_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Result<(), Error> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
@@ -1529,7 +1529,7 @@ impl Executor<'_> {
         };
         match (existing, kind) {
             (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
+            (Some(p), EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
             }
             _ => Ok(()),
@@ -1546,7 +1546,7 @@ impl Executor<'_> {
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
                     if let Some((i, n)) = s.slot(name)
-                        && !n.lexical
+                        && !(n.lexical || n.function_name)
                     {
                         if let Some(v) = value {
                             Env::set(c, a.mc, i, v);
@@ -2294,9 +2294,18 @@ impl Executor<'_> {
             Runtime::DeclareEvalVar => {
                 let name = text(a, arg(0))?;
                 #[expect(clippy::cast_possible_truncation, reason = "a small integer the compiler wrote")]
-                let check = arg(1).as_number().and_then(|n| j8bytecode::EvalDeclaration::try_from(n as i32).ok());
+                let check = arg(1).as_number().and_then(|n| EvalDeclaration::try_from(n as i32).ok());
                 let env = arg(2).as_context();
                 match check {
+                    Some(kind @ (EvalDeclaration::Hoisted | EvalDeclaration::HoistedGlobal)) => {
+                        let free = self.check_eval(a, env, &name, EvalDeclaration::Function).is_ok();
+                        if free && kind == EvalDeclaration::Hoisted {
+                            self.declare_eval(a, env, &name, None)?;
+                        } else if free && a.context.global.get_own(a.mc, &name).is_none() {
+                            a.context.global.define(a.mc, &name, Property { slot: Slot::Data(Value::Undefined), enumerable: true, writable: true, configurable: false });
+                        }
+                        return Ok(free.into());
+                    }
                     Some(kind) => self.check_eval(a, env, &name, kind)?,
                     None => self.declare_eval(a, env, &name, None)?,
                 }

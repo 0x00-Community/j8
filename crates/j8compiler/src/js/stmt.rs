@@ -48,13 +48,13 @@ impl<'a> Compiler<'a, '_> {
             globals.vars(&program.body);
             globals.lexical(&program.body);
             if let Some(parameters) = direct_parameters
-                && let Some(conflict) = globals.0.iter().find(|d| matches!(d.kind, DeclKind::Var | DeclKind::Function(_)) && parameters.iter().any(|parameter| *parameter.name == *d.name))
+                && let Some(conflict) = globals.0.iter().find(|d| matches!(d.kind, DeclKind::Var | DeclKind::Function(..)) && parameters.iter().any(|parameter| *parameter.name == *d.name))
             {
                 return Err(Error::Syntax(format!("Identifier '{}' has already been declared", conflict.name)));
             }
         }
         if !strict {
-            let mut hoisted = Decls::annexb_functions(&program.body, None);
+            let mut hoisted = Decls::annexb_functions(&program.body, None, true);
             if let Some(parameters) = direct_parameters {
                 hoisted.retain(|f| f.id.as_ref().is_some_and(|id| !parameters.iter().any(|parameter| *parameter.name == *id.name.as_str())));
             }
@@ -66,10 +66,10 @@ impl<'a> Compiler<'a, '_> {
                 self.enter(d, ScopeType::EvalScope)?;
             }
             if !strict {
-                for d in &globals.0 {
+                for d in globals.0.iter().filter(|d| !d.hoisted()) {
                     let check = match d.kind {
                         DeclKind::Var => EvalDeclaration::Var,
-                        DeclKind::Function(_) => EvalDeclaration::Function,
+                        DeclKind::Function(..) => EvalDeclaration::Function,
                         _ => continue,
                     };
                     let args = self.temps(3);
@@ -82,6 +82,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 for d in &globals.0 {
                     match d.kind {
+                        DeclKind::Var if d.hoisted() => self.hoist(d.name, EvalDeclaration::Hoisted),
                         DeclKind::Var => {
                             let args = self.temps(3);
                             self.string(args, d.name);
@@ -91,7 +92,7 @@ impl<'a> Compiler<'a, '_> {
                             self.runtime(Runtime::DeclareEvalVar, args, 3);
                             self.release(args);
                         }
-                        DeclKind::Function(f) => {
+                        DeclKind::Function(f, _) => {
                             let n = self.function_declaration(f)?;
                             let args = self.temps(3);
                             self.string(args, d.name);
@@ -111,8 +112,9 @@ impl<'a> Compiler<'a, '_> {
             let mut lexical = Names::default();
             for d in &globals.0 {
                 match d.kind {
+                    DeclKind::Var if d.hoisted() => {}
                     DeclKind::Var => declarations.push(GlobalDeclaration { name: d.name.into(), function: None }),
-                    DeclKind::Function(f) => {
+                    DeclKind::Function(f, _) => {
                         let n = self.function_declaration(f)?;
                         declarations.retain(|g: &GlobalDeclaration| *g.name != *d.name);
                         declarations.push(GlobalDeclaration { name: d.name.into(), function: Some(n) });
@@ -139,6 +141,7 @@ impl<'a> Compiler<'a, '_> {
                 self.runtime(Runtime::DeclareGlobals, args, 2);
                 self.release(args);
             }
+            globals.0.iter().filter(|d| d.hoisted()).for_each(|d| self.hoist(d.name, EvalDeclaration::HoistedGlobal));
         }
         // One that is not in the text has no span: see `script_once`
         for d in program.directives.iter().filter(|d| !d.span.is_empty()) {
@@ -150,6 +153,20 @@ impl<'a> Compiler<'a, '_> {
         self.levels.clear();
         self.close_function(None)?;
         Ok(())
+    }
+
+    /// Declares the `var` that a function of a block is as well, and keeps whether it could.
+    fn hoist(&mut self, name: &'a str, kind: EvalDeclaration) {
+        let did = self.temp();
+        let args = self.temps(3);
+        self.string(args, name);
+        self.int(args.offset(1), kind.into());
+        let ctx = self.context();
+        self.mov(args.offset(2), ctx);
+        self.runtime(Runtime::DeclareEvalVar, args, 3);
+        self.mov(did, args);
+        self.release(args);
+        self.frame().hoists.push((name, did));
     }
 
     pub(super) fn module_body(&mut self, program: &'a Program<'a>, suspends: u32, scope: ScopeInfo) -> Result<(), Error> {
@@ -258,11 +275,7 @@ impl<'a> Compiler<'a, '_> {
     #[expect(clippy::too_many_lines, reason = "one arm per statement kind; splitting it would hurt readability")]
     pub(super) fn statement(&mut self, s: &'a Statement<'a>) -> Result<(), Error> {
         self.at_statement(s.span().start);
-        if let Some(c) = self.frame().completion
-            && self.completion_reset.contains(&s.span().start)
-        {
-            self.undefined(c);
-        }
+        self.reset_completion(s.span().start);
         match s {
             Statement::ExpressionStatement(e) => match self.frame().completion.filter(|_| self.completion_assign.contains(&e.span.start)) {
                 Some(c) => self.expr(&e.expression, c)?,
@@ -755,7 +768,16 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
+    fn reset_completion(&mut self, start: u32) {
+        if let Some(c) = self.frame().completion
+            && self.completion_reset.contains(&start)
+        {
+            self.undefined(c);
+        }
+    }
+
     fn catch_clause(&mut self, c: &'a CatchClause<'a>, ex: Reg) -> Result<(), Error> {
+        self.reset_completion(c.span.start);
         let Some(p) = &c.param else {
             self.clear_pending_message();
             return self.block(&c.body);
