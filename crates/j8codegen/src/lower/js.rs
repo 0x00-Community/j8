@@ -23,11 +23,14 @@ use crate::codegen::{Exit, Generated, RETURNED, Reason};
 /// What a JavaScript function's machine code is compiled against.
 pub struct Host<'a> {
     pub kind: Kind,
-    /// The runtime's functions, by address: `deopt(ctx, frame)`, `poll(ctx)`, `helper(ctx, id, a, b, c, d)` and
+    /// The runtime's functions, by address: `deopt(ctx, frame)`, `poll(ctx)`, `helper(ctx, id, a, b, c, d)`, `alloc`, which is it for
+    /// `Helper::Alloc`, `store(ctx, cell, word)`, through the collector's barrier, and
     /// `enter(ctx, frame)`, called when the frame is below `Shared::stack_floor`: not 0 when it is too deep.
     pub deopt: u64,
     pub poll: u64,
     pub helper: u64,
+    pub alloc: u64,
+    pub store: u64,
     pub enter: u64,
     /// The cache of each `Op::Global`: an epoch and a value.
     pub globals: &'a [u64],
@@ -953,7 +956,7 @@ impl<'g, 'c> Lower<'g, 'c> {
         self.gen_.arity.push(operands);
         let id = self.int(Rep::I64, id);
         let words: Vec<ValueId> = [self.context(), id].into_iter().chain(args.iter().copied()).collect();
-        self.call(host.helper, &words)
+        self.call(if matches!(h, Helper::Alloc(_)) { host.alloc } else { host.helper }, &words)
     }
 
     /// `x % y` of floats: an integer remainder when `x` is an integer from +0 and `y` one from 1, both below 2^63, else the
@@ -1161,7 +1164,8 @@ impl<'g, 'c> Lower<'g, 'c> {
         self.unless(barrier, slow, fast);
         self.aside(|me| {
             me.unit.start(slow);
-            me.helper_call(Helper::StoreCell, 2, &[cell, w], host);
+            let ctx = me.context();
+            me.call(host.store, &[ctx, cell, w]);
             me.unit.br(done, Vec::new());
             Ok(())
         })?;

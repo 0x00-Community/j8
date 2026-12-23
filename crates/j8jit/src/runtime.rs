@@ -238,6 +238,40 @@ sysv! {
     }
 }
 
+sysv! {
+    /// `j8_helper` for `Helper::Alloc`. No script runs in it, and the collection it may ask for is the poll's to make: globals that were cached still hold.
+    #[unsafe(no_mangle)]
+    pub fn j8_alloc(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        let ctx = unsafe { &mut *ctx };
+        let jit = ctx.jit();
+        let (Helper::Alloc(k), n) = jit.call(id) else { unreachable!("machine code calls it to make an object") };
+        let (exe, s) = unsafe { ctx.parts() };
+        let few = [a, b, c, d];
+        let ops = if n > few.len() { &ctx.args[..n] } else { &few[..n] };
+        let proto = unsafe { val(ops[0] | OBJECT_TAG) }.as_object();
+        let o = ObjectData::ordinary(s.mc, proto, n - 1);
+        if let Some(shape) = jit.shape(k) {
+            o.fill(s.mc, unsafe { shape.handle() }, ops[1..].iter().map(|&w| PropSlot::Data(unsafe { passed(w) })));
+        }
+        if s.stop.is_set() || exe.owes_much() {
+            // As after another helper
+            ctx.poll_soon();
+        }
+        Value::Object(o).bits() & ValueBits::PAYLOAD
+    }
+}
+
+sysv! {
+    /// Stores a word in a heap cell through the collector's barrier. That takes no memory of the heap, so it cannot ask for a collection or cross the limit.
+    #[unsafe(no_mangle)]
+    pub fn j8_store(ctx: *mut Ctx, cell: u64, word: u64) -> u64 {
+        let (_, s) = unsafe { (*ctx).parts() };
+        let cell = unsafe { &*(cell as usize as *const j8framework::ValueCell<'_>) };
+        cell.set(s.mc, unsafe { passed(word) });
+        0
+    }
+}
+
 /// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
 /// no code yet, it is no function, a primitive receiver is to be wrapped, or it is given arguments its code does not take.
 #[inline]
@@ -305,20 +339,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more instructions
         ctx.poll_soon();
     }
-    if !keep
-        && !matches!(
-            h,
-            Helper::ModF
-                | Helper::ToBoolean
-                | Helper::StoreCell
-                | Helper::Alloc(_)
-                | Helper::CreateClosure(..)
-                | Helper::CreateContext(..)
-                | Helper::ObjectLiteral(..)
-                | Helper::Constant(..)
-                | Helper::GlobalProbe(_)
-        )
-    {
+    if !keep && !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..) | Helper::GlobalProbe(_)) {
         ctx.epoch = jit.bump();
     }
     if let (Helper::GlobalProbe(_), Ok(GLOBAL_MISS)) = (h, &r) {
@@ -412,11 +433,6 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             a.binary(j8framework::BinaryOp::Rem, x, y)?.as_number().unwrap_or(f64::NAN).to_bits()
         }
         Helper::ToBoolean => u64::from(a.to_boolean(v(0))),
-        Helper::StoreCell => {
-            let cell = unsafe { &*(ops[0] as usize as *const j8framework::ValueCell<'scope>) };
-            cell.set(a.mc, v(1));
-            0
-        }
         Helper::LoadGlobal(f, pc, inside_typeof) => exe.jit_global_load(a, f, pc as usize, inside_typeof)?.bits(),
         Helper::StoreGlobal(f, pc) => {
             exe.jit_global_store(a, f, pc as usize, v(0))?;
@@ -463,15 +479,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::StrictEquals => u64::from(a.compare(j8framework::CompareOp::StrictEq, v(0), v(1))?),
         Helper::Direct(index, out) => return direct(a, index, out, ops, keep),
         Helper::InlinePush(index) => return direct(a, index, j8framework::FastOut::Number, ops, keep),
-        Helper::Alloc(k) => {
-            let shape = jit.shape(k);
-            let proto = unsafe { val::<'scope>(ops[0] | OBJECT_TAG) }.as_object();
-            let o = ObjectData::ordinary(a.mc, proto, ops.len() - 1);
-            if let Some(s) = &shape {
-                o.fill(a.mc, unsafe { s.handle() }, (1..ops.len()).map(|i| PropSlot::Data(v(i))));
-            }
-            Value::Object(o).bits() & ValueBits::PAYLOAD
-        }
+        Helper::Alloc(_) => unreachable!("j8_alloc makes objects"),
     })
 }
 

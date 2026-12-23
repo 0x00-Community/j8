@@ -551,3 +551,21 @@ fn forgotten_realms_are_collected_before_the_limit_stops_the_page() {
         });
     }
 }
+
+/// Nothing but objects is made here, so only the entry that makes them can ask for the poll that finds the heap over its limit.
+#[test]
+fn small_objects_alone_stop_at_the_limit_compiled() {
+    stops("(function () { let keep = null; for (let i = 0; i < 40000000; i++) keep = { next: keep }; return keep })()", true);
+}
+
+#[test]
+fn small_objects_that_die_do_not_reach_the_limit() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, "(function () { const h = { f: null }; for (let i = 0; i < 2000000; i++) h.f = { v: i }; globalThis.last = h.f.v })()", ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            let last = js.eval(&Source { text: "last", file: "check.js" }, ScriptKind::Classic).expect("the loop stored its result");
+            assert_eq!(js.enter(|a| a.local(&last).as_number()), Some(1_999_999.0), "jit {jit}");
+        });
+    }
+}

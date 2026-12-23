@@ -142,6 +142,8 @@ impl Job {
             deopt: runtime::j8_deopt as *const () as usize as u64,
             poll: runtime::j8_poll as *const () as usize as u64,
             helper: runtime::j8_helper as *const () as usize as u64,
+            alloc: runtime::j8_alloc as *const () as usize as u64,
+            store: runtime::j8_store as *const () as usize as u64,
             enter: runtime::j8_enter as *const () as usize as u64,
             globals: &self.globals,
             targets: &self.targets,

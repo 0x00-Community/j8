@@ -75,10 +75,14 @@ var result = total + ':' + sink[49].props.key;
 
 const SCRIPT_EXPECTED: &str = "200000:3999:49";
 
-fn run(_jit: bool) -> (String, u64) {
+fn tier<'a>(jit: bool) -> Executor<'a> {
+    if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() }
+}
+
+fn run(jit: bool) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-    let executor = Executor::default();
+    let executor = tier(jit);
     let cx = isolate.create_context(&Builtins);
     let before = isolate.gc_cycles();
     executor.eval_module(&mut isolate, &cx, &Source { text: MODULE, file: "gc_safepoint.mjs" }).expect("the module runs");
@@ -100,13 +104,13 @@ fn a_module_body_is_collected_while_it_runs() {
     }
 }
 
-fn run_script(_jit: bool) -> (String, u64) {
+fn run_script(jit: bool, script: &str) -> (String, u64) {
     let platform = DefaultPlatform::default();
     let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-    let executor = Executor::default();
+    let executor = tier(jit);
     let cx = isolate.create_context(&Builtins);
     let before = isolate.gc_cycles();
-    executor.eval(&mut isolate, &cx, &Source { text: SCRIPT, file: "gc_safepoint.js" }).expect("the script runs");
+    executor.eval(&mut isolate, &cx, &Source { text: script, file: "gc_safepoint.js" }).expect("the script runs");
     let collections = isolate.gc_cycles() - before;
     let result = executor.eval(&mut isolate, &cx, &Source { text: "result", file: "result.js" }).expect("the result");
     let text = isolate.enter(&cx, &executor, |a| {
@@ -119,7 +123,7 @@ fn run_script(_jit: bool) -> (String, u64) {
 #[test]
 fn a_script_survives_collections_while_it_runs() {
     for jit in [false, true] {
-        let (result, collections) = run_script(jit);
+        let (result, collections) = run_script(jit, SCRIPT);
         assert_eq!(result, SCRIPT_EXPECTED, "jit {jit}");
         assert!(collections >= MIN_COLLECTIONS, "jit {jit}: only {collections} collections during script evaluation");
     }
@@ -142,7 +146,7 @@ fn a_map_callback_is_collected_while_it_runs() {
     for jit in [false, true] {
         let platform = DefaultPlatform::default();
         let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-        let executor = Executor::default();
+        let executor = tier(jit);
         let cx = isolate.create_context(&Builtins);
         let before = isolate.gc_cycles();
         executor.eval_module(&mut isolate, &cx, &Source { text: MAP_MODULE, file: "map.mjs" }).expect("the module runs");
@@ -322,5 +326,38 @@ fn a_native_that_collects_does_so_only_when_bytecode_calls_it() {
         for name in ["Reflect.apply", "Reflect.apply-map", "sort", "sort-forEach", "reviver", "reviver-native", "replace", "getter", "proxy"] {
             assert_eq!(seen(name), "true:held", "{name}: a built-in's plain call holds collection off ({text})");
         }
+    }
+}
+
+/// Young objects stored in old ones, with globals read and written around each store.
+const STORES: &str = "
+var g = 0, wrong = 0, result = '';
+(function () {
+  const old = [];
+  for (let i = 0; i < 1000; i++) old.push({ f: null, n: -1 });
+  for (let i = 0; i < 400000; i++) {
+    const o = old[i % 1000];
+    if (o.f !== null && (o.f.v !== i - 1000 || o.f.w.v !== i - 1000)) wrong++;
+    g = i;
+    o.f = { v: g, w: { v: i } };
+    o.n = g;
+    if (g !== i || o.n !== i) wrong++;
+    g = o.f;
+    if (g.v !== i) wrong++;
+  }
+  let sum = 0;
+  for (const o of old) sum += o.f.v + o.f.w.v + o.n;
+  result = wrong + ':' + sum;
+})();
+";
+
+const STORES_EXPECTED: &str = "0:1198498500";
+
+#[test]
+fn objects_stored_in_old_ones_survive_and_globals_stay_true() {
+    for jit in [false, true] {
+        let (result, collections) = run_script(jit, STORES);
+        assert_eq!(result, STORES_EXPECTED, "jit {jit}");
+        assert!(collections >= MIN_COLLECTIONS, "jit {jit}: only {collections} collections");
     }
 }

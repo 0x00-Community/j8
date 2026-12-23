@@ -147,3 +147,18 @@ fn terminate_a_native_loop_interpreted() {
 fn terminate_a_native_loop_compiled() {
     terminate_a_native_loop(true);
 }
+
+const STORE_LOOPS: [(&str, &str); 2] = [
+    ("stores between old objects", "const o = []; for (let i = 0; i < 100000; i++) o.push({ f: null }); (function (a, b) { for (;;) { a.f = b; b.f = a; } })(o[0], o[1])"),
+    ("new objects stored in an old one", "(function (h) { for (;;) h.f = { v: h.n }; })({ f: null, n: 1 })"),
+];
+
+#[test]
+fn terminate_a_loop_of_stores_interpreted() {
+    stops_when_terminated(&STORE_LOOPS, false);
+}
+
+#[test]
+fn terminate_a_loop_of_stores_compiled() {
+    stops_when_terminated(&STORE_LOOPS, true);
+}
