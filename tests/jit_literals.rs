@@ -112,6 +112,25 @@ const CIRCLES: [(&str, &str); 10] = [
     ("the same twice and no circle", "const a = { x: i }, b = { a }; b.c = a; kept = b; return b.a === b.c && b.a.x === i"),
 ];
 
+/// Objects that a variable of a closure and another variable have, on some paths the same one.
+const SHARED: [(&str, &str); 6] = [
+    ("a closure changes one that two variables have", "let o = {}, q = {}; if (i & 1) q = o; (() => { q.a = i; })(); kept = [o, q]; return q.a === i && o.a === (i & 1 ? i : undefined)"),
+    ("and the one that two variables have on the other path", "let o = {}; const q = {}; if (i & 1) o = q; (() => { o.a = i; })(); kept = [o, q]; return o.a === i && q.a === (i & 1 ? i : undefined)"),
+    (
+        "a closure's variable and another have one object",
+        "let o = { a: i }, q = { a: i }; const set = v => { o.a = v; }; if (i & 1) q = o; else o.b = 1; kept = [o, q]; set(-1); return (o === q) === ((i & 1) === 1) && q.a === (i & 1 ? -1 : i)",
+    ),
+    (
+        "it gets another object on one path",
+        "let o = { a: i }; const q = o, get = () => o; if (i & 1) o = { b: i }; else o.c = 1; kept = get; return (get() === q) === ((i & 1) === 0) && q.c === (i & 1 ? undefined : 1)",
+    ),
+    (
+        "on three paths",
+        "let o = { a: i, b: 2 }, q = { a: i, b: 2 }; const p = { c: 1 }, get = () => o; switch (i % 4) { case 0: q.a = { a: i }; break; case 1: q = o; q.a = -i; case 2: o.b = p; } kept = [o, q, get]; q.z = 1; return (get().z === 1) === (i % 4 === 1) && kept[0] === get()",
+    ),
+    ("two objects stay two", "let o = { a: i }, q = { a: i }; const get = () => o; if (i & 1) o.b = 1; else q.b = 1; kept = [o, q]; q.a = -1; return o !== q && get().a === i"),
+];
+
 /// What a function that returns whether it is right gives.
 const RIGHT: &str = "true true true true true true true true";
 
@@ -148,4 +167,9 @@ fn an_object_keeps_what_it_got_on_the_path_taken() {
 #[test]
 fn objects_in_a_circle_are_made() {
     check(CIRCLES.into_iter().map(|(what, body)| (what, body, RIGHT)));
+}
+
+#[test]
+fn one_object_stays_one_where_paths_meet() {
+    check(SHARED.into_iter().map(|(what, body)| (what, body, RIGHT)));
 }

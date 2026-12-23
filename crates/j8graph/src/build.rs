@@ -674,6 +674,25 @@ impl<'e, 'p> Builder<'e, 'p> {
         true
     }
 
+    /// Allocates a virtual object in a context slot that has something else on another edge, that is written back where they meet, or that `real`
+    /// says has to be one. This comes before anything is joined: a register may have the same object. Whether there was one.
+    fn materialize_kept(&mut self, edges: &mut [(B, St)], header: bool, real: &[bool]) -> bool {
+        let slot = |s: &St, m: &Mem| s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| x.val);
+        let found = edges.iter().enumerate().find_map(|(j, (_, s))| {
+            let mut kept = s.heap.mem.iter().enumerate().filter(|(_, m)| Self::is_virtual(s, m.val));
+            kept.find(|(i, m)| {
+                let vals: Option<Vec<V>> = edges.iter().map(|(_, s)| slot(s, m)).collect();
+                let same = vals.as_ref().is_some_and(|v| (edges.len() == 1 || !header) && v.iter().all(|v| *v == m.val));
+                (m.dirty || vals.is_some()) && (!same || real.get(*i).copied().unwrap_or(false))
+            })
+            .map(|(_, m)| (j, m.val))
+        });
+        let Some((j, id)) = found else { return false };
+        let (p, s) = &mut edges[j];
+        self.materialize(s, id, Some(*p));
+        true
+    }
+
     /// Whether `v` is the object `id` or a virtual one that has it somewhere: in a property of `id` it would close a circle, which can't be
     /// allocated one object after another.
     fn holds(st: &St, v: V, id: V) -> bool {
@@ -743,6 +762,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             Key::Reg(i) => st.r[i],
             Key::Mem(_) => unreachable!("memory is merged below"),
         };
+        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
+        let real: Vec<bool> = edges[0].1.heap.mem.iter().enumerate().map(|(i, _)| flush || header && self.widen.real.contains(&hkey(Key::Mem(i)))).collect();
         loop {
             let mut changed = false;
             for &k in &slots {
@@ -761,6 +782,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 }
             }
             changed |= self.materialize_unlike(&mut edges);
+            changed |= self.materialize_kept(&mut edges, header, &real);
             changed |= self.materialize_joined_fields(&mut edges, header);
             if !changed {
                 break;
@@ -822,7 +844,6 @@ impl<'e, 'p> Builder<'e, 'p> {
                 o.proto = proto;
             }
         }
-        let flush = header && self.widen.flush.contains(&(act.inst, ri, bb as usize));
         let mut mem = Vec::new();
         let mut hmem = Vec::new();
         let remap: Vec<(V, V)> = phis.iter().filter(|&(k, _phi)| matches!(k, Key::Reg(_))).map(|(k, phi)| (slot_val(&edges[0].1, *k), *phi)).collect();
@@ -841,27 +862,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                     if header && let Some(w) = self.widen.word.get(&hkey(Key::Mem(mem.len()))) {
                         rep = Self::join(rep, *w);
                     }
-                    if vals.iter().any(|(v, _)| edges.iter().any(|(_, s)| Self::is_virtual(s, *v))) {
-                        for (p, s) in &mut edges {
-                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map(|x| x.val);
-                            if let Some(x) = x
-                                && Self::is_virtual(s, x)
-                            {
-                                self.materialize(s, x, Some(*p));
-                            }
-                        }
-                        rep = Rep::Word;
-                    }
-                    let inputs: Vec<V> = edges
-                        .iter()
-                        .map(|(p, s)| {
-                            let x = s.heap.mem.iter().find(|x| x.ctx == m.ctx && x.idx == m.idx).map_or(self.undef, |x| x.val);
-                            (*p, x)
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|(p, x)| self.convert_at(p, x, rep))
-                        .collect();
+                    let inputs: Vec<V> = edges.iter().zip(&vals).map(|((p, _), (x, _))| self.convert_at(*p, *x, rep)).collect();
                     let phi = self.g.push_phi(b, inputs, rep);
                     if header {
                         hmem.push((rekey(m.ctx), m.idx, phi));
