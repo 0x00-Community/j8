@@ -64,7 +64,9 @@ impl<'a> Shared<'a> {
         }
         let recursable = task.recursable();
         let mut left = Quota::from(quota);
+        let panicked = Panicked { shared: self, id: &id };
         let flow = task.exec(&mut Spawn { shared: self, me: &id, recursable }, &mut left);
+        core::mem::forget(panicked);
         self.spent.fetch_add((quota - left.left()).saturating_add(left.over()), Ordering::AcqRel);
         *execs = execs.wrapping_add(1);
         let again = match (flow, recursable, left.exhausted()) {
@@ -86,6 +88,18 @@ impl<'a> Shared<'a> {
             drop(task);
             unsafe { id.0.complete(&self.ready) };
         }
+    }
+}
+
+/// Dropped when a task panics: those that wait for it are then found, and dropped, with the queue.
+struct Panicked<'s, 'a> {
+    shared: &'s Shared<'a>,
+    id: &'s TaskId<'a>,
+}
+
+impl Drop for Panicked<'_, '_> {
+    fn drop(&mut self) {
+        unsafe { self.id.0.complete(&self.shared.ready) };
     }
 }
 

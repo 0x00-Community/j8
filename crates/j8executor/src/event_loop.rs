@@ -36,6 +36,8 @@ struct Door {
     /// The thread that serves; nobody before it has started.
     thread: OnceBox<Thread>,
     closing: AtomicBool,
+    /// Its thread serves no more: it ended, or something panicked on it.
+    gone: AtomicBool,
     lanes: AtomicUsize,
     queued: AtomicUsize,
     spent: AtomicU64,
@@ -48,6 +50,7 @@ impl Door {
             wakes: Fifo::default(),
             thread: OnceBox::new(),
             closing: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             lanes: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             spent: AtomicU64::new(0),
@@ -90,6 +93,8 @@ pub(crate) struct Bell {
     doors: Arc<Doors>,
     home: AtomicUsize,
     slot: AtomicUsize,
+    /// The event loop is dropped, by the end of its thread or by its owner.
+    gone: AtomicBool,
     scheduled: AtomicBool,
     woken: Fifo<usize>,
     outstanding: AtomicUsize,
@@ -172,7 +177,7 @@ impl Bell {
     }
 
     fn quiet(&self) -> bool {
-        self.outstanding.load(Ordering::Acquire) == 0 || !self.faults.is_empty() || self.handle.0.has_exited()
+        self.outstanding.load(Ordering::Acquire) == 0 || !self.faults.is_empty() || self.handle.0.has_exited() || self.gone.load(Ordering::Acquire)
     }
 }
 
@@ -229,9 +234,17 @@ fn block_on<T>(mut rx: Receiver<T>) -> T {
     }
 }
 
+const GONE: &str = "the event loop's thread has shut down";
+
+/// Answers whoever waits, with nothing when it is dropped.
 struct Reply<R>(Option<Sender<Option<R>>>);
 
 impl<R> Reply<R> {
+    fn new() -> (Self, Receiver<Option<R>>) {
+        let (tx, rx) = Oneshot::new();
+        (Self(Some(tx)), rx)
+    }
+
     fn send(mut self, out: R) {
         if let Some(tx) = self.0.take() {
             tx.send(Some(out));
@@ -247,7 +260,7 @@ impl<R> Drop for Reply<R> {
     }
 }
 
-type Answer<'p> = Sender<Result<ScopeGlobal<'p, ValueBrand>, Error>>;
+type Answer<'p> = Reply<Result<ScopeGlobal<'p, ValueBrand>, Error>>;
 
 struct Submitted<'p> {
     start: Start<'p>,
@@ -473,6 +486,16 @@ struct Lane<'p> {
     submitted: Arc<Fifo<Submitted<'p>>>,
 }
 
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        self.bell.gone.store(true, Ordering::Release);
+        // Either this sees what was submitted, or who submits sees that nobody takes it.
+        fence(Ordering::SeqCst);
+        while self.submitted.pop().is_some() {}
+        self.bell.wake_idle();
+    }
+}
+
 impl<'p> Lane<'p> {
     fn new(platform: &'p dyn Platform, engine: Executor<'p>, intrinsics: &dyn Intrinsics, doors: &Arc<Doors>, home: usize, params: CreateParams) -> Box<Self> {
         let mut isolate = Isolate::new(platform, CreateParams { event_loop: true, ..params });
@@ -481,6 +504,7 @@ impl<'p> Lane<'p> {
             doors: Arc::clone(doors),
             home: AtomicUsize::new(home),
             slot: AtomicUsize::new(0),
+            gone: AtomicBool::new(false),
             scheduled: AtomicBool::new(false),
             woken: Fifo::default(),
             outstanding: AtomicUsize::new(0),
@@ -604,6 +628,14 @@ impl<'p> Port<'p> {
     fn send(&self, m: Msg<'p>) {
         self.inbox.push(m);
         self.door.unpark();
+        if self.door.gone.load(Ordering::Acquire) {
+            self.refuse();
+        }
+    }
+
+    /// Drops what no thread takes any more, and so answers it.
+    fn refuse(&self) {
+        while self.inbox.pop().is_some() {}
     }
 }
 
@@ -661,16 +693,19 @@ impl<'p> Set<'p> {
     fn least_loaded(&self) -> usize {
         let n = self.threads();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        (0..n).map(|k| (start + k) % n).min_by_key(|&i| self.doors.get(i).load()).expect("at least one thread")
+        (0..n).map(|k| (start + k) % n).min_by_key(|&i| (self.doors.get(i).gone.load(Ordering::Acquire), self.doors.get(i).load())).expect("at least one thread")
     }
 
     fn call<R: Send>(&self, bell: &Arc<Bell>, f: impl FnOnce(&mut Lane<'p>) -> R + Send) -> R {
-        let (tx, rx) = Oneshot::new();
-        let reply = Reply(Some(tx));
-        let with: WithLane<'_, 'p> = Box::new(move |l| reply.send(f(l)));
+        let (reply, rx) = Reply::new();
+        let with: WithLane<'_, 'p> = Box::new(move |l| {
+            // `f` borrows from who waits, and is gone before the answer also when this never runs: what is captured first is dropped first.
+            let r = f(l);
+            reply.send(r);
+        });
         let with = unsafe { core::mem::transmute::<WithLane<'_, 'p>, WithLane<'p, 'p>>(with) };
         self.port(bell.home.load(Ordering::Acquire)).send(Msg::With(Arc::clone(bell), with));
-        block_on(rx).expect("the event loop's thread has shut down")
+        block_on(rx).expect(GONE)
     }
 
     fn give(&self, from: usize, to: usize, n: usize) {
@@ -688,6 +723,14 @@ struct LoopState<'p> {
     ready: VecDeque<Arc<Bell>>,
     early: Vec<Msg<'p>>,
     moved: bool,
+}
+
+impl Drop for LoopState<'_> {
+    fn drop(&mut self) {
+        self.door().gone.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.set.port(self.me).refuse();
+    }
 }
 
 impl<'p> LoopState<'p> {
@@ -744,6 +787,9 @@ impl<'p> LoopState<'p> {
     }
 
     fn give(&mut self, n: usize, to: usize) {
+        if self.set.doors.get(to).gone.load(Ordering::Acquire) {
+            return;
+        }
         let mut moving = Vec::with_capacity(n);
         while moving.len() < n
             && let Some(bell) = self.ready.pop_back()
@@ -915,12 +961,12 @@ impl<'p> LoopState<'p> {
     }
 }
 
-pub struct Ticket<'p>(Receiver<Result<ScopeGlobal<'p, ValueBrand>, Error>>);
+pub struct Ticket<'p>(Receiver<Option<Result<ScopeGlobal<'p, ValueBrand>, Error>>>);
 
 impl<'p> Ticket<'p> {
     pub fn try_take(&mut self) -> Option<Result<ScopeGlobal<'p, ValueBrand>, Error>> {
         match Pin::new(&mut self.0).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(r) => Some(r),
+            Poll::Ready(r) => Some(r.expect(GONE)),
             Poll::Pending => None,
         }
     }
@@ -949,21 +995,27 @@ pub struct EventLoop<'p> {
     set: Arc<Set<'p>>,
 }
 
+/// When something panics on the loop's thread, the thread ends with every event loop it has. What waits for one of them then, or asks one later,
+/// panics too, with "the event loop's thread has shut down", instead of waiting for good.
 impl<'p> EventLoop<'p> {
     pub fn submit(&self, src: &Source<'_>, kind: ScriptKind) -> Ticket<'p> {
         self.queue(Start::Source { text: src.text.into(), file: src.file.into(), kind })
     }
 
     fn queue(&self, start: Start<'p>) -> Ticket<'p> {
-        let (reply, rx) = Oneshot::new();
+        let (reply, rx) = Reply::new();
         self.bell.begin();
         self.submitted.push(Submitted { start, reply });
+        fence(Ordering::SeqCst);
+        if self.bell.gone.load(Ordering::Acquire) {
+            while self.submitted.pop().is_some() {}
+        }
         self.bell.ring();
         Ticket(rx)
     }
 
     pub fn wait(&self, ticket: Ticket<'p>) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        block_on(ticket.0)
+        block_on(ticket.0).expect(GONE)
     }
 
     pub fn eval(&self, src: &Source<'_>, kind: ScriptKind) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
@@ -991,6 +1043,7 @@ impl<'p> EventLoop<'p> {
             }
             std::thread::park();
         }
+        assert!(!bell.gone.load(Ordering::Acquire), "{GONE}");
         bell.faults.pop().map_or(Ok(()), Err)
     }
 
@@ -1161,8 +1214,7 @@ impl<'p> EventLoopSet<'_, 'p> {
             params.stack_size = Some(params.stack_size.map_or(stack, |asked| asked.min(stack)));
         }
         let home = self.set.least_loaded();
-        let (tx, rx) = Oneshot::new();
-        let reply = Reply(Some(tx));
+        let (reply, rx) = Reply::new();
         let platform = self.set.platform;
         let interrupts = Arc::clone(&engine.interrupts);
         let make: OnThread<'_, 'p> = Box::new(move |s| {
@@ -1172,7 +1224,7 @@ impl<'p> EventLoopSet<'_, 'p> {
         });
         let make = unsafe { core::mem::transmute::<OnThread<'_, 'p>, OnThread<'p, 'p>>(make) };
         self.set.port(home).send(Msg::Spawn(make));
-        let (bell, submitted) = block_on(rx).expect("the loop thread has shut down");
+        let (bell, submitted) = block_on(rx).expect(GONE);
         EventLoop { bell, submitted, interrupts, set: Arc::clone(&self.set) }
     }
 

@@ -362,3 +362,24 @@ fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
     assert_eq!(q.run().unwrap().execs, 3);
     assert_eq!(count.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn what_waits_for_a_task_that_panics_is_dropped_with_the_queue() {
+    let pool = Threads(1);
+    let held = Arc::new(OnceBox::<TaskId<'_>>::new());
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut q = TaskQueue::from(&pool);
+        let first = q.add(Job::leaf(Vec::new(), |_, _| panic!("a task panics"))).unwrap_or_else(|_| unreachable!());
+        let own = Arc::clone(&held);
+        // It holds its own id, as a script does by the loop it runs in: dropping every other id does not drop it.
+        let waits = q.add(Job::leaf(vec![first], move |_, _| {
+            own.get().expect("its id");
+            Flow::Done
+        }));
+        let Ok(waits) = waits else { unreachable!() };
+        held.get_or_init(|| waits);
+        let _ = q.run();
+    }));
+    assert!(ended.is_err(), "the panic goes on");
+    assert_eq!(Arc::strong_count(&held), 1, "the task that waited is dropped, and never ran");
+}

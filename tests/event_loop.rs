@@ -21,6 +21,11 @@ impl Later {
     async fn double(x: f64) -> f64 {
         x * 2.0
     }
+
+    #[allow(clippy::panic, reason = "a host that panics is what is tested")]
+    fn boom() {
+        panic!("the host panics");
+    }
 }
 
 /// Host work that is still out when the agent exits. It settles after [`HELD`] all the same, so a loop that waits for it fails the test instead of hanging.
@@ -573,4 +578,90 @@ fn more_threads_than_fit() {
     // cannot note what a thread is to drop.
     let stack = NonZeroUsize::new(64 << 20).expect("not zero");
     EventLoopSet::scope_with_stack(&platform, NonZeroUsize::new(200).expect("not zero"), stack, |_| ());
+}
+
+/// What `ask` panics with, on a loop whose thread is ended by a panic: while `ask` waits when `during`, before it otherwise.
+fn asked_of_a_dead_loop(during: bool, ask: fn(&EventLoopSet<'_, '_>, &EventLoop<'_>)) -> String {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let platform = DefaultPlatform::default();
+        let _ = std::panic::catch_unwind(|| {
+            EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+                let js = set.spawn(Executor::default(), &Builtins);
+                js.enter(<Host as j8::Host>::install);
+                let boom = js.submit(&Source { text: if during { "for (let i = 0; i < 1e6; i++); later.boom()" } else { "later.boom()" }, file: "boom.js" }, ScriptKind::Classic);
+                if !during {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(js.wait(boom)))).expect_err("the script does not end");
+                }
+                let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(set, &js))).expect_err("nobody answers");
+                tell.send(what.downcast_ref::<String>().cloned().or_else(|| what.downcast_ref::<&str>().map(|s| (*s).to_owned())).unwrap_or_default()).expect("listened to");
+            });
+        });
+    });
+    told.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| "waits for good".to_owned())
+}
+
+#[test]
+fn nothing_waits_for_a_loop_whose_thread_panicked() {
+    type Ask = fn(&EventLoopSet<'_, '_>, &EventLoop<'_>);
+    let asks: [(&str, Ask); 10] = [
+        ("eval", |_, js| drop(js.eval(&Source { text: "1", file: "after.js" }, ScriptKind::Classic))),
+        ("try_take", |_, js| {
+            let mut ticket = js.submit(&Source { text: "1", file: "after.js" }, ScriptKind::Classic);
+            while ticket.try_take().is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }),
+        ("call", |_, js| drop(js.call(|a| Ok((a.get_named(j8framework::Value::Object(a.context.global), "String")?, Vec::new()))))),
+        ("run", |_, js| drop(js.run())),
+        ("enter", |_, js| {
+            js.enter(|_| ());
+            js.run().expect("no error");
+        }),
+        ("heap_used", |_, js| while js.heap_used() > 0 {}),
+        ("set_heap_limit", |_, js| {
+            loop {
+                js.set_heap_limit(None, None);
+            }
+        }),
+        ("set_heap_room", |_, js| {
+            loop {
+                js.set_heap_room(None);
+            }
+        }),
+        ("set_meter", |_, js| {
+            loop {
+                js.set_meter(None);
+            }
+        }),
+        ("spawn", |set, js| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| js.run()));
+            drop(set.spawn(Executor::default(), &Builtins));
+        }),
+    ];
+    for (name, ask) in asks {
+        for during in [false, true] {
+            let said = asked_of_a_dead_loop(during, ask);
+            assert!(said.contains("the event loop's thread has shut down"), "{name}, asked {}: {said}", if during { "before the panic" } else { "after it" });
+        }
+    }
+}
+
+#[test]
+fn a_panic_leaves_the_loops_of_other_threads_alone() {
+    let platform = DefaultPlatform::default();
+    let (tell, told) = std::sync::mpsc::channel();
+    let ended = std::panic::catch_unwind(|| {
+        EventLoopSet::scope(&platform, NonZeroUsize::new(2).expect("two"), |set| {
+            let loops: Vec<_> = (0..2).map(|_| set.spawn(Executor::default(), &Builtins)).collect();
+            assert_ne!(loops[0].thread(), loops[1].thread());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loops[0].enter(|_| panic!("on the first thread")))).expect_err("the panic is passed on");
+            let sum = |js: &EventLoop<'_>| js.eval(&Source { text: "let s = 0; for (let i = 0; i < 1000; i++) s += i; s", file: "sum.js" }, ScriptKind::Classic).is_ok();
+            set.rebalance();
+            let more = set.spawn(Executor::default(), &Builtins);
+            tell.send([sum(&loops[1]), sum(&more)]).expect("listened to");
+        });
+    });
+    assert_eq!(told.recv().expect("both answered"), [true, true]);
+    ended.expect_err("the scope reports the panic");
 }
