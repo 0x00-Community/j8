@@ -113,7 +113,7 @@ const CIRCLES: [(&str, &str); 10] = [
 ];
 
 /// Objects that a variable of a closure and another variable have, on some paths the same one.
-const SHARED: [(&str, &str); 10] = [
+const SHARED: [(&str, &str); 11] = [
     ("a closure changes one that two variables have", "let o = {}, q = {}; if (i & 1) q = o; (() => { q.a = i; })(); kept = [o, q]; return q.a === i && o.a === (i & 1 ? i : undefined)"),
     ("and the one that two variables have on the other path", "let o = {}; const q = {}; if (i & 1) o = q; (() => { o.a = i; })(); kept = [o, q]; return o.a === i && q.a === (i & 1 ? i : undefined)"),
     (
@@ -137,6 +137,10 @@ const SHARED: [(&str, &str); 10] = [
     (
         "an object of each round",
         "let p = null, was = null; for (let k = 0; k < 3; k++) { const q = { k }; was = p; p = { b: q }; } kept = [p, was]; return p.b !== was.b && p.b.k === 2 && was.b.k === 1",
+    ),
+    (
+        "a loop between a closure's variable and another",
+        "let o = { a: i }; const q = o, get = () => o; let n = 0; const add = () => { n++; }; for (let k = 0; ; k++) { if (k > 2) break; q.a += k; if (k === 1) add(); } kept = [q, get]; return get() === q && q.a === i + 3 && n === 1",
     ),
     ("two objects stay two", "let o = { a: i }, q = { a: i }; const get = () => o; if (i & 1) o.b = 1; else q.b = 1; kept = [o, q]; q.a = -1; return o !== q && get().a === i"),
 ];

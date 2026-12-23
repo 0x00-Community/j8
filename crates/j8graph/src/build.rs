@@ -873,7 +873,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
         for (p, s) in &mut edges {
             for m in s.heap.mem.clone() {
-                if m.dirty && !mem.iter().any(|x| x.ctx == m.ctx && x.idx == m.idx) {
+                if m.dirty && !mem.iter().any(|x| x.ctx == rekey(m.ctx) && x.idx == m.idx) {
                     self.write_back(s, &m, Some(*p));
                 }
             }
