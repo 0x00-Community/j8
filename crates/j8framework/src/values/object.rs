@@ -651,6 +651,7 @@ impl<'scope> Object<'scope> {
     fn set_fast(&self, mc: &Mutation<'scope>, fast: Fast<'scope>) {
         let Some(p) = self.extra.get() else { return };
         if self.flags() & Self::FLAG_FAST != 0 {
+            debug_assert!(self.data().is_none_or(|d| d.state.is_current(mc)), "written without a barrier, so only while no collection looks at the block");
             // SAFETY: the flag says that there is a `Fast`. It is of this generation as the state beside it is, so no collection looks at it, and nothing keeps a reference
             unsafe { p.as_ptr().cast_mut().cast::<Fast<'scope>>().write(fast) };
         } else if !matches!(fast, Fast::None)

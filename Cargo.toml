@@ -453,6 +453,11 @@ path = "tests/object_parts.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "gc_generators"
+path = "tests/gc_generators.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "array_holes"
 path = "tests/array_holes.rs"
 

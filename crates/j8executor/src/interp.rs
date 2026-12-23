@@ -555,10 +555,10 @@ impl Executor<'_> {
             Op::SuspendGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
                 let live = usize::from(w.b());
-                let saved = st.regs[f.base..f.base + live].to_vec();
                 let continuation = u32::try_from(f.pc).unwrap_or(u32::MAX);
                 Self::coroutine_mut(a, co, |c| {
-                    c.frame.regs = saved;
+                    c.frame.regs.clear();
+                    c.frame.regs.extend_from_slice(&st.regs[f.base..f.base + live]);
                     c.frame.context = None;
                     c.frame.continuation = continuation;
                     c.state = j8framework::CoroutineState::Suspended;
@@ -568,9 +568,10 @@ impl Executor<'_> {
             }
             Op::ResumeGenerator => {
                 let Some(co) = st.regs[x].as_object() else { unreachable!("a generator object") };
-                let (input, saved) = Self::coroutine(co, |c| (c.input, c.frame.regs.clone()));
-                st.regs[f.base..f.base + saved.len()].copy_from_slice(&saved);
-                st.regs[d] = input;
+                Self::coroutine(co, |c| {
+                    st.regs[f.base..f.base + c.frame.regs.len()].copy_from_slice(&c.frame.regs);
+                    st.regs[d] = c.input;
+                });
             }
             Op::GeneratorSwitch => {
                 if let Some(co) = st.regs[x].as_object().filter(|o| matches!(&o.borrow().kind, j8framework::ObjectKind::Coroutine(_))) {

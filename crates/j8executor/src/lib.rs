@@ -2461,7 +2461,7 @@ impl Executor<'_> {
             (S::Completed, Resume::Return) => return Ok(Resumed::Step(Step::Done(value))),
             (S::Completed, Resume::Throw) => return Err(a.throw_value(value)),
         }
-        let (callee, params) = Self::coroutine(co, |c| (c.frame.closure, c.frame.params.clone()));
+        let (callee, params) = Self::coroutine_mut(a, co, |c| (c.frame.closure, core::mem::take(&mut c.frame.params)));
         let Some(closure) = callee.as_object().and_then(|o| match &o.borrow().kind {
             ObjectKind::Function(c) => Some(*c),
             _ => None,
@@ -2470,24 +2470,8 @@ impl Executor<'_> {
         };
         let (this, args) = params.split_first().map_or((Value::Undefined, &[][..]), |(t, rest)| (*t, rest));
         let st = self.state_for(a, self.function(closure.func), closure, callee, this, Args::Values(args), Opening::Resume(co));
+        Self::coroutine_mut(a, co, |c| c.frame.params = params);
         Ok(Resumed::Frame(st, level))
-    }
-
-    #[inline(never)]
-    fn resume_held<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
-        match self.resume_open(a, co, mode, value)? {
-            Resumed::Step(step) => Ok(step),
-            Resumed::Frame(mut st, level) => {
-                let mut held = [Value::Object(co)];
-                let (r, _) = a.holding(&mut held, |a| {
-                    a.gc_safe.set(false);
-                    self.safe_next.set(true);
-                    self.run_frame(a, &mut st, level)
-                });
-                let Some(co) = held[0].as_object() else { unreachable!("a coroutine") };
-                self.resume_close(a, co, r)
-            }
-        }
     }
 
     fn resume_close<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, r: Result<Value<'scope>, Error>) -> Result<Step<'scope>, Error> {
@@ -2651,13 +2635,16 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
-        if a.gc_safe.replace(false) {
-            return self.resume_held(a, co, mode, value);
-        }
+        let safe = a.gc_safe.replace(false);
         match self.resume_open(a, co, mode, value)? {
             Resumed::Step(step) => Ok(step),
             Resumed::Frame(mut st, level) => {
+                let mark = a.handles.len();
+                a.handles.push(co.into());
+                self.safe_next.set(safe);
                 let r = self.run_frame(a, &mut st, level);
+                let co = a.handles[mark].as_object().expect("a coroutine");
+                a.handles.truncate(mark);
                 self.resume_close(a, co, r)
             }
         }

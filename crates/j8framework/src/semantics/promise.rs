@@ -138,11 +138,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok(p)
     }
 
-    pub fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<(), Error> {
-        self.drive_in(coroutine, mode, value, false)
-    }
-
-    fn drive_in(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>, safe: bool) -> Result<(), Error> {
+    fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>, safe: bool) -> Result<(), Error> {
         let (promise, async_generator) = match &coroutine.borrow().kind {
             ObjectKind::Coroutine(c) => (c.promise, c.requests.is_some()),
             _ => (None, false),
@@ -173,6 +169,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// The body may run now, and be collected in: the caller must not use what it holds afterwards.
     pub fn async_generator_enqueue(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let promise = self.new_promise();
         let idle = {
@@ -183,7 +180,13 @@ impl<'scope> Scope<'scope, '_> {
             q.len() == 1
         };
         if idle {
-            self.drive_async_generator_in(coroutine, mode, value, false)?;
+            let mark = self.handles.len();
+            self.handles.push(promise.into());
+            let driven = self.drive_async_generator_in(coroutine, mode, value, true);
+            let held = self.handles[mark].as_object();
+            self.handles.truncate(mark);
+            driven?;
+            return Ok(held.expect("a promise"));
         }
         Ok(promise)
     }
@@ -246,7 +249,7 @@ impl<'scope> Scope<'scope, '_> {
 
     fn run_job_in(&mut self, job: Job<'scope>, safe: bool) -> Result<(), Error> {
         match job {
-            Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive_in(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value, safe),
+            Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value, safe),
             Job::Reaction { reaction: Reaction::Host { hook }, value, rejected } => match hook.0.try_borrow_mut().and_then(|mut h| h.take()) {
                 Some(reaction) => (reaction.0)(self, value, rejected),
                 None => Ok(()),
