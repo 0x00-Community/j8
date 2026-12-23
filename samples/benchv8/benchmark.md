@@ -18,6 +18,8 @@ cargo run --release -- --runs 10        # runs per benchmark, the shortest is ke
 
 ## Results
 
+These are the results of j8 0.5.1 (`8899f14`), not of the current version; the README has the means of that.
+
 j8 runs with its JIT (`j8::jit::Jit`; `J8_NOJIT=1` runs the interpreter only), built from j8 `8899f14` with nightly
 (explicit tail calls in the interpreter) as a path dependency. `--runs 10`, pinned to the performance cores
 (`taskset -c 0-3`). The load average was 6–8 (other builds running), so rows of a few milliseconds move by about ±10 %.

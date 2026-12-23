@@ -30,9 +30,11 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| test262 基线 | **43,983** 条通过, 解释器与 JIT 都跑, 不许回归 |
-| 对 V8 jitless | 耗时 **0.4×** (11 个基准几何平均) |
-| 对 V8 (带 JIT) | 耗时 **1.1×**, 见 [benchmark.md](samples/benchv8/benchmark.md) |
+| test262 基线 | **45,316** 条通过, 解释器与 JIT 都跑, 不许回归 |
+| 对 V8 jitless | 不开 JIT, 耗时 **2.4×** |
+| 对 V8 (带 JIT) | 耗时 **3.0×** |
+
+耗时是 [samples/benchv8](samples/benchv8/benchmark.md) 里 11 个基准的几何平均, 每个取十次里最短的一次: j8 0.7.3 对 V8 152.2, x86-64 (Xeon Platinum 8269CY), 2026-12-23.
 
 ## 安装
 
@@ -65,8 +67,9 @@ isolate.enter(&cx, &executor, |scope| {
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
 
-## 0.7.2 已知问题
+## 0.7.3 已知问题
 
+- 带剩余参数 (`...rest`) 或用到 `arguments` 的函数不会整个编译, 比不用它们的慢很多.
 - 反复中途退出机器码的函数, 可能比解释器还慢.
 - 宿主回调里的 panic 若从编译后的代码调用, 会中止整个进程 ([EMBEDDING.md](EMBEDDING.md) 5.9).
 - 同一 agent 的第二个 realm 载入代码后, 该 isolate 的 JIT 关闭.

@@ -30,9 +30,11 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 | Check | Result |
 | --- | --- |
-| test262 baseline | **43,983** passing, interpreter and JIT, no regression allowed |
-| vs V8 jitless | **0.4×** the time (geometric mean over 11 benchmarks) |
-| vs V8 (with JIT) | **1.1×** the time, see [benchmark.md](samples/benchv8/benchmark.md) |
+| test262 baseline | **45,316** passing, interpreter and JIT, no regression allowed |
+| vs V8 jitless | **2.4×** the time, without the JIT |
+| vs V8 (with JIT) | **3.0×** the time |
+
+The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23.
 
 ## Install
 
@@ -65,8 +67,9 @@ isolate.enter(&cx, &executor, |scope| {
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
 
-## Known issues in 0.7.2
+## Known issues in 0.7.3
 
+- A function with a rest parameter (`...rest`), or one that uses `arguments`, is not compiled as a whole, and is much slower than one without.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.
 - A panic that leaves a callback of the host aborts the process when compiled code called it ([EMBEDDING.md](EMBEDDING.md), 5.9).
 - Once a second realm of an agent loads code, the JIT is off for that isolate.
