@@ -351,7 +351,7 @@ impl<'a, 'scope> Props<'a, 'scope> {
             return None;
         }
         // SAFETY: that is what `with_dict` left there
-        self.0.cells().store.get().map(|g| unsafe { crate::gc_from_raw::<GcCell<'scope, Dict<'scope>>>(g.as_ptr().cast()) }.get())
+        self.0.cells().store.get().map(|g| unsafe { g.cast::<GcCell<'scope, Dict<'scope>>>() }.get())
     }
 
     fn store(self) -> Option<Store<'scope>> {

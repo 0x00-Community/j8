@@ -142,8 +142,8 @@ unsafe impl Trace for Erased {
 }
 
 #[inline]
-pub(crate) fn erase<T>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
-    unsafe { gc_from_raw(g.as_ptr().cast()) }
+pub(crate) fn erase<T: Trace>(g: ScopeLocal<'_, T>) -> ScopeLocal<'_, Erased> {
+    unsafe { g.cast() }
 }
 
 #[derive(Default)]

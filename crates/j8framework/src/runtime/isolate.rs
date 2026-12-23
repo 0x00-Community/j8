@@ -23,7 +23,7 @@ pub struct Shares<'i> {
 
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 impl<'i> Shares<'i> {
-    pub fn share<'scope, T>(&mut self, mc: &Mutation<'scope>, gc: ScopeLocal<'scope, T>) -> u64 {
+    pub fn share<'scope, T: crate::Trace>(&mut self, mc: &Mutation<'scope>, gc: ScopeLocal<'scope, T>) -> u64 {
         let ticket = self.next;
         self.next += 1;
         self.pending.push((ticket, mc.stash::<ErasedBrand>(erase(gc))));

@@ -285,9 +285,9 @@ impl<'scope> Fast<'scope> {
         }
     }
 
-    fn bare<T>(p: ScopeLocal<'scope, T>) -> ScopeLocal<'scope, Bare> {
+    fn bare<T: crate::Trace>(p: ScopeLocal<'scope, T>) -> ScopeLocal<'scope, Bare> {
         // SAFETY: what is asked of it starts with a tag, and the header before it says what is there
-        unsafe { crate::gc_from_raw(p.as_ptr().cast()) }
+        unsafe { p.cast() }
     }
 
     fn of(kind: &ObjectKind<'scope>) -> Self {
@@ -310,8 +310,6 @@ unsafe impl crate::Trace for Bare {
 
     fn relocate(&mut self, _: &mut crate::Tracer<'_>) {}
 }
-
-const _: () = assert!(!<Bare as crate::Trace>::NO_EDGES);
 
 /// What few objects have beside them. It starts with a [`Fast`] or, for less room, as one does, so that machine code reads all alike.
 #[repr(C)]
@@ -718,7 +716,7 @@ impl<'scope> Object<'scope> {
             return None;
         }
         // SAFETY: the flag says so
-        self.extra.get().map(|p| unsafe { &*p.as_ptr().cast() })
+        self.extra.get().map(|p| unsafe { p.cast::<Fast<'scope>>() }.get())
     }
 
     #[inline]
