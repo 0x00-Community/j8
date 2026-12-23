@@ -496,7 +496,8 @@ impl Jit {
         let mut st = self.st.borrow_mut();
         match r {
             Compiled::Ready(addr) => {
-                st.entries.set(f, Target { code: addr, wraps_this: exe.jit_function(f).wraps_this() });
+                let function = exe.jit_function(f);
+                st.entries.set(f, Target { code: addr, wraps_this: function.wraps_this(), has_more: function.params() > formals });
                 st.count(a.mc);
                 self.installs.set(self.installs.get() + 1);
                 let stub = Self::stub(&mut st, f);

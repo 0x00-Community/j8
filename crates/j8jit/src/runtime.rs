@@ -217,13 +217,16 @@ sysv! {
 }
 
 /// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
-/// no code yet, it is no function, or a primitive receiver is to be wrapped.
+/// no code yet, it is no function, a primitive receiver is to be wrapped, or it is given arguments its code does not take.
 #[inline]
 fn compiled(ctx: &Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64; 5])> {
     let in_context = n > 4;
     // First, as a host's function goes no further
     let callee = if in_context { ctx.args[0] } else { a };
     let target = ctx.jit().native_code(unsafe { passed(callee) }.as_object()?.closure()?.func)?;
+    if n > 5 && target.has_more {
+        return None;
+    }
     let mut this = if in_context { ctx.args[1] } else { b };
     if target.wraps_this {
         match this {

@@ -8,7 +8,7 @@ use j8framework::FuncId;
 /// entered here is taken out before the code is left for good; code that something still runs stays where it is, as no code is ever freed.
 #[derive(Default)]
 pub struct Entries {
-    /// The address of the code, with [`Self::WRAPS_THIS`] for a sloppy function; 0 while a call has to ask the interpreter.
+    /// The address of the code, with the bits below; 0 while a call has to ask the interpreter.
     table: Vec<usize>,
 }
 
@@ -17,15 +17,18 @@ pub struct Target {
     pub code: usize,
     /// The function finds the global object for an undefined receiver, and an object for a primitive one.
     pub wraps_this: bool,
+    /// The function has more parameters than its code takes: it finds `undefined` in the others, so that only a call that leaves them out can enter it.
+    pub has_more: bool,
 }
 
 impl Entries {
     /// Code starts at a multiple of 16.
     const WRAPS_THIS: usize = 1;
+    const HAS_MORE: usize = 2;
 
     pub fn get(&self, f: FuncId) -> Option<Target> {
         let word = self.table.get(f.0 as usize).copied().filter(|&w| w != 0)?;
-        Some(Target { code: word & !Self::WRAPS_THIS, wraps_this: word & Self::WRAPS_THIS != 0 })
+        Some(Target { code: word & !(Self::WRAPS_THIS | Self::HAS_MORE), wraps_this: word & Self::WRAPS_THIS != 0, has_more: word & Self::HAS_MORE != 0 })
     }
 
     pub fn set(&mut self, f: FuncId, target: Target) {
@@ -33,7 +36,7 @@ impl Entries {
         if self.table.len() <= i {
             self.table.resize(i + 1, 0);
         }
-        self.table[i] = target.code | if target.wraps_this { Self::WRAPS_THIS } else { 0 };
+        self.table[i] = target.code | if target.wraps_this { Self::WRAPS_THIS } else { 0 } | if target.has_more { Self::HAS_MORE } else { 0 };
     }
 
     /// What the table takes.
