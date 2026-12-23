@@ -569,5 +569,8 @@ fn a_thread_that_cannot_start_does_not_leave_the_scope_waiting() {
 fn more_threads_than_fit() {
     // One thread for the platform itself, or its pool would take all the room.
     let platform = DefaultPlatform::from(NonZeroUsize::MIN);
-    EventLoopSet::scope(&platform, NonZeroUsize::new(4000).expect("not zero"), |_| ());
+    // Stacks this large are what does not fit: it is a stack that fails, and what is left is enough for the C library, which aborts the process when it
+    // cannot note what a thread is to drop.
+    let stack = NonZeroUsize::new(64 << 20).expect("not zero");
+    EventLoopSet::scope_with_stack(&platform, NonZeroUsize::new(200).expect("not zero"), stack, |_| ());
 }
