@@ -145,6 +145,104 @@ const SHARED: [(&str, &str); 11] = [
     ("two objects stay two", "let o = { a: i }, q = { a: i }; const get = () => o; if (i & 1) o.b = 1; else q.b = 1; kept = [o, q]; q.a = -1; return o !== q && get().a === i"),
 ];
 
+/// Objects not allocated yet that a loop gives to other variables, and two that stay two.
+const ROUNDS: [(&str, &str); 28] = [
+    ("one gets the other", "let p = { a: 1 }, q = { a: 1 }; for (let k = 0; ; k++) { if (k >= (i & 3)) break; p = q; } kept = [p, q]; return (p === q) === (i & 3) > 0"),
+    ("and is changed through it", "let p = { a: 1 }, q = { a: 1 }; for (let k = 0; ; k++) { if (k >= (i & 3)) break; p = q; } q.a = 9; kept = [p, q]; return p.a === (i & 3 ? 9 : 1)"),
+    ("and is changed in the loop", "let p = { a: 0 }, q = { a: 0 }; for (let k = 0; k < (i & 3); k++) { p = q; p.a++; } kept = [p, q]; return q.a === (i & 3) && (p === q) === (i & 3) > 0"),
+    ("in one of the rounds", "let p = { a: 1 }, q = { a: 1 }; for (let k = 0; k < 3; k++) if (k === (i & 3)) p = q; kept = [p, q]; return (p === q) === (i & 3) < 3"),
+    (
+        "they change places",
+        "let p = { a: 1 }, q = { a: 2 }; const was = p; for (let k = 0; k < (i & 3); k++) { const t = p; p = q; q = t; } kept = [p, q]; return p !== q && (p === was) === ((i & 1) === 0) && p.a + q.a === 3 && p.a === 1 + (i & 1)",
+    ),
+    (
+        "three change places",
+        "let p = { a: 0 }, q = { a: 1 }, r = { a: 2 }; for (let k = 0; k < (i & 3); k++) { const t = p; p = q; q = r; r = t; } kept = [p, q, r]; return p !== q && q !== r && p !== r && p.a === (i & 3) % 3 && q.a === ((i & 3) + 1) % 3",
+    ),
+    (
+        "three become one after the other",
+        "let p = { a: 0 }, q = { a: 0 }, r = { a: 0 }; for (let k = 0; k < (i & 3); k++) { p = q; q = r; } r.a = 5; kept = [p, q, r]; return (q === r) === (i & 3) > 0 && (p === r) === (i & 3) > 1 && p.a === ((i & 3) > 1 ? 5 : 0)",
+    ),
+    (
+        "they have each other",
+        "let p = { a: null }, q = { a: null }; p.a = q; q.a = p; for (let k = 0; k < (i & 3); k++) p = q; kept = [p, q]; return i & 3 ? p === q && p.a !== q && p.a.a === q : p !== q && p.a === q && q.a === p",
+    ),
+    (
+        "another has one of them",
+        "const p = { a: 1 }, q = { a: 1 }, r = { b: p }; for (let k = 0; k < (i & 3); k++) r.b = q; q.a = 7; kept = [p, q, r]; return (r.b === q) === (i & 3) > 0 && r.b.a === (i & 3 ? 7 : 1) && p.a === 1",
+    ),
+    (
+        "a closure has one",
+        "let p = { a: 1 }; const q = { a: 1 }, get = () => p; for (let k = 0; k < (i & 3); k++) p = q; q.a = 7; kept = [q, get]; return (get() === q) === (i & 3) > 0 && get().a === (i & 3 ? 7 : 1)",
+    ),
+    (
+        "a closure has both",
+        "let p = { a: 1 }, q = { a: 1 }; const get = () => p, other = () => q; for (let k = 0; k < (i & 3); k++) p = q; q.a = 7; kept = [get, other]; return (get() === other()) === (i & 3) > 0 && get().a === (i & 3 ? 7 : 1)",
+    ),
+    (
+        "a loop in a loop",
+        "let p = { a: 1 }, q = { a: 1 }, n = 0; for (let j = 0; j < (i & 3); j++) { p = q; for (let k = 0; k < 3; k++) { p.a = ++n; } } kept = [p, q]; return (p === q) === (i & 3) > 0 && q.a === ((i & 3) * 3 || 1)",
+    ),
+    ("in the inner loop", "let p = { a: 1 }, q = { a: 1 }; for (let j = 0; j < 2; j++) for (let k = 0; k < (i & 3); k++) p = q; q.a = 7; kept = [p, q]; return p.a === (i & 3 ? 7 : 1)"),
+    (
+        "left on the way",
+        "let p = { a: 1 }, q = { a: 1 }; for (let k = 0; k < 3; k++) { if (k === (i & 3)) break; p = q; if (k === 2) break; p.a = k; } q.a = 7; kept = [p, q]; return (p === q) === (i & 3) > 0 && p.a === (i & 3 ? 7 : 1)",
+    ),
+    (
+        "left by an exception",
+        "let p = { a: 1 }, q = { a: 1 }; try { for (let k = 0; ; k++) { if (k >= (i & 3)) throw k; p = q; } } catch (e) { q.a = 7; kept = [p, q]; return e === (i & 3) && p.a === (i & 3 ? 7 : 1); }",
+    ),
+    (
+        "entered on the way",
+        "let p = { a: 1 }, q = { a: 1 }; for (let k = 0; k < 120; k++) if (k === 100 + (i & 3) * 10) p = q; q.a = 7; kept = [p, q]; return (p === q) === (i & 3) < 2 && p.a === ((i & 3) < 2 ? 7 : 1)",
+    ),
+    (
+        "a new one for both in each round",
+        "let p = { a: 0 }, q = { a: 0 }; for (let k = 0; k < (i & 3); k++) p = q = { a: k }; q.a = 7; kept = [p, q]; return (p === q) === (i & 3) > 0 && p.a === (i & 3 ? 7 : 0)",
+    ),
+    (
+        "a new one for each in each round",
+        "let p = { a: 0 }, q = p; for (let k = 0; k < (i & 3); k++) { p = { a: k }; q = { a: k }; } q.a = 7; kept = [p, q]; return (p === q) === ((i & 3) === 0) && p.a === (i & 3 ? (i & 3) - 1 : 7)",
+    ),
+    (
+        "the one from the round before",
+        "let p = { a: -1 }, q = { a: -2 }; for (let k = 0; k < (i & 3); k++) { p = q; q = { a: k }; } kept = [p, q]; return p !== q && q.a === ((i & 3) || -1) - 1 && p.a === [-1, -2, 0, 1][i & 3]",
+    ),
+    (
+        "one that is there already gets one that is not",
+        "let r = { a: 0 }; kept = r; const p = { a: 1 }; for (let k = 0; k < (i & 3); k++) r = p; const same = r === p; p.a = 7; return same === (i & 3) > 0 && r.a === (i & 3 ? 7 : 0)",
+    ),
+    (
+        "one from outside gets it",
+        "let r = seen(() => ({ a: 0 })); const p = { a: 1 }; for (let k = 0; k < (i & 3); k++) { r = p; r.a++; } const same = r === p; p.a += 7; return same === (i & 3) > 0 && r.a === (i & 3 ? 8 + (i & 3) : 0)",
+    ),
+    (
+        "a property of one that is there gets it",
+        "const h = { r: null }; kept = h; const p = { a: 1 }; for (let k = 0; k < (i & 3); k++) h.r = p; const same = h.r === p; p.a = 7; return same === (i & 3) > 0 && (i & 3 ? h.r.a === 7 : h.r === null)",
+    ),
+    (
+        "a variable of a closure that is there gets it",
+        "let r = { a: 0 }; const get = () => r; kept = get; seen(get); const p = { a: 1 }; for (let k = 0; k < (i & 3); k++) r = p; const same = get() === p; p.a = 7; return same === (i & 3) > 0 && get().a === (i & 3 ? 7 : 0)",
+    ),
+    (
+        "it gets it before there is a new one",
+        "let r = { a: -1 }, p = { a: 5 }; kept = r; for (let k = 0; k < (i & 3); k++) { r = p; p = { a: k }; } const same = r === p; p.a = 7; return !same && r.a === [-1, 5, 0, 1][i & 3]",
+    ),
+    (
+        "two variables of closures get to have one",
+        "let p = { a: 1, b: null }; const o = { a: 1 }; let q = o; const get = () => q, other = () => p; for (let k = 0; k < (i & 3); k++) p = q; q.a = 7; kept = [get, other]; return (get() === other()) === (i & 3) > 0 && other().a === (i & 3 ? 7 : 1)",
+    ),
+    (
+        "and one of each round",
+        "let o = { a: 1 }, p = { a: 1 }; const get = () => o, other = () => p; for (let k = 0; k < (i & 3); k++) { p = { a: k }; o = p; } o.a = 7; kept = [get, other]; return (get() === other()) === (i & 3) > 0 && p.a === (i & 3 ? 7 : 1)",
+    ),
+    (
+        "variables of closures change places",
+        "let o = { a: 1 }, p = { a: 2, b: null }; const get = () => o, other = () => p; for (let k = 0; k < (i & 3); k++) { const t = o; o = p; p = t; } kept = [get, other]; return o !== p && get().a === 1 + (i & 1) && other().a === 2 - (i & 1)",
+    ),
+    ("two stay two", "const p = { a: 0 }, q = { a: 0 }; for (let k = 0; k < (i & 3); k++) { p.a++; q.a += 2; } kept = [p, q]; return p !== q && p.a === (i & 3) && q.a === (i & 3) * 2"),
+];
+
 /// Ways out of a loop that changes a variable a closure has, which was read before the loop.
 const LEAVES: [(&str, &str); 11] = [
     ("break", "let n = 0; const get = () => n; seen(get); const was = n; for (let k = 0; ; k++) { if (k >= 3) break; n = n + 1; } return get() === 3 && was === 0"),
@@ -234,6 +332,11 @@ fn objects_in_a_circle_are_made() {
 #[test]
 fn one_object_stays_one_where_paths_meet() {
     check(SHARED.into_iter().map(|(what, body)| (what, body, RIGHT)));
+}
+
+#[test]
+fn one_object_stays_one_around_a_loop() {
+    check(ROUNDS.into_iter().map(|(what, body)| (what, body, RIGHT)));
 }
 
 #[test]

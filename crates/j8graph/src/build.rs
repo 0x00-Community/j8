@@ -193,8 +193,8 @@ struct Carried {
     mem: Vec<(V, u32)>,
     /// The objects that stay virtual around the loop, by the header's id.
     objs: Vec<V>,
-    /// The back edge's objects that stay virtual in a context slot.
-    kept: Vec<V>,
+    /// The context slots whose object stays virtual, by the back edge's context. Another slot may have the same object, and takes it.
+    kept: Vec<(V, u32)>,
 }
 
 pub(super) struct Act<'e> {
@@ -724,7 +724,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     fn materialize_carried(&mut self, st: &mut St, h: &Carried, map: &[(V, V)], b: B) -> bool {
         loop {
             let mut into: Vec<V> = h.regs.iter().map(|&i| st.r[i]).collect();
-            into.extend(st.heap.mem.iter().filter(|m| m.dirty || h.mem.contains(&(m.ctx, m.idx))).map(|m| m.val).filter(|v| !h.kept.contains(v)));
+            into.extend(st.heap.mem.iter().filter(|m| (m.dirty || h.mem.contains(&(m.ctx, m.idx))) && !h.kept.contains(&(m.ctx, m.idx))).map(|m| m.val));
             for (_, y) in map.iter().filter(|(x, _)| h.objs.contains(x)) {
                 if let Some(o) = Self::vobj(st, *y) {
                     into.push(o.proto);
@@ -1219,6 +1219,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
+    /// Notes that the header's virtual object `h` is `b` on the back edge. False when either has another partner already: two objects that a round
+    /// makes one, or one that it makes two, can't be carried around the loop apart.
+    fn pair(map: &mut Vec<(V, V)>, h: V, b: V) -> bool {
+        match map.iter().find(|(x, y)| *x == h || *y == b) {
+            Some(known) => *known == (h, b),
+            None => {
+                map.push((h, b));
+                true
+            }
+        }
+    }
+
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {
         let Some(h) = act.headers.get(&(ri, tb)) else {
             if self.log {
@@ -1250,14 +1262,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             let hvirt = Self::vobj(&hst, hv).cloned();
             match hvirt {
                 Some(ho) => match Self::vobj(&st, bv) {
-                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
-                        Some((_, y)) if *y != bv => {
-                            self.widen.real.insert(key(k));
-                            fail = true;
-                        }
-                        Some(_) => {}
-                        None => map.push((hv, bv)),
-                    },
+                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() && Self::pair(&mut map, hv, bv) => {}
                     _ => {
                         self.widen.real.insert(key(k));
                         fail = true;
@@ -1281,14 +1286,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
             let bv = st.heap.mem.iter().find(|m| m.ctx == cb(hm.ctx) && m.idx == hm.idx).map(|m| m.val);
             match bv.and_then(|bv| Self::vobj(&st, bv).map(|bo| (bv, bo.clone()))) {
-                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
-                    Some((_, y)) if *y != bv => {
-                        self.widen.real.insert(key(Key::Mem(mi)));
-                        fail = true;
-                    }
-                    Some(_) => {}
-                    None => map.push((hm.val, bv)),
-                },
+                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() && Self::pair(&mut map, hm.val, bv) => {}
                 _ => {
                     self.widen.real.insert(key(Key::Mem(mi)));
                     fail = true;
@@ -1374,7 +1372,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.restart = true;
             return;
         }
-        let kept = hst.heap.mem.iter().filter(|m| Self::is_virtual(&hst, m.val)).filter_map(|m| map.iter().find(|(x, _)| *x == m.val).map(|(_, y)| *y)).collect();
+        let kept = hst.heap.mem.iter().filter(|m| Self::is_virtual(&hst, m.val)).map(|m| (cb(m.ctx), m.idx)).collect();
         let regs = slots.iter().filter_map(|(k, _)| if let Key::Reg(i) = k { Some(*i) } else { None }).collect();
         let carried = Carried { regs, mem: h.mem.iter().map(|(c, i, _)| (cb(*c), *i)).collect(), objs: h.objs.iter().map(|(id, _)| *id).collect(), kept };
         if !self.materialize_carried(&mut st, &carried, &map, b) {
