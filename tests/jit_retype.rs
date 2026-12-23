@@ -45,7 +45,8 @@ fn counts(test: &str, rounds: &[(&str, &str)]) -> Vec<(usize, usize)> {
     let out = Command::new(me).args(["--exact", test, "--nocapture"]).env(CASE, "1").env("J8_JIT_LOG", "1").output().expect("it runs");
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
-    let count = |round: &str, what: &str| round.lines().filter(|l| l.contains(what) && !l.contains("(Poll,")).count();
+    // Leaving for the host's turn or at a loop's end is no guess.
+    let count = |round: &str, what: &str| round.lines().filter(|l| l.contains(what) && !l.contains("(Poll,") && !l.contains("(Left,")).count();
     log.split(ROUND).skip(1).map(|round| (count(round, "j8jit: compile"), count(round, "j8jit: deopt"))).collect()
 }
 
@@ -55,6 +56,7 @@ fn types_that_change_are_learnt_at_once() {
     let [_, changed, after] = counts("types_that_change_are_learnt_at_once", &rounds)[..] else { panic!("three rounds") };
     // `f`, the loop it is inlined in, and `run`, each of them once
     assert!(changed.0 <= 3, "compiled {} times", changed.0);
+    assert!(changed.1 >= 1, "the guess that was wrong is counted");
     assert_eq!(after.1, 0, "it goes on in machine code");
 }
 
@@ -64,6 +66,7 @@ fn numbers_that_become_strings_are_learnt_at_once() {
     let [_, changed, after] = counts("numbers_that_become_strings_are_learnt_at_once", &rounds)[..] else { panic!("three rounds") };
     // `f`, the loop it is inlined in, and `run`, each of them once
     assert!(changed.0 <= 3, "compiled {} times", changed.0);
+    assert!(changed.1 >= 1, "the guess that was wrong is counted");
     assert_eq!(after.1, 0, "it goes on in machine code");
 }
 

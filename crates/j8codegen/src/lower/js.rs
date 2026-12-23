@@ -663,6 +663,10 @@ impl<'g, 'c> Lower<'g, 'c> {
                 let exit = self.exit(*fs, Reason::Always);
                 self.unit.br(exit, Vec::new());
             }
+            Op::Leave(fs) => {
+                let exit = self.exit(*fs, Reason::Left);
+                self.unit.br(exit, Vec::new());
+            }
             _ => return Err(format!("v{v} has no lowering")),
         }
         Ok(())

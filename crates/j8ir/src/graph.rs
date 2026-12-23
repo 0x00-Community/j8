@@ -217,6 +217,8 @@ pub enum Op {
     Branch(V, B, B),
     Return(V, u32),
     Deopt(Fs),
+    /// The loop the code was entered at is over; the interpreter goes on after it.
+    Leave(Fs),
     /// These bits, as a value of the instruction's type.
     Bits(u64),
     /// The same bits as the instruction's type: the low ones when it is narrower, zero-extended when it is wider.
@@ -238,7 +240,7 @@ pub enum Op {
 
 impl Op {
     pub fn is_terminator(&self) -> bool {
-        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_) | Op::Exit(_))
+        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(..) | Op::Deopt(_) | Op::Leave(_) | Op::Exit(_))
     }
 
     pub fn inputs(&self, out: &mut Vec<V>) {
@@ -258,6 +260,7 @@ impl Op {
             | Op::Global(..)
             | Op::Jump(_)
             | Op::Deopt(_)
+            | Op::Leave(_)
             | Op::Bits(_)
             | Op::File(_) => {}
             Op::Phi(v) => out.extend_from_slice(v),
@@ -324,6 +327,7 @@ impl Op {
             | Op::Global(..)
             | Op::Jump(_)
             | Op::Deopt(_)
+            | Op::Leave(_)
             | Op::Bits(_)
             | Op::File(_) => {}
             Op::Phi(v) => v.iter_mut().for_each(|x| *x = f(*x)),
@@ -409,7 +413,8 @@ impl Op {
             | Op::Poll(fs)
             | Op::Enter(fs)
             | Op::Global(_, _, fs)
-            | Op::Deopt(fs) => Some(*fs),
+            | Op::Deopt(fs)
+            | Op::Leave(fs) => Some(*fs),
             _ => None,
         }
     }
@@ -625,6 +630,7 @@ impl Graph {
                     Op::Enter(_) => "Enter",
                     Op::Return(..) => "Return",
                     Op::Deopt(_) => "Deopt",
+                    Op::Leave(_) => "Leave",
                     Op::Callee => "Callee",
                     Op::Cast(_) => "Cast",
                     Op::Select(..) => "Select",

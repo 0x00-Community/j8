@@ -451,7 +451,7 @@ impl<'e, 'p> Builder<'e, 'p> {
                 match self.kind {
                     Kind::Osr(j) => {
                         let (h, _) = cfg.loop_at(j).ok_or(Reject::Unsupported)?;
-                        regions = Self::osr_regions(&cfg, h, f.len().saturating_sub(1));
+                        regions = Self::osr_regions(&cfg, h);
                         start_pc = h;
                     }
                     _ => {
@@ -496,7 +496,9 @@ impl<'e, 'p> Builder<'e, 'p> {
         from
     }
 
-    fn osr_regions(cfg: &Cfg, h: usize, last: usize) -> Vec<Region> {
+    /// The loop at `h` and those around it. What comes after them is left to the interpreter: it runs once, and a function it calls that is not
+    /// compiled would run in an execution inside this code, which can neither pause nor collect.
+    fn osr_regions(cfg: &Cfg, h: usize) -> Vec<Region> {
         let loops = cfg.enclosing(h);
         let mut out = Vec::new();
         let mut prev_end = None;
@@ -507,11 +509,6 @@ impl<'e, 'p> Builder<'e, 'p> {
             }
             out.push(Region { start: lh, end: lj, peel: None });
             prev_end = Some(lj);
-        }
-        if let Some(e) = prev_end
-            && e < last
-        {
-            out.push(Region { start: e + 1, end: last, peel: None });
         }
         out
     }
@@ -1194,7 +1191,8 @@ impl<'e, 'p> Builder<'e, 'p> {
                         return;
                     }
                     let fs = self.state(act, &st, t);
-                    self.emit_exit(b, fs);
+                    self.emit(Op::Leave(fs), Rep::None);
+                    self.cur = None;
                     return;
                 }
             }
@@ -1212,11 +1210,6 @@ impl<'e, 'p> Builder<'e, 'p> {
         {
             self.g.blocks[b as usize].insts.pop();
         }
-    }
-
-    fn emit_exit(&mut self, _b: B, fs: Fs) {
-        self.emit(Op::Deopt(fs), Rep::None);
-        self.cur = None;
     }
 
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {

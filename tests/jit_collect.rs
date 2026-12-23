@@ -73,6 +73,11 @@ const SECTION: &str = "class Bytes {
 const SECTION_ENV: &str = "J8_TEST_SECTION";
 const BUILDER: &str = include_str!("wasm-jsapi/wasm-module-builder.js");
 const NUMBERS: &str = "var out = new Binary; for (let i = 0; i < 150000; i++) out.emit_u32v(i);";
+/// A hot loop, and then a function that runs long at its first call.
+const TAIL: &str = "function one(i) { return i & 1; }
+    function tail(n) { let sum = 0; for (let i = 0; i < n; i++) sum += i % 3; return sum; }
+    var odd = 0; for (let i = 0; i < 100000; i++) odd += one(i);
+    if (odd !== 50000 || tail(1200000) !== 1200000) throw new Error('wrong sum');";
 
 fn with_loop<R>(jit: bool, limit: usize, f: impl FnOnce(&EventLoop<'_>) -> R) -> R {
     let platform = DefaultPlatform::default();
@@ -153,6 +158,13 @@ fn a_loop_of_calls_gives_the_host_its_turn() {
     let (interpreted, compiled) = (turns(&text, None), turns(&text, Some(64)));
     assert!(interpreted > 50, "the script is too short to tell: {interpreted} turns");
     assert!(compiled * 2 >= interpreted, "{compiled} turns with machine code, {interpreted} without");
+}
+
+#[test]
+fn what_comes_after_a_hot_loop_gives_the_host_its_turn() {
+    let (interpreted, compiled) = (turns(TAIL, None), turns(TAIL, Some(64)));
+    assert!(interpreted > 50, "the script is too short to tell: {interpreted} turns");
+    assert!(compiled * 4 >= interpreted, "{compiled} turns with machine code, {interpreted} without");
 }
 
 #[test]

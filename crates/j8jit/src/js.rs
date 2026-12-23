@@ -381,9 +381,8 @@ impl Jit {
             Reason::Number | Reason::Shape => HINT_GENERIC,
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
             Reason::Poll | Reason::Throw | Reason::Hole | Reason::Depth => return,
-            Reason::Always => {
+            Reason::Always | Reason::Left => {
                 if let Kind::Osr(at) = d.kind {
-                    // The loop's end is such an exit too.
                     let mut st = self.st.borrow_mut();
                     let n = &mut Self::func(&mut st, d.root).loops.entry(at).or_default().idle;
                     *n = if progress { 0 } else { *n + 1 };
