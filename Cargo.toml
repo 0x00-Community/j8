@@ -467,6 +467,11 @@ path = "tests/object_parts.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "exotic_keys"
+path = "tests/exotic_keys.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "gc_generators"
 path = "tests/gc_generators.rs"
 required-features = ["jit"]

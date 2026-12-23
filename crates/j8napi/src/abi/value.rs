@@ -41,7 +41,7 @@ impl Env<'_> {
             ValueKind::String(_) => ValueType::String,
             ValueKind::Symbol(_) => ValueType::Symbol,
             ValueKind::BigInt(_) => ValueType::Bigint,
-            ValueKind::Object(o) if o.borrow().kind.is_callable() => ValueType::Function,
+            ValueKind::Object(o) if o.is_callable() => ValueType::Function,
             ValueKind::Object(o) if Self::holds::<crate::abi::object::External>(o) => ValueType::External,
             ValueKind::Object(_) => ValueType::Object,
         }

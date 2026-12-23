@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use crate::{ElementKind, Error, ErrorKind, JsObject, Key, ObjectKind, Scope, Value, ViewData};
+use crate::{ElementKind, Error, ErrorKind, JsObject, ObjectKind, Scope, Value, ViewData};
 
 const TWO_32: f64 = 4_294_967_296.0;
 
@@ -164,7 +164,7 @@ impl ElementKind {
     }
 }
 
-pub(crate) fn canonical_numeric(key: &str) -> Option<f64> {
+pub(super) fn canonical_numeric(key: &str) -> Option<f64> {
     if key == "-0" {
         return Some(-0.0);
     }
@@ -220,6 +220,9 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn typed_array(o: JsObject<'scope>) -> Option<(ElementKind, ViewData<'scope>)> {
+        if o.is_plain() {
+            return None;
+        }
         match o.borrow().kind {
             ObjectKind::TypedArray(k, v) => Some((k, v)),
             _ => None,
@@ -310,15 +313,7 @@ impl<'scope> Scope<'scope, '_> {
         Self::typed_array(o).is_some_and(|(_, view)| Self::buffer_is_immutable(view.buffer))
     }
 
-    pub(crate) fn typed_numeric(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<f64> {
-        let Key::Str(k) = key else { return None };
-        if o.is_plain() || !matches!(o.borrow().kind, ObjectKind::TypedArray(..)) {
-            return None;
-        }
-        canonical_numeric(k)
-    }
-
-    pub(crate) fn typed_has(o: JsObject<'scope>, i: f64) -> bool {
-        Self::valid_index(o, i).is_some()
+    pub(super) fn view_has(kind: ElementKind, view: &ViewData<'scope>, i: f64) -> bool {
+        Self::buffer_len(view.buffer).and_then(|len| Self::index_in(view, kind.size(), len, i)).is_some()
     }
 }

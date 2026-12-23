@@ -2,7 +2,21 @@ use crate::ValueKind;
 use alloc::vec::Vec;
 
 use super::property::validate;
-use crate::{Descriptor, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use super::typed::canonical_numeric;
+use crate::{Descriptor, ElementKind, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, ProxyData, ResolvedBinding, Scope, Slot, Value, ViewData};
+
+/// Who answers for a key of an object, where that is not the properties it has.
+pub(super) enum Exotic<'k, 'scope> {
+    No,
+    /// The target and the handler
+    Proxy(JsObject<'scope>, JsObject<'scope>),
+    /// A numeric key of a typed array, whether or not there is such an element
+    Element(ElementKind, ViewData<'scope>, f64),
+    /// A string key of a module namespace, and the export of that name
+    Export(&'k str, Option<ResolvedBinding<'scope>>),
+    /// A symbol key of a module namespace, which is a property that cannot be written
+    NamespaceSymbol,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
@@ -47,12 +61,35 @@ impl<'scope> Scope<'scope, '_> {
             return None;
         }
         match o.borrow().kind {
-            ObjectKind::Proxy(p) => Some(match (p.target, p.handler) {
-                (Some(t), Some(h)) => Ok((t, h)),
-                _ => Err(self.throw(ErrorKind::Type, "Cannot perform operation on a revoked proxy")),
-            }),
+            ObjectKind::Proxy(p) => Some(self.proxy_ends(p)),
             _ => None,
         }
+    }
+
+    fn proxy_ends(&self, p: ProxyData<'scope>) -> Result<(JsObject<'scope>, JsObject<'scope>), Error> {
+        match (p.target, p.handler) {
+            (Some(t), Some(h)) => Ok((t, h)),
+            _ => Err(self.throw(ErrorKind::Type, "Cannot perform operation on a revoked proxy")),
+        }
+    }
+
+    /// Asks once what each operation on a property has to know first.
+    #[inline]
+    pub(super) fn exotic<'k>(&self, o: JsObject<'scope>, key: Key<'k, 'scope>) -> Result<Exotic<'k, 'scope>, Error> {
+        if o.is_plain() { Ok(Exotic::No) } else { self.exotic_kind(o, key) }
+    }
+
+    fn exotic_kind<'k>(&self, o: JsObject<'scope>, key: Key<'k, 'scope>) -> Result<Exotic<'k, 'scope>, Error> {
+        Ok(match (&o.borrow().kind, key) {
+            (&ObjectKind::Proxy(p), _) => {
+                let (t, h) = self.proxy_ends(p)?;
+                Exotic::Proxy(t, h)
+            }
+            (&ObjectKind::TypedArray(kind, view), Key::Str(k)) => canonical_numeric(k).map_or(Exotic::No, |i| Exotic::Element(kind, view, i)),
+            (ObjectKind::ModuleNamespace(exports), Key::Str(k)) => Exotic::Export(k, exports.iter().find(|(n, _)| ***n == *k).map(|&(_, b)| b)),
+            (ObjectKind::ModuleNamespace(_), Key::Sym(_)) => Exotic::NamespaceSymbol,
+            _ => Exotic::No,
+        })
     }
 
     fn trap(&mut self, handler: JsObject<'scope>, trap: Trap) -> Result<Option<Value<'scope>>, Error> {
