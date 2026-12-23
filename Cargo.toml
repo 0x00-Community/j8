@@ -275,6 +275,11 @@ path = "tests/jit_retype.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "wasm_wrap"
+path = "tests/wasm_wrap.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "string_fast"
 path = "tests/string_fast.rs"
 
@@ -331,7 +336,7 @@ j8jit = { version = "=0.7.1", path = "crates/j8jit" }
 j8ir = { version = "=0.7.1", path = "crates/j8ir" }
 j8graph = { version = "=0.7.1", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.1", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.23", default-features = false }
+mliruno = { version = "=0.3.24", default-features = false }
 libc = "0.2"
 region = "3"
 clear-cache = "0.1"
