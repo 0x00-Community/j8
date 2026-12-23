@@ -98,6 +98,23 @@ const PATHS: [(&str, &str, &str); 16] = [
     ),
 ];
 
+/// Objects of a function of `i` that have each other, and some that don't; each function returns whether they are right.
+const CIRCLES: [(&str, &str); 10] = [
+    ("two objects that have each other", "const a = {}, b = { a }; a.b = b; kept = b; return kept.a.b === b && kept.a === a"),
+    ("one that has itself", "const o = { x: i }; o.o = o; kept = o; return kept.o.o === o && o.o.x === i"),
+    ("three in a circle", "const a = { x: i }, b = { a }, c = { b }; a.c = c; kept = a; return kept.c.b.a === a && a.c === c && c.b.a.x === i"),
+    ("a circle closed by changing a property", "const a = { n: 0 }, b = { a }; a.n = b; kept = b; return b.a.n === b && a.n.a === a"),
+    ("a circle closed on one path", "const a = {}, b = { a }; if (i & 1) a.b = b; kept = b; return b.a.b === (i & 1 ? b : undefined) && b.a === a"),
+    ("a circle through an array", "const o = {}; o.all = [o]; kept = o; return kept.all[0] === o"),
+    ("a circle through a closure", "const o = {}; o.me = () => o; kept = o; return kept.me() === o"),
+    ("a circle in a loop", "let o = { k: -1 }; o.o = o; for (let k = 0; k < 3; k++) { const p = { k, o }; o.o = p; o = p; } kept = o; return o.k === 2 && o.o.k === 1 && o.o.o === o"),
+    ("a chain and no circle", "const a = {}, b = { a }, c = { b }; b.x = a; kept = c; return c.b.a === a && c.b.x === a && Object.keys(a).length === 0"),
+    ("the same twice and no circle", "const a = { x: i }, b = { a }; b.c = a; kept = b; return b.a === b.c && b.a.x === i"),
+];
+
+/// What a function that returns whether it is right gives.
+const RIGHT: &str = "true true true true true true true true";
+
 /// Has the functions of `i` whose bodies are in `cases`, with what is wanted for 0 to 3 and 396 to 399, called 400 times interpreted and compiled.
 fn check<'c>(cases: impl Iterator<Item = (&'c str, &'c str, &'c str)> + Clone) {
     let platform = DefaultPlatform::default();
@@ -126,4 +143,9 @@ fn check<'c>(cases: impl Iterator<Item = (&'c str, &'c str, &'c str)> + Clone) {
 #[test]
 fn an_object_keeps_what_it_got_on_the_path_taken() {
     check(PATHS.into_iter());
+}
+
+#[test]
+fn objects_in_a_circle_are_made() {
+    check(CIRCLES.into_iter().map(|(what, body)| (what, body, RIGHT)));
 }

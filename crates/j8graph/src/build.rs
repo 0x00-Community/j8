@@ -674,6 +674,12 @@ impl<'e, 'p> Builder<'e, 'p> {
         true
     }
 
+    /// Whether `v` is the object `id` or a virtual one that has it somewhere: in a property of `id` it would close a circle, which can't be
+    /// allocated one object after another.
+    fn holds(st: &St, v: V, id: V) -> bool {
+        v == id || Self::vobj(st, v).is_some_and(|o| o.fields.iter().any(|&f| Self::holds(st, f, id)))
+    }
+
     /// Allocates the virtual objects that fields of an object virtual on every edge would bring into a phi: a phi takes
     /// values, and a virtual object has none. Whether there was one.
     fn materialize_joined_fields(&mut self, edges: &mut [(B, St)], header: bool) -> bool {
@@ -1988,6 +1994,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             && let Some(fb) = &fb
             && self.hint(act.id, pc) & HINT_GENERIC == 0
             && Self::same_shape(o.shape, fb.shape)
+            && !Self::holds(st, v, obj)
         {
             match &fb.to {
                 Some(to) if fb.slot == o.fields.len() => {
