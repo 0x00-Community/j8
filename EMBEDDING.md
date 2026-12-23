@@ -499,8 +499,17 @@ gone past the limit, not before:
 - At each safe point (after a turn or a slice) the isolate runs a full collection once the heap has grown by half the
   limit since the last one, then arms the limit again, so garbage left by earlier tasks does not count and a page whose
   live data stays large is not collected every turn. A safe point never terminates anything.
-- Only the GC heap counts: memory objects own outside it (`ArrayBuffer` bytes, host objects' `Vec`s) does not. Within
+- The bytes of `ArrayBuffer`s and WebAssembly memories count too; what host objects own (their `Vec`s) does not. Within
   one task garbage counts, because j8 collects only at safe points.
+- A buffer or memory that doesn't fit is refused, and JS goes on: `new ArrayBuffer`, `new WebAssembly.Memory`,
+  `Memory.prototype.grow` and instantiation throw a `RangeError`, and `memory.grow` in a module returns -1. The callback
+  above isn't asked. To give buffers and memories more room, set `EventLoop::set_heap_room(Some(callback))`, a
+  `Box<dyn FnMut(room, want) -> granted>`: from then on they are held to the room it grants, beside the limit, which is
+  for the objects. It is asked while code runs, and again with a smaller `want` when a collection left much room unused.
+- Nothing is collected during a call into WebAssembly, so there the limit is twice its value: past it the isolate is
+  terminated, and a WebAssembly array that would go past it is a trap. `terminate()` ends such a call as it ends JS.
+- Limit or not, a WebAssembly memory has at most 65,536 pages (4 GiB) with 32-bit addresses and 262,144 (16 GiB) with
+  64-bit ones; asking for more, or for more than the system has, fails in the same way.
 - The limit needs an event loop: it is enforced by interrupts. `Isolate::set_heap_limit` is the piece the event loop
   builds on; an isolate run without one only collects at safe points.
 
