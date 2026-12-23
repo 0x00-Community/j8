@@ -127,6 +127,16 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
         })()",
         "0|1,2|TypeError|3|1,2,0,0,0",
     ),
+    // `slice` and `set` between arrays of one kind copy bits, a signaling NaN too, in shared memory as elsewhere; between kinds they convert
+    (
+        "(() => { const make = (B, n) => new Float32Array(new B(n * 4)), out = []; \
+         const bits = (t) => [...new Uint32Array(t.buffer, t.byteOffset, t.length)].map((x) => x.toString(16)).join(); \
+         for (const B of [ArrayBuffer, SharedArrayBuffer]) { const f = make(B, 3); new Uint32Array(f.buffer).set([0x7f800001, 0xffbfffff, 0x3f800000]); \
+         out.push(bits(f.slice(0))); f.constructor = { [Symbol.species]: function (n) { return make(SharedArrayBuffer, n); } }; out.push(bits(f.slice(1))); \
+         const t = make(SharedArrayBuffer, 3); t.set(f); out.push(bits(t)); f.set(new Float32Array(f.buffer, 0, 2), 1); out.push(bits(f)); \
+         const d = new Float64Array(new SharedArrayBuffer(16)); d.set(new Float32Array([1.5, NaN])); out.push(d.join()); } return out.join('|'); })()",
+        "7f800001,ffbfffff,3f800000|ffbfffff,3f800000|7f800001,ffbfffff,3f800000|7f800001,7f800001,ffbfffff|1.5,NaN|7f800001,ffbfffff,3f800000|ffbfffff,3f800000|7f800001,ffbfffff,3f800000|7f800001,7f800001,ffbfffff|1.5,NaN",
+    ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
     (

@@ -278,6 +278,37 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "true,true,true,true,true",
     ),
     (
+        "a derived constructor that returns wrongly throws in the realm of its caller",
+        &[
+            "var r = createRealm(); var kinds = [], kind = e => [r.TypeError, r.ReferenceError, TypeError, ReferenceError].findIndex(E => e instanceof E);
+             var text = '[class extends Object { constructor() {} }, class extends Object { constructor() { super(); return 1 } }, class extends Object { constructor() { try { return } catch (e) { return {} } } }, class extends Object { constructor() { this.x } }]';
+             var theirs = r.eval(text), mine = eval(text); var make = r.eval('(function (C) { return new C() })'); 0",
+            "for (var C of theirs) { try { new C() } catch (e) { kinds.push(kind(e)) } try { Reflect.construct(C, []) } catch (e) { kinds.push(kind(e)) } try { [1].map(() => new C()) } catch (e) { kinds.push(kind(e)) } } for (var C of mine) { try { make(C) } catch (e) { kinds.push(kind(e)) } try { new C() } catch (e) { kinds.push(kind(e)) } } kinds.push([] instanceof Array); kinds.join()",
+        ],
+        "3,3,3,2,2,2,3,3,3,1,1,1,1,3,0,2,1,3,3,3,true",
+    ),
+    (
+        "RegExp called with a regular expression of another realm copies it",
+        &["var r = createRealm(); var mine = /a/g, theirs = r.eval('/a/g'); [RegExp(mine) === mine, r.RegExp(theirs) === theirs, RegExp(theirs) === theirs, r.RegExp(mine) === mine, String(RegExp(theirs))].join()"],
+        "true,true,false,false,/a/g",
+    ),
+    (
+        "RegExp.prototype.compile takes what its realm's RegExp made",
+        &[
+            "var r = createRealm(); var compile = (R, x) => { try { return String(R.prototype.compile.call(x, 'b')) } catch (e) { return [e instanceof TypeError, e instanceof r.TypeError].join('') } };
+             [compile(RegExp, /a/), compile(RegExp, new RegExp('a')), compile(RegExp, r.eval('/a/')), compile(r.RegExp, r.eval('/a/')), compile(r.RegExp, /a/), compile(r.RegExp, new r.RegExp('a')), compile(RegExp, new (class extends RegExp {})('a')), compile(RegExp, Reflect.construct(RegExp, ['a'], r.RegExp))].join()",
+        ],
+        "/b/,/b/,truefalse,/b/,falsetrue,/b/,truefalse,truefalse",
+    ),
+    (
+        "a hot function called back by a native of a realm without code runs in its own",
+        &[
+            "var r = createRealm(), bad = 0; function cmp(a, b) { if (this !== globalThis || !([] instanceof Array)) bad++; return a - b } function strict(x) { 'use strict'; if (!({} instanceof Object)) bad++; return x } for (var i = 0; i < 300; i++) { [3, 1, 2].sort(cmp); [1, 2, 3].map(strict) } bad",
+            "for (var i = 0; i < 300; i++) { r.Array.prototype.sort.call([3, 1, 2], cmp); r.Array.prototype.map.call([1, 2, 3], strict); } [bad, r.Array.prototype.map.call([1], strict) instanceof r.Array].join()",
+        ],
+        "0,true",
+    ),
+    (
         "the caller of a function is found from a native",
         &["function post() { return caller() } var r = createRealm(); var fromChild = r.eval('(function (p) { return p() })')(post); [fromChild, post(), (() => post())()].join()"],
         "1,0,0",

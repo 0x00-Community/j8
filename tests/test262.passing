@@ -61,6 +61,7 @@ annexB/built-ins/RegExp/prototype/compile/pattern-string-u.js
 annexB/built-ins/RegExp/prototype/compile/pattern-string.js
 annexB/built-ins/RegExp/prototype/compile/pattern-to-string-err.js
 annexB/built-ins/RegExp/prototype/compile/pattern-undefined.js
+annexB/built-ins/RegExp/prototype/compile/this-cross-realm-instance.js
 annexB/built-ins/RegExp/prototype/compile/this-not-object.js
 annexB/built-ins/RegExp/prototype/compile/this-obj-not-regexp.js
 annexB/built-ins/RegExp/prototype/compile/this-subclass-instance.js
@@ -6359,7 +6360,9 @@ built-ins/Function/instance-name.js
 built-ins/Function/internals/Call/class-ctor-realm.js
 built-ins/Function/internals/Call/class-ctor.js
 built-ins/Function/internals/Construct/base-ctor-revoked-proxy-realm.js
+built-ins/Function/internals/Construct/derived-return-val-realm.js
 built-ins/Function/internals/Construct/derived-return-val.js
+built-ins/Function/internals/Construct/derived-this-uninitialized-realm.js
 built-ins/Function/internals/Construct/derived-this-uninitialized.js
 built-ins/Function/is-a-constructor.js
 built-ins/Function/length/15.3.3.2-1.js
@@ -44354,6 +44357,7 @@ staging/sm/RegExp/character-class-escape-s.js
 staging/sm/RegExp/class-null.js
 staging/sm/RegExp/compile-lastIndex.js
 staging/sm/RegExp/constructor-IsRegExp.js
+staging/sm/RegExp/constructor-constructor.js
 staging/sm/RegExp/constructor-ordering-2.js
 staging/sm/RegExp/constructor-ordering.js
 staging/sm/RegExp/constructor-regexp-unicode.js
@@ -44568,6 +44572,7 @@ staging/sm/TypedArray/set-toobject.js
 staging/sm/TypedArray/set-with-receiver.js
 staging/sm/TypedArray/set-wrapped.js
 staging/sm/TypedArray/set.js
+staging/sm/TypedArray/slice-bitwise-same.js
 staging/sm/TypedArray/slice-conversion.js
 staging/sm/TypedArray/slice-detached.js
 staging/sm/TypedArray/slice-memcpy.js

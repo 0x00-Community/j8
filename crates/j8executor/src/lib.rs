@@ -59,6 +59,8 @@ const REGEXP_FLAGS: [(u8, u16); 8] = [(b'd', 1 << 7), (b'g', 1), (b'i', 1 << 1),
 
 const SCRIPT_THIS: &str = "this";
 
+const MUST_CALL_SUPER: &str = "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
+
 const RESUME_RETHROW: f64 = 3.0;
 
 const FRAMES_RESERVED: usize = 16;
@@ -747,8 +749,9 @@ impl<'s> Budget<'s> {
 
 struct Running {
     state: NonNull<()>,
-    /// The realm to go back to.
+    /// The realm to go back to, and its number.
     realm: Code,
+    number: u32,
     outer: Option<NonNull<Running>>,
 }
 
@@ -1177,14 +1180,23 @@ impl Executor<'_> {
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
-    /// What a constructing frame returns for `v`: an object, or the constructed `this`.
-    fn constructed<'scope>(a: &Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+    /// What a constructing frame returns for `v`: an object, or the constructed `this`. In a derived constructor `v` is a `this` that is still uninitialized,
+    /// or what `return` was given.
+    fn constructed<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
         let f = st.f();
         if !f.construct || v.as_object().is_some() {
             return Ok(v);
         }
         if loaded.derived {
-            return Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"));
+            // `[[Construct]]` checks it once the callee's context is gone: the error is of the caller's realm
+            let caller = st.frames.iter().rev().nth(1).map(|f| unsafe { f.loaded.get() }.realm);
+            if let Some(realm) = caller.or_else(|| self.active.0.get().map(|r| unsafe { r.as_ref() }.number)) {
+                a.switch_realm(realm);
+            }
+            return Err(match v.kind() {
+                ValueKind::Uninit => a.throw(ErrorKind::Reference, MUST_CALL_SUPER),
+                _ => a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"),
+            });
         }
         let this = f.constructed(&st.side);
         if let Some(o) = this.as_object() {
@@ -1668,9 +1680,8 @@ impl Executor<'_> {
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
-        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), outer: self.active.0.get() };
+        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), number: a.realm(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
-        let realm = a.realm();
         let mut b = Budget { lent, ..Budget::new(a.stop, *budget) };
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
@@ -1697,7 +1708,7 @@ impl Executor<'_> {
             }
         };
         self.active.0.set(running.outer);
-        a.switch_realm(realm);
+        a.switch_realm(running.number);
         let r = match r {
             Ok(None) => Ok(Outcome::Paused(Box::new(core::mem::take(st)))),
             r => {

@@ -552,7 +552,7 @@ impl Regexps {
     }
 
     fn make<'scope>(a: &Scope<'scope, '_>, c: &j8framework::RegExpCompiled<'scope>) -> JsObject<'scope> {
-        let kind = ObjectKind::RegExp(RegExpData { source: c.source, flags: c.flags, compiled: c.compiled, legacy: true });
+        let kind = ObjectKind::RegExp(RegExpData { source: c.source, flags: c.flags, compiled: c.compiled, legacy: Some(a.realm()) });
         let o = ObjectData { kind, proto: Some(a.context.regexp_proto), ..ObjectData::default() }.alloc(a.mc);
         Self::stamp(a, o, 0.0.into());
         o
@@ -609,7 +609,7 @@ impl Regexps {
             return Ok(Self::fresh(a, shared).into());
         }
         let compiled = Self::cached(a, source, &Compiled::text(flags))?;
-        let shared = j8framework::Object::share_regexp(a.mc, RegExpData { source: compiled.source, flags: compiled.flags, compiled: compiled.compiled, legacy: true });
+        let shared = j8framework::Object::share_regexp(a.mc, RegExpData { source: compiled.source, flags: compiled.flags, compiled: compiled.compiled, legacy: Some(a.realm()) });
         Self::literal_store(a, bucket, j8framework::RegExpLiteralEntry { ptr, len, flags, compiled, shared });
         Ok(Self::fresh(a, shared).into())
     }
@@ -625,22 +625,23 @@ impl Regexps {
         Ok(Self::regexp(v).is_some())
     }
 
-    fn is_regexp_ctor(v: Value<'_>) -> bool {
-        matches!(v.kind(), ValueKind::Object(f) if matches!(f.borrow().kind, ObjectKind::Native(n) if core::ptr::fn_addr_eq(n.f, Self::construct as j8framework::NativeFn)))
+    /// Whether `v` is `RegExp` of the running realm.
+    fn is_regexp_ctor(a: &Scope<'_, '_>, v: Value<'_>) -> bool {
+        matches!(v.kind(), ValueKind::Object(f) if matches!(f.borrow().kind, ObjectKind::Native(n) if n.realm == a.realm() && core::ptr::fn_addr_eq(n.f, Self::construct as j8framework::NativeFn)))
     }
 
     fn initialize<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, pattern: Value<'scope>, flags: Value<'scope>) -> Result<(), Error> {
         let source = if pattern == Value::Undefined { a.string("") } else { a.to_string(pattern)? };
         let flags = if flags == Value::Undefined { a.string("") } else { a.to_string(flags)? };
         let compiled = Self::compiled_string(a, source, &flags)?;
-        let legacy = matches!(&o.borrow().kind, ObjectKind::RegExp(d) if d.legacy);
+        let legacy = if let ObjectKind::RegExp(d) = &o.borrow().kind { d.legacy } else { None };
         o.borrow_mut(a.mc).kind = ObjectKind::RegExp(RegExpData { source, flags, compiled, legacy });
         a.set_named(o.into(), "lastIndex", 0.0.into())
     }
 
     fn alloc<'scope>(a: &mut Scope<'scope, '_>, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let proto = a.proto_from_ctor(new_target, |c| c.regexp_proto)?;
-        let legacy = new_target == Value::Undefined || Self::is_regexp_ctor(new_target);
+        let legacy = (new_target == Value::Undefined || Self::is_regexp_ctor(a, new_target)).then(|| a.realm());
         let empty = a.string("");
         let compiled = Self::compiled(a, "", "")?;
         let kind = ObjectKind::RegExp(RegExpData { source: empty, flags: empty, compiled, legacy });
@@ -673,7 +674,7 @@ impl Regexps {
         if new_target == Value::Undefined {
             if pattern_is_regexp && flags == Value::Undefined {
                 let ctor = a.get_named(pattern, "constructor")?;
-                if Self::is_regexp_ctor(ctor) {
+                if Self::is_regexp_ctor(a, ctor) {
                     return Ok(pattern);
                 }
             }
@@ -696,8 +697,10 @@ impl Regexps {
 
     fn compile_method<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this)?;
-        if !matches!(&o.borrow().kind, ObjectKind::RegExp(d) if d.legacy) {
-            return Err(a.throw(ErrorKind::Type, "RegExp.prototype.compile cannot be used on RegExp subclass instances"));
+        let of = if let ObjectKind::RegExp(d) = &o.borrow().kind { d.legacy } else { None };
+        if of != Some(a.realm()) {
+            let whose = if of.is_none() { "RegExp subclass instances" } else { "a RegExp of another realm" };
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("RegExp.prototype.compile cannot be used on {whose}")));
         }
         let (p, f) = match Self::regexp(args.at(0)) {
             Some(src) => {

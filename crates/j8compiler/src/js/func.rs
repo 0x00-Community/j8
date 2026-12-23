@@ -374,8 +374,10 @@ impl<'a> Compiler<'a, '_> {
             self.branch_if(Op::JumpIfUndefined, v, &mut this);
             self.op(Op::Return, Reg(0), v, Reg(0));
             self.bind(&mut this);
+            // `Op::Return` refuses it uninitialized: no handler of the body catches that
             let t = self.temp();
-            self.load(THIS, t);
+            let this = self.resolve(THIS);
+            self.load_place(this.place, t);
             self.op(Op::Return, Reg(0), t, Reg(0));
             self.release(t);
             return;

@@ -156,7 +156,7 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    fn resolve(&self, name: &'a str) -> Resolved<'a> {
+    pub(super) fn resolve(&self, name: &'a str) -> Resolved<'a> {
         let cur = self.frames.len() - 1;
         let mut depth = 0;
         for l in self.levels.iter().rev() {
@@ -272,7 +272,7 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    fn load_place(&mut self, place: Place<'a>, d: Reg) {
+    pub(super) fn load_place(&mut self, place: Place<'a>, d: Reg) {
         match place {
             Place::Reg(reg) => self.mov(d, reg),
             Place::Context { depth, slot } => {
