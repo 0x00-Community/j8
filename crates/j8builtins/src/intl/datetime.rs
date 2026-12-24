@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use icu_calendar::types::RataDie;
 use icu_calendar::{AnyCalendarKind, Date};
 use icu_datetime::fieldbag::DateTimeFieldBag;
 use icu_datetime::fieldbag::field;
@@ -9,6 +10,7 @@ use icu_datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
 use icu_datetime::fieldsets::enums::CompositeFieldSet;
 use icu_datetime::options::{Length, TimePrecision};
 use icu_datetime::preferences::{CalendarAlgorithm, HourCycle, NumberingSystem};
+use icu_datetime::range::DateRangeFormatter;
 use icu_datetime::{DateTimeFormatter, DateTimeFormatterPreferences};
 use icu_locale_core::Locale;
 use icu_locale_core::extensions::unicode::{Key, Value as Keyword};
@@ -20,7 +22,7 @@ use writeable::{Part, Writeable};
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 use super::number::NumberFormat;
 
-use super::service::{Hosted, LITERAL, Pieces, Service, TARGET_SLOT};
+use super::service::{Hosted, LITERAL, Pieces, RangePieces, Service, Source, TARGET_SLOT};
 use super::zone::Zone;
 use crate::Args;
 use crate::date::Civil;
@@ -36,7 +38,11 @@ choices! {
 }
 
 const MS_PER_SECOND: f64 = 1000.0;
+/// 1970-01-01 as a day of the calendar that counts from 0001-01-01
+const EPOCH_DAY: i64 = 719_163;
 const NS_PER_MS: u32 = 1_000_000;
+const TWO_DIGITS: u8 = 10;
+const NARROW_SPACE: char = '\u{202f}';
 const MAX_TIME: f64 = 8.64e15;
 const KEY_CALENDAR: usize = 0;
 const KEY_CYCLE: usize = 1;
@@ -101,6 +107,14 @@ impl Components {
 
     fn has_time(&self) -> bool {
         self.day_period.is_some() || self.hour.is_some() || self.minute.is_some() || self.second.is_some() || self.fraction.is_some()
+    }
+
+    /// With the whole time where only a part of it is asked for
+    fn whole(mut self) -> Self {
+        if PartialTime::of(&self).is_some() {
+            (self.hour, self.minute, self.second) = (Some(Digits2::Numeric), Some(Digits2::TwoDigit), Some(Digits2::TwoDigit));
+        }
+        self
     }
 
     fn defaults(&mut self, required: Required, defaults: Defaults) {
@@ -249,8 +263,78 @@ struct Settings {
     time_style: Option<Style>,
 }
 
+type Input = ZonedDateTime<icu_calendar::Iso, icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>>;
+
+/// The part of a time that is asked for without its hour: ICU4X formats no such time, so it is
+/// cut out of a whole one
+#[derive(Clone, Copy)]
+struct PartialTime {
+    minute: bool,
+    second: bool,
+    fraction: bool,
+}
+
+impl PartialTime {
+    const TIME: [&'static str; 5] = ["hour", "minute", "second", "fractionalSecond", "dayPeriod"];
+
+    fn of(c: &Components) -> Option<Self> {
+        let (minute, second, fraction) = (c.minute.is_some(), c.second.is_some(), c.fraction.is_some());
+        (c.hour.is_none() && c.day_period.is_none() && (minute || second || fraction)).then_some(Self { minute, second: second || (minute && fraction), fraction })
+    }
+
+    fn wants(self, kind: &str) -> bool {
+        match kind {
+            "minute" => self.minute,
+            "second" => self.second,
+            "fractionalSecond" => self.fraction,
+            _ => false,
+        }
+    }
+
+    /// A minute and a second have two digits together, and as few as they need alone
+    fn is_padded(self) -> bool {
+        self.minute && self.second
+    }
+
+    fn is_short(self, time: Time) -> bool {
+        !self.is_padded() && if self.minute { time.minute.number() < TWO_DIGITS } else { time.second.number() < TWO_DIGITS }
+    }
+
+    fn cut(self, pieces: Pieces, time: Time) -> Pieces {
+        let is_time = |(kind, _): &(&'static str, String)| Self::TIME.contains(kind);
+        let (Some(first), Some(last)) = (pieces.0.iter().position(is_time), pieces.0.iter().rposition(is_time)) else { return pieces };
+        let wanted = |(kind, _): &(&'static str, String)| self.wants(kind);
+        let kept = pieces.0.iter().position(wanted).zip(pieces.0.iter().rposition(wanted));
+        let mut out = Pieces::default();
+        for (i, (kind, text)) in pieces.0.iter().enumerate() {
+            let inside = i >= first && i <= last;
+            if inside && !kept.is_some_and(|(from, to)| i >= from && i <= to) {
+                continue;
+            }
+            let mut digits = text.chars();
+            if inside && self.is_short(time) && matches!(*kind, "minute" | "second") {
+                digits.next();
+            }
+            out.push(kind, digits.as_str());
+        }
+        out
+    }
+
+    fn shown(self, c: &mut Components) {
+        let digits = if self.is_padded() { Digits2::TwoDigit } else { Digits2::Numeric };
+        c.hour = None;
+        c.day_period = None;
+        c.minute = self.minute.then_some(digits);
+        c.second = self.second.then_some(digits);
+    }
+}
+
 pub(crate) struct DateTimeFormat {
     formatter: DateTimeFormatter<CompositeFieldSet>,
+    prefs: DateTimeFormatterPreferences,
+    fields: CompositeFieldSet,
+    partial: Option<PartialTime>,
+    shown: Components,
     zone: Zone,
     settings: Settings,
 }
@@ -344,7 +428,8 @@ impl DateTimeFormat {
         }
         let cycle = if hour12.is_some() { None } else { resolved.value(KEY_CYCLE).and_then(|c| Cycle::try_from(c).ok()) };
         let clock12 = hour12.or_else(|| cycle.map(|c| matches!(c, Cycle::H11 | Cycle::H12)));
-        let fields = if styled { Self::styled(date_style, time_style) } else { components.bag(clock12).to_field_set_builder() };
+        let partial = if styled { None } else { PartialTime::of(&components) };
+        let fields = if styled { Self::styled(date_style, time_style) } else { components.whole().bag(clock12).to_field_set_builder() };
         let fields = fields.build_composite().map_err(|_| a.throw(ErrorKind::Range, "Unsupported date-time format options"))?;
         let mut prefs = DateTimeFormatterPreferences::from(&Locale::from(resolved.locale.id.clone()));
         prefs.numbering_system = resolved.value(KEY_NUMBERING).and_then(|n| Keyword::try_from_str(n).ok()).and_then(|k| NumberingSystem::try_from(&k).ok());
@@ -358,13 +443,17 @@ impl DateTimeFormat {
         let calendar = String::from(resolved.value(KEY_CALENDAR).unwrap_or_else(|| Self::calendar_name(formatter.calendar().kind())));
         let numbering_system = String::from(resolved.value(KEY_NUMBERING).unwrap_or("latn"));
         let settings = Settings { locale: resolved.tag(), calendar, numbering_system, time_zone: zone.identifier(), cycle: None, components: Components::default(), date_style, time_style };
-        let mut dtf = Self { formatter, zone, settings };
+        let mut dtf = Self { formatter, prefs, fields, partial, shown: Components::default(), zone, settings };
         let pattern = dtf.pattern();
         let mut shown = Components::from_pattern(&pattern);
         if shown.hour.is_some() && shown.day_period.is_none() {
             shown.day_period = components.day_period;
         }
+        if let Some(p) = partial {
+            p.shown(&mut shown);
+        }
         dtf.settings.cycle = shown.hour.and_then(|_| Self::cycle_of(&pattern, cycle));
+        dtf.shown = shown;
         dtf.settings.components = if styled { Components::default() } else { shown };
         Ok(dtf)
     }
@@ -398,10 +487,11 @@ impl DateTimeFormat {
         None
     }
 
-    fn input(&self, t: f64) -> Option<ZonedDateTime<icu_calendar::Iso, icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>>> {
+    fn input(&self, t: f64) -> Option<Input> {
         let offset = self.zone.offset_seconds(t);
         let c = Civil::from(t + f64::from(offset) * MS_PER_SECOND);
-        let date = Date::try_new_iso(c.year, c.month, c.day).ok()?;
+        // Not from a year: ICU4X takes four digits of it, and a time value goes to the year 275760
+        let date = Date::from_rata_die(RataDie::new(EPOCH_DAY + c.day), icu_calendar::Iso);
         let time = Time::try_new(c.hour, c.minute, c.second, u32::from(c.millisecond) * NS_PER_MS).ok()?;
         #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
         let seconds = libm::floor(t / MS_PER_SECOND) as i64;
@@ -414,7 +504,7 @@ impl DateTimeFormat {
     }
 
     fn part(parts: &[&Part]) -> &'static str {
-        let Some(inner) = parts.iter().rev().find(|p| p.category == "datetime") else { return LITERAL };
+        let Some(inner) = parts.iter().rev().find(|p| p.category == "datetime" && !p.value.ends_with("Range")) else { return LITERAL };
         if inner.value == "second" {
             match parts.last() {
                 Some(p) if p.category == "decimal" && p.value == "fraction" => return "fractionalSecond",
@@ -425,8 +515,85 @@ impl DateTimeFormat {
         inner.value
     }
 
+    /// V8 writes a plain space where CLDR has a narrow one, for the sake of what reads dates back
+    fn plain(mut pieces: Pieces) -> Pieces {
+        for (_, text) in &mut pieces.0 {
+            if text.contains(NARROW_SPACE) {
+                *text = text.replace(NARROW_SPACE, " ");
+            }
+        }
+        pieces
+    }
+
     pub(crate) fn pieces(&self, t: f64) -> Pieces {
-        self.input(t).map_or_default(|i| Pieces::collect(&self.formatter.format(&i), Self::part))
+        let Some(input) = self.input(t) else { return Pieces::default() };
+        let pieces = Pieces::collect(&self.formatter.format(&input), Self::part);
+        Self::plain(match self.partial {
+            Some(p) => p.cut(pieces, input.time),
+            None => pieces,
+        })
+    }
+
+    /// Times on two days are told apart by their date, and days in two years by the year
+    fn widened(&self, from: &Input, to: &Input) -> Option<Self> {
+        let mut c = self.shown;
+        let same_month = from.date.year() == to.date.year() && from.date.month() == to.date.month();
+        let is_day = c.day.is_some() && c.month.is_none() && !same_month;
+        if (!c.has_date() && from.date != to.date) || is_day {
+            (c.year, c.month, c.day) = (Some(Digits2::Numeric), Some(MonthStyle::Numeric), Some(Digits2::Numeric));
+        } else if c.year.is_none() && c.month.is_some() && c.day.is_some() && from.date.year() != to.date.year() {
+            c.year = Some(Digits2::Numeric);
+        } else {
+            return None;
+        }
+        let clock12 = self.settings.cycle.map(|c| matches!(c, Cycle::H11 | Cycle::H12));
+        let fields = c.whole().bag(clock12).to_field_set_builder().build_composite().ok()?;
+        let formatter = DateTimeFormatter::try_new(self.prefs, fields).ok()?;
+        Some(Self { formatter, prefs: self.prefs, fields, partial: PartialTime::of(&c), shown: c, zone: self.zone.clone(), settings: self.settings.clone() })
+    }
+
+    fn range(&self, start: f64, end: f64) -> Option<RangePieces> {
+        let (from, to) = (self.input(start)?, self.input(end)?);
+        if let Some(wide) = self.widened(&from, &to) {
+            return wide.range(start, end);
+        }
+        let formatter = DateRangeFormatter::try_new(self.prefs, self.fields).ok()?;
+        let write = |to: &Input| Self::plain(Pieces::collect(&formatter.format(&from, to), Self::part));
+        // ICU4X compares nothing across time zones, and the zone holds the moment it is asked
+        // about; what it does not compare it writes in full, twice
+        let apart = |mut to: Input| {
+            to.zone = self.zone.id().with_offset(None).with_zone_name_timestamp(ZoneNameTimestamp::far_in_past());
+            write(&to)
+        };
+        let mut near = to;
+        if from.zone.offset() == to.zone.offset() || self.shown.zone_name.is_none() {
+            near.zone = from.zone;
+        }
+        if self.partial.is_some() {
+            let (first, last) = (self.pieces(start), self.pieces(end));
+            let minute = self.shown.minute.is_some() || from.time.minute == to.time.minute;
+            if first == last && from.date == to.date && from.time.hour == to.time.hour && minute {
+                return Some(RangePieces::halves(first));
+            }
+            let mut out = RangePieces::default();
+            out.push(Source::Start, &first);
+            out.push(Source::Shared, &RangePieces::halves(apart(to)).separator());
+            out.push(Source::End, &last);
+            return Some(out);
+        }
+        let pieces = write(&near);
+        let nameless = pieces.0.iter().any(|(kind, text)| Self::is_nameless(kind, text));
+        Some(RangePieces::halves(if nameless { apart(to) } else { pieces }))
+    }
+
+    /// What ICU4X writes for a name it has not loaded: it loads those of a date alone, and the
+    /// pattern of a range may have the month or the weekday in another width
+    fn is_nameless(kind: &str, text: &str) -> bool {
+        match kind {
+            "month" => text.strip_prefix('M').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())),
+            "weekday" => ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].contains(&text),
+            _ => false,
+        }
     }
 
     pub(crate) fn format(&self, t: f64) -> String {
@@ -506,6 +673,10 @@ impl DateTimeFormats {
             }
             _ => a.to_number(date)?,
         };
+        Self::clip(a, t)
+    }
+
+    fn clip(a: &Scope<'_, '_>, t: f64) -> Result<f64, Error> {
         if !t.is_finite() || t.abs() > MAX_TIME {
             return Err(a.throw(ErrorKind::Range, "Invalid time value"));
         }
@@ -529,6 +700,26 @@ impl DateTimeFormats {
         let t = Self::time(a, args.at(0))?;
         let pieces = Self::with(a, this, "formatToParts", |d| d.pieces(t))?;
         pieces.array(a)
+    }
+
+    fn range<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<RangePieces, Error> {
+        Self::with(a, this, method, |_| ())?;
+        if [args.at(0), args.at(1)].iter().any(|v| matches!(v.kind(), ValueKind::Undefined)) {
+            return Err(a.throw(ErrorKind::Type, "Invalid time value"));
+        }
+        let start = a.to_number(args.at(0))?;
+        let end = a.to_number(args.at(1))?;
+        let (start, end) = (Self::clip(a, start)?, Self::clip(a, end)?);
+        Self::with(a, this, method, |d| d.range(start, end))?.ok_or_else(|| a.throw(ErrorKind::Range, "Unsupported date-time format options"))
+    }
+
+    pub(crate) fn format_range<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let range = Self::range(a, this, args, "Intl.DateTimeFormat.prototype.formatRange")?;
+        Ok(a.string(&range.text()).into())
+    }
+
+    pub(crate) fn format_range_to_parts<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::range(a, this, args, "Intl.DateTimeFormat.prototype.formatRangeToParts")?.array(a)
     }
 
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
