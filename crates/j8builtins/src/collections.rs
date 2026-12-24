@@ -65,9 +65,16 @@ impl Collections {
         }
     }
 
-    fn weak<'scope, R>(a: &Scope<'scope, '_>, o: JsObject<'scope>, f: impl FnOnce(&mut WeakTable<'scope>, &Mutation<'scope>) -> R) -> R {
+    fn weak<'scope, R>(o: JsObject<'scope>, f: impl FnOnce(&WeakTable<'scope>) -> R) -> R {
+        match &o.borrow().kind {
+            ObjectKind::Map(c) | ObjectKind::Set(c) => f(c.weak_table().expect("checked to be a weak collection")),
+            _ => unreachable!("checked to be a collection"),
+        }
+    }
+
+    fn weak_mut<'scope, R>(a: &Scope<'scope, '_>, o: JsObject<'scope>, f: impl FnOnce(&mut WeakTable<'scope>, &Mutation<'scope>) -> R) -> R {
         match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::Map(c) | ObjectKind::Set(c) => f(c.weak_table().expect("checked to be a weak collection"), a.mc),
+            ObjectKind::Map(c) | ObjectKind::Set(c) => f(c.weak_table_mut().expect("checked to be a weak collection"), a.mc),
             _ => unreachable!("checked to be a collection"),
         }
     }
@@ -531,42 +538,42 @@ impl Collections {
 
     fn weak_get<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.get(mc, args.at(0))).unwrap_or_default())
+        Ok(Self::weak(o, |t| t.get(args.at(0))).unwrap_or_default())
     }
 
     fn weak_set_entry<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
         Self::weak_key(a, args.at(0), "as weak map key")?;
-        Self::weak(a, o, |t, mc| t.set(mc, args.at(0), args.at(1)));
+        Self::weak_mut(a, o, |t, mc| t.set(mc, args.at(0), args.at(1)));
         Ok(this)
     }
 
     fn weak_map_has<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.has(mc, args.at(0))).into())
+        Ok(Self::weak(o, |t| t.has(args.at(0))).into())
     }
 
     fn weak_map_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.delete(mc, args.at(0))).into())
+        Ok(Self::weak_mut(a, o, |t, _| t.delete(args.at(0))).into())
     }
 
     fn weak_add<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, true)?;
         let v = args.at(0);
         Self::weak_key(a, v, "in weak set")?;
-        Self::weak(a, o, |t, mc| t.set(mc, v, Value::Undefined));
+        Self::weak_mut(a, o, |t, mc| t.set(mc, v, Value::Undefined));
         Ok(this)
     }
 
     fn weak_set_has<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.has(mc, args.at(0))).into())
+        Ok(Self::weak(o, |t| t.has(args.at(0))).into())
     }
 
     fn weak_set_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.delete(mc, args.at(0))).into())
+        Ok(Self::weak_mut(a, o, |t, _| t.delete(args.at(0))).into())
     }
 }
 
