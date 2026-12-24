@@ -323,7 +323,10 @@ pub struct Entry<'r, 'scope, 'x, 'b, 'p> {
 
 /// The frames of a call that machine code made and that is not done: the machine code has yet to leave, then they go on top of its own.
 pub(crate) struct Handed<'scope> {
+    /// What each caller in between added is behind what it called, so that a deep recursion does not move its frames at every step
     st: State<'scope>,
+    /// Where in the registers, the headers and the frames of `st` those of each caller start
+    callers: Vec<[usize; 3]>,
     /// The values are not where a collection would see them, so none may run before they are.
     generation: u64,
 }
@@ -432,7 +435,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         Ok(match r? {
             Outcome::Return(v) => Some(v),
             Outcome::Paused(st) => {
-                self.handed = Some(Handed { st: *st, generation: self.a.mc.generation() });
+                self.handed = Some(Handed { st: *st, callers: Vec::new(), generation: self.a.mc.generation() });
                 None
             }
         })
@@ -442,10 +445,17 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     pub fn hand_over(&mut self, frames: Vec<DeoptFrame<'scope>>) -> Result<(), Error> {
         let called = self.handed.take();
         let mut st = self.exe.state_of(self.a, frames, None)?;
-        if let Some(called) = called {
-            self.exe.take_over(self.a, &mut st, called);
-        }
-        self.handed = Some(Handed { st, generation: self.a.mc.generation() });
+        self.handed = Some(match called {
+            Some(mut called) => {
+                called.callers.push([called.st.regs.len(), called.st.side.len(), called.st.frames.len()]);
+                called.st.regs.append(&mut st.regs);
+                called.st.side.append(&mut st.side);
+                called.st.frames.append(&mut st.frames);
+                self.exe.recycle(self.a, &mut st);
+                called
+            }
+            None => Handed { st, callers: Vec::new(), generation: self.a.mc.generation() },
+        });
         Ok(())
     }
 
@@ -483,8 +493,23 @@ impl Executor<'_> {
 
     /// Puts the frames of `called` on top of `st`, whose running frame made the call.
     fn take_over<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, called: Handed<'scope>) {
-        let Handed { st: mut called, generation } = called;
+        let Handed { st: mut called, mut callers, generation } = called;
         assert!(self.raw.get() > 0 && generation == a.mc.generation(), "a collection missed the frames handed over");
+        while let Some([regs, side, frames]) = callers.pop() {
+            Self::put_on(st, &called.regs[regs..], &called.side[side..], &called.frames[frames..]);
+            called.regs.truncate(regs);
+            called.side.truncate(side);
+            called.frames.truncate(frames);
+        }
+        Self::put_on(st, &called.regs, &called.side, &called.frames);
+        if !matches!(called.message.kind(), j8framework::ValueKind::Undefined) {
+            st.message = called.message;
+        }
+        self.recycle(a, &mut called);
+    }
+
+    /// Puts `frames` on top of `st`, whose running frame made the call.
+    fn put_on<'scope>(st: &mut State<'scope>, regs: &[Value<'scope>], sides: &[Value<'scope>], frames: &[Frame]) {
         let f = *st.f();
         let code = &unsafe { f.loaded.get() }.func.code;
         assert!(code.handlers.is_empty(), "machine code that catches would take the hand-over for an exception");
@@ -498,19 +523,15 @@ impl Executor<'_> {
         let top = st.f_mut();
         (top.insn, top.pc) = (f.pc, f.pc + 1);
         st.regs.resize(base, Value::Undefined);
-        st.regs.append(&mut called.regs);
-        st.side.append(&mut called.side);
-        st.frames.extend(called.frames.drain(..).enumerate().map(|(i, c)| Frame {
+        st.regs.extend_from_slice(regs);
+        st.side.extend_from_slice(sides);
+        st.frames.extend(frames.iter().enumerate().map(|(i, &c)| Frame {
             base: c.base + base,
             top: c.top + base,
             ret: if i == 0 { f.base + usize::from(ret) } else { c.ret + base },
             side: c.side + side,
             ..c
         }));
-        if !matches!(called.message.kind(), j8framework::ValueKind::Undefined) {
-            st.message = called.message;
-        }
-        self.recycle(a, &mut called);
     }
 
     /// Pushes the frame of a call the tier had inlined into the running frame: the call instruction is the one

@@ -265,6 +265,47 @@ fn a_call_that_runs_long_gives_the_host_its_turn() {
     assert!(without.is_empty(), "turns without and with machine code: {without:?}");
 }
 
+/// Each frame of a recursion goes to the interpreter once, and not again for every one of its callers.
+#[test]
+fn a_deep_recursion_is_handed_over_in_time_that_grows_with_its_depth() {
+    let rest = "if (globalThis.never) { globalThis.never++; }".repeat(12);
+    let time = |depth: usize| {
+        let text = format!(
+            "{SLOW} function down(n, m) {{ {rest} return n > 0 ? down(n - 1, m) + 1 : slow(m); }}
+             for (let i = 0; i < 300; i++) same(down(10, 3), 13);
+             for (let i = 0; i < 20; i++) same(down({depth}, 30000), {depth} + 30000);"
+        );
+        let runs = [(); 3].map(|()| {
+            let start = Instant::now();
+            let handed = turns(&text, Some(64));
+            assert!(handed > 20, "too few to tell: {handed} turns");
+            start.elapsed()
+        });
+        runs.into_iter().min().expect("three runs")
+    };
+    let [shallow, deep] = [1000, 8000].map(time);
+    assert!(deep < shallow * 10, "{shallow:?}, and {deep:?} when it is eight times as deep");
+}
+
+/// Every caller of a recursion has objects in registers when what it called has to collect.
+#[test]
+fn what_the_callers_of_a_recursion_hold_is_kept_when_it_is_handed_over() {
+    for (what, bottom, want) in [("it returns", "return sum", "n * (n + 1) + 299"), ("it throws", "throw { sum, o }", "'thrown 299 1'")] {
+        let text = format!(
+            "function litter(o) {{ let sum = 0; for (let i = 0; i < 300; i++) sum = [{{ i }}, new Array(20)][0].i; {bottom}; }}
+             function down(n, o) {{ const p = {{ x: n }}, q = [n]; const got = n > 1 ? down(n - 1, p) : litter(p); if (o.x !== n + 1) throw new Error('not its own'); return got + p.x + q[0]; }}
+             for (let i = 0; i < 940; i++) {{
+               const n = i < 900 ? 2 : 1000; let got;
+               try {{ got = down(n, {{ x: n + 1 }}); }} catch (e) {{ if (e instanceof Error) throw e; got = 'thrown ' + e.sum + ' ' + e.o.x; }}
+               if (got !== ({want})) throw new Error('got ' + got);
+             }}"
+        );
+        for jit in [false, true] {
+            assert!(collections(what, &text, jit) > 20, "{what}, jit {jit}: too little garbage to tell");
+        }
+    }
+}
+
 #[test]
 fn a_call_beneath_a_native_waits() {
     let text = format!("{SLOW}\n{BENEATH_NATIVES}");
