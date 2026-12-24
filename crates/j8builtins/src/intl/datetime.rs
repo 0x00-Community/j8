@@ -558,12 +558,11 @@ impl DateTimeFormat {
             return wide.range(start, end);
         }
         let formatter = DateRangeFormatter::try_new(self.prefs, self.fields).ok()?;
-        let write = |to: &Input| Self::plain(Pieces::collect(&formatter.format(&from, to), Self::part));
         // ICU4X compares nothing across time zones, and the zone holds the moment it is asked
         // about; what it does not compare it writes in full, twice
         let apart = |mut to: Input| {
             to.zone = self.zone.id().with_offset(None).with_zone_name_timestamp(ZoneNameTimestamp::far_in_past());
-            write(&to)
+            Self::plain(Pieces::collect(&formatter.format(&from, &to), Self::part))
         };
         let mut near = to;
         if from.zone.offset() == to.zone.offset() || self.shown.zone_name.is_none() {
@@ -581,19 +580,10 @@ impl DateTimeFormat {
             out.push(Source::End, &last);
             return Some(out);
         }
-        let pieces = write(&near);
-        let nameless = pieces.0.iter().any(|(kind, text)| Self::is_nameless(kind, text));
-        Some(RangePieces::halves(if nameless { apart(to) } else { pieces }))
-    }
-
-    /// What ICU4X writes for a name it has not loaded: it loads those of a date alone, and the
-    /// pattern of a range may have the month or the weekday in another width
-    fn is_nameless(kind: &str, text: &str) -> bool {
-        match kind {
-            "month" => text.strip_prefix('M').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())),
-            "weekday" => ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].contains(&text),
-            _ => false,
-        }
+        // It loads the names of a date alone, and the pattern of a range may have the month or the
+        // weekday in another width
+        let pieces = Pieces::complete(&formatter.format(&from, &near), Self::part);
+        Some(RangePieces::halves(pieces.map_or_else(|| apart(to), Self::plain)))
     }
 
     pub(crate) fn format(&self, t: f64) -> String {
