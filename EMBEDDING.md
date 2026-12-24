@@ -656,6 +656,14 @@ a.set_named(a.context.global.into(), "frame", frame.global.into())?;
   as long as that would matter.
 - **Speed**: machine code is of one realm, so the JIT stops for the executor once a second realm made this way runs code.
 
+**Passing a compiled `WebAssembly.Module`** to another realm, of this isolate or of one on another thread (what
+structured cloning does in a browser):
+
+```rust,ignore
+let handle = j8::executor::WasmModuleHandle::of(value);        // None unless it is a module itself. Send + Sync
+let module = handle.module(a)?;                                // there: a module of the running realm, nothing compiled again
+```
+
 ## 10. Sharing objects across processes (Linux, feature `crossheap`)
 
 An isolate can take a paragc cross-heap (a heap in shared memory, reserved at the same fixed address in every process)

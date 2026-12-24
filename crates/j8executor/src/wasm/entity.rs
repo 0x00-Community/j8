@@ -69,7 +69,7 @@ impl Code {
 }
 
 pub struct WasmCompiled {
-    pub module: WasmModule,
+    pub module: Arc<WasmModule>,
     code: Box<[OnceBox<Arc<Code>>]>,
     inits: Box<[OnceBox<Arc<Code>>]>,
     /// The machine entry of each defined function, zero until it has one.
@@ -81,6 +81,13 @@ pub struct WasmCompiled {
 
 impl From<WasmModule> for WasmCompiled {
     fn from(module: WasmModule) -> Self {
+        Self::from(Arc::new(module))
+    }
+}
+
+/// The bytecode is shared. What is made from it when it runs is not: machine code belongs to the tier that made it.
+impl From<Arc<WasmModule>> for WasmCompiled {
+    fn from(module: Arc<WasmModule>) -> Self {
         let code = module.functions.iter().map(|_| OnceBox::default()).collect();
         let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
         let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
