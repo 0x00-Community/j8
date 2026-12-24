@@ -126,6 +126,8 @@ pub(crate) struct Collector {
     text: String,
     spans: Vec<Span>,
     depth: usize,
+    /// Stops at what ICU4X writes in place of something it lacks
+    strict: bool,
 }
 
 impl fmt::Write for Collector {
@@ -139,6 +141,9 @@ impl PartsWrite for Collector {
     type SubPartsWrite = Self;
 
     fn with_part(&mut self, part: Part, mut f: impl FnMut(&mut Self) -> fmt::Result) -> fmt::Result {
+        if self.strict && part == Part::ERROR {
+            return Err(fmt::Error);
+        }
         let start = self.text.len();
         self.depth += 1;
         let r = f(self);
@@ -150,9 +155,8 @@ impl PartsWrite for Collector {
 
 impl Collector {
     /// The text cut where what `pick` makes of its parts, outermost first, changes
-    fn runs<K: Copy + PartialEq>(w: &impl Writeable, pick: impl Fn(&[&Part]) -> K) -> Vec<(K, String)> {
-        let mut c = Self::default();
-        let _ = w.write_to_parts(&mut c);
+    fn runs<K: Copy + PartialEq>(self, pick: impl Fn(&[&Part]) -> K) -> Vec<(K, String)> {
+        let c = self;
         let mut cover: Vec<Vec<(usize, &Part)>> = (0..c.text.len()).map(|_| Vec::new()).collect();
         for s in &c.spans {
             for slot in &mut cover[s.start..s.end] {
@@ -265,7 +269,16 @@ impl Pieces {
     }
 
     pub(crate) fn collect(w: &impl Writeable, pick: impl Fn(&[&Part]) -> &'static str) -> Self {
-        Self(Collector::runs(w, pick))
+        let mut c = Collector::default();
+        let _ = w.write_to_parts(&mut c);
+        Self(c.runs(pick))
+    }
+
+    /// None if ICU4X lacks something it takes to write this, such as a name it has not loaded
+    pub(crate) fn complete(w: &impl Writeable, pick: impl Fn(&[&Part]) -> &'static str) -> Option<Self> {
+        let mut c = Collector { strict: true, ..Collector::default() };
+        w.write_to_parts(&mut c).ok()?;
+        Some(Self(c.runs(pick)))
     }
 }
 
