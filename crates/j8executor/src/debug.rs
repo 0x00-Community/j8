@@ -264,7 +264,7 @@ impl Executor<'_> {
         self.arm((f, i));
         let loaded = self.live_function(f)?;
         let (line, column) = loaded.script()?.locate(source);
-        Some(CallSite { function: loaded.func.name.clone(), script: r.script.clone(), line, column, constructor: false })
+        Some(CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: r.script.clone(), line, column, constructor: false })
     }
 
     pub(crate) fn debug_new_code(&self, a: &Scope<'_, '_>) {

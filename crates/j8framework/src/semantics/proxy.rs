@@ -86,7 +86,7 @@ impl<'scope> Scope<'scope, '_> {
                 Exotic::Proxy(t, h)
             }
             (&ObjectKind::TypedArray(kind, view), Key::Str(k)) => canonical_numeric(k).map_or(Exotic::No, |i| Exotic::Element(kind, view, i)),
-            (ObjectKind::ModuleNamespace(exports), Key::Str(k)) => Exotic::Export(k, exports.iter().find(|(n, _)| ***n == *k).map(|&(_, b)| b)),
+            (ObjectKind::ModuleNamespace(exports), Key::Str(k)) => Exotic::Export(k, exports.iter().find(|(n, _)| *n.name() == *k).map(|&(_, b)| b)),
             (ObjectKind::ModuleNamespace(_), Key::Sym(_)) => Exotic::NamespaceSymbol,
             _ => Exotic::No,
         })
@@ -103,7 +103,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub(crate) fn key_value(&self, key: Key<'_, 'scope>) -> Value<'scope> {
         match key {
-            Key::Str(s) => self.string(s).into(),
+            Key::Str(s) => self.name_string(s).into(),
             Key::Sym(s) => s.into(),
         }
     }
@@ -383,7 +383,7 @@ impl<'scope> Scope<'scope, '_> {
 
     fn same_key(a: &PropertyKey<'scope>, b: &PropertyKey<'scope>) -> bool {
         match (a, b) {
-            (PropertyKey::String(x), PropertyKey::String(y)) => ***x == ***y,
+            (PropertyKey::String(x), PropertyKey::String(y)) => **x == **y,
             (PropertyKey::Symbol(x), PropertyKey::Symbol(y)) => crate::ScopeLocal::ptr_eq(*x, *y),
             _ => false,
         }

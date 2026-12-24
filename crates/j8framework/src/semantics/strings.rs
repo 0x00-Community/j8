@@ -18,6 +18,11 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::alloc(self.mc, s)
     }
 
+    /// The string whose name is `name`, see [`crate::JsStr::name`].
+    pub fn name_string(&self, name: &str) -> JsString<'scope> {
+        crate::JsStr::named_by(self.mc, name)
+    }
+
     /// A string from text a program built (it may be arbitrarily long): a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap
     /// cannot hold it, where [`Scope::string`] would panic.
     pub fn try_string(&self, s: &str) -> Result<JsString<'scope>, Error> {

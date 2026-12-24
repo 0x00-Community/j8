@@ -208,7 +208,7 @@ impl<'scope> Scope<'scope, '_> {
                     continue;
                 }
                 seen.push(s);
-                if self.get_own_property(o, Key::Str(&s))?.is_some_and(|p| p.enumerable) {
+                if self.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
                     out.push(Value::String(s));
                 }
             }

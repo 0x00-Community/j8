@@ -175,6 +175,10 @@ path = "tests/declarations.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "surrogate_names"
+path = "tests/surrogate_names.rs"
+
+[[test]]
 name = "code_gc"
 path = "tests/code_gc.rs"
 

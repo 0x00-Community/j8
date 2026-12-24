@@ -5,7 +5,7 @@ use super::numbers::{IndexText, index_of_number, index_of_str, number_text};
 use super::proxy::Exotic;
 use crate::ScopeLocal;
 use crate::ValueKind;
-use crate::{Descriptor, Error, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Descriptor, Error, HiddenSurrogates, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -350,7 +350,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.try_set_symbol(target, k, value),
-            PropertyKey::String(k) => self.try_set_named(target, &k, value),
+            PropertyKey::String(k) => self.try_set_named(target, k.name(), value),
         }
     }
 
@@ -362,7 +362,7 @@ impl<'scope> Scope<'scope, '_> {
                 ValueKind::Symbol(s) => self.symbol_descriptive(s),
                 k => self.to_string(k.into())?,
             };
-            Err(self.read_only(&k))
+            Err(self.read_only(k.name()))
         }
     }
 
@@ -393,7 +393,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn has_property(&mut self, target: Value<'scope>, key: &str) -> Result<bool, Error> {
         let Some(o) = target.as_object() else {
             let what = self.to_string(target)?;
-            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{key}' in {}", &**what)));
+            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{}' in {}", HiddenSurrogates::shown(key), &**what)));
         };
         self.has_key(o, Key::Str(key))
     }
@@ -516,7 +516,7 @@ impl<'scope> Scope<'scope, '_> {
         let from = self.to_object(src)?;
         for k in self.own_property_keys(from)? {
             if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| ***e == **s)
+                && exclude.iter().any(|e| **e == *s)
             {
                 continue;
             }

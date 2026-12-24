@@ -12,7 +12,7 @@ impl Iters {
         }
         let description = match args.at(0).kind() {
             ValueKind::Undefined => None,
-            d => Some((&**a.to_string(Value::from(d))?).into()),
+            d => Some(a.to_string(Value::from(d))?.name().into()),
         };
         Ok(Value::Symbol(a.mc.alloc(SymbolData { description, private: false })))
     }
@@ -31,7 +31,7 @@ impl Iters {
 
     fn symbol_description<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this_symbol(a, this)?;
-        Ok(s.description.as_deref().map_or(Value::Undefined, |d| a.string(d).into()))
+        Ok(s.description.as_deref().map_or(Value::Undefined, |d| a.name_string(d).into()))
     }
 
     fn symbol_value_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

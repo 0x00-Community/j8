@@ -8,6 +8,7 @@ pub type JsString<'scope> = ScopeLocal<'scope, crate::JsStr<'scope>>;
 #[derive(Debug, Collect)]
 #[collect(require_static)]
 pub struct SymbolData {
+    /// The description's name, see [`crate::JsStr::name`]
     pub description: Option<Box<str>>,
     pub private: bool,
 }

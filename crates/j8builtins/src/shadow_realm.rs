@@ -128,10 +128,10 @@ impl Shadows {
     /// `ExportGetter`
     fn exported<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (Some(exports), ValueKind::String(name)) = (args.at(0).as_object(), Self::slot(f, 0).kind()) else { unreachable!("a namespace and a name") };
-        if a.get_own_property(exports, Key::Str(&name))?.is_none() {
+        if a.get_own_property(exports, Key::Str(name.name()))?.is_none() {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("The module does not export '{}'", &**name)));
         }
-        let v = a.get_named(exports.into(), &name)?;
+        let v = a.get_named(exports.into(), name.name())?;
         Self::wrapped(a, a.context, v)
     }
 

@@ -401,6 +401,7 @@ impl Platform for Host {
         let text = match specifier {
             "sees" => "export const list = []; export const global = globalThis;",
             "waits" => "import { list, global } from 'sees'; await 0; export { list, global }; export const later = [];",
+            "names" => "const x = 1, y = 2; export { x as '\u{10F800}', y as '\u{10FBFF}' };",
             "imports" => "import * as waits from 'waits'; export const after = []; export { waits };",
             _ => return Err(a.module_not_found(referrer, specifier)),
         };
@@ -434,6 +435,23 @@ fn modules_are_of_the_realm_that_imports_them() {
             ],
         );
         assert_eq!(got, "false,true,true,true;false,true;true,false,false,false;true,false", "jit {jit}");
+    }
+}
+
+/// The private-use characters that stand for lone surrogates inside the engine are names of their own, of a namespace and through a `ShadowRealm`.
+#[test]
+fn an_export_is_not_found_by_the_surrogate_its_name_could_stand_for() {
+    for jit in [false, true] {
+        let got = run(
+            &Host::default(),
+            jit,
+            &[
+                "var seen = {}, s = new ShadowRealm(); import('names').then(ns => { seen.namespace = [ns['\\u{10F800}'], ns['\\u{10FBFF}'], ns['\\ud800'], '\\udbff' in ns] }); \
+                 ['\\u{10F800}', '\\u{10FBFF}', '\\ud800', '\\udbff'].forEach((n, i) => s.importValue('names', n).then(v => { seen[i] = v }, e => { seen[i] = e.name })); 0",
+                "[seen.namespace.map(String), seen[0], seen[1], seen[2], seen[3]].join()",
+            ],
+        );
+        assert_eq!(got, "1,2,undefined,false,1,2,TypeError,TypeError", "jit {jit}");
     }
 }
 

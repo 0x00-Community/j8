@@ -153,10 +153,10 @@ impl<'a> Compiler<'a, '_> {
         Ok(self.string_const(cooked))
     }
 
-    fn literal_value(e: &Expression<'_>) -> Option<LiteralValue> {
+    fn literal_value(&self, e: &Expression<'_>) -> Option<LiteralValue> {
         match e {
             Expression::NumericLiteral(n) => Some(LiteralValue::Number(n.value)),
-            Expression::StringLiteral(s) => s.value.as_str().map(|v| LiteralValue::String(v.into())),
+            Expression::StringLiteral(s) => s.value.as_str().filter(|v| !self.hidden || !j8framework::HiddenSurrogates::any(v)).map(|v| LiteralValue::String(v.into())),
             Expression::BooleanLiteral(b) => Some(LiteralValue::Bool(b.value)),
             Expression::NullLiteral(_) => Some(LiteralValue::Null),
             _ => None,
@@ -772,7 +772,7 @@ impl<'a> Compiler<'a, '_> {
             .iter()
             .map(|e| match e {
                 ArrayExpressionElement::Elision(_) => Some(LiteralValue::Hole),
-                e => e.as_expression().and_then(Self::literal_value),
+                e => e.as_expression().and_then(|e| self.literal_value(e)),
             })
             .collect();
         let shallow = boilerplate.iter().all(Option::is_some);
@@ -937,7 +937,7 @@ impl<'a> Compiler<'a, '_> {
             if name == "__proto__" && !p.shorthand {
                 break;
             }
-            properties.push((name.into(), Self::literal_value(&p.value)));
+            properties.push((name.into(), self.literal_value(&p.value)));
             in_boilerplate += 1;
         }
         if properties.is_empty() {
@@ -963,7 +963,7 @@ impl<'a> Compiler<'a, '_> {
                 }
             };
             if i < in_boilerplate {
-                if Self::literal_value(&p.value).is_none() {
+                if self.literal_value(&p.value).is_none() {
                     let name = self.static_name(&p.key, false).unwrap_or_default();
                     self.expr_named(&p.value, name, v)?;
                     self.define_named(v, d, name);

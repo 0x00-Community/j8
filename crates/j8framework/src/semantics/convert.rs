@@ -104,7 +104,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn symbol_descriptive(&self, s: JsSymbol<'scope>) -> JsString<'scope> {
-        self.string(&format!("Symbol({})", s.description.as_deref().unwrap_or("")))
+        self.name_string(&format!("Symbol({})", s.description.as_deref().unwrap_or("")))
     }
 
     pub fn type_of(&self, v: Value<'scope>) -> &'static str {

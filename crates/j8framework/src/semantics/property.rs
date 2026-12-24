@@ -6,10 +6,11 @@ use crate::ScopeLocal;
 
 use super::proxy::Exotic;
 use crate::index_of_str;
-use crate::{Error, ErrorKind, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
+use crate::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Key<'k, 'scope> {
+    /// The name of a string, see [`crate::JsStr::name`]
     Str(&'k str),
     Sym(JsSymbol<'scope>),
 }
@@ -29,7 +30,7 @@ pub enum PropertyKey<'scope> {
 impl<'scope> PropertyKey<'scope> {
     pub fn key(&self) -> Key<'_, 'scope> {
         match self {
-            PropertyKey::String(s) => Key::Str(s),
+            PropertyKey::String(s) => Key::Str(s.name()),
             PropertyKey::Symbol(s) => Key::Sym(*s),
         }
     }
@@ -378,9 +379,10 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// `key` as text to show in a message.
     pub fn key_text(&self, key: Key<'_, 'scope>) -> alloc::string::String {
         match key {
-            Key::Str(s) => s.into(),
+            Key::Str(s) => HiddenSurrogates::shown(s).into(),
             Key::Sym(s) => alloc::string::String::from(&**self.symbol_descriptive(s)),
         }
     }
@@ -432,7 +434,7 @@ impl<'scope> Scope<'scope, '_> {
         for (k, _) in d.object().props().entries() {
             match index_of_str(&k) {
                 Some(i) => indices.push((i, None)),
-                None => strings.push(PropertyKey::String(self.string(&k))),
+                None => strings.push(PropertyKey::String(self.name_string(&k))),
             }
         }
         indices.sort_unstable_by_key(|&(i, _)| i);
