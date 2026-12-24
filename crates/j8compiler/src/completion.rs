@@ -81,6 +81,8 @@ impl Rewriter {
                 if let Some(h) = &t.handler {
                     self.is_set = after;
                     self.process(h.body.body.iter());
+                    // What the block left when it threw does not count
+                    self.reset.insert(h.span.start);
                 }
                 if !(in_try && self.is_set) {
                     self.reset.insert(start);

@@ -397,7 +397,7 @@ impl Objects {
     fn define_half<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], setter: bool) -> Result<Value<'scope>, Error> {
         let o = a.to_object(this)?;
         let f = match args.at(1).kind() {
-            ValueKind::Object(f) if f.borrow().kind.is_callable() => f,
+            ValueKind::Object(f) if f.is_callable() => f,
             _ => return Err(a.throw(ErrorKind::Type, "Object.prototype.__defineGetter__: Expecting function")),
         };
         let desc = if setter { Descriptor { set: Some(Some(f)), ..Descriptor::default() } } else { Descriptor { get: Some(Some(f)), ..Descriptor::default() } };

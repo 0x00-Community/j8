@@ -49,6 +49,12 @@ pub trait Invoke<'scope> {
 
     fn eval_code(&self, agent: &mut Scope<'scope, '_>, src: &str, kind: CodeKind, hidden: bool) -> Result<Value<'scope>, Error>;
 
+    /// Compiles `src` in the running realm, where a syntax error is thrown, and evaluates it in `realm` as an indirect `eval` there: the inner result.
+    fn eval_in(&self, agent: &mut Scope<'scope, '_>, realm: ScopeLocal<'scope, Context<'scope>>, src: &str, hidden: bool) -> Result<Result<Value<'scope>, Error>, Error>;
+
+    /// `import(specifier)` of the running function, in the running realm.
+    fn import(&self, agent: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<crate::JsObject<'scope>, Error>;
+
     /// Load and evaluate an ES module synchronously, returning its namespace object (`require(esm)`).
     /// Fails if the graph uses top-level `await` or cannot complete synchronously.
     fn require_module(&self, agent: &mut Scope<'scope, '_>, _path: &str, _text: &str) -> Result<crate::JsObject<'scope>, Error> {
@@ -531,6 +537,18 @@ impl<'scope> Scope<'scope, '_> {
     pub fn eval_text(&mut self, src: &str, kind: CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.eval_code(self, src, kind, hidden)
+    }
+
+    /// See [`Invoke::eval_in`].
+    pub fn eval_in(&mut self, realm: ScopeLocal<'scope, Context<'scope>>, src: &str, hidden: bool) -> Result<Result<Value<'scope>, Error>, Error> {
+        let invoke = self.invoke;
+        invoke.eval_in(self, realm, src, hidden)
+    }
+
+    /// See [`Invoke::import`].
+    pub fn import(&mut self, specifier: Value<'scope>) -> Result<crate::JsObject<'scope>, Error> {
+        let invoke = self.invoke;
+        invoke.import(self, specifier)
     }
 
     pub fn resume(&mut self, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

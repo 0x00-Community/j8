@@ -2,6 +2,7 @@
 
 use super::errors::ErrorKind;
 use super::numbers::{IndexText, index_of_number, index_of_str, number_text};
+use super::proxy::Exotic;
 use crate::ScopeLocal;
 use crate::ValueKind;
 use crate::{Descriptor, Error, HiddenSurrogates, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
@@ -82,27 +83,20 @@ impl<'scope> Scope<'scope, '_> {
                 Some((None, None)) => return Ok(Value::Undefined),
                 None => {}
             }
-            if let Some(parts) = self.proxy_parts(cur) {
-                let (t, h) = parts?;
-                return self.proxy_get(t, h, key, receiver);
+            match self.exotic(cur, key)? {
+                Exotic::Proxy(t, h) => return self.proxy_get(t, h, key, receiver),
+                Exotic::Element(kind, view, i) => return Ok(self.typed_load(kind, &view, i).unwrap_or_default()),
+                Exotic::Export(name, b) => return Ok(self.namespace_own(b, name)?.and_then(|p| p.value()).unwrap_or_default()),
+                Exotic::No | Exotic::NamespaceSymbol => {}
             }
-            if let Some(i) = Self::typed_numeric(cur, key) {
-                return Ok(self.typed_get(cur, i).unwrap_or_default());
-            }
-            if let (Some(b), Key::Str(k)) = (Self::namespace_export(cur, key), key) {
-                return match b {
-                    Some(b) => self.binding_value(b, k),
-                    None => Ok(Value::Undefined),
-                };
-            }
-            if let Some(p) = self.get_own_property(cur, key)? {
+            if let Some(p) = self.own_beside_exotic(cur, key) {
                 return match p.slot {
                     Slot::Data(v) => Ok(v),
                     Slot::Accessor { get: Some(g), .. } => self.call(g.into(), receiver, &[]),
                     Slot::Accessor { get: None, .. } => Ok(Value::Undefined),
                 };
             }
-            match self.get_prototype_of(cur)? {
+            match cur.proto() {
                 Some(n) => cur = n,
                 None => return Ok(Value::Undefined),
             }
@@ -149,29 +143,29 @@ impl<'scope> Scope<'scope, '_> {
                 Some((None, None)) => break None,
                 None => {}
             }
-            if let Some(parts) = self.proxy_parts(cur) {
-                let (t, h) = parts?;
-                return self.proxy_set(t, h, key, value, receiver);
-            }
-            if matches!(cur.borrow().kind, ObjectKind::ModuleNamespace(_)) {
-                return Ok(false);
-            }
-            if let Some(i) = Self::typed_numeric(cur, key) {
-                if Self::typed_is_immutable(cur) {
-                    return Ok(false);
+            match self.exotic(cur, key)? {
+                Exotic::Proxy(t, h) => return self.proxy_set(t, h, key, value, receiver),
+                Exotic::Export(..) | Exotic::NamespaceSymbol => return Ok(false),
+                Exotic::Element(kind, view, i) => {
+                    if Self::buffer_is_immutable(view.buffer) {
+                        return Ok(false);
+                    }
+                    if matches!(receiver.kind(), ValueKind::Object(r) if ScopeLocal::ptr_eq(r, cur)) {
+                        self.typed_set(cur, i, value)?;
+                        return Ok(true);
+                    }
+                    if !Self::view_has(kind, &view, i) {
+                        return Ok(true);
+                    }
+                    // An element can be written, so what is left is up to the receiver, as when nothing was found
+                    break None;
                 }
-                if matches!(receiver.kind(), ValueKind::Object(r) if ScopeLocal::ptr_eq(r, cur)) {
-                    self.typed_set(cur, i, value)?;
-                    return Ok(true);
-                }
-                if !Self::typed_has(cur, i) {
-                    return Ok(true);
-                }
+                Exotic::No => {}
             }
-            if let Some(p) = self.get_own_property(cur, key)? {
+            if let Some(p) = self.own_beside_exotic(cur, key) {
                 break Some(p);
             }
-            match self.get_prototype_of(cur)? {
+            match cur.proto() {
                 Some(n) => cur = n,
                 None => break None,
             }
@@ -218,20 +212,16 @@ impl<'scope> Scope<'scope, '_> {
     pub fn has_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         let mut cur = o;
         loop {
-            if let Some(parts) = self.proxy_parts(cur) {
-                let (t, h) = parts?;
-                return self.proxy_has(t, h, key);
+            match self.exotic(cur, key)? {
+                Exotic::Proxy(t, h) => return self.proxy_has(t, h, key),
+                Exotic::Element(kind, view, i) => return Ok(Self::view_has(kind, &view, i)),
+                Exotic::Export(_, b) => return Ok(b.is_some()),
+                Exotic::No | Exotic::NamespaceSymbol => {}
             }
-            if let Some(i) = Self::typed_numeric(cur, key) {
-                return Ok(Self::typed_has(cur, i));
-            }
-            if let Some(b) = Self::namespace_export(cur, key) {
-                return Ok(b.is_some());
-            }
-            if self.get_own_property(cur, key)?.is_some() {
+            if self.own_beside_exotic(cur, key).is_some() {
                 return Ok(true);
             }
-            match self.get_prototype_of(cur)? {
+            match cur.proto() {
                 Some(n) => cur = n,
                 None => return Ok(false),
             }

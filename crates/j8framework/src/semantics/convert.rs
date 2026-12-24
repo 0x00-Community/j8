@@ -17,7 +17,7 @@ pub enum Hint {
 
 impl<'scope> Scope<'scope, '_> {
     pub fn is_callable(&self, v: Value<'scope>) -> bool {
-        matches!(v.kind(), ValueKind::Object(o) if o.borrow().kind.is_callable())
+        matches!(v.kind(), ValueKind::Object(o) if o.is_callable())
     }
 
     #[inline]
@@ -115,7 +115,7 @@ impl<'scope> Scope<'scope, '_> {
             ValueKind::String(_) => "string",
             ValueKind::Symbol(_) => "symbol",
             ValueKind::BigInt(_) => "bigint",
-            ValueKind::Object(o) if o.borrow().kind.is_callable() => "function",
+            ValueKind::Object(o) if o.is_callable() => "function",
             ValueKind::Null | ValueKind::Object(_) => "object",
         }
     }

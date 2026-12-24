@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{CellRef, Collect, ScopeLocal};
 
-use crate::{Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportName {
@@ -238,18 +238,6 @@ impl<'scope> Scope<'scope, '_> {
         ns.borrow_mut(self.mc).define_symbol(self.context.symbols.to_string_tag, Property { slot: Slot::Data(tag.into()), enumerable: false, writable: false, configurable: false });
         self.update_module(m, |r| r.namespace = Some(ns));
         ns
-    }
-
-    #[expect(clippy::option_option, reason = "outer: whether it is a string key on a namespace object; inner: whether that export exists")]
-    pub(crate) fn namespace_export(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<ResolvedBinding<'scope>>> {
-        let Key::Str(k) = key else { return None };
-        if o.is_plain() {
-            return None;
-        }
-        match &o.borrow().kind {
-            ObjectKind::ModuleNamespace(exports) => Some(exports.iter().find(|(n, _)| *n.name() == *k).map(|&(_, b)| b)),
-            _ => None,
-        }
     }
 
     pub(crate) fn namespace_own(&mut self, b: Option<ResolvedBinding<'scope>>, key: &str) -> Result<Option<Property<'scope>>, Error> {

@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, LiteralValue, Op as Bc};
-use j8executor::{CallSeen, Elements, Executor, JitFunction as Function, TypeHistory, WasmJitFunction};
+use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction as Function, TypeHistory, WasmJitFunction};
 use j8framework::{BinaryOp, CompareOp, FuncId, Layout, Lazy, ShapeKey, ValueBits};
 
 use crate::cfg::{Bits, Cfg};
@@ -193,8 +193,8 @@ struct Carried {
     mem: Vec<(V, u32)>,
     /// The objects that stay virtual around the loop, by the header's id.
     objs: Vec<V>,
-    /// The back edge's objects that stay virtual in a context slot.
-    kept: Vec<V>,
+    /// The context slots whose object stays virtual, by the back edge's context. Another slot may have the same object, and takes it.
+    kept: Vec<(V, u32)>,
 }
 
 pub(super) struct Act<'e> {
@@ -231,6 +231,8 @@ pub struct Realm<'e> {
     pub directs: &'e [Direct],
     /// The shape of the global object.
     pub global: Option<ShapeKey>,
+    /// The shape of the script scope.
+    pub scope: Option<ShapeKey>,
 }
 
 pub(super) struct Restart;
@@ -279,6 +281,10 @@ pub struct Builder<'e, 'p> {
     pub(super) ctx: V,
     pub(super) io: V,
     /// Its values of no type of their own.
+    /// The first block, and what the interpreter goes on with there.
+    entry: Option<(B, Fs)>,
+    /// The cells of the bindings of scripts, by their slots in the script scope. They are looked up in the first block: a binding stays where it is.
+    bindings: BTreeMap<usize, V>,
     pub(super) soft: BTreeSet<V>,
     /// Its trap blocks, by trap code.
     /// The exits of traps, by cause and by what they charge.
@@ -315,6 +321,8 @@ impl<'e, 'p> Builder<'e, 'p> {
                 instances: 0,
                 cur: None,
                 undef: 0,
+                entry: None,
+                bindings: BTreeMap::new(),
                 restart: false,
                 kind,
                 log,
@@ -477,6 +485,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         };
         let st = St { r, base, heap: Heap::default(), owed: 0, at: usize::MAX };
         let mut act = self.activation(Unit::Js(f), argc, construct.is_some(), None, 0, regions);
+        self.entry = Some((entry, self.state(&act, &st, start_pc)));
         if let Kind::Native(_) = self.kind {
             let fs = self.state(&act, &st, 0);
             self.emit(Op::Enter(fs), Rep::None);
@@ -724,7 +733,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     fn materialize_carried(&mut self, st: &mut St, h: &Carried, map: &[(V, V)], b: B) -> bool {
         loop {
             let mut into: Vec<V> = h.regs.iter().map(|&i| st.r[i]).collect();
-            into.extend(st.heap.mem.iter().filter(|m| m.dirty || h.mem.contains(&(m.ctx, m.idx))).map(|m| m.val).filter(|v| !h.kept.contains(v)));
+            into.extend(st.heap.mem.iter().filter(|m| (m.dirty || h.mem.contains(&(m.ctx, m.idx))) && !h.kept.contains(&(m.ctx, m.idx))).map(|m| m.val));
             for (_, y) in map.iter().filter(|(x, _)| h.objs.contains(x)) {
                 if let Some(o) = Self::vobj(st, *y) {
                     into.push(o.proto);
@@ -1219,6 +1228,18 @@ impl<'e, 'p> Builder<'e, 'p> {
         }
     }
 
+    /// Notes that the header's virtual object `h` is `b` on the back edge. False when either has another partner already: two objects that a round
+    /// makes one, or one that it makes two, can't be carried around the loop apart.
+    fn pair(map: &mut Vec<(V, V)>, h: V, b: V) -> bool {
+        match map.iter().find(|(x, y)| *x == h || *y == b) {
+            Some(known) => *known == (h, b),
+            None => {
+                map.push((h, b));
+                true
+            }
+        }
+    }
+
     fn back_edge(&mut self, act: &mut Act<'e>, ri: usize, tb: u32, b: B, mut st: St) {
         let Some(h) = act.headers.get(&(ri, tb)) else {
             if self.log {
@@ -1250,14 +1271,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             let hvirt = Self::vobj(&hst, hv).cloned();
             match hvirt {
                 Some(ho) => match Self::vobj(&st, bv) {
-                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hv) {
-                        Some((_, y)) if *y != bv => {
-                            self.widen.real.insert(key(k));
-                            fail = true;
-                        }
-                        Some(_) => {}
-                        None => map.push((hv, bv)),
-                    },
+                    Some(bo) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() && Self::pair(&mut map, hv, bv) => {}
                     _ => {
                         self.widen.real.insert(key(k));
                         fail = true;
@@ -1281,14 +1295,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             let Some(ho) = Self::vobj(&hst, hm.val).cloned() else { continue };
             let bv = st.heap.mem.iter().find(|m| m.ctx == cb(hm.ctx) && m.idx == hm.idx).map(|m| m.val);
             match bv.and_then(|bv| Self::vobj(&st, bv).map(|bo| (bv, bo.clone()))) {
-                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() => match map.iter().find(|(x, _)| *x == hm.val) {
-                    Some((_, y)) if *y != bv => {
-                        self.widen.real.insert(key(Key::Mem(mi)));
-                        fail = true;
-                    }
-                    Some(_) => {}
-                    None => map.push((hm.val, bv)),
-                },
+                Some((bv, bo)) if Self::same_shape(ho.shape, bo.shape) && ho.fields.len() == bo.fields.len() && Self::pair(&mut map, hm.val, bv) => {}
                 _ => {
                     self.widen.real.insert(key(Key::Mem(mi)));
                     fail = true;
@@ -1374,7 +1381,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             self.restart = true;
             return;
         }
-        let kept = hst.heap.mem.iter().filter(|m| Self::is_virtual(&hst, m.val)).filter_map(|m| map.iter().find(|(x, _)| *x == m.val).map(|(_, y)| *y)).collect();
+        let kept = hst.heap.mem.iter().filter(|m| Self::is_virtual(&hst, m.val)).map(|m| (cb(m.ctx), m.idx)).collect();
         let regs = slots.iter().filter_map(|(k, _)| if let Key::Reg(i) = k { Some(*i) } else { None }).collect();
         let carried = Carried { regs, mem: h.mem.iter().map(|(c, i, _)| (cb(*c), *i)).collect(), objs: h.objs.iter().map(|(id, _)| *id).collect(), kept };
         if !self.materialize_carried(&mut st, &carried, &map, b) {
@@ -2794,6 +2801,9 @@ impl<'e, 'p> Builder<'e, 'p> {
                 Self::replace(st, r, c);
                 let v = Self::reg(st, d)?;
                 self.store_slot(act, st, c, Self::env_index(b), v, pc);
+                if self.binds_script() {
+                    Self::forget_globals(st);
+                }
             }
             Bc::ContextUp => {
                 let r = Self::reg(st, a)?;
@@ -2926,7 +2936,11 @@ impl<'e, 'p> Builder<'e, 'p> {
         u32::from(slot).saturating_sub(j8bytecode::Context::MIN_SLOTS)
     }
 
-    /// Global `#name`, read by the instruction at `pc` through its global feedback.
+    /// Whether what this compiles has the slots of a script's bindings at hand, which what it inlines reaches as globals.
+    fn binds_script(&self) -> bool {
+        self.js().exe.jit_binds_script(self.js().root)
+    }
+
     /// Whether the function stores the global `name`.
     fn stores(&mut self, act: &Act<'e>, name: usize) -> bool {
         let f = act.js();
@@ -2944,26 +2958,62 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     /// Where the global that the instruction at `pc` names lies, by its feedback: an address and an offset, and whether it
-    /// can be written. The shapes of the objects that hold globals are checked.
-    fn global_cell(&mut self, act: &Act<'e>, st: &St, name: usize, pc: usize) -> Option<(V, i32, bool)> {
+    /// can be written.
+    fn global_cell(&mut self, act: &Act<'e>, st: &mut St, name: usize, pc: usize) -> Option<(V, i32, bool)> {
         if self.hint(act.id, pc) & HINT_GENERIC != 0 {
             return None;
         }
         let fb = act.js().global(pc)?;
-        let path = if fb.slot < Layout::INLINE_PROPS { None } else { Some((self.js().realm.paths)(fb.global.is_some(), fb.slot)?) };
         if self.log {
-            std::eprintln!("global {} slot {} in global {} path {:?}", act.js().name(name), fb.slot, fb.global.is_some(), path);
+            std::eprintln!("global {} slot {} in global {} binding {:?}", act.js().name(name), fb.slot, fb.global.is_some(), fb.binding);
         }
+        let (base, off) = match fb.binding {
+            Some(i) => {
+                if self.binds_script() {
+                    self.flush(st);
+                }
+                (self.binding(&fb, i)?, 0)
+            }
+            None => {
+                let fs = self.state(act, st, pc);
+                self.global_property(&fb, fs)?
+            }
+        };
+        Some((base, off, fb.writable))
+    }
+
+    /// The cell of a script's binding, slot `i` of the environment that the property `fb` tells of holds.
+    fn binding(&mut self, fb: &GlobalFeedback, i: u32) -> Option<V> {
+        if let Some(cell) = self.bindings.get(&fb.slot) {
+            return Some(*cell);
+        }
+        // Of an old shape the check would fail each time
+        let (entry, fs) = self.entry.filter(|_| fb.scope == self.js().realm.scope)?;
+        let end = self.g.blocks[entry as usize].insts.pop();
+        let here = self.cur.replace(entry);
+        let cell = self.global_property(fb, fs).map(|(base, off)| {
+            let env = self.emit(Op::LoadRaw(base, off), Rep::Word);
+            let env = self.emit(Op::Untag(env), Rep::Ctx);
+            self.emit(Op::ContextCell(env, i), Rep::Ptr)
+        });
+        self.g.blocks[entry as usize].insts.extend(end);
+        self.cur = here;
+        self.bindings.insert(fb.slot, cell?);
+        cell
+    }
+
+    /// Where the property that `fb` tells of lies. The shapes of the objects that hold globals are checked.
+    fn global_property(&mut self, fb: &GlobalFeedback, fs: Fs) -> Option<(V, i32)> {
+        let path = if fb.slot < Layout::INLINE_PROPS { None } else { Some((self.js().realm.paths)(fb.global.is_some(), fb.slot)?) };
         let mut holder = self.emit(Op::CtxField(Ctx::SCRIPT_SCOPE), Rep::Ptr);
         self.keep(fb.scope);
-        let fs = self.state(act, st, pc);
         self.emit(Op::CheckShape(holder, fb.scope, fs), Rep::None);
         if fb.global.is_some() {
             holder = self.emit(Op::CtxField(Ctx::GLOBAL), Rep::Ptr);
             self.keep(fb.global);
             self.emit(Op::CheckShape(holder, fb.global, fs), Rep::None);
         }
-        let Some(path) = path else { return Some((holder, Self::prop_off(fb.slot), fb.writable)) };
+        let Some(path) = path else { return Some((holder, Self::prop_off(fb.slot))) };
         let mut p = self.emit(Op::LoadPtr(holder, Self::off(Layout::OBJECT_STORE)), Rep::Ptr);
         let head = self.emit(Op::LoadRaw(p, 0), Rep::Word);
         let want = self.word(path.head as u64);
@@ -2972,11 +3022,15 @@ impl<'e, 'p> Builder<'e, 'p> {
         for k in &path.kids {
             p = self.emit(Op::LoadPtr(p, Self::off(*k)), Rep::Ptr);
         }
-        Some((p, Self::off(path.cell), fb.writable))
+        Some((p, Self::off(path.cell)))
     }
 
     fn global_stored(&mut self, st: &mut St) {
         self.emit(Op::GlobalStored, Rep::None);
+        Self::forget_globals(st);
+    }
+
+    fn forget_globals(st: &mut St) {
         st.heap.known.retain(|f| !matches!(f, Fact::Global(..)));
     }
 
@@ -2987,7 +3041,15 @@ impl<'e, 'p> Builder<'e, 'p> {
                 let w = self.word_of(v);
                 self.emit(Op::StoreCell(base, off, w), Rep::None);
                 Self::stored(st);
-                self.global_stored(st);
+                if act.js().global(pc).is_some_and(|g| g.binding.is_some()) {
+                    if self.binds_script() {
+                        st.heap.mem.clear();
+                    }
+                    // Nothing keeps a value of it past this
+                    Self::forget_globals(st);
+                } else {
+                    self.global_stored(st);
+                }
             }
             _ => {
                 self.flush(st);
@@ -3012,8 +3074,13 @@ impl<'e, 'p> Builder<'e, 'p> {
                 return Ok(v);
             }
             // A cached value is good until some global is stored or something unknown runs: in a function that stores this one
-            // or constructs what is not a script's, never for long.
-            if !typeof_ && !self.stores(act, name) && (act.js().global(pc).is_none() || !self.constructs(act)) {
+            // or constructs what is not a script's, never for long. Of a script's binding none is kept, as the top level of the script stores it too.
+            let fb = act.js().global(pc);
+            let bound = fb.as_ref().is_some_and(|g| g.binding.is_some());
+            if !typeof_ && !bound && !self.stores(act, name) && (fb.is_none() || !self.constructs(act)) {
+                if self.binds_script() {
+                    self.flush(st);
+                }
                 let k = u32::try_from(self.g.globals.len()).unwrap_or(0);
                 self.g.globals.push((act.id, nk, u32::try_from(pc).unwrap_or(0)));
                 let fs = self.state(act, st, pc);

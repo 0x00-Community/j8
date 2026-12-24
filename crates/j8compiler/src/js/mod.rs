@@ -23,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
+use oxc_ast::ast::{Directive, Statement};
+use oxc_ast::builder::AstBuilder;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{SourceType, Span};
@@ -35,6 +36,7 @@ use crate::flavor::Flavor;
 use crate::layout::{Layout, ModuleName};
 use crate::names::{Named, Names};
 use crate::nesting::Nesting;
+use crate::redeclare::Redeclarations;
 use crate::scope::{Decls, Key, Resolver};
 
 /// Whether to keep what a debugger needs: statement positions and local names.
@@ -199,9 +201,14 @@ struct Frame<'a> {
     eval_caller: EvalCaller,
     async_generator: bool,
     strict: bool,
+    functions: Vec<(&'a oxc_ast::ast::Function<'a>, Binding)>,
     annexb: Vec<u32>,
+    /// Of the `var`s they are as well, those a script or an eval declares if it can: whether it did.
+    hoists: Vec<(&'a str, Reg)>,
     var_level: Option<usize>,
     eval: bool,
+    /// An eval in it declares its `var`s there
+    dynamic: bool,
     prologue: bool,
     eval_parameter_scope: Option<u16>,
     simple_params: bool,
@@ -234,9 +241,12 @@ impl Frame<'_> {
             eval_caller: EvalCaller::Script,
             async_generator: false,
             strict,
+            functions: Vec::new(),
             annexb: Vec::new(),
+            hoists: Vec::new(),
             var_level: None,
             eval: false,
+            dynamic: false,
             prologue: false,
             eval_parameter_scope: None,
             simple_params: false,
@@ -270,6 +280,7 @@ pub(crate) struct Compiler<'a, 's> {
     /// The nullish exits of the optional chains being compiled.
     chains: Vec<Label>,
     eval_fns: HashSet<u32>,
+    split: HashSet<u32>,
     eval_this: HashSet<Key>,
     suspends: HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
@@ -295,7 +306,7 @@ fn pending() -> Function {
 
 impl<'a, 's> Compiler<'a, 's> {
     fn new(src: &'s Source<'s>, alloc: &'a Allocator, r: Resolver<'a>, hidden: bool, debug: DebugInfo, long: bool) -> Self {
-        let Resolver { captured, used, eval_fns, eval_this, suspends, written_once, .. } = r;
+        let Resolver { captured, used, eval_fns, eval_this, split, suspends, written_once, .. } = r;
         Self {
             src,
             alloc,
@@ -308,6 +319,7 @@ impl<'a, 's> Compiler<'a, 's> {
             chains: Vec::new(),
             eval_fns,
             eval_this,
+            split,
             suspends,
             completion_assign: HashSet::new(),
             completion_reset: HashSet::new(),
@@ -398,12 +410,17 @@ impl Compiler<'_, '_> {
         if let Some(d) = ret.diagnostics.iter().find(|d| ret.fatal_error || !caller.in_function() || d.message != "Unexpected new.target expression") {
             return Err(Error::Syntax(format!("{}: {d}", src.file)));
         }
-        let program = &ret.program;
+        let mut program = ret.program;
+        if kind == CodeKind::StrictEval {
+            // It inherits strictness, early errors included
+            program.directives.push(Directive::new_use_strict(&AstBuilder::new(&allocator)));
+        }
+        let program = &program;
         let checked = SemanticBuilder::new().with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
-        caller.check(src.file, &checked)?;
+        caller.check(src.file, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
-        let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
+        let strict = Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
         let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
         r.written_once = Self::written_once(scoping);
@@ -439,9 +456,10 @@ impl Compiler<'_, '_> {
         }
         let program = &ret.program;
         let checked = SemanticBuilder::new().with_check_syntax_error(true).build(program);
-        if let Some(d) = checked.diagnostics.errors().next() {
+        if let Some(d) = checked.diagnostics.errors().find(|d| !Redeclarations::is_about(&d.message)) {
             return Err(Error::Syntax(format!("{}: {d}", src.file)));
         }
+        Redeclarations::check(src.file, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Layout::of(program);

@@ -222,6 +222,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(false);
         }
         if let Some(o) = f.as_object()
+            && o.has_data()
             && let ObjectKind::Bound(b) = &o.borrow().kind
         {
             let target = b.target;

@@ -97,7 +97,6 @@ pub enum Helper {
     Constant(FuncId, u32),
     ModF,
     ToBoolean,
-    StoreCell,
     /// Global load by the instruction at a pc of a function, inside `typeof` or not.
     LoadGlobal(FuncId, u32, bool),
     /// Global store by the instruction at a pc of a function.
@@ -157,7 +156,7 @@ impl Helper {
             Helper::ModF | Helper::Direct(_, j8framework::FastOut::Number) | Helper::InlinePush(_) => Rep::F64,
             Helper::ToBoolean | Helper::Compare(_) | Helper::StrictEquals | Helper::LooseEquals | Helper::InstanceOf | Helper::Direct(_, j8framework::FastOut::Bool) => Rep::Bool,
             Helper::Alloc(_) => Rep::Ptr,
-            Helper::SetNamed(..) | Helper::SetKeyed(..) | Helper::DefineKeyed(_) | Helper::StoreCell | Helper::StoreGlobal(..) => Rep::None,
+            Helper::SetNamed(..) | Helper::SetKeyed(..) | Helper::DefineKeyed(_) | Helper::StoreGlobal(..) => Rep::None,
             _ => Rep::Word,
         }
     }

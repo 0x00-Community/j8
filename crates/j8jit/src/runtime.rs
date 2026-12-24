@@ -39,13 +39,22 @@ pub struct Ctx {
     outermost: u64,
     /// What the budget was when what machine code used was last settled.
     granted: i64,
+    /// What machine code used since it was entered, as far as it is settled.
+    used: i64,
 }
 
 impl Ctx {
     /// Hands what machine code used to the executor, which charges it to the running execution.
     pub fn settle(&mut self, exe: &Executor) {
-        exe.owe(usize::try_from(self.granted - self.budget).unwrap_or(0));
+        let used = self.granted - self.budget;
+        exe.owe(usize::try_from(used).unwrap_or(0));
+        self.used += used;
         self.granted = self.budget;
+    }
+
+    /// The steps machine code took since it was entered, once they are settled.
+    pub fn steps(&self) -> u64 {
+        u64::try_from(self.used).unwrap_or(0)
     }
 
     fn grant(&mut self) {
@@ -72,6 +81,7 @@ impl Ctx {
         let agent: *mut core::ffi::c_void = core::ptr::from_mut(a).cast();
         if let Some(mut c) = jit.spare_ctx() {
             c.grant();
+            c.used = 0;
             c.pending = 0;
             c.refresh_ptrs(a);
             c.acc = ValueBits::UNDEFINED;
@@ -117,6 +127,7 @@ impl Ctx {
             resumed: false,
             outermost: 0,
             granted: BUDGET_CHUNK,
+            used: 0,
         });
         c.refresh_ptrs(a);
         c
@@ -164,6 +175,28 @@ impl Ctx {
         self.pending = 1;
         self.error = Some(e);
         0
+    }
+
+    /// Has the machine code leave as if the call had thrown: what was called is handed over.
+    fn handed(&mut self) -> u64 {
+        self.pending = 1;
+        0
+    }
+
+    /// Calls `f` for machine code.
+    fn call<'a>(&mut self, f: Value<'a>, this: Value<'a>, args: &[Value<'a>]) -> u64 {
+        let (exe, a) = unsafe { self.parts() };
+        let r = if self.entry.is_null() { a.call(f, this, args).map(Some) } else { unsafe { self.entry() }.call(f, this, args) };
+        if a.stop.is_set() || exe.owes_much() {
+            // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
+            self.poll_soon();
+        }
+        self.epoch = self.jit().bump();
+        match r {
+            Ok(Some(v)) => v.bits(),
+            Ok(None) => self.handed(),
+            Err(err) => self.fail(err),
+        }
     }
 }
 
@@ -216,6 +249,40 @@ sysv! {
     }
 }
 
+sysv! {
+    /// `j8_helper` for `Helper::Alloc`. No script runs in it, and the collection it may ask for is the poll's to make: globals that were cached still hold.
+    #[unsafe(no_mangle)]
+    pub fn j8_alloc(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        let ctx = unsafe { &mut *ctx };
+        let jit = ctx.jit();
+        let (Helper::Alloc(k), n) = jit.call(id) else { unreachable!("machine code calls it to make an object") };
+        let (exe, s) = unsafe { ctx.parts() };
+        let few = [a, b, c, d];
+        let ops = if n > few.len() { &ctx.args[..n] } else { &few[..n] };
+        let proto = unsafe { val(ops[0] | OBJECT_TAG) }.as_object();
+        let o = ObjectData::ordinary(s.mc, proto, n - 1);
+        if let Some(shape) = jit.shape(k) {
+            o.fill(s.mc, unsafe { shape.handle() }, ops[1..].iter().map(|&w| PropSlot::Data(unsafe { passed(w) })));
+        }
+        if s.stop.is_set() || exe.owes_much() {
+            // As after another helper
+            ctx.poll_soon();
+        }
+        Value::Object(o).bits() & ValueBits::PAYLOAD
+    }
+}
+
+sysv! {
+    /// Stores a word in a heap cell through the collector's barrier. That takes no memory of the heap, so it cannot ask for a collection or cross the limit.
+    #[unsafe(no_mangle)]
+    pub fn j8_store(ctx: *mut Ctx, cell: u64, word: u64) -> u64 {
+        let (_, s) = unsafe { (*ctx).parts() };
+        let cell = unsafe { &*(cell as usize as *const j8framework::ValueCell<'_>) };
+        cell.set(s.mc, unsafe { passed(word) });
+        0
+    }
+}
+
 /// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
 /// no code yet, it is no function, a primitive receiver is to be wrapped, or it is given arguments its code does not take.
 #[inline]
@@ -249,11 +316,23 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ctx = unsafe { &mut *at };
     let jit = ctx.jit();
     let (h, n) = jit.call(id);
-    if h == Helper::Call
-        && let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d])
-    {
-        // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
-        return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
+    if h == Helper::Call {
+        if let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d]) {
+            // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
+            return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
+        }
+        jit.reach(ctx.epoch);
+        let (few, many);
+        let words = if n > 4 {
+            many = ctx.args;
+            &many[..n]
+        } else {
+            few = [a, b, c, d];
+            &few[..n]
+        };
+        // What a call takes are values: a value is its word
+        let values = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<Value<'_>>(), n) };
+        return ctx.call(values[0], values[1], &values[2..]);
     }
     jit.reach(ctx.epoch);
     let mut buf = [0u64; ARGS_WORDS];
@@ -271,20 +350,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more instructions
         ctx.poll_soon();
     }
-    if !keep
-        && !matches!(
-            h,
-            Helper::ModF
-                | Helper::ToBoolean
-                | Helper::StoreCell
-                | Helper::Alloc(_)
-                | Helper::CreateClosure(..)
-                | Helper::CreateContext(..)
-                | Helper::ObjectLiteral(..)
-                | Helper::Constant(..)
-                | Helper::GlobalProbe(_)
-        )
-    {
+    if !keep && !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..) | Helper::GlobalProbe(_)) {
         ctx.epoch = jit.bump();
     }
     if let (Helper::GlobalProbe(_), Ok(GLOBAL_MISS)) = (h, &r) {
@@ -339,14 +405,7 @@ fn direct<'scope>(a: &mut Scope<'scope, '_>, index: u32, out: j8framework::FastO
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
-        Helper::Call => {
-            let mut args = [Value::Undefined; ARGS_WORDS];
-            let n = ops.len().saturating_sub(2);
-            for (i, x) in args.iter_mut().enumerate().take(n) {
-                *x = v(2 + i);
-            }
-            a.call(v(0), v(1), &args[..n])?.bits()
-        }
+        Helper::Call => unreachable!("`dispatch` makes calls"),
         Helper::Construct => {
             let args: Vec<Value<'scope>> = (2..ops.len()).map(v).collect();
             a.construct(v(0), &args, v(1))?.bits()
@@ -385,11 +444,6 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             a.binary(j8framework::BinaryOp::Rem, x, y)?.as_number().unwrap_or(f64::NAN).to_bits()
         }
         Helper::ToBoolean => u64::from(a.to_boolean(v(0))),
-        Helper::StoreCell => {
-            let cell = unsafe { &*(ops[0] as usize as *const j8framework::ValueCell<'scope>) };
-            cell.set(a.mc, v(1));
-            0
-        }
         Helper::LoadGlobal(f, pc, inside_typeof) => exe.jit_global_load(a, f, pc as usize, inside_typeof)?.bits(),
         Helper::StoreGlobal(f, pc) => {
             exe.jit_global_store(a, f, pc as usize, v(0))?;
@@ -403,10 +457,12 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             {
                 return Ok(GLOBAL_MISS);
             }
-            unsafe {
-                let cache = ops[0] as usize as *mut u64;
-                cache.write(epoch);
-                cache.add(1).write(v.bits());
+            if !exe.jit_global_is_let(a, f, pc as usize) {
+                unsafe {
+                    let cache = ops[0] as usize as *mut u64;
+                    cache.write(epoch);
+                    cache.add(1).write(v.bits());
+                }
             }
             v.bits()
         }
@@ -436,15 +492,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::StrictEquals => u64::from(a.compare(j8framework::CompareOp::StrictEq, v(0), v(1))?),
         Helper::Direct(index, out) => return direct(a, index, out, ops, keep),
         Helper::InlinePush(index) => return direct(a, index, j8framework::FastOut::Number, ops, keep),
-        Helper::Alloc(k) => {
-            let shape = jit.shape(k);
-            let proto = unsafe { val::<'scope>(ops[0] | OBJECT_TAG) }.as_object();
-            let o = ObjectData::ordinary(a.mc, proto, ops.len() - 1);
-            if let Some(s) = &shape {
-                o.fill(a.mc, unsafe { s.handle() }, (1..ops.len()).map(|i| PropSlot::Data(v(i))));
-            }
-            Value::Object(o).bits() & ValueBits::PAYLOAD
-        }
+        Helper::Alloc(_) => unreachable!("j8_alloc makes objects"),
     })
 }
 
@@ -497,38 +545,56 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let d = jit.deopt(ctx.exit);
-    let progress = ctx.budget != BUDGET_CHUNK;
-    // An instruction that threw has run; one that machine code leaves at runs again and is charged then.
+    let mut entry = (!ctx.entry.is_null()).then(|| unsafe { ctx.entry() });
+    let handed = entry.as_ref().is_some_and(|e| e.has_handed());
+    assert!(!handed || d.reason == Reason::Throw, "only a call hands over");
+    let reason = if handed { Reason::Handed } else { d.reason };
+    // An instruction that threw or called has run; one that machine code leaves at runs again and is charged then.
     ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
-    jit.learn(exe, &d, progress);
+    jit.learn(exe, &d, reason);
     let frames = frames(a, ctx, &d);
     ctx.epoch = jit.bump();
-    let throw = if d.reason == Reason::Throw { ctx.error.take() } else { None };
+    let throw = if reason == Reason::Throw { ctx.error.take() } else { None };
     // When the frame that deopts is the outermost native one, an interpreter entered it. Its frames then go
     // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
     // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
-    if d.native && !ctx.entry.is_null() && frame == ctx.outermost {
-        let e = unsafe { ctx.entry() };
+    if d.native
+        && frame == ctx.outermost
+        && let Some(e) = entry
+    {
         e.resume(frames);
         ctx.resumed = true;
         ctx.error = throw;
         return 0;
     }
     if d.native {
+        if let Some(e) = &mut entry
+            && (handed || reason == Reason::Poll && e.hands_over())
+        {
+            // The code that called this one leaves in turn
+            return match e.hand_over(frames) {
+                Ok(()) => ctx.handed(),
+                Err(err) => ctx.fail(err),
+            };
+        }
         ctx.pending = 0;
         let thrown = match throw {
             Some(Error::Exception) => Some(a.take_exception()),
             Some(other) => return ctx.fail(other),
             None => None,
         };
-        let r = exe.resume_frames(a, frames, thrown);
+        let r = match entry {
+            Some(e) => e.resume_called(frames, thrown),
+            None => exe.resume_frames(a, frames, thrown).map(Some),
+        };
         if d.reason == Reason::Poll || a.stop.is_set() {
             // What these frames could not serve is for the caller's next poll, which the budget granted here would put off
             ctx.poll_soon();
         }
         return match r {
-            Ok(v) => v.bits(),
+            Ok(Some(v)) => v.bits(),
+            Ok(None) => ctx.handed(),
             Err(err) => ctx.fail(err),
         };
     }
@@ -606,16 +672,7 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
         jit.native_hot(exe, a, c.func);
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
-    let r = a.call(f, t, &args[..n]);
-    if a.stop.is_set() || exe.owes_much() {
-        // As after a helper: the call may have asked for a collection that its own frames could not serve, so poll at the next back edge
-        ctx.poll_soon();
-    }
-    ctx.epoch = jit.bump();
-    match r {
-        Ok(v) => v.bits(),
-        Err(err) => ctx.fail(err),
-    }
+    ctx.call(f, t, &args[..n])
 }
 
 #[cfg(windows)]

@@ -759,7 +759,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "j8"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8binding",
  "j8builtins",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "j8binding"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8framework",
  "j8lockfree",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "j8builtins"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
@@ -823,14 +823,14 @@ dependencies = [
 
 [[package]]
 name = "j8bytecode"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8macros",
 ]
 
 [[package]]
 name = "j8codegen"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "clear-cache",
  "functable",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "j8compiler"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8bytecode",
  "j8framework",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "j8executor"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "functable",
  "j8builtins",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "j8framework"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "hashbrown",
  "j8lockfree",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "j8graph"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8bytecode",
  "j8executor",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "j8ir"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8bytecode",
  "j8framework",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "j8jit"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "functable",
  "j8builtins",
@@ -931,11 +931,11 @@ dependencies = [
 
 [[package]]
 name = "j8lockfree"
-version = "0.7.2"
+version = "0.7.3"
 
 [[package]]
 name = "j8macros"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "j8napi"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8builtins",
  "j8executor",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "j8platform"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dunce",
  "functable",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "j8taskqueue"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "j8lockfree",
 ]
@@ -1058,9 +1058,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mlircontext"
-version = "0.4.12"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4441d8831ed381e8813a4f234d75fbc0f28955792e301d2a78dbd0696a1e5c91"
+checksum = "1b925d726d827de3fcafe47b1bdc6e396228248abbfa0080c37d0627a220b8d3"
 dependencies = [
  "fixedbitset",
  "moremath",
@@ -1071,9 +1071,9 @@ dependencies = [
 
 [[package]]
 name = "mlirformat"
-version = "0.16.19"
+version = "0.16.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f69195cb27d653bec5f1ea413a1b81543a9e795556b2ed07f3a53eb5e6b8e2b"
+checksum = "1f465d38c6653f91354b1f4f2b3df55df8153e6c1a448f95c40110588fd067fe"
 dependencies = [
  "functable",
  "mlircontext",
@@ -1084,9 +1084,9 @@ dependencies = [
 
 [[package]]
 name = "mlirformat-macros"
-version = "0.16.12"
+version = "0.16.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c187bd857d8e208e05625b4037ff2f2832b9e8b17cd09e66cf05e78bc5a7581"
+checksum = "84c2a997093d05874c8aa0254aae85bb5852f824b60e0da3cabbf6938d509eeb"
 dependencies = [
  "mlircontext",
  "proc-macro2",
@@ -1096,9 +1096,9 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.20.24"
+version = "0.20.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6255793f641ad8c90d1b93a3d7e359eafc4668a31131c605029fc18dcb721f6"
+checksum = "38148d9c5a22ff5e7584509440c840d9b3d3607404dfabb0ca3ddfd29987bf6a"
 dependencies = [
  "libm",
  "mlircontext",
@@ -1110,9 +1110,9 @@ dependencies = [
 
 [[package]]
 name = "mlirtarget"
-version = "0.4.19"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbbfee2faa191526d034382d1f3daf2dafdf7b35cb03520706d04b984f013339"
+checksum = "97d8c3b4f09946e07f0ab30da8f11e5a369e194d3b202ebb81fc2c5433691a9b"
 dependencies = [
  "mlircontext",
  "mlirformat",
@@ -1121,9 +1121,9 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.3.24"
+version = "0.3.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd948dc60526bc5eefb1918d4b794a31b8aa201a6ad80b13211e9ac7537009b"
+checksum = "f69c89b4c77d6aefd053fd604c0f9052dfb7a773434687d654bbf40058761860"
 dependencies = [
  "clap",
  "functable",
@@ -1136,9 +1136,9 @@ dependencies = [
 
 [[package]]
 name = "moremath"
-version = "0.2.15"
+version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "497f329cec5f08885ee5cc6074c1d3156c6240b07e0893f293a61277061f70db"
+checksum = "5b98ab71e919c39efb26f13ef27029a6afccec4822cf2c74cf8792ed75fad8de"
 dependencies = [
  "moremath-macros",
 ]

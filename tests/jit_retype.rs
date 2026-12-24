@@ -45,8 +45,8 @@ fn counts(test: &str, rounds: &[(&str, &str)]) -> Vec<(usize, usize)> {
     let out = Command::new(me).args(["--exact", test, "--nocapture"]).env(CASE, "1").env("J8_JIT_LOG", "1").output().expect("it runs");
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
-    // Leaving for the host's turn or at a loop's end is no guess.
-    let count = |round: &str, what: &str| round.lines().filter(|l| l.contains(what) && !l.contains("(Poll,") && !l.contains("(Left,")).count();
+    // Leaving for the host's turn, in a callee's too, or at a loop's end is no guess.
+    let count = |round: &str, what: &str| round.lines().filter(|l| l.contains(what) && !["(Poll,", "(Left,", "(Handed,"].iter().any(|why| l.contains(why))).count();
     log.split(ROUND).skip(1).map(|round| (count(round, "j8jit: compile"), count(round, "j8jit: deopt"))).collect()
 }
 

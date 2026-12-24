@@ -36,6 +36,7 @@ mod object;
 mod promise;
 mod reflect;
 mod regexp;
+mod shadow_realm;
 mod string;
 mod text;
 mod typed;
@@ -79,6 +80,7 @@ impl Intrinsics for Builtins {
         b.weaks();
         b.typed_arrays();
         b.reflect();
+        b.shadow_realm();
         #[cfg(feature = "intl")]
         b.intl();
         b.tags();
@@ -122,7 +124,7 @@ impl<'scope> Installer<'_, 'scope> {
     }
 
     fn install_constructor(&self, ctor: JsObject<'scope>, name: &str, proto: JsObject<'scope>) -> JsObject<'scope> {
-        ctor.define(self.mc, "prototype", j8framework::Property { slot: j8framework::Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", j8framework::Property::fixed(proto.into()));
         self.set(proto, "constructor", ctor.into());
         self.set(self.context.global, name, ctor.into());
         ctor
@@ -133,6 +135,7 @@ impl<'scope> Installer<'_, 'scope> {
         let global = |name: &str| r.global.own(self.mc, name).and_then(j8framework::Value::as_object);
         let mut tagged = alloc::vec![
             (r.symbol_proto, "Symbol"),
+            (r.shadow_realm_proto, "ShadowRealm"),
             (r.bigint_proto, "BigInt"),
             (r.map_proto, "Map"),
             (r.set_proto, "Set"),

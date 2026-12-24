@@ -28,5 +28,6 @@ pub struct RegExpData<'scope> {
     pub source: JsString<'scope>,
     pub flags: JsString<'scope>,
     pub compiled: ScopeLocal<'scope, crate::Static<Box<dyn core::any::Any + Send + Sync>>>,
-    pub legacy: bool,
+    /// The realm whose `RegExp` made it; none for an instance of a subclass, which has no legacy features.
+    pub legacy: Option<u32>,
 }

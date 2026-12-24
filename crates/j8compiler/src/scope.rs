@@ -40,7 +40,8 @@ pub(crate) enum DeclKind<'a> {
     Var,
     Let,
     Const,
-    Function(&'a Function<'a>),
+    /// And the parameter with its name
+    Function(&'a Function<'a>, Option<u16>),
     NewTarget,
     Arguments,
 }
@@ -51,6 +52,21 @@ pub(crate) struct Decl<'a> {
     pub key: Key,
     pub kind: DeclKind<'a>,
     pub ready: Option<u32>,
+}
+
+impl Decl<'_> {
+    /// Whether only a function of a block makes it a `var`.
+    pub fn hoisted(&self) -> bool {
+        self.key & !POSITION_MASK == ANNEXB_KEY
+    }
+
+    pub fn parameter(&self) -> Option<u16> {
+        match self.kind {
+            DeclKind::Param(i) => Some(i),
+            DeclKind::Function(_, i) => i,
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Named<'a> for Decl<'a> {
@@ -73,7 +89,9 @@ impl<'a> Decls<'a> {
 
     fn add(&mut self, d: Decl<'a>) {
         match self.0.get_mut(d.name) {
-            Some(e) if matches!(d.kind, DeclKind::Function(_)) => e.kind = d.kind,
+            Some(e) if let DeclKind::Function(f, _) = d.kind => e.kind = DeclKind::Function(f, e.parameter()),
+            // The last of the parameters with one name is what it names
+            Some(e) if matches!(d.kind, DeclKind::Param(_)) => *e = d,
             Some(_) => {}
             None => self.0.push(d),
         }
@@ -171,14 +189,21 @@ impl<'a> Decls<'a> {
         }
     }
 
+    fn unlabeled(mut s: &'a Statement<'a>) -> &'a Statement<'a> {
+        while let Statement::LabeledStatement(l) = s {
+            s = &l.body;
+        }
+        s
+    }
+
     pub fn lexical(&mut self, stmts: &'a [Statement<'a>]) {
         for s in stmts {
-            match s {
+            match Self::unlabeled(s) {
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Let => self.declarators(d, DeclKind::Let),
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Const => self.declarators(d, DeclKind::Const),
                 Statement::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
-                        self.add(Self::ident(id, DeclKind::Function(f)));
+                        self.add(Self::ident(id, DeclKind::Function(f, None)));
                     }
                 }
                 Statement::ClassDeclaration(c) => {
@@ -200,18 +225,19 @@ impl<'a> Decls<'a> {
         out
     }
 
-    fn annexb_vars(&mut self, stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>) {
-        for f in Self::annexb_functions(stmts, params) {
+    fn annexb_vars(&mut self, stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>, arrow: bool) {
+        for f in Self::annexb_functions(stmts, params, arrow) {
             if let (Some(id), Some(key)) = (&f.id, Self::annexb_key(f)) {
                 self.add(Decl { name: id.name.as_str(), key, kind: DeclKind::Var, ready: None });
             }
         }
     }
 
-    pub fn annexb_functions(stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>) -> Vec<&'a Function<'a>> {
+    /// The functions of blocks that are `var`s of the code around them as well. Only an `arrow`, a script and an eval have no `arguments` in the way.
+    pub fn annexb_functions(stmts: &'a [Statement<'a>], params: Option<&'a FormalParameters<'a>>, arrow: bool) -> Vec<&'a Function<'a>> {
         let mut top = Self::default();
         top.lexical(stmts);
-        let mut outer: Vec<&'a str> = top.0.iter().filter(|d| !matches!(d.kind, DeclKind::Function(_))).map(|d| d.name).collect();
+        let mut outer: Vec<&'a str> = top.0.iter().filter(|d| !matches!(d.kind, DeclKind::Function(..))).map(|d| d.name).collect();
         let mut ps = Self::default();
         for p in params.into_iter().flat_map(|p| p.items.iter()) {
             ps.pattern(&p.pattern, DeclKind::Var, None);
@@ -220,9 +246,10 @@ impl<'a> Decls<'a> {
             ps.pattern(&r.rest.argument, DeclKind::Var, None);
         }
         outer.extend(ps.0.iter().map(|d| d.name));
-        let mut found = Self::annexb(stmts, outer);
-        found.retain(|f| f.id.as_ref().is_some_and(|id| id.name != ARGUMENTS));
-        found
+        if !arrow && top.0.get(ARGUMENTS).is_none() {
+            outer.push(ARGUMENTS);
+        }
+        Self::annexb(stmts, outer)
     }
 
     pub fn annexb_globals(&mut self, hoisted: &[&'a Function<'a>]) {
@@ -265,6 +292,7 @@ impl<'a> Decls<'a> {
             Statement::ForInStatement(f) => Self::annexb_loop(&f.left, &f.body, stack, out),
             Statement::ForOfStatement(f) => Self::annexb_loop(&f.left, &f.body, stack, out),
             Statement::LabeledStatement(l) => Self::annexb_stmt(&l.body, stack, out),
+            Statement::WithStatement(w) => Self::annexb_stmt(&w.body, stack, out),
             Statement::SwitchStatement(sw) => {
                 let cases: Vec<&'a [Statement<'a>]> = sw.cases.iter().map(|c| c.consequent.as_slice()).collect();
                 Self::annexb_block(&cases, stack, out);
@@ -307,13 +335,13 @@ impl<'a> Decls<'a> {
         for p in parts {
             lexical.lexical(p);
         }
-        for f in parts.iter().flat_map(|p| p.iter()).filter_map(|s| match s {
+        for f in parts.iter().flat_map(|p| p.iter()).filter_map(|s| match Self::unlabeled(s) {
             Statement::FunctionDeclaration(f) if !f.generator && !f.r#async => Some(f),
             _ => None,
         }) {
             let Some(id) = &f.id else { continue };
             let name = id.name.as_str();
-            let other_lexical = lexical.0.iter().any(|d| d.name == name && !matches!(d.kind, DeclKind::Function(_)));
+            let other_lexical = lexical.0.iter().any(|d| d.name == name && !matches!(d.kind, DeclKind::Function(..)));
             if !other_lexical && !stack.iter().flatten().any(|n| *n == name) {
                 out.push(f);
             }
@@ -419,6 +447,35 @@ impl<'a> Decls<'a> {
         d
     }
 
+    /// Whether the parameters are names and nothing else.
+    pub fn simple(p: &FormalParameters<'_>) -> bool {
+        p.rest.is_none() && p.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)))
+    }
+
+    /// Whether a pattern of the parameters has an expression in it.
+    fn computes(p: &BindingPattern<'_>) -> bool {
+        match p {
+            BindingPattern::BindingIdentifier(_) => false,
+            BindingPattern::ObjectPattern(o) => o.properties.iter().any(|b| b.computed || Self::computes(&b.value)),
+            BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().any(Self::computes) || a.rest.as_ref().is_some_and(|r| Self::computes(&r.argument)),
+            BindingPattern::AssignmentPattern(_) => true,
+        }
+    }
+
+    /// The context where an eval declares has a name at least.
+    pub fn eval_vars(&mut self, name: &'a str, params: &FormalParameters<'_>) {
+        self.add(Decl { name, key: EVAL_VARS_KEY | Self::key(params.span), kind: DeclKind::Var, ready: None });
+    }
+
+    /// What a function declares outside its parameters.
+    pub fn body(&mut self, params: Option<&'a FormalParameters<'a>>, stmts: &'a [Statement<'a>], sloppy: bool, arrow: bool) {
+        self.vars(stmts);
+        self.lexical(stmts);
+        if sloppy {
+            self.annexb_vars(stmts, params, arrow);
+        }
+    }
+
     pub fn function(
         this: Option<Key>,
         self_name: Option<&'a BindingIdentifier<'a>>,
@@ -429,14 +486,11 @@ impl<'a> Decls<'a> {
     ) -> Self {
         let mut d = Self::default();
         if let (Some(name), Some(p)) = (eval_vars, params) {
-            d.add(Decl { name, key: EVAL_VARS_KEY | Self::key(p.span), kind: DeclKind::Var, ready: None });
+            d.eval_vars(name, p);
         }
         if let Some(key) = this {
             d.add(Decl { name: THIS, key, kind: DeclKind::This, ready: None });
             d.add(Decl { name: NEW_TARGET, key: NEW_TARGET_KEY | (key & POSITION_MASK), kind: DeclKind::NewTarget, ready: None });
-        }
-        if let Some(id) = self_name {
-            d.add(Self::ident(id, DeclKind::SelfName));
         }
         for (i, p) in params.into_iter().flat_map(|p| p.items.iter()).enumerate() {
             match &p.pattern {
@@ -447,13 +501,18 @@ impl<'a> Decls<'a> {
         if let Some(r) = params.and_then(|p| p.rest.as_ref()) {
             d.pattern(&r.rest.argument, DeclKind::Var, None);
         }
-        d.vars(stmts);
-        d.lexical(stmts);
-        if sloppy {
-            d.annexb_vars(stmts, params);
-        }
+        let named = d.0.get(ARGUMENTS).is_some();
+        d.body(params, stmts, sloppy, this.is_none());
         if let Some(key) = this {
-            d.add(Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None });
+            let arguments = Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None };
+            match d.0.get_mut(ARGUMENTS) {
+                // A `var` of the body starts as what the name is without it
+                Some(var) if !named && matches!(var.kind, DeclKind::Var) => *var = arguments,
+                _ => d.add(arguments),
+            }
+        }
+        if let Some(id) = self_name {
+            d.add(Self::ident(id, DeclKind::SelfName));
         }
         d
     }
@@ -505,6 +564,12 @@ struct Level<'a> {
     this: Option<Key>,
     /// every name is in `captured` and `used`; the levels around it are then marked too
     captured: bool,
+    /// While its parameters are walked, what the body declares
+    body: Decls<'a>,
+    /// The keys from here on are those of its parameters, not its own name
+    parameters: Key,
+    /// The parameters may see a name that the body declares
+    split: bool,
 }
 
 pub(crate) struct Resolver<'a> {
@@ -518,6 +583,8 @@ pub(crate) struct Resolver<'a> {
     eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
     pub eval_fns: HashSet<u32>,
     pub eval_this: HashSet<Key>,
+    /// The functions whose body has a scope of its own, inside that of the parameters
+    pub split: HashSet<u32>,
     pub suspends: HashMap<u32, u32>,
     pub suspend_count: u32,
     async_generator: bool,
@@ -546,6 +613,7 @@ impl<'a> Resolver<'a> {
             eval_scopes,
             eval_fns: HashSet::new(),
             eval_this: HashSet::new(),
+            split: HashSet::new(),
             suspends: HashMap::new(),
             suspend_count: 0,
             async_generator: false,
@@ -590,12 +658,16 @@ impl<'a> Resolver<'a> {
     fn level(&mut self, func: u32, names: Names<'a, (&'a str, Key)>) {
         let own = names.get(THIS).map(|&(_, key)| key);
         let this = own.or_else(|| self.levels.last().and_then(|l| l.this));
-        self.levels.push(Level { func, names, this, captured: false });
+        self.levels.push(Level { func, names, this, captured: false, body: Decls::default(), parameters: 0, split: false });
     }
 
     fn reference(&mut self, name: &str) {
         let mut dynamic = false;
-        for l in self.levels.iter().rev() {
+        for l in self.levels.iter_mut().rev() {
+            // What a parameter starts as is read before the body has a variable with that name, by a closure also after
+            let closure = l.func != self.func;
+            let parameter = l.names.get(name).is_some_and(|&(_, key)| (l.parameters..=POSITION_MASK).contains(&key));
+            l.split |= (closure || !parameter) && l.body.0.get(name).is_some();
             if let Some(&(_, key)) = l.names.get(name) {
                 if dynamic || l.func != self.func {
                     self.captured.insert(key);
@@ -619,6 +691,9 @@ impl<'a> Resolver<'a> {
         if let Some(key) = self.levels.last().and_then(|l| l.this) {
             self.eval_this.insert(key);
         }
+        for l in &mut self.levels {
+            l.split |= !l.body.0.is_empty();
+        }
         self.capture_all();
     }
 
@@ -641,8 +716,46 @@ impl<'a> Resolver<'a> {
         outer
     }
 
+    /// The scope of a function and, when the parameters could tell the difference, that of its body in it.
+    fn parameters(&mut self, this: Option<Key>, self_name: Option<&'a BindingIdentifier<'a>>, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>], eval: bool) -> (u32, Decls<'a>) {
+        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, params));
+        let declare = |stmts: &'a [Statement<'a>], sloppy: bool| Decls::function(this, self_name, Some(params), stmts, sloppy, vars);
+        let mut d = declare(if Decls::simple(params) { stmts } else { &[] }, !self.strict);
+        let outer = self.enter_function(&d);
+        if !Decls::simple(params) {
+            let mut body = Decls::default();
+            // An eval in the body may declare what a parameter is called
+            let dynamic =
+                vars.filter(|_| params.items.iter().any(|p| p.initializer.is_some() || Decls::computes(&p.pattern)) || params.rest.as_ref().is_some_and(|r| Decls::computes(&r.rest.argument)));
+            if let Some(vars) = dynamic {
+                body.eval_vars(vars, params);
+            }
+            body.body(Some(params), stmts, !self.strict, this.is_none());
+            let level = self.levels.last_mut().expect("the function's level");
+            (level.body, level.parameters, level.split) = (body, Decls::key(params.span), dynamic.is_some());
+        }
+        self.params(params);
+        let level = self.levels.last_mut().expect("the function's level");
+        let body = core::mem::take(&mut level.body);
+        if level.split {
+            self.split.insert(params.span.start);
+            for b in body.0.iter().filter(|b| matches!(b.kind, DeclKind::Var)) {
+                // It starts as what the parameter is
+                self.used.extend(level.names.get(b.name).map(|&(_, key)| key));
+            }
+            self.push(&body);
+        } else if !body.0.is_empty() {
+            d = declare(stmts, !self.strict);
+            level.names = d.0.iter().map(|d| (d.name, d.key)).collect();
+        }
+        if eval {
+            self.capture_all();
+        }
+        (outer, d)
+    }
+
     fn leave_function(&mut self, outer: u32) {
-        self.levels.pop();
+        while self.levels.pop_if(|l| l.func == self.func).is_some() {}
         self.func = outer;
     }
 
@@ -654,20 +767,13 @@ impl<'a> Resolver<'a> {
         if eval {
             self.eval_fns.insert(f.params.span.start);
         }
-        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &f.params));
-        let d = Decls::function(Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, Some(&f.params), &body.statements, !self.strict, vars);
-        let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(f.generator, f.r#async);
-        if eval {
-            self.capture_all();
-        }
-        self.params(&f.params);
+        let (outer, d) = self.parameters(Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, &f.params, &body.statements, eval);
         self.statements(&body.statements);
         self.leave_suspends(&f.params, f.generator || f.r#async, suspends);
-        let simple = f.params.rest.is_none() && f.params.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)));
         let args_key = ARGUMENTS_KEY | (Decls::this_key(f.span) & POSITION_MASK);
-        if !self.strict && simple && self.used.contains(&args_key) {
-            for d in d.0.iter().filter(|d| matches!(d.kind, DeclKind::Param(_))) {
+        if !self.strict && Decls::simple(&f.params) && self.used.contains(&args_key) {
+            for d in d.0.iter().filter(|d| d.parameter().is_some()) {
                 self.captured.insert(d.key);
             }
         }
@@ -688,14 +794,8 @@ impl<'a> Resolver<'a> {
         if eval {
             self.eval_fns.insert(a.params.span.start);
         }
-        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &a.params));
-        let d = Decls::function(None, None, Some(&a.params), stmts, !self.strict, vars);
-        let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(false, a.r#async);
-        if eval {
-            self.capture_all();
-        }
-        self.params(&a.params);
+        let (outer, _) = self.parameters(None, None, &a.params, stmts, eval);
         match &a.body {
             ArrowFunctionBody::FunctionBody(_) => self.statements(stmts),
             e => {
@@ -781,7 +881,8 @@ impl<'a> Resolver<'a> {
 
     fn pattern(&mut self, p: &'a BindingPattern<'a>) {
         match p {
-            BindingPattern::BindingIdentifier(_) => {}
+            // Its initializer writes to what the name is there, which a `with` between may decide
+            BindingPattern::BindingIdentifier(id) => self.reference(id.name.as_str()),
             BindingPattern::ObjectPattern(o) => {
                 for b in &o.properties {
                     if b.computed

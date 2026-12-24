@@ -76,16 +76,36 @@ struct Func {
 #[derive(Default)]
 struct Loop {
     code: Option<usize>,
-    /// How often in a row it left before going round once: it stops at something in the body that is not compiled,
-    /// and going in and out costs more than interpreting.
-    idle: u32,
+    /// What going in and out cost more than the code saved, in steps.
+    debt: u64,
     deopts: u32,
     never: bool,
 }
 
 impl Loop {
-    fn is_given_up(&self) -> bool {
-        self.never || self.idle >= MAX_DEOPTS || self.deopts >= MAX_DEOPTS
+    /// The steps an entry has to run to be worth it. Going in and out takes about 0.9 µs, and so does the interpreter for 40 to 140 steps, depending
+    /// on what they do. This is towards the lower end: a loop kept in vain loses a part of that time, one given up in vain much more.
+    const ENTRY: u64 = 64;
+
+    /// The debt at which the loop is left to the interpreter for a while.
+    const LIMIT: u64 = Self::ENTRY * MAX_DEOPTS as u64;
+
+    /// Takes note of an entry that ran `steps`.
+    fn ran(&mut self, steps: u64) {
+        self.debt = (self.debt + Self::ENTRY).saturating_sub(steps);
+        if self.debt >= Self::LIMIT {
+            self.debt = 2 * Self::LIMIT;
+        }
+    }
+
+    /// Whether the interpreter, which asks for the code, goes on alone. In debt it does so until it has asked a number of times: the loop may go
+    /// round more often by then.
+    fn declines(&mut self) -> bool {
+        let owes = self.debt >= Self::LIMIT;
+        if owes {
+            self.debt -= Self::ENTRY;
+        }
+        owes || self.never || self.deopts >= MAX_DEOPTS
     }
 }
 
@@ -142,6 +162,8 @@ impl Job {
             deopt: runtime::j8_deopt as *const () as usize as u64,
             poll: runtime::j8_poll as *const () as usize as u64,
             helper: runtime::j8_helper as *const () as usize as u64,
+            alloc: runtime::j8_alloc as *const () as usize as u64,
+            store: runtime::j8_store as *const () as usize as u64,
             enter: runtime::j8_enter as *const () as usize as u64,
             globals: &self.globals,
             targets: &self.targets,
@@ -377,23 +399,20 @@ impl Jit {
         st.funcs.entry(f.0).or_default()
     }
 
-    /// Takes note of why `d` left; `progress`: it had gone round a loop.
-    pub(crate) fn learn(&self, exe: &j8executor::Executor, d: &Deopt, progress: bool) {
+    /// Takes note that `d` left for `reason`.
+    pub(crate) fn learn(&self, exe: &j8executor::Executor, d: &Deopt, reason: Reason) {
         let Some(fr) = d.state().frames.last() else { return };
         if self.debug.log {
-            std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, d.reason, d.op);
+            std::eprintln!("j8jit: deopt {:?} {:?} at {:?}@{} ({:?}, v{})", d.root, d.kind, fr.func, fr.pc, reason, d.op);
         }
         let mut key = d.hint_at.map_or((fr.func.0, fr.pc), |(f, pc)| (f.0, pc));
-        let bits = match d.reason {
+        let bits = match reason {
             Reason::Int => HINT_FLOAT,
             Reason::Number | Reason::Shape => HINT_GENERIC,
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
-            Reason::Poll | Reason::Throw | Reason::Hole | Reason::Depth => return,
+            Reason::Poll | Reason::Throw | Reason::Handed | Reason::Hole | Reason::Depth => return,
             Reason::Always | Reason::Left => {
-                if let Kind::Osr(at) = d.kind {
-                    let mut st = self.st.borrow_mut();
-                    let n = &mut Self::func(&mut st, d.root).loops.entry(at).or_default().idle;
-                    *n = if progress { 0 } else { *n + 1 };
+                if matches!(d.kind, Kind::Osr(_)) {
                     return;
                 }
                 let frames = &d.state().frames;
@@ -569,7 +588,8 @@ impl Jit {
         let (global, scope) = (a.context.global, a.context.script_scope);
         let paths = move |g: bool, i: usize| if g { global.get().props().store_path(i) } else { scope.get().props().store_path(i) };
         let directs = j8graph::directs_from(a);
-        let realm = Realm { paths: &paths, directs: &directs, global: global.get().props().shape().map(ShapeKey::from) };
+        let shape = |o: j8framework::JsObject<'_>| o.get().props().shape().map(ShapeKey::from);
+        let realm = Realm { paths: &paths, directs: &directs, global: shape(global), scope: shape(scope) };
         // It reads the state, and what it makes is its own until it is done.
         let built = guarded(|| {
             #[cfg(test)]
@@ -715,7 +735,8 @@ impl Jit {
         Tiered::Resumed
     }
 
-    fn run(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize) -> Tiered {
+    /// Runs the code at `addr`, and says how many steps it took.
+    fn run(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize) -> (Tiered, u64) {
         let window = e.window().cast::<Value<'static>>();
         let header = e.header().cast::<Value<'static>>();
         let depth = e.executor().at_depth(e.depth());
@@ -736,8 +757,9 @@ impl Jit {
             THREW => Tiered::Threw(ctx.error.take().unwrap_or(j8framework::Error::Terminated)),
             _ => Tiered::Resumed,
         };
+        let steps = ctx.steps();
         self.recycle(ctx);
-        r
+        (r, steps)
     }
 
     /// Whether `e`'s frame can run native code: a plain call with at most three arguments.
@@ -806,7 +828,7 @@ impl Tier for Jit {
                 }
             },
         };
-        self.run(e, addr)
+        self.run(e, addr).0
     }
 
     fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {
@@ -817,12 +839,12 @@ impl Tier for Jit {
             return Tiered::Interpret;
         }
         let code = {
-            let st = self.st.borrow();
-            let l = st.funcs.get(&id.0).and_then(|f| f.loops.get(&at));
-            if l.is_some_and(Loop::is_given_up) {
+            let mut st = self.st.borrow_mut();
+            let l = Self::func(&mut st, id).loops.entry(at).or_default();
+            if l.declines() {
                 return Tiered::Interpret;
             }
-            l.and_then(|l| l.code)
+            l.code
         };
         let addr = match code {
             Some(a) => a,
@@ -838,7 +860,9 @@ impl Tier for Jit {
                 }
             },
         };
-        self.run(e, addr)
+        let (r, steps) = self.run(e, addr);
+        Self::func(&mut self.st.borrow_mut(), id).loops.entry(at).or_default().ran(steps);
+        r
     }
 }
 

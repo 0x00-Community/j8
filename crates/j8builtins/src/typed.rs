@@ -3,7 +3,7 @@ use core::cmp::Ordering;
 use core::ops::Range;
 use j8framework::ValueKind;
 
-use j8framework::{Backing, Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, TextBuilder, Value, ViewData};
+use j8framework::{Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, TextBuilder, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -720,12 +720,12 @@ impl Typed {
         Ok(out.into())
     }
 
-    fn copy_owned_bytes<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, from: Range<usize>, target: JsObject<'scope>, start: usize, overlap: Overlap) -> bool {
+    fn copy_bytes<'scope>(a: &Scope<'scope, '_>, source: JsObject<'scope>, from: Range<usize>, target: JsObject<'scope>, start: usize, overlap: Overlap) -> bool {
         let len = from.len();
         let to = start..start + len;
         if ScopeLocal::ptr_eq(source, target) {
             let ObjectKind::ArrayBuffer(buffer) = &mut source.borrow_mut(a.mc).kind else { return false };
-            let Some(Backing::Owned(bytes)) = buffer.bytes_mut() else { return false };
+            let Some(bytes) = buffer.bytes_mut() else { return false };
             if from.end > bytes.len() || to.end > bytes.len() {
                 return false;
             }
@@ -740,12 +740,16 @@ impl Typed {
         }
         let source = source.borrow();
         let ObjectKind::ArrayBuffer(source) = &source.kind else { return false };
-        let Some(Backing::Owned(bytes)) = source.bytes() else { return false };
-        let Some(bytes) = bytes.get(from) else { return false };
+        let Some(bytes) = source.bytes().and_then(|b| b.get(from)).map(<[u8]>::as_ptr_range) else { return false };
         let ObjectKind::ArrayBuffer(buffer) = &mut target.borrow_mut(a.mc).kind else { return false };
-        let Some(Backing::Owned(target)) = buffer.bytes_mut() else { return false };
-        let Some(target) = target.get_mut(to) else { return false };
-        target.copy_from_slice(bytes);
+        let Some(target) = buffer.bytes_mut().and_then(|b| b.get_mut(to)) else { return false };
+        let into = target.as_mut_ptr_range();
+        // Two objects can be of one shared memory
+        if bytes.start < into.end.cast_const() && into.start.cast_const() < bytes.end {
+            return false;
+        }
+        // SAFETY: `len` bytes of two live buffers, checked not to overlap
+        unsafe { core::ptr::copy_nonoverlapping(bytes.start, into.start, len) };
         true
     }
 
@@ -765,7 +769,7 @@ impl Typed {
                 let (first, last) = (start as usize, end as usize);
                 let size = kind.size();
                 let from = view.offset + first * size..view.offset + last * size;
-                if Self::copy_owned_bytes(a, view.buffer, from, out_view.buffer, out_view.offset, Overlap::Forward) {
+                if Self::copy_bytes(a, view.buffer, from, out_view.buffer, out_view.offset, Overlap::Forward) {
                     return Ok(out.into());
                 }
             }
@@ -827,7 +831,7 @@ impl Typed {
             if sk == kind {
                 let size = kind.size();
                 let from = sview.offset..sview.offset + slen * size;
-                if Self::copy_owned_bytes(a, sview.buffer, from, tview.buffer, tview.offset + off * size, Overlap::Snapshot) {
+                if Self::copy_bytes(a, sview.buffer, from, tview.buffer, tview.offset + off * size, Overlap::Snapshot) {
                     return Ok(Value::Undefined);
                 }
             }
@@ -894,14 +898,14 @@ impl Typed {
     }
 }
 
-impl<'scope> Installer<'_, 'scope> {
+impl Installer<'_, '_> {
     pub(crate) fn typed_arrays(&mut self) {
         let r = self.context;
         let base = r.typed_array_ctor;
         let proto = r.typed_array_proto;
         base.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(Typed::abstract_ctor).of_realm(r.realm));
         r.name_function(self.mc, base, "TypedArray", Some(0));
-        base.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        base.define(self.mc, "prototype", Property::fixed(proto.into()));
         self.set(proto, "constructor", base.into());
         self.method(base, "from", Typed::from, 1);
         self.method(base, "of", Typed::of, 0);
@@ -971,12 +975,11 @@ impl<'scope> Installer<'_, 'scope> {
             let p = r.typed_protos[i];
             c.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::constructor(f).of_realm(r.realm));
             r.name_function(self.mc, c, kind.name(), Some(3));
-            let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
             #[expect(clippy::cast_precision_loss, reason = "element size is 1 / 2 / 4 / 8 bytes")]
             let bytes = Value::Number(kind.size() as f64);
-            c.define(self.mc, "prototype", fixed(p.into()));
-            c.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
-            p.define(self.mc, "BYTES_PER_ELEMENT", fixed(bytes));
+            c.define(self.mc, "prototype", Property::fixed(p.into()));
+            c.define(self.mc, "BYTES_PER_ELEMENT", Property::fixed(bytes));
+            p.define(self.mc, "BYTES_PER_ELEMENT", Property::fixed(bytes));
             self.set(p, "constructor", c.into());
             self.set(r.global, kind.name(), c.into());
             if kind == ElementKind::Uint8 {

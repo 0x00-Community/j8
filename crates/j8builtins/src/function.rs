@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{CodeKind, Error, JsObject, Native, ObjectKind, Property, Scope, Slot, Value};
+use j8framework::{CodeKind, Error, JsObject, Native, ObjectKind, Property, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -89,8 +89,7 @@ impl<'scope> Installer<'_, 'scope> {
             if let ObjectKind::Native(n) = &mut c.borrow_mut(self.mc).kind {
                 n.constructor = true;
             }
-            let fixed = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-            c.define(self.mc, "prototype", fixed(proto.into()));
+            c.define(self.mc, "prototype", Property::fixed(proto.into()));
             c.set_proto(self.mc, Some(ctor));
             proto.define(self.mc, "constructor", Property { writable: false, ..Property::hidden(c.into()) });
             if let Some(i) = instances {

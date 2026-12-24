@@ -8,9 +8,9 @@ use core::cell::Cell;
 
 use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
-use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
+use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, UnaryOp, Value, ValueKind};
 
-use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic};
+use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, State, ic};
 
 #[cfg(tail_calls)]
 mod quick;
@@ -264,7 +264,7 @@ impl Executor<'_> {
             }
             Op::Return => {
                 // The check belongs to [[Construct]], after the body: no handler of this frame catches it.
-                let v = match Self::constructed(a, st, loaded, st.regs[x]) {
+                let v = match self.constructed(a, st, loaded, st.regs[x]) {
                     Ok(v) => v,
                     Err(e) => {
                         st.pop_frame();
@@ -464,7 +464,7 @@ impl Executor<'_> {
             }
             Op::CheckSuperCalled => {
                 if matches!(st.regs[d].kind(), ValueKind::Uninit) {
-                    return Err(a.throw(ErrorKind::Reference, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"));
+                    return Err(a.throw(ErrorKind::Reference, MUST_CALL_SUPER));
                 }
             }
             Op::CheckSuperNotCalled => {
@@ -844,8 +844,7 @@ impl Executor<'_> {
         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
         let cooked = a.array(cooked);
         let raw = a.array(raw);
-        let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-        cooked.define(a.mc, "raw", frozen(raw.into()));
+        cooked.define(a.mc, "raw", Property::fixed(raw.into()));
         a.context.templates.update(a.mc, |m| {
             let mut m = m.clone();
             m.insert(key, cooked);

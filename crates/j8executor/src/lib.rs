@@ -10,7 +10,7 @@ use core::any::TypeId;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{Constant, Context, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
+use j8bytecode::{Constant, Context, EvalDeclaration, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8compiler::Compile;
 use j8framework::{
     Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
@@ -58,6 +58,8 @@ impl Drop for Depth<'_> {
 const REGEXP_FLAGS: [(u8, u16); 8] = [(b'd', 1 << 7), (b'g', 1), (b'i', 1 << 1), (b'm', 1 << 2), (b's', 1 << 5), (b'u', 1 << 4), (b'v', 1 << 8), (b'y', 1 << 3)];
 
 const SCRIPT_THIS: &str = "this";
+
+const MUST_CALL_SUPER: &str = "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
 
 const RESUME_RETHROW: f64 = 3.0;
 
@@ -668,11 +670,13 @@ struct Budget<'s> {
     stop: &'s j8framework::Termination,
     terminated: bool,
     interrupted: bool,
+    /// The execution pauses for what it cannot serve: who called it takes its frames over (`Entry::call`).
+    lent: bool,
 }
 
 impl<'s> Budget<'s> {
     fn new(stop: &'s j8framework::Termination, left: Option<usize>) -> Self {
-        Self { tick: 0, granted: 0, left, opened: 0, stop, terminated: false, interrupted: false }
+        Self { tick: 0, granted: 0, left, opened: 0, stop, terminated: false, interrupted: false, lent: false }
     }
 
     fn remaining(&self) -> Option<usize> {
@@ -745,8 +749,9 @@ impl<'s> Budget<'s> {
 
 struct Running {
     state: NonNull<()>,
-    /// The realm to go back to.
+    /// The realm to go back to, and its number.
     realm: Code,
+    number: u32,
     outer: Option<NonNull<Running>>,
 }
 
@@ -1175,14 +1180,23 @@ impl Executor<'_> {
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
-    /// What a constructing frame returns for `v`: an object, or the constructed `this`.
-    fn constructed<'scope>(a: &Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+    /// What a constructing frame returns for `v`: an object, or the constructed `this`. In a derived constructor `v` is a `this` that is still uninitialized,
+    /// or what `return` was given.
+    fn constructed<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
         let f = st.f();
         if !f.construct || v.as_object().is_some() {
             return Ok(v);
         }
         if loaded.derived {
-            return Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"));
+            // `[[Construct]]` checks it once the callee's context is gone: the error is of the caller's realm
+            let caller = st.frames.iter().rev().nth(1).map(|f| unsafe { f.loaded.get() }.realm);
+            if let Some(realm) = caller.or_else(|| self.active.0.get().map(|r| unsafe { r.as_ref() }.number)) {
+                a.switch_realm(realm);
+            }
+            return Err(match v.kind() {
+                ValueKind::Uninit => a.throw(ErrorKind::Reference, MUST_CALL_SUPER),
+                _ => a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"),
+            });
         }
         let this = f.constructed(&st.side);
         if let Some(o) = this.as_object() {
@@ -1297,10 +1311,11 @@ impl Executor<'_> {
     }
 
     fn script_slot<'scope>(&self, a: &Scope<'scope, '_>, name: &str) -> Option<(JsEnv<'scope>, usize, Mutability)> {
-        a.context.script_contexts.get().iter().find_map(|e| {
-            let (i, n) = self.context_shape(e.shape?).slot(name)?;
-            Some((*e, i, Mutability::from(n)))
-        })
+        let scope = a.context.script_scope.get();
+        let Slot::Data(env) = scope.props().slot(scope.position(name)?) else { return None };
+        let env = env.as_context()?;
+        let (i, n) = self.context_shape(env.shape?).slot(name)?;
+        Some((env, i, Mutability::from(n)))
     }
 
     #[cold]
@@ -1316,9 +1331,13 @@ impl Executor<'_> {
         if let Some(v) = cache.get(scope, global) {
             return Ok(v);
         }
-        if let Some((e, i, _)) = self.script_slot(a, name) {
+        if let Some((e, i, mutability)) = self.script_slot(a, name) {
             let v = e.load(i);
-            return if matches!(v.kind(), ValueKind::Uninit) { Err(Self::uninitialized(a, name)) } else { Ok(v) };
+            if matches!(v.kind(), ValueKind::Uninit) {
+                return Err(Self::uninitialized(a, name));
+            }
+            cache.fill(a.mc, scope, global, name, Some((i, mutability == Mutability::Mutable)));
+            return Ok(v);
         }
         let g = Value::Object(global);
         if !a.has_property(g, name)? {
@@ -1328,16 +1347,13 @@ impl Executor<'_> {
             return Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined")));
         }
         let v = a.get_named(g, name)?;
-        cache.fill(a.mc, scope, global, name);
+        cache.fill(a.mc, scope, global, name, None);
         Ok(v)
     }
 
     fn global_store<'scope>(&self, a: &mut Scope<'scope, '_>, cache: &ic::GlobalIc, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
         let (scope, global) = (a.context.script_scope, a.context.global);
-        if let Some((o, at)) = cache.writable(scope, global)
-            && let Slot::Data(_) = o.get().props().slot(at)
-        {
-            o.get().set_at(a.mc, at, v);
+        if cache.set(a.mc, scope, global, v) {
             return Ok(());
         }
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
@@ -1348,6 +1364,7 @@ impl Executor<'_> {
                 return Err(a.throw(ErrorKind::Type, "Assignment to constant variable."));
             }
             Env::set(e, a.mc, i, v);
+            cache.fill(a.mc, scope, global, name, Some((i, true)));
             return Ok(());
         }
         let g = Value::Object(global);
@@ -1355,7 +1372,7 @@ impl Executor<'_> {
             return Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined")));
         }
         a.put_named(g, name, v, strict)?;
-        cache.fill(a.mc, scope, global, name);
+        cache.fill(a.mc, scope, global, name, None);
         Ok(())
     }
 
@@ -1485,66 +1502,61 @@ impl Executor<'_> {
         a.context.global
     }
 
-    fn check_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: j8bytecode::EvalDeclaration) -> Result<(), Error> {
+    /// What keeps an eval from declaring `name`, if anything does: the caller knows whether that is an error.
+    fn eval_conflict<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, kind: EvalDeclaration) -> Option<(ErrorKind, String)> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
-                    return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
+                if s.slot(name).is_some_and(|(_, n)| n.lexical) {
+                    return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
-                    return Ok(());
+                    return None;
                 }
             }
             e = c.parent;
         }
         let target = self.var_scope(a, env);
         if !ScopeLocal::ptr_eq(target, a.context.global) {
-            return Ok(());
+            return None;
         }
         if self.script_slot(a, name).is_some() {
-            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
+            return Some((ErrorKind::Syntax, alloc::format!("Identifier '{name}' has already been declared")));
         }
         let (existing, extensible) = {
             let g = target.borrow();
             (g.object().get_own(a.mc, name), !g.object().non_extensible())
         };
         match (existing, kind) {
-            (None, _) if !extensible => Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
-            (Some(p), j8bytecode::EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
-                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {name}")))
+            (None, _) if !extensible => Some((ErrorKind::Type, alloc::format!("Cannot declare global {name}: the global object is not extensible"))),
+            (Some(p), EvalDeclaration::Function) if !p.configurable && (!p.writable || !p.enumerable || !matches!(p.slot, Slot::Data(_))) => {
+                Some((ErrorKind::Type, alloc::format!("Cannot redefine property: {name}")))
             }
-            _ => Ok(()),
+            _ => None,
         }
     }
 
+    /// Nothing is in its way: [`Self::eval_conflict`] was asked.
     fn declare_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, value: Option<Value<'scope>>) -> Result<(), Error> {
         let mut e = env;
         while let Some(c) = e {
-            if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
-                    return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-                }
-                if s.kind == ContextKind::Function && c.extension.is_some() {
-                    if let Some((i, n)) = s.slot(name)
-                        && !n.lexical
-                    {
-                        if let Some(v) = value {
-                            Env::set(c, a.mc, i, v);
-                        }
-                        return Ok(());
+            if let Some(s) = c.shape.map(|s| self.context_shape(s))
+                && s.kind == ContextKind::Function
+                && c.extension.is_some()
+            {
+                if let Some((i, n)) = s.slot(name)
+                    && !(n.lexical || n.function_name)
+                {
+                    if let Some(v) = value {
+                        Env::set(c, a.mc, i, v);
                     }
-                    break;
+                    return Ok(());
                 }
+                break;
             }
             e = c.parent;
         }
         let target = self.var_scope(a, env);
-        if ScopeLocal::ptr_eq(target, a.context.global) && self.script_slot(a, name).is_some() {
-            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-        }
         let existing = target.get_own(a.mc, name);
         match (existing, value) {
             (Some(_), None) => {}
@@ -1606,13 +1618,8 @@ impl Executor<'_> {
             }
         }
         let env = Env::context(shape.names.len(), Value::Uninit, None, Some(id), None).alloc(a.mc);
-        a.context.script_contexts.update(a.mc, |v| {
-            let mut v = v.clone();
-            v.push(env);
-            v
-        });
         for n in &shape.names {
-            a.context.script_scope.define(a.mc, &n.name, Property::data(Value::Undefined));
+            a.context.script_scope.define(a.mc, &n.name, Property::data(Value::context(env)));
         }
         Ok(Some(env))
     }
@@ -1655,16 +1662,20 @@ impl Executor<'_> {
 
     /// Runs `st` until it returns, throws or pauses, and takes it: what is left in its place is empty.
     fn execute<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>) -> Result<Outcome<'scope>, Error> {
+        self.execute_for(a, st, budget, false)
+    }
+
+    /// [`Self::execute`]; `lent`: see `Budget::lent`.
+    fn execute_for<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>, lent: bool) -> Result<Outcome<'scope>, Error> {
         if self.debug.is_some() {
             self.debug_new_code(a);
         }
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
-        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), outer: self.active.0.get() };
+        let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), number: a.realm(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
-        let realm = a.realm();
-        let mut b = Budget::new(a.stop, *budget);
+        let mut b = Budget { lent, ..Budget::new(a.stop, *budget) };
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
         let open = self.meter.as_ref().map_or(0, |m| m.open().get());
@@ -1690,7 +1701,7 @@ impl Executor<'_> {
             }
         };
         self.active.0.set(running.outer);
-        a.switch_realm(realm);
+        a.switch_realm(running.number);
         let r = match r {
             Ok(None) => Ok(Outcome::Paused(Box::new(core::mem::take(st)))),
             r => {
@@ -1770,6 +1781,9 @@ impl Executor<'_> {
                 return Halt::Pause;
             }
             self.serve_interrupts(a);
+            if budget.lent && a.stop.is_urgent() {
+                return Halt::Pause;
+            }
             // A collection takes blocks of its own, which under a small threshold makes the next one due at once: run on before serving that one,
             // unless the heap is still over its limit, which stops the code here
             if self.serve_collect(a) && !a.stop.is_terminating() {
@@ -2111,7 +2125,7 @@ impl Executor<'_> {
         let (proto_parent, ctor_parent) = a.class_heritage(arg(2))?;
         ctor.set_proto(a.mc, Some(ctor_parent));
         let proto = ObjectData { proto: proto_parent, ..ObjectData::default() }.alloc(a.mc);
-        ctor.define(a.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(a.mc, "prototype", Property::fixed(proto.into()));
         proto.define(a.mc, "constructor", Property::hidden(ctor.into()));
         let mut next = 3;
         for m in &b.members {
@@ -2275,10 +2289,23 @@ impl Executor<'_> {
             Runtime::DeclareEvalVar => {
                 let name = text(a, arg(0))?;
                 #[expect(clippy::cast_possible_truncation, reason = "a small integer the compiler wrote")]
-                let check = arg(1).as_number().and_then(|n| j8bytecode::EvalDeclaration::try_from(n as i32).ok());
+                let check = arg(1).as_number().and_then(|n| EvalDeclaration::try_from(n as i32).ok());
                 let env = arg(2).as_context();
                 match check {
-                    Some(kind) => self.check_eval(a, env, &name, kind)?,
+                    Some(kind @ (EvalDeclaration::Hoisted | EvalDeclaration::HoistedGlobal)) => {
+                        let free = self.eval_conflict(a, env, &name, EvalDeclaration::Function).is_none();
+                        if free && kind == EvalDeclaration::Hoisted {
+                            self.declare_eval(a, env, &name, None)?;
+                        } else if free && a.context.global.get_own(a.mc, &name).is_none() {
+                            a.context.global.define(a.mc, &name, Property { slot: Slot::Data(Value::Undefined), enumerable: true, writable: true, configurable: false });
+                        }
+                        return Ok(free.into());
+                    }
+                    Some(kind) => {
+                        if let Some((kind, message)) = self.eval_conflict(a, env, &name, kind) {
+                            return Err(a.throw(kind, &message));
+                        }
+                    }
                     None => self.declare_eval(a, env, &name, None)?,
                 }
                 Ok(Value::Undefined)
@@ -2362,8 +2389,8 @@ impl Executor<'_> {
                 Ok(self.function_object(a, closure).into())
             }
             Runtime::DynamicImportCall => {
-                let referrer = self.referrer(a, loaded.base);
-                self.dynamic_import(a, &referrer, arg(1))
+                let referrer = self.referrer(a, loaded);
+                Ok(self.dynamic_import(a, &referrer, arg(1))?.into())
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
@@ -2592,6 +2619,22 @@ impl Executor<'_> {
     }
 }
 
+impl Executor<'_> {
+    fn eval_file(src: &str) -> &str {
+        Executor::source_url(src).unwrap_or(EVAL_FILE)
+    }
+
+    fn compile_eval(&self, a: &Scope<'_, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<CodeUnit, Error> {
+        CodeUnit::compile_eval(&j8framework::Source { text: src, file: Self::eval_file(src) }, kind, hidden, self.debug_info()).map_err(|e| a.raise(e))
+    }
+
+    fn run_eval<'scope>(&self, a: &mut Scope<'scope, '_>, unit: CodeUnit, src: &str, safe: bool) -> Result<Value<'scope>, Error> {
+        let main = self.load_script(a, unit, Self::eval_file(src), Arc::from(src));
+        let level = self.deeper(a)?;
+        self.deep(level, || self.run_script_from(a, main, safe))
+    }
+}
+
 impl<'scope> Invoke<'scope> for Executor<'_> {
     fn spend(&self, a: &Scope<'scope, '_>, units: usize) {
         self.owe_nested(a, units);
@@ -2630,7 +2673,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
         let (line, column) = loaded.func.code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
-        j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
+        j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded).into(), line, column, constructor: frame.constructor }
     }
 
     fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
@@ -2662,14 +2705,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let safe = a.gc_safe.replace(false);
-        let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
-        let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
-            Ok(m) => m,
-            Err(e) => return Err(a.raise(e)),
-        };
-        let main = self.load_script(a, module, file, Arc::from(src));
-        let level = self.deeper(a)?;
-        self.deep(level, || self.run_script_from(a, main, safe))
+        let unit = self.compile_eval(a, src, kind, hidden)?;
+        self.run_eval(a, unit, src, safe)
+    }
+
+    fn eval_in(&self, a: &mut Scope<'scope, '_>, realm: ScopeLocal<'scope, j8framework::Context<'scope>>, src: &str, hidden: bool) -> Result<Result<Value<'scope>, Error>, Error> {
+        let safe = a.gc_safe.replace(false);
+        let unit = self.compile_eval(a, src, j8framework::CodeKind::Eval, hidden)?;
+        Ok(a.enter_realm(realm, |a| self.run_eval(a, unit, src, safe)))
+    }
+
+    fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
+        let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
+        let referrer = code.map_or_default(|code| self.referrer(a, code));
+        self.dynamic_import(a, &referrer, specifier)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

@@ -353,7 +353,7 @@ impl<'scope> Api<'_, 'scope> {
     fn interface(&self, ns: JsObject<'scope>, realm: Value<'scope>, kind: Kind, f: j8framework::ClosureFn, length: u32) -> (JsObject<'scope>, JsObject<'scope>) {
         let proto = self.plain();
         let ctor = self.closure(f, realm, kind.name(), length, true);
-        ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+        ctor.define(self.mc, "prototype", Property::fixed(proto.into()));
         proto.define(self.mc, "constructor", Property::hidden(ctor.into()));
         ns.define(self.mc, kind.name(), Property::hidden(ctor.into()));
         self.tag(proto, &format!("WebAssembly.{}", kind.name()));
@@ -403,7 +403,7 @@ impl<'scope> Api<'_, 'scope> {
             if let Some(e) = error_ctor {
                 ctor.set_proto(mc, Some(e));
             }
-            ctor.define(mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
+            ctor.define(mc, "prototype", Property::fixed(proto.into()));
             proto.define(mc, "constructor", Property::hidden(ctor.into()));
             proto.define(mc, "name", Property::hidden(self.text(name)));
             proto.define(mc, "message", Property::hidden(self.text("")));

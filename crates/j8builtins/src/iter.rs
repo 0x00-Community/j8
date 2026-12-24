@@ -119,7 +119,7 @@ impl Installer<'_, '_> {
         let proto = r.symbol_proto;
         let ctor = self.constructor("Symbol", Iters::symbol, proto, 0);
         for (name, s) in sym.all() {
-            self.set(ctor, name, Value::Symbol(s));
+            ctor.define(self.mc, name, j8framework::Property::fixed(Value::Symbol(s)));
         }
         self.method(proto, "toString", Iters::symbol_to_string, 0);
         self.method(proto, "valueOf", Iters::symbol_value_of, 0);

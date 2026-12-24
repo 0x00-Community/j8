@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::ScopeLocal;
 
+use super::proxy::Exotic;
 use crate::index_of_str;
 use crate::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
 
@@ -167,37 +168,33 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn get_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<Option<Property<'scope>>, Error> {
-        if let Some(parts) = self.proxy_parts(o) {
-            let (t, h) = parts?;
-            return self.proxy_get_own_property(t, h, key);
-        }
-        if let (Some(b), Key::Str(k)) = (Self::namespace_export(o, key), key) {
-            return self.namespace_own(b, k);
-        }
-        if let Some(i) = Self::typed_numeric(o, key) {
-            return Ok(self.typed_get(o, i).map(|value| {
-                let mutable = !Self::typed_is_immutable(o);
+        match self.exotic(o, key)? {
+            Exotic::Proxy(t, h) => self.proxy_get_own_property(t, h, key),
+            Exotic::Export(name, b) => self.namespace_own(b, name),
+            Exotic::Element(kind, view, i) => Ok(self.typed_load(kind, &view, i).map(|value| {
+                let mutable = !Self::buffer_is_immutable(view.buffer);
                 Property { slot: Slot::Data(value), enumerable: true, writable: mutable, configurable: mutable }
-            }));
+            })),
+            Exotic::No | Exotic::NamespaceSymbol => Ok(self.own_beside_exotic(o, key)),
         }
-        if o.has_ordinary_properties() {
-            return Ok(o.own_slot(self.mc, key));
+    }
+
+    /// The property that the object itself has, for a key of which `exotic` said that no one else answers for it.
+    pub(super) fn own_beside_exotic(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Property<'scope>> {
+        if o.has_ordinary_properties() || !o.is_plain() {
+            return o.own_slot(self.mc, key);
         }
         if o.is_array() {
-            return Ok(match key {
+            return match key {
                 Key::Str("length") => {
                     let len = f64::from(o.array_length().unwrap_or(0));
                     Some(Property { slot: Slot::Data(len.into()), enumerable: false, writable: !o.length_readonly(), configurable: false })
                 }
                 _ => o.own_slot(self.mc, key),
-            });
+            };
         }
         let d = o.borrow();
-        Ok(match (&d.kind, key) {
-            (ObjectKind::Array, Key::Str("length")) => {
-                let len = f64::from(d.object().array_length().unwrap_or(0));
-                Some(Property { slot: Slot::Data(len.into()), enumerable: false, writable: !d.object().length_readonly(), configurable: false })
-            }
+        match (&d.kind, key) {
             (ObjectKind::Primitive(v), Key::Str(k)) if let ValueKind::String(s) = v.kind() => self.string_own(s, k).or_else(|| d.own_slot(self.mc, key)),
             (ObjectKind::Arguments(Some(map)), Key::Str(k)) => {
                 let slot = index_of_str(k).and_then(|i| map.slots.get(i as usize).copied().flatten());
@@ -207,7 +204,7 @@ impl<'scope> Scope<'scope, '_> {
                 }
             }
             _ => d.own_slot(self.mc, key),
-        })
+        }
     }
 
     pub fn has_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
@@ -215,29 +212,29 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn define_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>) -> Result<bool, Error> {
-        if let Some(parts) = self.proxy_parts(o) {
-            let (t, h) = parts?;
-            return self.proxy_define_own_property(t, h, key, desc);
-        }
-        if let (Some(b), Key::Str(k)) = (Self::namespace_export(o, key), key) {
-            let Some(cur) = self.namespace_own(b, k)? else { return Ok(false) };
-            if desc.configurable == Some(true) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
-                return Ok(false);
+        match self.exotic(o, key)? {
+            Exotic::Proxy(t, h) => return self.proxy_define_own_property(t, h, key, desc),
+            Exotic::Export(name, b) => {
+                let Some(cur) = self.namespace_own(b, name)? else { return Ok(false) };
+                if desc.configurable == Some(true) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
+                    return Ok(false);
+                }
+                return Ok(desc.value.is_none_or(|v| cur.value().is_some_and(|c| c.same_value(v))));
             }
-            return Ok(desc.value.is_none_or(|v| cur.value().is_some_and(|c| c.same_value(v))));
-        }
-        if let Some(i) = Self::typed_numeric(o, key) {
-            if Self::typed_is_immutable(o) {
-                let Some(current) = self.get_own_property(o, key)? else { return Ok(false) };
-                return Ok(validate(false, &desc, Some(current)).is_some());
+            Exotic::Element(kind, view, i) => {
+                if Self::buffer_is_immutable(view.buffer) {
+                    let Some(current) = self.get_own_property(o, key)? else { return Ok(false) };
+                    return Ok(validate(false, &desc, Some(current)).is_some());
+                }
+                if !Self::view_has(kind, &view, i) || desc.configurable == Some(false) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
+                    return Ok(false);
+                }
+                if let Some(v) = desc.value {
+                    self.typed_set(o, i, v)?;
+                }
+                return Ok(true);
             }
-            if !Self::typed_has(o, i) || desc.configurable == Some(false) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
-                return Ok(false);
-            }
-            if let Some(v) = desc.value {
-                self.typed_set(o, i, v)?;
-            }
-            return Ok(true);
+            Exotic::No | Exotic::NamespaceSymbol => {}
         }
         let (array, string) = match &o.borrow().kind {
             ObjectKind::Array => (true, None),
@@ -391,17 +388,13 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn delete_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
-        if let Some(parts) = self.proxy_parts(o) {
-            let (t, h) = parts?;
-            return self.proxy_delete(t, h, key);
+        match self.exotic(o, key)? {
+            Exotic::Proxy(t, h) => return self.proxy_delete(t, h, key),
+            Exotic::Export(_, b) => return Ok(b.is_none()),
+            Exotic::Element(kind, view, i) => return Ok(!Self::view_has(kind, &view, i)),
+            Exotic::No | Exotic::NamespaceSymbol => {}
         }
-        if let Some(b) = Self::namespace_export(o, key) {
-            return Ok(b.is_none());
-        }
-        if let Some(i) = Self::typed_numeric(o, key) {
-            return Ok(!Self::typed_has(o, i));
-        }
-        match self.get_own_property(o, key)? {
+        match self.own_beside_exotic(o, key) {
             None => Ok(true),
             Some(p) if p.configurable => {
                 o.borrow_mut(self.mc).unstore(key);
@@ -563,7 +556,7 @@ impl<'scope> Scope<'scope, '_> {
             if self.has_property(v, name)? {
                 *field = Some(match (self.get_named(v, name)?).kind() {
                     ValueKind::Undefined => None,
-                    ValueKind::Object(f) if f.borrow().kind.is_callable() => Some(f),
+                    ValueKind::Object(f) if f.is_callable() => Some(f),
                     other => {
                         let t = self.describe(other.into());
                         return Err(self.throw(ErrorKind::Type, &format!("{} must be a function: {t}", if name == "get" { "Getter" } else { "Setter" })));

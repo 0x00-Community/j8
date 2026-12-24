@@ -9,6 +9,7 @@ mod js;
 mod layout;
 mod names;
 mod nesting;
+mod redeclare;
 mod scope;
 mod wasm;
 

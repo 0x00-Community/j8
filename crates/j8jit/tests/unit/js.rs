@@ -9,7 +9,7 @@ use j8framework::{CreateParams, FuncId, Isolate, Source};
 use j8ir::Kind;
 use j8platform::DefaultPlatform;
 
-use super::Jit;
+use super::{Jit, Loop};
 
 const SCRIPT: &str = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }
 function twice(x) { return x + x; }
@@ -62,4 +62,51 @@ fn after_a_panic_in_the_back_end_the_same_thread_compiles_the_next() {
         let super::Work::Done(made) = jit.work(move |_| if i % 2 == 0 { panic!("the back end panics") } else { i }) else { unreachable!("nothing is in the background") };
         assert_eq!(made, (i % 2 == 1).then_some(i));
     }
+}
+
+/// Which of `entries` go into machine code, where each would run so many steps.
+fn entered(l: &mut Loop, entries: impl IntoIterator<Item = u64>) -> Vec<bool> {
+    let enter = |steps| {
+        let enters = !l.declines();
+        if enters {
+            l.ran(steps);
+        }
+        enters
+    };
+    entries.into_iter().map(enter).collect()
+}
+
+#[test]
+fn a_loop_that_goes_round_a_few_times_is_left_to_the_interpreter() {
+    let short = entered(&mut Loop::default(), core::iter::repeat_n(4, 10_000));
+    assert!(short[..20].iter().all(|&e| e), "not before it is known to be short");
+    assert!(short.iter().filter(|&&e| e).count() < 1_000, "{} of 10000 entries", short.iter().filter(|&&e| e).count());
+
+    // Not worth it on average, though it is now and then
+    let seldom = entered(&mut Loop::default(), (0..10_000).map(|i| if i % 100 == 0 { 1_000 } else { 0 }));
+    assert!(seldom.iter().filter(|&&e| e).count() < 2_000, "{} of 10000 entries", seldom.iter().filter(|&&e| e).count());
+}
+
+#[test]
+fn a_loop_that_is_worth_it_stays_in_machine_code() {
+    type Steps = fn(u64) -> u64;
+    let cases: [(&str, Steps); 4] = [
+        ("always long", |_| 1_000),
+        ("just long enough", |_| Loop::ENTRY),
+        ("long every tenth time", |i| if i % 10 == 9 { 10_000 } else { 2 }),
+        ("short at first, but not for as long as it takes to tell", |i| if i < 20 { 2 } else { 200 }),
+    ];
+    for (name, steps) in cases {
+        assert!(entered(&mut Loop::default(), (0..10_000).map(steps)).iter().all(|&e| e), "{name}");
+    }
+}
+
+#[test]
+fn a_loop_that_becomes_long_comes_back_to_machine_code() {
+    let mut l = Loop::default();
+    entered(&mut l, core::iter::repeat_n(2, 10_000));
+    let long = entered(&mut l, core::iter::repeat_n(500, 10_000));
+    let back = long.iter().position(|&e| e).expect("it is tried again");
+    assert!(back < 100, "after {back} times");
+    assert!(long[back..].iter().all(|&e| e), "and stays");
 }

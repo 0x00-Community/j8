@@ -1,9 +1,14 @@
 use std::collections::HashSet;
 
 use j8framework::Error;
-use oxc_ast::{AstKind, ast::Expression};
+use oxc_ast::{
+    AstKind,
+    ast::{Expression, Program},
+};
 use oxc_semantic::SemanticBuilderReturn;
 use oxc_span::{GetSpan, Span};
+
+use crate::redeclare::Redeclarations;
 
 /// The caller's nearest non-arrow this environment, as used by PerformEval.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +55,7 @@ impl EvalCaller {
         matches!(self, Self::Method | Self::Derived | Self::Initializer)
     }
 
-    pub(crate) fn check(self, file: &str, checked: &SemanticBuilderReturn<'_>) -> Result<(), Error> {
+    pub(crate) fn check(self, file: &str, program: &Program<'_>, checked: &SemanticBuilderReturn<'_>) -> Result<(), Error> {
         let mut inherited_super = HashSet::new();
         let nodes = checked.semantic.nodes();
         if self.has_home() {
@@ -84,11 +89,11 @@ impl EvalCaller {
                 let span = Span::new(label.offset(), label.offset().saturating_add(label.len()));
                 inherited_super.contains(&(d.message.as_ref(), span))
             });
-            if !allowed {
+            if !allowed && !Redeclarations::is_about(&d.message) {
                 return Err(Error::Syntax(format!("{file}: {d}")));
             }
         }
-        Ok(())
+        Redeclarations::check(file, program, checked)
     }
 }
 
