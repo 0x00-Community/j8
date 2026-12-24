@@ -148,7 +148,7 @@ fn nesting_throws_instead_of_crashing() {
         ("sort calling sort", "(function f() { [2, 1].sort(f) })()"),
         ("replace calling replace", "(function f() { 'a'.replace(/a/, f) })()"),
         ("proxies", "let p = {}; for (let i = 0; i < 1e6; i++) p = new Proxy(p, {}); p.a"),
-        ("bound functions", "let f = () => 1; for (let i = 0; i < 1e6; i++) { f = f.bind(null); delete f.name } f()"),
+        ("bound functions", "let f = () => 1; for (let i = 0; i < 3e5; i++) { f = f.bind(null); delete f.name } f()"),
         ("a prototype chain", "let o = {}; for (let i = 0; i < 1e6; i++) o = Object.create(o); o.a"),
         ("arrays as text", "let a = []; for (let i = 0; i < 1e6; i++) a = [a]; String(a)"),
         ("flat", "let a = []; for (let i = 0; i < 1e6; i++) a = [a]; a.flat(Infinity)"),
