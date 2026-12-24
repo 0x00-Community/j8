@@ -13,6 +13,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use crate::builder::{Builder, JumpTable, Label, RegisterList};
 use crate::eval::EvalCaller;
 use crate::names::{Named, Names};
+use crate::nesting::Nesting;
 use crate::scope::{Decl, DeclKind, Decls, Hidden, Key, NEW_TARGET, Resolver, THIS};
 use j8bytecode::{
     Bytecode, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, CreateClosureFlags, EvalDeclaration, FunctionKind, GlobalDeclaration, MemberKind, Module, Register, Runtime,
@@ -438,8 +439,42 @@ pub fn compile_direct_with_caller(src: &Source<'_>, strict: bool, hidden: bool, 
     Compiler::compile_in(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller)
 }
 
+/// Code that nests no deeper is compiled on the stack of the caller.
+const LEVELS_HERE: usize = 100;
+
+/// Code that nests deeper is refused.
+pub(crate) const MAX_LEVELS: usize = 20_000;
+
+/// As `MAX_LEVELS`, for text whose nesting is not known well: a large program may seem to nest this deeply.
+const MAX_LOOSE_LEVELS: usize = 200_000;
+
+/// The most native stack one level takes in the parser and in what follows it, with room to spare.
+const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) { 64 << 10 } else { 8 << 10 };
+
+const STACK_BASE: usize = 1 << 20;
+
 impl Compiler<'_, '_> {
+    /// Runs `compile` with the native stack the nesting of `src` may take: here when it is little, else on a thread of its own.
+    fn with_stack_for<R: Send>(src: &Source<'_>, compile: impl FnOnce() -> Result<R, Error> + Send) -> Result<R, Error> {
+        let levels = match Nesting::of(src.text) {
+            Nesting::Known(n) | Nesting::Loose(n) if n <= LEVELS_HERE => return compile(),
+            Nesting::Known(n) if n <= MAX_LEVELS => n,
+            Nesting::Loose(n) if n <= MAX_LOOSE_LEVELS => n,
+            Nesting::Known(_) | Nesting::Loose(_) => return Err(Error::Range(format!("{}: the code nests too deeply", src.file))),
+        };
+        std::thread::scope(|s| {
+            let run = std::thread::Builder::new().stack_size(STACK_BASE + levels * STACK_PER_LEVEL).spawn_scoped(s, compile);
+            let run = run.map_err(|e| Error::Range(format!("{}: no stack for code that nests {levels} levels: {e}", src.file)))?;
+            run.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
+    /// A script, or the code of an indirect / direct eval.
     fn compile_in(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Module, Error> {
+        Self::with_stack_for(src, || Self::compile_script_here(src, kind, direct_parameters, hidden, debug, caller))
+    }
+
+    fn compile_script_here(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Module, Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::script()).with_options(options).parse();
@@ -577,6 +612,10 @@ impl<'a> Layout<'a> {
 
 impl Compiler<'_, '_> {
     fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Module, ModuleInfo), Error> {
+        Self::with_stack_for(src, || Self::compile_module_here(src, debug))
+    }
+
+    fn compile_module_here(src: &Source<'_>, debug: DebugInfo) -> Result<(Module, ModuleInfo), Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::mjs()).with_options(options).parse();

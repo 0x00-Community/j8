@@ -164,6 +164,11 @@ name = "native_stack"
 path = "tests/native_stack.rs"
 
 [[test]]
+name = "extreme"
+path = "tests/extreme.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "gc_safepoint"
 path = "tests/gc_safepoint.rs"
 
@@ -260,6 +265,7 @@ regress = { version = "0.12", default-features = false, features = ["alloc", "ut
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 oxc_allocator = "0.158"
 oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
 oxc_parser = "0.158"
 oxc_span = "0.158"
 oxc_str = "0.158"

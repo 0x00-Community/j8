@@ -5,6 +5,7 @@ mod compiler;
 mod eval;
 mod expr;
 mod names;
+mod nesting;
 mod scope;
 mod wasm;
 

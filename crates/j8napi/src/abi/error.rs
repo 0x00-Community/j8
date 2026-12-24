@@ -89,6 +89,7 @@ napi! {
                 env.throw(e);
                 Value::Undefined
             }
+            Some(Error::Range(m)) => a.error(ErrorKind::Range, &m).into(),
             Some(Error::Syntax(m) | Error::Unsupported(m)) => a.error(ErrorKind::Syntax, &m).into(),
             None => Value::Undefined,
         };

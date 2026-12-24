@@ -304,6 +304,7 @@ impl Case {
             (Err(Error::Unsupported(m)), _) => (Outcome::Unsupported, m),
             (Err(Error::Syntax(_)), Some(n)) if n.phase != Phase::Runtime && n.kind == ErrorType::SyntaxError => (Outcome::Pass, String::new()),
             (Err(Error::Syntax(m)), _) => (Outcome::Fail, format!("syntax error: {m}")),
+            (Err(Error::Range(m)), _) => (Outcome::Fail, format!("range error: {m}")),
             (Err(Error::Terminated), _) => (Outcome::Fail, String::from("execution terminated")),
             (Err(Error::Parked(_)), _) => (Outcome::Fail, String::from("a parked exception reached the script")),
             (Err(Error::Exception), n) => {

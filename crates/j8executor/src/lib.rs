@@ -2808,8 +2808,7 @@ impl Executor<'_> {
                 };
                 let module = match j8compiler::compile_direct_with_caller(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
                     Ok(m) => m,
-                    Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(a.raise(e)),
                 };
                 let main = self.load(a.mc, module, Arc::from(&*src));
                 let closure = Closure::new(main, st.f().env(&st.regs));
@@ -3088,8 +3087,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
         let module = match Module::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
             Ok(m) => m,
-            Err(Error::Syntax(m)) => return Err(a.throw(ErrorKind::Syntax, &m)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(a.raise(e)),
         };
         let main = self.load_script(a.mc, module, file, Arc::from(src));
         let level = self.deeper(a)?;

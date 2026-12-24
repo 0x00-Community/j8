@@ -191,10 +191,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
             self.scope.set_named(Value::Object(holder), name, *v)?;
         }
         let env = Env::context(0, Value::Undefined, parent, None, Some(holder)).alloc(self.scope.mc);
-        let module = Module::compile_direct(&j8framework::Source { text: source, file: crate::module::EVAL_FILE }, strict, false, DebugInfo::Record).map_err(|e| match e {
-            Error::Syntax(m) => self.scope.throw(ErrorKind::Syntax, &m),
-            e => e,
-        })?;
+        let module = Module::compile_direct(&j8framework::Source { text: source, file: crate::module::EVAL_FILE }, strict, false, DebugInfo::Record).map_err(|e| self.scope.raise(e))?;
         let main = self.exe.load(self.scope.mc, module, alloc::sync::Arc::from(source));
         let callee = Value::Object(self.exe.function_object(self.scope, Closure::new(main, Some(env))));
         self.scope.call(callee, this, &[])
