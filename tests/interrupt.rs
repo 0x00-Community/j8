@@ -57,6 +57,33 @@ fn a_timer_set_by_an_interrupt_on_an_idle_loop_fires() {
     });
 }
 
+#[test]
+fn a_cancelled_timer_does_not_keep_the_loop_busy_and_never_fires() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let rt = j8::Runtime::on::<Host>(set, Executor::default()).expect("runtime");
+        let (tx, rx) = mpsc::channel();
+        let (armed, set) = mpsc::channel();
+        rt.interrupter().interrupt(move |_, a| {
+            let (long, id) = a.after(WAIT * 10, true).expect("the loop has timers");
+            let (short, soon) = a.after(Duration::from_millis(200), true).expect("the loop has timers");
+            for timer in [long, short] {
+                let tx = tx.clone();
+                a.on_settled(timer.into(), j8framework::HostReaction::new(move |_, _, _| Ok(_ = tx.send(())))).expect("a promise");
+            }
+            a.cancel_after(id);
+            a.cancel_after(soon);
+            a.cancel_after(soon);
+            armed.send(()).expect("the test waits");
+        });
+        set.recv_timeout(WAIT).expect("the timers were set");
+        let from = std::time::Instant::now();
+        rt.run_until_idle().expect("idle");
+        assert!(from.elapsed() < WAIT, "the loop waited {:?} for a cancelled timer", from.elapsed());
+        assert_eq!(rx.recv_timeout(Duration::from_millis(400)), Err(mpsc::RecvTimeoutError::Timeout), "a cancelled timer fired");
+    });
+}
+
 fn interrupts_a_busy_promise_callback(_jit: bool) {
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {

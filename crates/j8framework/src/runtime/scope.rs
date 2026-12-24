@@ -374,6 +374,8 @@ impl<'scope> Scope<'scope, '_> {
 
     const SPARE_REGS: usize = 8;
 
+    /// Settle a promise after `delay`, and the id to give up on it with ([`Self::cancel_after`]). With `keep_alive` the
+    /// event loop is not idle before it fires or is cancelled.
     pub fn after(&self, delay: core::time::Duration, keep_alive: bool) -> Result<(crate::JsObject<'scope>, u64), Error> {
         let Some(timers) = self.timers else { return Err(self.throw(crate::ErrorKind::Type, "timers need a runtime with an event loop (j8::Runtime::run_until_idle)")) };
         let promise = self.new_promise();
@@ -381,7 +383,9 @@ impl<'scope> Scope<'scope, '_> {
         Ok((promise, timers.arm(self.platform.now().saturating_add(delay), keep_alive, self.global(resolve.into()))))
     }
 
-    pub(crate) fn cancel_after(&self, id: u64) {
+    /// Drop a timer [`Self::after`] set that has not fired: its promise stays pending and the event loop no longer waits
+    /// for it. An id that has fired, or was cancelled, is nothing.
+    pub fn cancel_after(&self, id: u64) {
         if let Some(timers) = self.timers {
             timers.cancel(id);
         }
