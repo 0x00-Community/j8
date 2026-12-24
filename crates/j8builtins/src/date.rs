@@ -706,9 +706,8 @@ impl Dates {
 
 #[cfg(feature = "intl")]
 pub(crate) struct Civil {
-    pub(crate) year: i32,
-    pub(crate) month: u8,
-    pub(crate) day: u8,
+    /// Days since 1970-01-01
+    pub(crate) day: i64,
     pub(crate) hour: u8,
     pub(crate) minute: u8,
     pub(crate) second: u8,
@@ -719,11 +718,8 @@ pub(crate) struct Civil {
 impl From<f64> for Civil {
     fn from(t: f64) -> Self {
         let small = |f: Field| u8::try_from(Dates::int(Dates::field(t, f))).unwrap_or(0);
-        let (m, d) = Dates::month_and_date(t);
         Self {
-            year: i32::try_from(Dates::int(Dates::year_from_time(t))).unwrap_or(0),
-            month: u8::try_from(Dates::int(m) + 1).unwrap_or(1),
-            day: u8::try_from(Dates::int(d)).unwrap_or(1),
+            day: Dates::int(Dates::day(t)),
             hour: small(Field::Hours),
             minute: small(Field::Minutes),
             second: small(Field::Seconds),

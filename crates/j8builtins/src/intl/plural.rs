@@ -63,6 +63,13 @@ impl Plurals {
         }
     }
 
+    /// ICU4X has the rules of `sr` and does not find them for `sr-Latn`: no rule depends on a script
+    pub(crate) fn preferences(locale: &Locale) -> PluralRulesPreferences {
+        let mut id = locale.id.clone();
+        id.script = None;
+        PluralRulesPreferences::from(&Locale::from(id))
+    }
+
     fn new<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>, options: Value<'scope>) -> Result<Self, Error> {
         let requested = Tags::list(a, locales)?;
         let options = Options::coerce(a, options)?;
@@ -78,7 +85,7 @@ impl Plurals {
             PluralType::Cardinal => PluralRuleType::Cardinal,
             PluralType::Ordinal => PluralRuleType::Ordinal,
         });
-        let rules = PluralRulesWithRanges::try_new(PluralRulesPreferences::from(&locale), opts).map_err(|_| a.throw(ErrorKind::Range, "Unsupported plural rules options"))?;
+        let rules = PluralRulesWithRanges::try_new(Self::preferences(&locale), opts).map_err(|_| a.throw(ErrorKind::Range, "Unsupported plural rules options"))?;
         let rounding = NumberFormat::rounding(a, &locale, digits, notation, compact_display)?;
         let categories = CATEGORY_ORDER.into_iter().filter(|c| rules.rules().categories().any(|k| k == *c)).map(Self::name).collect();
         let settings = Settings { locale: resolved.tag(), kind, notation, compact_display: (notation == Notation::Compact).then_some(compact_display), digits, categories };
@@ -88,10 +95,7 @@ impl Plurals {
     fn operands(&self, x: f64) -> Option<PluralOperands> {
         let d = Decimal::try_from_f64(x, FloatPrecision::RoundTrip).ok()?;
         let (rounded, exponent) = self.rounding.rounded(&d);
-        Some(match u8::try_from(exponent) {
-            Ok(e) if e > 0 => PluralOperands::from_significand_and_exponent(&rounded.absolute, e),
-            _ => PluralOperands::from(&rounded),
-        })
+        Some(NumberFormat::operands(&rounded, exponent))
     }
 
     fn select(&self, x: f64) -> &'static str {
