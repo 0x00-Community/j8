@@ -651,6 +651,14 @@ let rt = MyHost::runtime(set, executor)?;
 Hot functions and loops are compiled to machine code. The test262 baseline also passes with the JIT on
 (`J8_TEST262_JIT=1`).
 
+**Passing a compiled `WebAssembly.Module`** to another isolate, on this thread or another (what structured cloning does in
+a browser):
+
+```rust,ignore
+let handle = j8::executor::WasmModuleHandle::of(value);        // None unless it is a module itself. Send + Sync
+let module = handle.module(a)?;                                // there: a module of the running realm, nothing compiled again
+```
+
 ## 9. Sharing objects across processes (Linux, feature `crossheap`)
 
 An isolate can take a paragc cross-heap (a heap in shared memory, reserved at the same fixed address in every process)

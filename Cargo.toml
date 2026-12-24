@@ -135,6 +135,10 @@ name = "buffer_memory"
 path = "tests/buffer_memory.rs"
 
 [[test]]
+name = "wasm_module"
+path = "tests/wasm_module.rs"
+
+[[test]]
 name = "wasm_memory"
 path = "tests/wasm_memory.rs"
 

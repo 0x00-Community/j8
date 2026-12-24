@@ -121,6 +121,30 @@ struct Compiled {
     options: Options,
 }
 
+/// What a `WebAssembly.Module` was compiled to, outside any heap: for an embedder that passes modules between realms, as structured cloning
+/// does. Making a module from it compiles nothing, and it can be done any number of times, in any realm of any isolate, on any thread.
+#[derive(Clone)]
+pub struct WasmModuleHandle {
+    module: Arc<WasmModule>,
+    options: Options,
+}
+
+impl WasmModuleHandle {
+    /// None if `v` is not a module itself: an object that only inherits from `WebAssembly.Module.prototype` is none, nor is a proxy.
+    pub fn of(v: Value<'_>) -> Option<Self> {
+        let Compiled { code, options } = Js::seen(v, Kind::Module)?.module?;
+        Some(Self { module: Arc::clone(&code.module), options })
+    }
+
+    /// A new `WebAssembly.Module` of the running realm, whatever its script made of the global `WebAssembly`. Throws where the realm was
+    /// installed without [`WebAssembly`].
+    pub fn module<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<JsObject<'scope>, Error> {
+        let realm = a.context.web_assembly.get().and_then(Realm::of).ok_or_else(|| a.throw(ErrorKind::Type, "this realm has no WebAssembly"))?;
+        let code = Arc::new(WasmCompiled::from(Arc::clone(&self.module)));
+        Ok(Js::module_object(a, realm, Compiled { code, options: self.options.clone() }))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Builtin {
     Test,
@@ -389,6 +413,7 @@ impl<'scope> Api<'_, 'scope> {
             unsafe { p.cast::<Wrapped<'scope>>().as_mut() }.tier = tier;
         }
         let realm: Value<'scope> = realm_obj.into();
+        self.cx.web_assembly.set(mc, Some(realm_obj));
         let ns = self.plain();
         self.tag(ns, "WebAssembly");
         self.cx.global.borrow_mut(mc).define("WebAssembly", Property::hidden(ns.into()));
