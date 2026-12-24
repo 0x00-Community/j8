@@ -30,7 +30,7 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 | Check | Result |
 | --- | --- |
-| test262 baseline | **45,316** passing, interpreter and JIT, no regression allowed |
+| test262 baseline | **45,405** passing, interpreter and JIT, no regression allowed |
 | vs V8 jitless | **2.4×** the time, without the JIT |
 | vs V8 (with JIT) | **3.0×** the time |
 
@@ -43,7 +43,7 @@ j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nigh
 ```sh
 cargo add j8                                    # executor + builtins + standard platform
 cargo add j8 --features jit                     # plus the JIT, for the architecture you build for
-cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X data, about 7 MB)
+cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
 cargo add j8 --features crossheap               # Linux: share heap objects across processes
 cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only
 ```

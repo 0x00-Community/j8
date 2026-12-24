@@ -25,8 +25,7 @@ defer, decorators, source phase imports.
 - Annex B block-level functions inside eval code;
 - string storage that can represent lone surrogates (UTF-8 for now);
 - real weak references for `WeakRef` / `FinalizationRegistry` (strong for now);
-- the rest of Intl: `RelativeTimeFormat`, `formatRange`, CLDR currency / unit / percent patterns, `Locale`,
-  `DisplayNames`, `ListFormat`, `Segmenter`.
+- Intl where ICU4X has no data: the long and narrow forms of `dayPeriod`.
 
 ## JIT
 

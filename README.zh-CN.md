@@ -30,7 +30,7 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| test262 基线 | **45,316** 条通过, 解释器与 JIT 都跑, 不许回归 |
+| test262 基线 | **45,405** 条通过, 解释器与 JIT 都跑, 不许回归 |
 | 对 V8 jitless | 不开 JIT, 耗时 **2.4×** |
 | 对 V8 (带 JIT) | 耗时 **3.0×** |
 
@@ -43,7 +43,7 @@ j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-
 ```sh
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
 cargo add j8 --features jit                     # 加 JIT, 自动认目标架构
-cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 数据, 约 7 MB)
+cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
 cargo add j8 --features crossheap               # Linux: 跨进程共享堆对象
 cargo add j8 --no-default-features --features compiler   # 只要 JS ⇒ 字节码
 ```
