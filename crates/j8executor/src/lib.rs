@@ -2400,9 +2400,11 @@ impl Executor<'_> {
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
                     if let Some(g) = arg(2).as_object() {
+                        a.name_anonymous(g, arg(1), Some("get"))?;
                         a.define_accessor_keyed(o, arg(1), g, false, true)?;
                     }
                     if let Some(s) = arg(3).as_object() {
+                        a.name_anonymous(s, arg(1), Some("set"))?;
                         a.define_accessor_keyed(o, arg(1), s, true, true)?;
                     }
                 }

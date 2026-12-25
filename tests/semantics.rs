@@ -28,6 +28,14 @@ const CASES: &[(&str, &str)] = &[
     // join 中途抛错后不留下正在 join 的记录
     ("var bad = [{ toString() { throw 0; } }]; try { String(bad); } catch (e) {} bad[0] = 1; String([bad, bad])", "1,1"),
     ("var o = {}; o.o = o; try { JSON.stringify(o); } catch (e) { e.name; }", "TypeError"),
+    // 对象字面量里键是算出来的时，没有名字的函数、类和访问器取键的名字；类自己有静态成员 name 时不动它
+    (
+        "var q = 'Ab', y = Symbol('s'), at = (o, k, p) => Object.getOwnPropertyDescriptor(o, k)[p]; \
+         [({ [q]: class {} }).Ab, ({ [q]: () => 1 }).Ab, ({ [q]() {} }).Ab, ({ [y]: function () {} })[y], at({ get [q]() { return 1 } }, q, 'get'), at({ set [y](v) {} }, y, 'set'), \
+         at({ get ''() { return 1 } }, '', 'get'), ({ [q]: class { static name = 5 } }).Ab, ({ [q]: class { static ['na' + 'me'] = 'k' } }).Ab, ({ [q]: class Own {} }).Ab, \
+         (class { static [q] = class { static name = 7 } }).Ab].map((f) => f.name).join('|') + typeof ({ [q]: class { static name() {} } }).Ab.name",
+        "Ab|Ab|Ab|[s]|get Ab|set [s]|get |5|k|Own|7function",
+    ),
     // 用户函数的 toString 是它的源码；内建函数和绑定函数仍是 [native code]
     ("(function f(a) { return a }).toString()", "function f(a) { return a }"),
     ("((a, b) => a + b).toString()", "(a, b) => a + b"),
