@@ -6,7 +6,7 @@ dune（连同跑包的 dunx）每个平台一个预编译的可执行文件，�
 ## macOS 和 Linux
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash
+curl -fsSL https://j8.0x00.community/install | bash
 ```
 
 脚本按本机选包（x64 或 arm64；Rosetta 下装原生版），用 Release 里的 `SHA256SUMS` 校验，
@@ -15,19 +15,19 @@ curl -fsSL https://j8.app238.com/install | bash
 装指定版本：
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash -s v0.4.0
+curl -fsSL https://j8.0x00.community/install | bash -s v0.4.0
 ```
 
 ## Windows
 
 ```powershell
-powershell -c "irm https://j8.app238.com/install.ps1 | iex"
+powershell -c "irm https://j8.0x00.community/install.ps1 | iex"
 ```
 
 把 `dune.exe` 和 `dunx.exe` 装到 `%USERPROFILE%\.dune\bin` 并加进用户 `PATH`。装指定版本：
 
 ```powershell
-& ([scriptblock]::Create((irm https://j8.app238.com/install.ps1))) -Version v0.4.0
+& ([scriptblock]::Create((irm https://j8.0x00.community/install.ps1))) -Version v0.4.0
 ```
 
 ## npm

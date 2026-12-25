@@ -1,6 +1,6 @@
 # Installs dune and dunx on Windows from the j8 GitHub releases.
-#   powershell -c "irm https://j8.app238.com/install.ps1 | iex"
-#   & ([scriptblock]::Create((irm https://j8.app238.com/install.ps1))) -Version v0.5.0
+#   powershell -c "irm https://j8.0x00.community/install.ps1 | iex"
+#   & ([scriptblock]::Create((irm https://j8.0x00.community/install.ps1))) -Version v0.5.0
 # $env:DUNE_INSTALL sets the install root (default ~\.dune, binaries in its bin\);
 # $env:DUNE_RELEASES sets where releases are downloaded from (default the j8 GitHub releases).
 param(
