@@ -13,7 +13,7 @@ pub use entity::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag,
     WasmTypes,
 };
-use entity::{Code, Ptr};
+use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
     Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType,
@@ -421,6 +421,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             return Err(WasmInstantiateError::Link(WasmLinkError::MissingImport));
         }
         let ids = self.types.0.borrow_mut().canonicalize(module);
+        if let Some(limits) = &self.limits
+            && !self.types.0.borrow_mut().hold(self.mc, limits)
+        {
+            return Err(self.no_room());
+        }
         for (imp, &ext) in module.imports.iter().zip(imports) {
             self.link(&imp.kind, ext, &ids).map_err(WasmInstantiateError::Link)?;
         }
@@ -448,6 +453,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             tags[at[4] + i] = GcSlot::from(self.mc.alloc(WasmTag { canon: canon(t), js: WordSlot::new(0) }));
         }
         let mc = self.mc;
+        let slots = funcs.len() + tables.len() + memories.len() + globals.len() + tags.len() + module.elements.len();
+        let lists = slots * size_of::<GcSlot<'scope, WasmFunc<'scope>>>() + size_of_val(&*ids) + module.data.len() * size_of::<IsoCell<bool>>();
+        let held = Held::of(mc, self.limits.as_ref(), lists).ok_or_else(|| self.no_room())?;
         let inst = mc.alloc(WasmInstance {
             module: Static(compiled.clone()),
             types: Static(ids.clone().into()),
@@ -459,6 +467,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             elems: Self::slots(module.elements.len()).into(),
             data: module.data.iter().map(|_| IsoCell::new(false)).collect(),
             js: WordSlot::new(0),
+            held: Static(held.0),
         });
         let instance = inst.get();
         for (i, f) in module.functions.iter().enumerate().skip(at[0]) {

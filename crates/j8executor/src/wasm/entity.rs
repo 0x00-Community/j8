@@ -418,6 +418,8 @@ pub struct WasmInstance<'scope> {
     pub elems: Box<[GcSlot<'scope, WasmCells<'scope>>]>,
     pub data: Box<[IsoCell<bool>]>,
     pub js: WordSlot<'scope>,
+    /// for the lists of all these
+    pub(super) held: Static<Option<Charge>>,
 }
 
 macro_rules! entity {

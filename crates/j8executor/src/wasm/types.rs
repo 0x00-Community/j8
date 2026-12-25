@@ -3,6 +3,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use j8framework::{Charge, Limits, Mutation};
+
 use j8bytecode::{WasmCompositeType, WasmFieldType, WasmFuncType, WasmHeapType, WasmModule, WasmRefType, WasmStorageType, WasmSubType, WasmValType};
 
 const REC: u32 = 1 << 31;
@@ -75,11 +77,19 @@ pub struct TypeInfo {
 pub struct Types {
     list: Vec<TypeInfo>,
     groups: BTreeMap<Box<[WasmSubType]>, u32>,
+    /// about how many bytes the two take, and what of them the heap counts
+    size: usize,
+    held: Option<Charge>,
 }
 
 impl Types {
     pub fn get(&self, id: u32) -> &TypeInfo {
         &self.list[id as usize]
+    }
+
+    /// Count in the heap what was added since the last time: a type stays as long as its realm. False when `limits` has no room for it.
+    pub fn hold(&mut self, mc: &Mutation<'_>, limits: &Limits<'_>) -> bool {
+        limits.hold_up_to(&mut self.held, mc, self.size)
     }
 
     pub fn canonicalize(&mut self, module: &WasmModule) -> Vec<u32> {
@@ -116,6 +126,7 @@ impl Types {
                 WasmCompositeType::Array(f) => core::iter::once(&f.storage).collect(),
                 WasmCompositeType::Func(_) => Layout::default(),
             };
+            self.size += t.size() + sub.size() + size_of::<TypeInfo>() + size_of::<Layout>() + size_of_val(&*layout.fields);
             self.list.push(TypeInfo { sub, layout: Arc::new(layout) });
         }
         self.groups.insert(key, base);

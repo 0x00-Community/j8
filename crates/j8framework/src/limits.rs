@@ -184,6 +184,25 @@ impl<'x> Limits<'x> {
         Some(self.hold_few(mc, bytes))
     }
 
+    /// Bring what `charge` holds up to `bytes`, as [`Limits::hold`] does. False, and nothing changed, when there is no room for them.
+    #[must_use]
+    pub fn hold_up_to(&self, charge: &mut Option<Charge>, mc: &Mutation<'_>, bytes: usize) -> bool {
+        let more = bytes.saturating_sub(charge.as_ref().map_or(0, Charge::bytes));
+        if more == 0 {
+            return true;
+        }
+        let Some(taken) = self.hold(mc, more) else { return false };
+        *charge = match charge.take() {
+            Some(mut own) => {
+                let other = own.merge(taken);
+                debug_assert!(other.is_none(), "a charge is held on the isolate it was made on");
+                Some(own)
+            }
+            None => Some(taken),
+        };
+        true
+    }
+
     /// As [`Limits::hold`] for so few bytes that they need not be refused: the next check of the limit sees them.
     #[must_use]
     pub fn hold_few(&self, mc: &Mutation<'_>, bytes: usize) -> Charge {

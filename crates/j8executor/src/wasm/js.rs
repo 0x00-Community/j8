@@ -687,6 +687,9 @@ impl Js {
     fn compile_bytes<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
         let module = WasmModule::compile_wasm(bytes).map_err(|e: WasmError| Self::error(a, realm, ERROR_COMPILE, &e.message))?;
         Self::check(realm, &module, &options).map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
+        if !realm.types.get().0.borrow_mut().hold(a.mc, &a.limits()) {
+            return Err(Self::out_of_memory(a, "no memory for the module's types"));
+        }
         Ok(Compiled { code: Self::counted(a, Arc::new(module))?, options })
     }
 

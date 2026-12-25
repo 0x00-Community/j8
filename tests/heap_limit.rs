@@ -531,6 +531,29 @@ fn compiled_modules_count() {
     });
 }
 
+/// Three bytes of a module's type section are many times that in memory, and the types of a realm stay with it.
+#[test]
+fn types_and_instances_count() {
+    let types = wasm(&format!("(module {})", "(type (func))".repeat(200_000)));
+    let distinct = "const distinct = seed => { const b = [0, 97, 115, 109, 1, 0, 0, 0]; const leb = n => { const o = []; do { o.push(n > 127 ? (n & 127) | 128 : n); n >>>= 7 } while (n); return o };
+        const t = []; for (let i = 0; i < 2000; i++) { const p = []; for (let k = 0, x = seed * 2000 + i; k < 24; k++, x >>>= 1) p.push(x & 1 ? 127 : 126); t.push(96, 24, ...p, 0) }
+        const body = [...leb(2000), ...t]; return new Uint8Array([...b, 1, ...leb(body.length), ...body]) };";
+    limited_wasm(false, None, |js| {
+        assert!(run(js, &format!("globalThis.bytes = {types}; globalThis.made = new WebAssembly.Module(bytes);"), ScriptKind::Classic).is_ok());
+        let with = left(js);
+        assert!(run(js, "new WebAssembly.Instance(made); globalThis.one = new WebAssembly.Instance(made)", ScriptKind::Classic).is_ok());
+        let instance = left(js) - with;
+        assert!((800_000..1_000_000).contains(&instance), "{instance}");
+        assert!(run(js, "globalThis.made = globalThis.one = null;", ScriptKind::Classic).is_ok());
+        let without = left(js);
+        assert!(with > without + 200_000 * 40, "{with} and {without}");
+    });
+    limited_wasm(false, None, |js| {
+        let r = run(js, &format!("(() => {{ {distinct} for (let i = 0; i < 4000; i++) new WebAssembly.Module(distinct(i)) }})()"), ScriptKind::Classic);
+        assert!(r.is_err(), "the types of modules that are gone stay, up to the limit");
+    });
+}
+
 /// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: one that would take the heap past twice the limit is refused.
 #[test]
 fn large_garbage_made_in_one_long_wasm_call_is_refused() {
