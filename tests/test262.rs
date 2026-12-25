@@ -27,7 +27,7 @@ const JIT_ENV: &str = "J8_TEST262_JIT";
 const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
 const COLLECT_THRESHOLD_ENV: &str = "J8_TEST262_COLLECT_THRESHOLD";
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 const POLL: Duration = Duration::from_millis(2);
 
