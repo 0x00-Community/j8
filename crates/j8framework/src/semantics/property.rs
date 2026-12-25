@@ -590,6 +590,12 @@ impl<'scope> Scope<'scope, '_> {
         o.into()
     }
 
+    /// See [`Self::to_primitive_safe`].
+    pub fn to_property_key_safe(&mut self, v: Value<'scope>) -> Result<PropertyKey<'scope>, Error> {
+        let p = self.to_primitive_safe(v, crate::Hint::String)?;
+        self.to_property_key(p)
+    }
+
     pub fn to_property_key(&mut self, v: Value<'scope>) -> Result<PropertyKey<'scope>, Error> {
         match (self.to_primitive(v, crate::Hint::String)?).kind() {
             ValueKind::Symbol(s) => Ok(PropertyKey::Symbol(s)),

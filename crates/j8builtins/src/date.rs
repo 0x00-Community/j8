@@ -750,10 +750,12 @@ impl Dates {
             ValueKind::String(s) if &**s == "number" => ["valueOf", "toString"],
             _ => return Err(a.throw(ErrorKind::Type, "Invalid hint")),
         };
+        let mut held = [this];
         for name in order {
-            let f = a.get_named(this, name)?;
+            let f = a.get_named(held[0], name)?;
             if a.is_callable(f) {
-                let r = a.call(f, this, &[])?;
+                let this = held[0];
+                let r = a.keeping(&mut held, |a| a.call_safe(f, this, &[]))?;
                 if r.as_object().is_none() {
                     return Ok(r);
                 }

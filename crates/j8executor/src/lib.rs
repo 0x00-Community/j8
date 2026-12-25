@@ -1098,10 +1098,7 @@ impl Executor<'_> {
         let proto = a.proto_from_ctor(new_target, |c| c.closure_proto(f))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
         let mut held = [this, core::mem::replace(&mut a.new_target, new_target)];
-        let (r, _) = a.holding(&mut held, |a| {
-            a.gc_safe.set(false);
-            f(a, o, this, args)
-        });
+        let r = a.keeping(&mut held, |a| f(a, o, this, args));
         let [this, outer] = held;
         a.new_target = outer;
         let v = r?;
@@ -1876,6 +1873,7 @@ impl Executor<'_> {
         values.extend_from_slice(&a.handles);
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
+        values.extend(a.joining().entries().iter().map(|&o| Value::from(o)));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
         codes.extend(states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)));
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes.into())));
@@ -1902,6 +1900,9 @@ impl Executor<'_> {
         }
         a.new_target = back.next().unwrap_or_default();
         let thrown = back.next().unwrap_or_default();
+        for (o, v) in a.joining().entries().iter_mut().zip(&mut back) {
+            *o = v.as_object().expect("an object stays one");
+        }
         for c in &cells.0[..used] {
             c.set(a.mc, Value::Undefined);
         }

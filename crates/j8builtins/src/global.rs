@@ -16,11 +16,11 @@ impl Global {
     }
 
     fn is_nan<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Ok(a.to_number(args.at(0))?.is_nan().into())
+        Ok(a.to_number_safe(args.at(0))?.is_nan().into())
     }
 
     fn is_finite<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Ok(a.to_number(args.at(0))?.is_finite().into())
+        Ok(a.to_number_safe(args.at(0))?.is_finite().into())
     }
 
     fn parse_int<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

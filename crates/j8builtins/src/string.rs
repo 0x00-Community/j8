@@ -181,11 +181,11 @@ impl Strings {
     }
 
     fn string<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let new_target = a.new_target;
+        let mut new_target = a.new_target;
         let s: Value<'scope> = match (args.first(), new_target.kind()) {
             (None, _) => a.string("").into(),
             (Some(&v), ValueKind::Undefined) if let ValueKind::Symbol(s) = v.kind() => a.symbol_descriptive(s).into(),
-            (Some(&v), _) => a.to_string(v)?.into(),
+            (Some(&v), _) => a.keeping(core::slice::from_mut(&mut new_target), |a| a.to_string_safe(v))?.into(),
         };
         a.wrap_primitive(new_target, s, |c| c.string_proto)
     }
@@ -461,10 +461,10 @@ impl Strings {
     }
 
     fn number<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let new_target = a.new_target;
+        let mut new_target = a.new_target;
         let n = match args.first() {
             None => 0.0,
-            Some(&v) => match a.to_numeric(v)? {
+            Some(&v) => match a.keeping(core::slice::from_mut(&mut new_target), |a| a.to_numeric_safe(v))? {
                 j8framework::Numeric::Number(x) => x,
                 j8framework::Numeric::BigInt(b) => num_traits::ToPrimitive::to_f64(&b.0).unwrap_or(f64::NAN),
             },
