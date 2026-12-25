@@ -17,6 +17,9 @@ const SHORT: usize = 64;
 
 pub(crate) struct Strings;
 
+/// From here on not every integer is a number.
+const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0;
+
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 impl Strings {
@@ -63,12 +66,18 @@ impl Strings {
         if v == Value::Undefined {
             return Ok(default);
         }
-        let x = libm::trunc(a.to_number(v)?);
+        let x = a.to_integer_or_infinity(v)?;
         let len_f = f64::from(u32::try_from(len).unwrap_or(u32::MAX));
         let r = if x < 0.0 { (len_f + x).max(0.0) } else { x.min(len_f) };
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
-        let r = if r.is_nan() { 0 } else { r as usize };
-        Ok(r)
+        Ok(r as usize)
+    }
+
+    /// The code unit of `s` at `v`, none outside of it.
+    fn unit_at<'scope>(a: &mut Scope<'scope, '_>, s: JsString<'scope>, v: Value<'scope>) -> Result<Option<u16>, Error> {
+        let x = a.to_integer_or_infinity(v)?;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to be negative; past the end saturates")]
+        Ok(if x < 0.0 { None } else { s.code_unit(x as usize) })
     }
 
     /// The code units `s` takes case-mapped, counted without mapping it (a code point maps to three at most, and Σ to a final ς or σ alike).
@@ -199,14 +208,12 @@ impl Strings {
 
     fn char_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        let i = Self::clamp(a, args.at(0), s.utf16_len(), 0)?;
-        Ok(s.code_unit(i).map_or_else(|| a.string("").into(), |u| a.unit_string(u).into()))
+        Ok(Self::unit_at(a, s, args.at(0))?.map_or_else(|| a.string("").into(), |u| a.unit_string(u).into()))
     }
 
     fn char_code_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        let i = Self::clamp(a, args.at(0), s.utf16_len(), 0)?;
-        Ok(s.code_unit(i).map_or(f64::NAN, f64::from).into())
+        Ok(Self::unit_at(a, s, args.at(0))?.map_or(f64::NAN, f64::from).into())
     }
 
     fn index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -484,51 +491,66 @@ impl Strings {
         Ok(matches!(args.at(0).kind(), ValueKind::Number(x) if x.is_nan()).into())
     }
 
-    fn number_to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        const MAX_FRACTION_DIGITS: usize = 52;
+    /// The digits of `x` in a base other than 10: as many of its fraction as tell it from the next number.
+    fn in_radix(x: f64, radix: f64) -> String {
         const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-        let Some(x) = this.unwrapped().as_number() else {
-            return Err(a.throw(ErrorKind::Type, "Number.prototype.toString requires that 'this' be a Number"));
-        };
-        let radix = match args.at(0).kind() {
-            ValueKind::Undefined => 10,
-            r => a.to_int32(Value::from(r))?,
-        };
-        if !(2..=36).contains(&radix) {
-            return Err(a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"));
-        }
-        if radix == 10 || !x.is_finite() {
-            return Ok(a.to_string(Value::Number(x))?.into());
-        }
-        let r = f64::from(radix);
-        let (neg, x) = (x < 0.0, libm::fabs(x));
-        let (mut int, mut frac) = (libm::trunc(x), x - libm::trunc(x));
-        let mut digits = Vec::new();
-        loop {
-            let d = libm::fmod(int, r);
-            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "remainder is in [0, radix)")]
-            digits.push(DIGITS[d as usize]);
-            int = libm::trunc(int / r);
-            if int == 0.0 {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "every digit is in [0, radix)")]
+        let digit = |d: f64| char::from(DIGITS[d as usize]);
+        let value = x.abs();
+        let mut int = libm::trunc(value);
+        let mut frac = value - int;
+        let mut delta = (0.5 * (value.next_up() - value)).max(f64::from_bits(1));
+        let mut fraction: Vec<f64> = Vec::new();
+        while frac >= delta {
+            frac *= radix;
+            delta *= radix;
+            let d = libm::trunc(frac);
+            fraction.push(d);
+            frac -= d;
+            let up = frac > 0.5 || (frac == 0.5 && libm::fmod(d, 2.0) == 1.0);
+            if up && frac + delta > 1.0 {
+                while fraction.last().is_some_and(|&d| d + 1.0 >= radix) {
+                    fraction.pop();
+                }
+                match fraction.last_mut() {
+                    Some(d) => *d += 1.0,
+                    None => int += 1.0,
+                }
                 break;
             }
         }
-        digits.reverse();
-        if frac > 0.0 {
-            digits.push(b'.');
-            for _ in 0..MAX_FRACTION_DIGITS {
-                frac *= r;
-                let d = libm::trunc(frac);
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "in [0, radix)")]
-                digits.push(DIGITS[d as usize]);
-                frac -= d;
-                if frac == 0.0 {
-                    break;
-                }
+        // Digits past the precision of a number are zeros
+        let mut whole: Vec<char> = Vec::new();
+        while int / radix >= EXACT_LIMIT {
+            int /= radix;
+            whole.push('0');
+        }
+        loop {
+            let d = libm::fmod(int, radix);
+            whole.push(digit(d));
+            int = libm::trunc((int - d) / radix);
+            if int <= 0.0 {
+                break;
             }
         }
-        let s = String::from_utf8(digits).unwrap_or_default();
-        Ok(a.string(&if neg { alloc::format!("-{s}") } else { s }).into())
+        let sign = (x < 0.0).then_some('-');
+        let point = (!fraction.is_empty()).then_some('.');
+        sign.into_iter().chain(whole.into_iter().rev()).chain(point).chain(fraction.into_iter().map(digit)).collect()
+    }
+
+    fn number_to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let Some(x) = this.unwrapped().as_number() else {
+            return Err(a.throw(ErrorKind::Type, "Number.prototype.toString requires that 'this' be a Number"));
+        };
+        let radix = if args.at(0) == Value::Undefined { 10.0 } else { a.to_integer_or_infinity(args.at(0))? };
+        if !(2.0..=36.0).contains(&radix) {
+            return Err(a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"));
+        }
+        #[expect(clippy::float_cmp, reason = "an integer")]
+        if radix == 10.0 || !x.is_finite() {
+            return Ok(a.to_string(Value::Number(x))?.into());
+        }
+        Ok(a.string(&Self::in_radix(x, radix)).into())
     }
 
     fn number_value_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -583,14 +605,14 @@ impl Installer<'_, '_> {
         self.method(ctor, "isInteger", Strings::is_integer, 1);
         self.method(ctor, "isSafeInteger", Strings::is_safe_integer, 1);
         self.method(ctor, "isNaN", Strings::number_is_nan, 1);
-        self.set(ctor, "MAX_SAFE_INTEGER", MAX_SAFE_INTEGER.into());
-        self.set(ctor, "MIN_SAFE_INTEGER", (-MAX_SAFE_INTEGER).into());
-        self.set(ctor, "EPSILON", f64::EPSILON.into());
-        self.set(ctor, "MAX_VALUE", f64::MAX.into());
-        self.set(ctor, "MIN_VALUE", f64::from_bits(1).into());
-        self.set(ctor, "POSITIVE_INFINITY", f64::INFINITY.into());
-        self.set(ctor, "NEGATIVE_INFINITY", f64::NEG_INFINITY.into());
-        self.set(ctor, "NaN", f64::NAN.into());
+        self.fixed(ctor, "MAX_SAFE_INTEGER", MAX_SAFE_INTEGER.into());
+        self.fixed(ctor, "MIN_SAFE_INTEGER", (-MAX_SAFE_INTEGER).into());
+        self.fixed(ctor, "EPSILON", f64::EPSILON.into());
+        self.fixed(ctor, "MAX_VALUE", f64::MAX.into());
+        self.fixed(ctor, "MIN_VALUE", f64::from_bits(1).into());
+        self.fixed(ctor, "POSITIVE_INFINITY", f64::INFINITY.into());
+        self.fixed(ctor, "NEGATIVE_INFINITY", f64::NEG_INFINITY.into());
+        self.fixed(ctor, "NaN", f64::NAN.into());
         self.method(proto, "toString", Strings::number_to_string, 1);
         self.method(proto, "valueOf", Strings::number_value_of, 0);
     }

@@ -23,10 +23,12 @@ pub struct WellKnown<'scope> {
     pub replace: JsSymbol<'scope>,
     pub search: JsSymbol<'scope>,
     pub split: JsSymbol<'scope>,
+    pub dispose: JsSymbol<'scope>,
+    pub async_dispose: JsSymbol<'scope>,
 }
 
 impl<'scope> WellKnown<'scope> {
-    pub fn all(&self) -> [(&'static str, JsSymbol<'scope>); 13] {
+    pub fn all(&self) -> [(&'static str, JsSymbol<'scope>); 15] {
         [
             ("iterator", self.iterator),
             ("asyncIterator", self.async_iterator),
@@ -41,6 +43,8 @@ impl<'scope> WellKnown<'scope> {
             ("replace", self.replace),
             ("search", self.search),
             ("split", self.split),
+            ("dispose", self.dispose),
+            ("asyncDispose", self.async_dispose),
         ]
     }
 }
@@ -86,6 +90,8 @@ impl<'scope> Agent<'scope> {
                 replace: symbol("replace"),
                 search: symbol("search"),
                 split: symbol("split"),
+                dispose: symbol("dispose"),
+                async_dispose: symbol("asyncDispose"),
             },
             symbol_registry: Cow::new(mc, alloc::vec::Vec::new()),
             jobs: GcQueue::new(mc),
@@ -144,6 +150,8 @@ pub struct Context<'scope> {
     pub wrap_iterator_proto: JsObject<'scope>,
     pub date_proto: JsObject<'scope>,
     pub weak_ref_proto: JsObject<'scope>,
+    /// Of `DisposableStack` and of `AsyncDisposableStack`
+    pub disposable_stack_protos: [JsObject<'scope>; 2],
     pub finalization_registry_proto: JsObject<'scope>,
     pub shadow_realm_proto: JsObject<'scope>,
     pub regexp_string_iterator_proto: JsObject<'scope>,
@@ -325,6 +333,7 @@ impl<'scope> Context<'scope> {
         Self {
             date_proto: derived(object_proto),
             weak_ref_proto: derived(object_proto),
+            disposable_stack_protos: [derived(object_proto), derived(object_proto)],
             finalization_registry_proto: derived(object_proto),
             shadow_realm_proto: derived(object_proto),
             regexp_string_iterator_proto: derived(iterator_proto),

@@ -16,7 +16,12 @@ impl Errors {
         let new_target = a.new_target;
         let kind = ErrorKind::ALL[K];
         let all = args;
-        let args = if kind == ErrorKind::Aggregate { all.get(1..).unwrap_or(&[]) } else { all };
+        let args = match kind {
+            ErrorKind::Aggregate => all.get(1..).unwrap_or(&[]),
+            // It has no options
+            ErrorKind::Suppressed => all.get(2..3).unwrap_or(&[]),
+            _ => all,
+        };
         let proto = a.proto_from_ctor(new_target, |c| c.error_proto(kind))?;
         let e = a.error(kind, "");
         e.set_proto(a.mc, Some(proto));
@@ -37,6 +42,10 @@ impl Errors {
             let arr = a.array(list);
             e.define(a.mc, "errors", j8framework::Property::hidden(arr.into()));
         }
+        if kind == ErrorKind::Suppressed {
+            e.define(a.mc, "error", Property::hidden(all.at(0)));
+            e.define(a.mc, "suppressed", Property::hidden(all.at(1)));
+        }
         Ok(e.into())
     }
 
@@ -45,6 +54,10 @@ impl Errors {
             return Err(a.throw(ErrorKind::Type, "Error.prototype.toString called on non-object"));
         }
         Ok(a.error_text(this)?.into())
+    }
+
+    fn is_error<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(args.at(0).as_object().is_some_and(|o| matches!(o.borrow().kind, ObjectKind::Error(_))).into())
     }
 
     fn capture_stack_trace<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -87,17 +100,23 @@ impl Installer<'_, '_> {
             Errors::construct::<5>,
             Errors::construct::<6>,
             Errors::construct::<7>,
+            Errors::construct::<8>,
         ];
         let mut base = None;
         for (kind, f) in ErrorKind::ALL.into_iter().zip(ctors) {
             let proto = self.context.error_proto(kind);
-            let length = if kind == ErrorKind::Aggregate { 2 } else { 1 };
+            let length = match kind {
+                ErrorKind::Aggregate => 2,
+                ErrorKind::Suppressed => 3,
+                _ => 1,
+            };
             let ctor = match kind {
                 ErrorKind::Error => self.adopt_constructor(self.context.error_ctor, kind.name(), f, proto, length),
                 _ => self.constructor(kind.name(), f, proto, length),
             };
             match base {
                 None => {
+                    self.method(ctor, "isError", Errors::is_error, 1);
                     self.method(ctor, "captureStackTrace", Errors::capture_stack_trace, 2);
                     ctor.define(self.mc, "stackTraceLimit", Property::data(Value::from(STACK_TRACE_LIMIT)));
                     base = Some(ctor);

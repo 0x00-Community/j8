@@ -157,6 +157,19 @@ impl<'scope> Scope<'scope, '_> {
         self.get_key(holder, Key::Sym(key), receiver)
     }
 
+    /// `GetMethod` (ECMA-262 7.3.10) for a well-known symbol; undefined when there is none.
+    pub fn method_of(&mut self, v: Value<'scope>, key: JsSymbol<'scope>) -> Result<Value<'scope>, Error> {
+        let f = self.get_symbol(v, key, v)?;
+        if f.is_nullish() {
+            return Ok(Value::Undefined);
+        }
+        if self.is_callable(f) {
+            return Ok(f);
+        }
+        let name = self.symbol_descriptive(key);
+        Err(self.throw(ErrorKind::Type, &alloc::format!("The {} method is not a function", &**name)))
+    }
+
     pub fn set_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
         self.set_key_in(target, key, value, receiver, Put::PLAIN)
     }

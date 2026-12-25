@@ -23,6 +23,7 @@ mod charged;
 mod collections;
 mod date;
 mod dfa;
+mod dispose;
 mod error;
 mod function;
 mod global;
@@ -38,6 +39,7 @@ mod reflect;
 mod regexp;
 mod shadow_realm;
 mod string;
+mod task;
 mod text;
 mod typed;
 mod weak;
@@ -78,6 +80,7 @@ impl Intrinsics for Builtins {
         b.date();
         b.texts();
         b.weaks();
+        b.disposables();
         b.typed_arrays();
         b.reflect();
         b.shadow_realm();
@@ -95,6 +98,11 @@ struct Installer<'r, 'scope> {
 impl<'scope> Installer<'_, 'scope> {
     fn set(&self, target: JsObject<'scope>, name: &str, v: Value<'scope>) {
         target.define(self.mc, name, j8framework::Property::hidden(v));
+    }
+
+    /// A constant.
+    fn fixed(&self, target: JsObject<'scope>, name: &str, v: Value<'scope>) {
+        target.define(self.mc, name, j8framework::Property::fixed(v));
     }
 
     fn method(&self, target: JsObject<'scope>, name: &str, f: j8framework::NativeFn, n: u32) {

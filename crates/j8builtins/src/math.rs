@@ -2,6 +2,10 @@ use j8framework::{Error, Scope, Value};
 
 use crate::{Args, Installer};
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+
 struct Math;
 
 type Unary = fn(f64) -> f64;
@@ -13,7 +17,7 @@ const UNARY: [(&str, Unary); 19] = [
     ("trunc", libm::trunc),
     ("sqrt", libm::sqrt),
     ("cbrt", libm::cbrt),
-    ("exp", libm::exp),
+    ("exp", Math::exp),
     ("expm1", libm::expm1),
     ("log", libm::log),
     ("log2", libm::log2),
@@ -29,6 +33,12 @@ const UNARY: [(&str, Unary); 19] = [
 ];
 
 impl Math {
+    fn exp(x: f64) -> f64 {
+        // libm is one bit off for the number everyone knows
+        #[expect(clippy::float_cmp, reason = "exactly this number")]
+        if x == 1.0 { core::f64::consts::E } else { libm::exp(x) }
+    }
+
     fn sign(x: f64) -> f64 {
         if x.is_nan() || x == 0.0 { x } else { x.signum() }
     }
@@ -102,12 +112,26 @@ impl Math {
     }
 
     fn hypot<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let mut sum = 0.0;
+        let mut all = Vec::with_capacity(args.len());
         for &v in args {
-            let x = a.to_number(v)?;
-            sum += x * x;
+            all.push(a.to_number(v)?.abs());
         }
-        Ok(libm::sqrt(sum).into())
+        if all.contains(&f64::INFINITY) {
+            return Ok(f64::INFINITY.into());
+        }
+        // In parts of the largest, whose squares neither overflow nor vanish
+        let Some(max) = all.iter().copied().reduce(|x, y| if x.is_nan() || x > y { x } else { y }).filter(|&max| max != 0.0) else {
+            return Ok(0.0.into());
+        };
+        let mut sum = 0.0;
+        let mut lost = 0.0;
+        for x in all {
+            let part = (x / max) * (x / max) - lost;
+            let next = sum + part;
+            lost = (next - sum) - part;
+            sum = next;
+        }
+        Ok((libm::sqrt(sum) * max).into())
     }
 }
 
@@ -160,7 +184,7 @@ impl Installer<'_, '_> {
             ("SQRT2", core::f64::consts::SQRT_2),
             ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
         ] {
-            self.set(m, name, v.into());
+            self.fixed(m, name, v.into());
         }
         self.set(self.context.global, "Math", m.into());
     }

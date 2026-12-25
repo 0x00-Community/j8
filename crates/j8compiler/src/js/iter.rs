@@ -4,12 +4,12 @@
 
 use j8bytecode::{CatchPrediction, Constant, Op, Runtime};
 use j8framework::Error;
-use oxc_ast::ast::{ForInStatement, ForOfStatement, ForStatementLeft};
+use oxc_ast::ast::{Expression, ForInStatement, ForOfStatement, ForStatementLeft};
 use oxc_span::GetSpan;
 
 use super::{COMPLETION_THROW, Compiler, Control};
 use crate::emit::{Label, Reg};
-use crate::scope::Decls;
+use crate::scope::{Decls, Disposes};
 
 impl<'a> Compiler<'a, '_> {
     /// The iterator record of `value[Symbol.iterator]()`.
@@ -132,10 +132,25 @@ impl<'a> Compiler<'a, '_> {
         })
     }
 
+    fn left_disposes(left: &ForStatementLeft<'_>) -> Option<Disposes> {
+        match left {
+            ForStatementLeft::VariableDeclaration(d) => Disposes::of_declaration(d),
+            _ => None,
+        }
+    }
+
+    /// What is iterated: the names the head declares cannot be used in it yet.
+    fn for_right(&mut self, left: &'a ForStatementLeft<'a>, right: &'a Expression<'a>, d: Reg) -> Result<(), Error> {
+        self.scoped(&Decls::for_head(left).unready(), |c| c.expr(right, d))
+    }
+
     fn for_left(&mut self, left: &'a ForStatementLeft<'a>, v: Reg) -> Result<(), Error> {
         match left {
             ForStatementLeft::VariableDeclaration(d) => {
                 let decl = d.declarations.first().ok_or_else(|| self.unsupported(d.span, "an empty declaration"))?;
+                if let Some(how) = Disposes::of_declaration(d) {
+                    self.add_disposable(v, how);
+                }
                 self.bind_pattern(&decl.id, v, true)
             }
             t => self.assign_target(t.as_assignment_target().ok_or_else(|| self.unsupported(t.span(), "for-in / for-of target"))?, v),
@@ -148,7 +163,7 @@ impl<'a> Compiler<'a, '_> {
         }
         let label = self.take_label();
         let src = self.temp();
-        self.expr(&f.right, src)?;
+        self.for_right(&f.left, &f.right, src)?;
         let iter = self.iterate(src);
         self.frame().controls.push(Control::Iterator(iter));
         let v = self.temp();
@@ -160,8 +175,10 @@ impl<'a> Compiler<'a, '_> {
         self.push_jump(label, true, true);
         self.closing_on_throw(iter, |c| {
             c.scoped(&Decls::for_head(&f.left), |c| {
-                c.for_left(&f.left, v)?;
-                c.statement(&f.body)
+                c.disposing(Self::left_disposes(&f.left), |c| {
+                    c.for_left(&f.left, v)?;
+                    c.statement(&f.body)
+                })
             })
         })?;
         self.loop_back(header);
@@ -176,7 +193,7 @@ impl<'a> Compiler<'a, '_> {
     fn for_await(&mut self, f: &'a ForOfStatement<'a>) -> Result<(), Error> {
         let label = self.take_label();
         let src = self.temp();
-        self.expr(&f.right, src)?;
+        self.for_right(&f.left, &f.right, src)?;
         let rec = self.async_iterate(src);
         let done = rec.offset(2);
         let next_result = self.temp();
@@ -202,8 +219,10 @@ impl<'a> Compiler<'a, '_> {
                 c.boolean(done, false);
                 c.push_jump(label, true, true);
                 c.scoped(&Decls::for_head(&f.left), |c| {
-                    c.for_left(&f.left, next_result)?;
-                    c.statement(&f.body)
+                    c.disposing(Self::left_disposes(&f.left), |c| {
+                        c.for_left(&f.left, next_result)?;
+                        c.statement(&f.body)
+                    })
                 })?;
                 c.loop_back(header);
                 c.pop_jump();
@@ -274,7 +293,7 @@ impl<'a> Compiler<'a, '_> {
         let label = self.take_label();
         let mut exit = Label::default();
         let receiver = self.temp();
-        self.expr(&f.right, receiver)?;
+        self.for_right(&f.left, &f.right, receiver)?;
         self.branch_if(Op::JumpIfNullish, receiver, &mut exit);
         self.op(Op::ToObject, receiver, receiver, Reg(0));
         // The enumeration state: cache type, cache array, length, index.

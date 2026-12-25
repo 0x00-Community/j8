@@ -7,7 +7,7 @@ use j8framework::{Callback, Error, ErrorKind, JsObject, JsString, ObjectData, Ob
 
 use crate::{Args, Installer};
 
-struct Arrays;
+pub(crate) struct Arrays;
 
 /// How a fast array loop ended: with the result, or handing over at an element (and, for filter, the count of elements kept so far).
 enum Pass<'scope> {
@@ -43,7 +43,7 @@ impl Arrays {
         Ok((o, len))
     }
 
-    fn create<'scope>(a: &mut Scope<'scope, '_>, len: f64, proto: Option<JsObject<'scope>>) -> Result<JsObject<'scope>, Error> {
+    pub(crate) fn create<'scope>(a: &mut Scope<'scope, '_>, len: f64, proto: Option<JsObject<'scope>>) -> Result<JsObject<'scope>, Error> {
         if len > MAX_ARRAY_LENGTH {
             return Err(a.throw(ErrorKind::Range, "Invalid array length"));
         }
@@ -1633,6 +1633,7 @@ impl Installer<'_, '_> {
         self.method(ctor, "isArray", Arrays::is_array, 1);
         self.method(ctor, "of", Arrays::of, 0);
         self.method(ctor, "from", Arrays::from, 1);
+        self.method(ctor, "fromAsync", crate::task::FromAsync::call, 1);
         let species = self.context.named_native(self.mc, Arrays::species, "get [Symbol.species]", 0);
         ctor.borrow_mut(self.mc)
             .define_symbol(self.context.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });

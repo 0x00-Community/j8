@@ -35,6 +35,13 @@ impl<'scope> Scope<'scope, '_> {
         Ok(IterRecord { iterator, next })
     }
 
+    /// `CreateAsyncFromSyncIterator` (ECMA-262 27.1.6.1)
+    pub fn async_from_sync_iterator(&mut self, sync: IterRecord<'scope>) -> Result<IterRecord<'scope>, Error> {
+        let iterator = ObjectData { kind: ObjectKind::AsyncFromSyncIterator(sync), proto: Some(self.context.async_from_sync_iterator_proto), ..ObjectData::default() }.alloc(self.mc);
+        let next = self.get_named(iterator.into(), "next")?;
+        Ok(IterRecord { iterator: iterator.into(), next })
+    }
+
     pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
         let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
         if !self.is_callable(method) {

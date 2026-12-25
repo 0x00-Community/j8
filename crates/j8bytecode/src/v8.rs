@@ -47,6 +47,10 @@ pub enum Runtime {
     InlineCopyDataProperties,
     InlineCopyDataPropertiesWithExcludedPropertiesOnStack,
     InlineGeneratorYieldResult,
+    DisposeStack,
+    DisposeAdd,
+    DisposeFailed,
+    DisposeNext,
 }
 
 impl Runtime {
@@ -95,6 +99,10 @@ impl Runtime {
             39 => Self::InlineCopyDataProperties,
             40 => Self::InlineCopyDataPropertiesWithExcludedPropertiesOnStack,
             41 => Self::InlineGeneratorYieldResult,
+            42 => Self::DisposeStack,
+            43 => Self::DisposeAdd,
+            44 => Self::DisposeFailed,
+            45 => Self::DisposeNext,
             _ => return None,
         })
     }

@@ -78,6 +78,9 @@ pub enum ObjectKind<'scope> {
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
+    DisposeStack(Box<crate::DisposeStack<'scope>>),
+    /// Of `JSON.rawJSON`
+    RawJson,
     Host(HostData<'scope>),
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
     WeakRef(crate::WeakTarget<'scope>),
@@ -235,13 +238,14 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::RawJson | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",
             ObjectKind::Proxy(_) => "Proxy",
             ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjectKind::Date(_) => "Date",
+            ObjectKind::DisposeStack(_) => "DisposableStack",
             ObjectKind::Host(_) => "Host",
             ObjectKind::ModuleNamespace(_) => "Module",
             ObjectKind::WeakRef(_) => "WeakRef",

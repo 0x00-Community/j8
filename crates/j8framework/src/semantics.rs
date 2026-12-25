@@ -4,6 +4,7 @@ mod access;
 mod bigint;
 mod class;
 mod convert;
+mod dispose;
 mod errors;
 mod evaluation;
 mod iterate;

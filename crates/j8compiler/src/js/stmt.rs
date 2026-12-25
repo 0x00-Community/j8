@@ -12,7 +12,7 @@ use crate::eval::EvalCaller;
 use crate::flavor::Flavor;
 use crate::layout::DEFAULT_BINDING;
 use crate::names::Names;
-use crate::scope::{Decl, DeclKind, Decls, Hidden, THIS};
+use crate::scope::{Decl, DeclKind, Decls, Disposes, Hidden, THIS};
 
 impl<'a> Compiler<'a, '_> {
     #[expect(clippy::too_many_lines, reason = "follows V8's GenerateBytecodeBody for a script / eval scope step by step")]
@@ -229,40 +229,40 @@ impl<'a> Compiler<'a, '_> {
             self.closure(v, n);
             self.store(name, true, v);
         }
-        for s in &program.body {
-            match s {
-                Statement::ImportDeclaration(_)
-                | Statement::ExportAllDeclaration(_)
-                | Statement::FunctionDeclaration(_)
-                | Statement::ExportNamedDeclaration(_)
-                | Statement::ExportFromDeclaration(_) => {}
-                Statement::ExportDeclaration(e) => match &e.declaration {
-                    Declaration::VariableDeclaration(d) => self.declaration(d)?,
-                    Declaration::ClassDeclaration(c) => {
-                        self.class(c, "", v)?;
-                        if let Some(id) = &c.id {
-                            self.store(id.name.as_str(), true, v);
-                        }
-                    }
-                    Declaration::FunctionDeclaration(_) => {}
-                    _ => return Err(self.unsupported(e.span, "declaration")),
-                },
-                Statement::ExportDefaultDeclaration(e) => match &e.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(_) => {}
-                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                        self.class(c, "default", v)?;
-                        self.store(c.id.as_ref().map_or(DEFAULT_BINDING, |i| i.name.as_str()), true, v);
-                    }
-                    other => {
-                        let e = other.as_expression().ok_or_else(|| self.unsupported(e.span, "default export"))?;
-                        self.expr_named(e, "default", v)?;
-                        self.store(DEFAULT_BINDING, true, v);
-                    }
-                },
-                s => self.statement(s)?,
-            }
-        }
+        self.disposing(Disposes::of(&program.body), |c| program.body.iter().try_for_each(|s| c.module_statement(s, v)))?;
         self.release(v);
+        Ok(())
+    }
+
+    fn module_statement(&mut self, s: &'a Statement<'a>, v: Reg) -> Result<(), Error> {
+        use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind};
+        match s {
+            Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) | Statement::FunctionDeclaration(_) | Statement::ExportNamedDeclaration(_) | Statement::ExportFromDeclaration(_) => {}
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(d) => self.declaration(d)?,
+                Declaration::ClassDeclaration(c) => {
+                    self.class(c, "", v)?;
+                    if let Some(id) = &c.id {
+                        self.store(id.name.as_str(), true, v);
+                    }
+                }
+                Declaration::FunctionDeclaration(_) => {}
+                _ => return Err(self.unsupported(e.span, "declaration")),
+            },
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(_) => {}
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    self.class(c, "default", v)?;
+                    self.store(c.id.as_ref().map_or(DEFAULT_BINDING, |i| i.name.as_str()), true, v);
+                }
+                other => {
+                    let e = other.as_expression().ok_or_else(|| self.unsupported(e.span, "default export"))?;
+                    self.expr_named(e, "default", v)?;
+                    self.store(DEFAULT_BINDING, true, v);
+                }
+            },
+            s => self.statement(s)?,
+        }
         Ok(())
     }
 
@@ -366,31 +366,11 @@ impl<'a> Compiler<'a, '_> {
                 let decls = Decls::for_init(f.init.as_ref());
                 self.enter(&decls, ScopeType::BlockScope)?;
                 self.for_init_text = None;
-                match &f.init {
-                    Some(ForStatementInit::VariableDeclaration(d)) => self.declaration(d)?,
-                    Some(init) => self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?,
-                    None => {}
-                }
-                if let Some((i, limit)) = self.counter(f) {
-                    self.counted_loop(f, label, i, limit)?;
-                    self.leave();
-                    return Ok(());
-                }
-                let header = self.e().loop_header();
-                self.push_jump(label, true, true);
-                let mut exit = Label::default();
-                if let Some(t) = &f.test {
-                    self.test(t, false, &mut exit)?;
-                }
-                self.statement(&f.body)?;
-                self.bind_continues();
-                self.renew_context();
-                if let Some(u) = &f.update {
-                    self.effect(u)?;
-                }
-                self.e().branch_back(Op::JumpLoop, 0, 0, header);
-                self.bind(&mut exit);
-                self.pop_jump();
+                let disposes = match &f.init {
+                    Some(ForStatementInit::VariableDeclaration(d)) => Disposes::of_declaration(d),
+                    _ => None,
+                };
+                self.disposing(disposes, |c| c.for_loop(f, label))?;
                 self.leave();
             }
             Statement::WithStatement(w) => {
@@ -439,9 +419,6 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn declaration(&mut self, d: &'a VariableDeclaration<'a>) -> Result<(), Error> {
-        if !matches!(d.kind, VariableDeclarationKind::Var | VariableDeclarationKind::Let | VariableDeclarationKind::Const) {
-            return Err(self.unsupported(d.span, "`using` declarations"));
-        }
         let v = self.temp();
         for decl in &d.declarations {
             let BindingPattern::BindingIdentifier(id) = &decl.id else {
@@ -454,6 +431,9 @@ impl<'a> Compiler<'a, '_> {
                 (Some(e), _) => self.expr_named(e, id.name.as_str(), v)?,
                 (None, VariableDeclarationKind::Let) => self.undefined(v),
                 (None, _) => continue,
+            }
+            if let Some(how) = Disposes::of_declaration(d) {
+                self.add_disposable(v, how);
             }
             self.store_dead(id.name.as_str(), true, 0, v);
         }
@@ -501,6 +481,37 @@ impl<'a> Compiler<'a, '_> {
             Ok(())
         })?;
         self.release(d);
+        Ok(())
+    }
+
+    /// A `for (;;)` in the scope of its declaration.
+    fn for_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, label: Option<&'a str>) -> Result<(), Error> {
+        match &f.init {
+            Some(ForStatementInit::VariableDeclaration(d)) => self.declaration(d)?,
+            Some(init) => self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?,
+            None => {}
+        }
+        if let Some((i, limit)) = self.counter(f) {
+            self.counted_loop(f, label, i, limit)?;
+            return Ok(());
+        }
+        // What a function of the init captured stays as the init left it
+        self.renew_context();
+        let header = self.e().loop_header();
+        self.push_jump(label, true, true);
+        let mut exit = Label::default();
+        if let Some(t) = &f.test {
+            self.test(t, false, &mut exit)?;
+        }
+        self.statement(&f.body)?;
+        self.bind_continues();
+        self.renew_context();
+        if let Some(u) = &f.update {
+            self.effect(u)?;
+        }
+        self.e().branch_back(Op::JumpLoop, 0, 0, header);
+        self.bind(&mut exit);
+        self.pop_jump();
         Ok(())
     }
 
@@ -657,7 +668,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// Runs `then` when the completion token in `reg` is `token`.
-    fn on_completion(&mut self, reg: Reg, token: i32, then: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+    pub(super) fn on_completion(&mut self, reg: Reg, token: i32, then: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let mut skip = Label::default();
         self.e().branch(Op::JumpIfNeImm, reg.0, Self::imm(token), &mut skip);
         then(self)?;
