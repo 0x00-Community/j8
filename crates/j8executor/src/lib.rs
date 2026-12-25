@@ -3355,7 +3355,7 @@ impl<'p> Executor<'p> {
                         return Ok(Next::Run(Execution { state: self.state(regs, f), after: After::Entry }));
                     }
                     let r = a.call(entry, Value::Undefined, &[host.into()]);
-                    self.finished(a, job, After::Entry, r)?;
+                    Self::finished(a, job, After::Entry, r)?;
                 }
                 Work::Drain => {
                     if *budget == Some(0) {

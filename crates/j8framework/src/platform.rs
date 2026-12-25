@@ -72,7 +72,10 @@ pub enum ModuleLoad {
     Cached(u32),
     /// A module with no source: it has the given export names, and `Platform::host_module` gives each one's value
     /// once, when the module is created. Nothing it exports is read from script.
-    Host { path: alloc::string::String, exports: alloc::vec::Vec<alloc::string::String> },
+    Host {
+        path: alloc::string::String,
+        exports: alloc::vec::Vec<alloc::string::String>,
+    },
 }
 
 impl From<(alloc::string::String, alloc::string::String)> for ModuleLoad {

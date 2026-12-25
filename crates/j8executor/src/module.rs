@@ -139,7 +139,7 @@ impl Executor<'_> {
                 }
                 Ok(ModuleLoad::Cached(index))
             }
-            load @ ModuleLoad::Source { .. } => Ok(load),
+            load @ (ModuleLoad::Source { .. } | ModuleLoad::Host { .. }) => Ok(load),
         }
     }
 
