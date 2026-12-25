@@ -1,4 +1,8 @@
-use crate::gc::{Collect, ScopeLocal, Trace, Tracer, gc_from_raw};
+use core::ptr::NonNull;
+
+use paragc::WeakEdge;
+
+use crate::gc::{Collect, Mutation, ScopeLocal, Trace, Tracer, gc_from_raw};
 
 use crate::{JsBigInt, JsObject, JsString, JsSymbol};
 
@@ -175,6 +179,16 @@ impl core::fmt::Debug for Value<'_> {
     }
 }
 
+unsafe impl WeakEdge for Value<'_> {
+    fn data(&self) -> Option<NonNull<u8>> {
+        self.is_pointer().then(|| NonNull::new(Self::address::<u8>(self.bits & ValueBits::PAYLOAD).cast_mut())).flatten()
+    }
+
+    fn set_data(&mut self, data: NonNull<u8>) {
+        self.bits = self.bits & !ValueBits::PAYLOAD | data.as_ptr().expose_provenance() as u64;
+    }
+}
+
 unsafe impl Trace for Value<'_> {
     #[inline]
     fn trace(&self, t: &mut Tracer<'_>) {
@@ -234,6 +248,17 @@ unsafe impl Trace for Value<'_> {
 }
 
 impl<'scope> Value<'scope> {
+    /// Keeps what it points at from being freed by its count, for a holder that is no counted reference to it.
+    pub(crate) fn stick(self, mc: &Mutation<'scope>) {
+        match self.kind() {
+            ValueKind::String(s) => mc.gc_scope().stick(s),
+            ValueKind::Symbol(s) => mc.gc_scope().stick(s),
+            ValueKind::BigInt(b) => mc.gc_scope().stick(b),
+            ValueKind::Object(o) => mc.gc_scope().stick(o),
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn bits(self) -> u64 {
         self.bits

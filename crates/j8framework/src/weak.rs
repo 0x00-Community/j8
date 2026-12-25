@@ -1,5 +1,10 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::fmt;
+use core::ptr::NonNull;
+
+use paragc::Ephemerons;
 
 use crate::{JsObject, Mutation, Object, ScopeLocal, Static, SymbolData, Trace, Tracer, Value, ValueKind, Weak};
 
@@ -55,118 +60,142 @@ fn address(v: Value<'_>) -> Option<usize> {
     }
 }
 
-type Index = hashbrown::HashMap<usize, usize, core::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
+type Index = hashbrown::HashMap<usize, u32, core::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
 #[derive(Debug)]
 struct Entry<'scope> {
-    key: WeakTarget<'scope>,
+    key: Value<'scope>,
     value: Value<'scope>,
-    at: usize,
 }
 
-#[derive(Debug)]
-pub struct WeakTable<'scope> {
-    entries: Vec<Option<Entry<'scope>>>,
+/// The entries of a weak collection: a value lives only as long as its key does. A collection drops the entries of dead
+/// keys itself; one that moves keys leaves `index` stale for the next use.
+#[derive(Debug, Default)]
+struct Entries<'scope> {
+    list: Vec<Option<Entry<'scope>>>,
     index: Static<Index>,
-    checked: u64,
     holes: usize,
+    moved: bool,
+}
+
+/// Boxed: the collector goes on from its address while the object holding the table may move.
+#[derive(Default)]
+pub struct WeakTable<'scope>(Box<UnsafeCell<Entries<'scope>>>);
+
+unsafe impl Send for WeakTable<'_> {}
+unsafe impl Sync for WeakTable<'_> {}
+
+impl fmt::Debug for WeakTable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WeakTable")
+    }
+}
+
+unsafe impl Ephemerons for Entries<'_> {
+    fn live(&mut self, entry: u32, t: &mut Tracer<'_>) {
+        unsafe { Self::relocate(NonNull::from(self), entry, t) };
+    }
+
+    fn dead(&mut self, entry: u32) {
+        let Some(e) = self.list[entry as usize].take() else { return };
+        self.holes += 1;
+        if let Some(at) = address(e.key)
+            && self.index.0.get(&at) == Some(&entry)
+        {
+            self.index.0.remove(&at);
+        }
+    }
+}
+
+impl Entries<'_> {
+    unsafe fn relocate(table: NonNull<Self>, entry: u32, t: &mut Tracer<'_>) {
+        let Some(e) = (unsafe { &mut (&mut (*table.as_ptr()).list)[entry as usize] }) else { return };
+        let before = address(e.key);
+        if t.weak_key_relocate(table, entry, &mut e.key) {
+            t.weak_value_relocate(&mut e.value);
+            if address(e.key) != before {
+                unsafe { (*table.as_ptr()).moved = true };
+            }
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.moved = false;
+        self.index.0.clear();
+        for (i, e) in (0..).zip(&self.list) {
+            if let Some(at) = e.as_ref().and_then(|e| address(e.key)) {
+                self.index.0.insert(at, i);
+            }
+        }
+    }
 }
 
 unsafe impl Trace for WeakTable<'_> {
     fn trace(&self, t: &mut Tracer<'_>) {
-        for e in self.entries.iter().flatten() {
-            e.value.trace(t);
+        let table = NonNull::from(&*self.0).cast::<Entries<'_>>();
+        for (i, e) in (0..).zip(unsafe { &(*self.0.get()).list }) {
+            if let Some(e) = e
+                && t.weak_key(table, i, &e.key)
+            {
+                t.weak_value(&e.value);
+            }
         }
     }
 
     fn relocate(&mut self, t: &mut Tracer<'_>) {
-        for e in self.entries.iter_mut().flatten() {
-            e.value.relocate(t);
+        let count = self.0.get_mut().list.len();
+        let table = NonNull::from(&*self.0).cast::<Entries<'_>>();
+        for (i, _) in (0..).zip(0..count) {
+            unsafe { Entries::relocate(table, i, t) };
         }
-    }
-}
-
-impl Default for WeakTable<'_> {
-    fn default() -> Self {
-        Self { entries: Vec::new(), index: Static(Index::default()), checked: 0, holes: 0 }
     }
 }
 
 impl<'scope> WeakTable<'scope> {
-    fn fresh(&mut self, mc: &Mutation<'scope>) {
-        if self.checked != mc.generation() {
-            self.checked = mc.generation();
-            let mut moved = Vec::new();
-            for (i, slot) in self.entries.iter_mut().enumerate() {
-                let Some(e) = slot else { continue };
-                match e.key.get(mc).and_then(address) {
-                    Some(now) if now == e.at => {}
-                    now => {
-                        if self.index.0.get(&e.at) == Some(&i) {
-                            self.index.0.remove(&e.at);
-                        }
-                        match now {
-                            Some(now) => {
-                                e.at = now;
-                                moved.push(i);
-                            }
-                            None => {
-                                *slot = None;
-                                self.holes += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for i in moved {
-                if let Some(e) = &self.entries[i] {
-                    self.index.0.insert(e.at, i);
-                }
-            }
+    fn entries(&mut self) -> &mut Entries<'scope> {
+        let entries = self.0.get_mut();
+        if entries.holes * 2 > entries.list.len() {
+            entries.list.retain(Option::is_some);
+            entries.holes = 0;
+            entries.reindex();
+        } else if entries.moved {
+            entries.reindex();
         }
-        if self.holes * 2 > self.entries.len() {
-            self.entries.retain(Option::is_some);
-            self.holes = 0;
-            self.index.0.clear();
-            for (i, e) in self.entries.iter().flatten().enumerate() {
-                self.index.0.insert(e.at, i);
-            }
-        }
+        entries
     }
 
-    pub fn get(&mut self, mc: &Mutation<'scope>, key: Value<'scope>) -> Option<Value<'scope>> {
+    pub fn get(&mut self, key: Value<'scope>) -> Option<Value<'scope>> {
         let at = address(key)?;
-        self.fresh(mc);
-        let i = *self.index.0.get(&at)?;
-        self.entries[i].as_ref().map(|e| e.value)
+        let entries = self.entries();
+        let i = *entries.index.0.get(&at)?;
+        entries.list[i as usize].as_ref().map(|e| e.value)
     }
 
-    pub fn has(&mut self, mc: &Mutation<'scope>, key: Value<'scope>) -> bool {
-        let Some(at) = address(key) else { return false };
-        self.fresh(mc);
-        self.index.0.contains_key(&at)
+    pub fn has(&mut self, key: Value<'scope>) -> bool {
+        address(key).is_some_and(|at| self.entries().index.0.contains_key(&at))
     }
 
     pub fn set(&mut self, mc: &Mutation<'scope>, key: Value<'scope>, value: Value<'scope>) {
         let Some(at) = address(key) else { return };
-        self.fresh(mc);
-        if let Some(&i) = self.index.0.get(&at) {
-            if let Some(e) = &mut self.entries[i] {
+        key.stick(mc);
+        value.stick(mc);
+        let entries = self.entries();
+        if let Some(&i) = entries.index.0.get(&at) {
+            if let Some(e) = &mut entries.list[i as usize] {
                 e.value = value;
             }
             return;
         }
-        let Some(key) = WeakTarget::new(mc, key) else { return };
-        self.index.0.insert(at, self.entries.len());
-        self.entries.push(Some(Entry { key, value, at }));
+        entries.index.0.insert(at, u32::try_from(entries.list.len()).expect("a weak collection holds under 2^32 entries"));
+        entries.list.push(Some(Entry { key, value }));
     }
 
-    pub fn delete(&mut self, mc: &Mutation<'scope>, key: Value<'scope>) -> bool {
+    pub fn delete(&mut self, key: Value<'scope>) -> bool {
         let Some(at) = address(key) else { return false };
-        self.fresh(mc);
-        let Some(i) = self.index.0.remove(&at) else { return false };
-        self.entries[i] = None;
-        self.holes += 1;
+        let entries = self.entries();
+        let Some(i) = entries.index.0.remove(&at) else { return false };
+        entries.list[i as usize] = None;
+        entries.holes += 1;
         true
     }
 }

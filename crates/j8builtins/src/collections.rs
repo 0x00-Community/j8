@@ -551,7 +551,7 @@ impl Collections {
 
     fn weak_get<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.get(mc, args.at(0))).unwrap_or_default())
+        Ok(Self::weak(a, o, |t, _| t.get(args.at(0))).unwrap_or_default())
     }
 
     fn weak_set_entry<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -563,12 +563,12 @@ impl Collections {
 
     fn weak_map_has<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.has(mc, args.at(0))).into())
+        Ok(Self::weak(a, o, |t, _| t.has(args.at(0))).into())
     }
 
     fn weak_map_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.delete(mc, args.at(0))).into())
+        Ok(Self::weak(a, o, |t, _| t.delete(args.at(0))).into())
     }
 
     fn weak_add<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -581,12 +581,12 @@ impl Collections {
 
     fn weak_set_has<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.has(mc, args.at(0))).into())
+        Ok(Self::weak(a, o, |t, _| t.has(args.at(0))).into())
     }
 
     fn weak_set_delete<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, true)?;
-        Ok(Self::weak(a, o, |t, mc| t.delete(mc, args.at(0))).into())
+        Ok(Self::weak(a, o, |t, _| t.delete(args.at(0))).into())
     }
 }
 

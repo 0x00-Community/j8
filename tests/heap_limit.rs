@@ -311,3 +311,16 @@ fn large_garbage_is_collected_before_the_limit_stops_it() {
         }
     }
 }
+
+#[test]
+fn entries_of_a_weak_map_that_nothing_else_holds_do_not_reach_the_limit() {
+    let made = |value: &str| format!("const wm = new WeakMap(); for (let i = 0; i < 4000; i++) {{ const k = {{}}; wm.set(k, {{ {value} big: new Array(2000).fill(i) }}) }}");
+    for jit in [false, true] {
+        for value in ["", "k,"] {
+            limited(jit, None, |js| {
+                let r = run(js, &made(value), ScriptKind::Module);
+                assert!(r.is_ok(), "value {value:?} jit {jit}: {:?}", r.err());
+            });
+        }
+    }
+}

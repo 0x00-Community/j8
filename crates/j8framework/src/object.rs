@@ -510,7 +510,7 @@ pub struct Collection<'scope> {
     index: crate::Static<hashbrown::HashMap<MapKey, usize, core::hash::BuildHasherDefault<rustc_hash::FxHasher>>>,
     pub size: usize,
     pub weak: bool,
-    table: Option<Box<crate::WeakTable<'scope>>>,
+    table: Option<crate::WeakTable<'scope>>,
     era: Option<JsObject<'scope>>,
 }
 
@@ -572,11 +572,11 @@ unsafe impl crate::Trace for Collection<'_> {
 
 impl<'scope> Collection<'scope> {
     pub fn new(weak: bool) -> Self {
-        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default), era: None }
+        Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(crate::WeakTable::default), era: None }
     }
 
     pub fn weak_table(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
-        self.table.as_deref_mut()
+        self.table.as_mut()
     }
 
     pub fn entries(&self) -> &[Option<(Value<'scope>, Value<'scope>)>] {
