@@ -2,12 +2,17 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use icu_experimental::dimension::provider::currency::displayname::CurrencyDisplaynameV1;
 use icu_experimental::displaynames::multi::{LanguageDisplayNames, LocaleDisplayNamesFormatter, RegionDisplayNames, ScriptDisplayNames};
 use icu_experimental::displaynames::{DisplayNamesOptions, DisplayNamesPreferences, Fallback as IcuFallback, LanguageDisplay as IcuLanguageDisplay, Style as IcuStyle};
+use icu_experimental::provider::Baked;
 use icu_locale_core::Locale;
+use icu_locale_core::langid;
 use icu_locale_core::subtags::{Region, Script};
+use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
+use super::cldr::Cldr;
 use super::collator::Collation;
 use super::ilocale::Subtags;
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
@@ -48,6 +53,7 @@ pub(crate) struct DisplayNames {
     fallback: NameFallback,
     language_display: Option<LanguageDisplay>,
     prefs: DisplayNamesPreferences,
+    data: DataLocale,
 }
 
 impl DisplayNames {
@@ -64,7 +70,7 @@ impl DisplayNames {
         let fallback = options.choice(a, "fallback")?.unwrap_or(NameFallback::Code);
         let language_display = options.choice(a, "languageDisplay")?.unwrap_or(LanguageDisplay::Dialect);
         let prefs = DisplayNamesPreferences::from(&Locale::from(resolved.locale.id.clone()));
-        Ok(Self { locale: resolved.tag(), style, kind, fallback, language_display: (kind == NameType::Language).then_some(language_display), prefs })
+        Ok(Self { locale: resolved.tag(), style, kind, fallback, language_display: (kind == NameType::Language).then_some(language_display), prefs, data: DataLocale::from(&resolved.locale.id) })
     }
 
     fn options(&self) -> DisplayNamesOptions {
@@ -130,12 +136,48 @@ impl DisplayNames {
                 if !known {
                     return None;
                 }
-                Some(String::from(LocaleDisplayNamesFormatter::try_new(self.prefs, opts).ok()?.of(&locale).as_ref()))
+                self.language(&locale)
             }
             NameType::Region => RegionDisplayNames::try_new(self.prefs, opts).ok()?.of(Region::try_from_str(code).ok()?).map(String::from),
             NameType::Script => ScriptDisplayNames::try_new(self.prefs, opts).ok()?.of(Script::try_from_str(code).ok()?).map(String::from),
-            NameType::Currency | NameType::Calendar | NameType::DateTimeField => None,
+            NameType::Currency => Self::currency(code, &self.data),
+            NameType::Calendar | NameType::DateTimeField => None,
         }
+    }
+
+    fn currency(code: &str, locale: &DataLocale) -> Option<String> {
+        let mut metadata = DataRequestMetadata::default();
+        metadata.silent = true;
+        let id = DataIdentifierBorrowed::for_marker_attributes_and_locale(DataMarkerAttributes::try_from_str(code).ok()?, locale);
+        let found = DataProvider::<CurrencyDisplaynameV1>::load(&Baked, DataRequest { id, metadata }).ok()?;
+        Some(String::from(&**found.payload.get()))
+    }
+
+    /// The currencies that have an English name; the data cannot be listed, only asked
+    pub(crate) fn currencies() -> Vec<String> {
+        let english = DataLocale::from(&langid!("en"));
+        let letters = || 'A'..='Z';
+        let codes = letters().flat_map(|a| letters().flat_map(move |b| letters().map(move |c| String::from_iter([a, b, c]))));
+        codes.filter(|code| Self::currency(code, &english).is_some()).collect()
+    }
+
+    /// ICU4X has the names and writes what qualifies them the English way
+    fn language(&self, locale: &Locale) -> Option<String> {
+        let mut opts = self.options();
+        if opts.style == Some(IcuStyle::Long) {
+            opts.style = None;
+        }
+        if locale.id.script.is_some() && locale.id.region.is_some() {
+            opts.language_display = IcuLanguageDisplay::Standard;
+        }
+        let whole = LocaleDisplayNamesFormatter::try_new(self.prefs, opts).ok()?.of(locale).into_owned();
+        let Some((name, qualifiers)) = whole.strip_suffix(')').and_then(|w| w.split_once(" (")) else { return Some(whole) };
+        let (pattern, separator) = Cldr::qualified(&self.data);
+        let qualifiers = qualifiers.replace('(', "[").replace(')', "]").replace('（', "［").replace('）', "］");
+        let mut parts = qualifiers.split(", ");
+        let first = String::from(parts.next().unwrap_or_default());
+        let joined = parts.fold(first, |left, right| separator.replace("{0}", &left).replace("{1}", right));
+        Some(pattern.replace("{0}", name).replace("{1}", &joined))
     }
 }
 
