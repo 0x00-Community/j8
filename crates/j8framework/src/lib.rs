@@ -6,6 +6,7 @@ mod backing;
 mod bigint;
 mod class;
 mod context;
+mod dispose;
 mod engine;
 mod error;
 mod evaluation;
@@ -38,6 +39,7 @@ mod weak;
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use bigint::Numeric;
 pub use context::{Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, WellKnown};
+pub use dispose::{Disposal, DisposeStack, Resource};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub use gc::{

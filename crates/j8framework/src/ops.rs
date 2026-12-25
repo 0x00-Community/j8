@@ -19,6 +19,7 @@ pub enum ErrorKind {
     Eval,
     Uri,
     Aggregate,
+    Suppressed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,7 +112,7 @@ impl Numbers for CompareOp {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 8] = [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate];
+    pub const ALL: [ErrorKind; 9] = [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate, ErrorKind::Suppressed];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -123,6 +124,7 @@ impl ErrorKind {
             ErrorKind::Eval => "EvalError",
             ErrorKind::Uri => "URIError",
             ErrorKind::Aggregate => "AggregateError",
+            ErrorKind::Suppressed => "SuppressedError",
         }
     }
 }
