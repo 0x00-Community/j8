@@ -253,6 +253,7 @@ impl<'scope> Context<'scope> {
         self.modules.borrow()
     }
 
+    #[expect(clippy::too_many_lines, reason = "one line for each prototype and symbol")]
     fn new(mc: &Mutation<'scope>) -> Self {
         let object_proto = ObjectData::default().alloc(mc);
         let derived = |proto: JsObject<'scope>| ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(mc);

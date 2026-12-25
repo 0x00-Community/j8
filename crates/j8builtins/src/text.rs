@@ -12,6 +12,9 @@ use crate::{Args, Installer};
 
 struct Texts;
 
+/// As many as V8 takes.
+const MAX_BIGINT_BITS: usize = 1 << 30;
+
 const MAX_DIGITS: f64 = 100.0;
 
 const FIXED_LIMIT: f64 = 1e21;
@@ -505,6 +508,9 @@ impl Texts {
     fn as_n<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], signed: bool) -> Result<Value<'scope>, Error> {
         let bits = a.to_index(args.at(0))?;
         let b = a.to_bigint(args.at(1))?;
+        if !signed && b.sign() == num_bigint::Sign::Minus && bits > MAX_BIGINT_BITS {
+            return Err(a.throw(ErrorKind::Range, "Maximum BigInt size exceeded"));
+        }
         Ok(a.bigint(Scope::wrap_bigint(&b, u64::try_from(bits).unwrap_or(u64::MAX), signed)))
     }
 

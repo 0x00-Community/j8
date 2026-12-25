@@ -6,7 +6,8 @@ use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 
 use crate::{BigIntData, BinaryOp, Error, ErrorKind, Hint, JsBigInt, Scope, Value};
 
-const MAX_SHIFT: i64 = 1 << 30;
+/// As many as V8 takes.
+const MAX_BITS: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Numeric<'scope> {
@@ -44,6 +45,9 @@ impl<'scope> Scope<'scope, '_> {
     pub fn wrap_bigint(b: &BigInt, bits: u64, signed: bool) -> BigInt {
         if bits == 0 {
             return BigInt::zero();
+        }
+        if b.bits() < bits && (signed || !b.is_negative()) {
+            return b.clone();
         }
         let m = BigInt::one() << bits;
         let mut r = ((b % &m) + &m) % &m;
@@ -139,16 +143,27 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn shift(&self, a: &BigInt, by: &BigInt, left: bool) -> Result<BigInt, Error> {
-        let n = by.to_i64().filter(|n| n.abs() <= MAX_SHIFT).ok_or_else(|| self.throw(ErrorKind::Range, "Maximum BigInt size exceeded"))?;
-        let n = if left { n } else { -n };
-        let amount = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
-        Ok(if n >= 0 { a << amount } else { a >> amount })
+        let far = by.magnitude().to_u64().filter(|&n| n <= MAX_BITS);
+        if left == by.is_negative() {
+            let out = if a.is_negative() { BigInt::from(-1) } else { BigInt::zero() };
+            return Ok(far.map_or(out, |n| a >> n));
+        }
+        match far {
+            _ if a.is_zero() => Ok(BigInt::zero()),
+            Some(n) if a.bits() + n <= MAX_BITS => Ok(a << n),
+            _ => Err(self.bigint_too_big()),
+        }
+    }
+
+    fn bigint_too_big(&self) -> Error {
+        self.throw(ErrorKind::Range, "Maximum BigInt size exceeded")
     }
 
     pub(crate) fn bigint_binary(&self, op: BinaryOp, a: &BigInt, b: &BigInt) -> Result<Value<'scope>, Error> {
         let r = match op {
             BinaryOp::Add => a + b,
             BinaryOp::Sub => a - b,
+            BinaryOp::Mul if a.bits() + b.bits() > MAX_BITS + 1 => return Err(self.bigint_too_big()),
             BinaryOp::Mul => a * b,
             BinaryOp::Div | BinaryOp::Rem if b.is_zero() => return Err(self.throw(ErrorKind::Range, "Division by zero")),
             BinaryOp::Div => a / b,
@@ -160,7 +175,8 @@ impl<'scope> Scope<'scope, '_> {
                 if a.is_zero() || a.abs().is_one() {
                     a.pow(b.to_u32().unwrap_or(if b.is_even() { 2 } else { 1 }))
                 } else {
-                    let e = b.to_u32().ok_or_else(|| self.throw(ErrorKind::Range, "Maximum BigInt size exceeded"))?;
+                    // Of `n` bits a power has more than `(n - 1) * e`
+                    let e = b.to_u32().filter(|&e| (a.bits() - 1).max(1).saturating_mul(u64::from(e)) <= MAX_BITS).ok_or_else(|| self.bigint_too_big())?;
                     a.pow(e)
                 }
             }

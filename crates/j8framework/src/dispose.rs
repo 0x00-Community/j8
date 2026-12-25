@@ -31,6 +31,7 @@ pub struct Resource<'scope> {
 }
 
 /// `DisposeCapability` (ECMA-262 9.5), and how far disposing of it is.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts of the standard's algorithm")]
 #[derive(Debug, Default, Collect)]
 #[collect(no_drop)]
 pub struct DisposeStack<'scope> {
@@ -99,7 +100,7 @@ impl<'scope> Scope<'scope, '_> {
             None => reason,
             Some(suppressed) => {
                 let e = self.error(ErrorKind::Suppressed, "");
-                let mut fields = e.borrow_mut(self.mc);
+                let fields = e.borrow_mut(self.mc);
                 fields.remove("message");
                 fields.define("error", Property::hidden(reason));
                 fields.define("suppressed", Property::hidden(suppressed));

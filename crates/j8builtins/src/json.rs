@@ -1,11 +1,10 @@
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, ShapeRef, Slot, SmallStr, Value};
 
 use crate::{Args, Installer};
 

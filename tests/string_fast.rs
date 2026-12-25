@@ -50,6 +50,11 @@ const CASES: &[Case] = &[
         want: "|1.414213562373095e+200|Infinity|true|9.999999999999999e-22",
     },
     Case {
+        what: "a BigInt that would be too large is an error, one that only looks so is not",
+        text: r"const t = (f) => { try { return String(f()) } catch (e) { return e.name } }; [t(() => 2n ** 4294967295n), t(() => 1n << 2n ** 60n), t(() => 1n >> 2n ** 70n), t(() => -5n >> 2n ** 70n), t(() => 0n << 2n ** 70n), t(() => BigInt.asIntN(2 ** 53 - 1, -7n)), t(() => BigInt.asUintN(2 ** 53 - 1, 7n)), t(() => BigInt.asUintN(2 ** 53 - 1, -7n)), t(() => BigInt.asIntN(3, 4n)), t(() => 3n ** 40n), t(() => (-1n) ** (2n ** 70n + 1n))].join('|')",
+        want: "RangeError|RangeError|0|-1|0|-7|7|RangeError|-4|12157665459056928801|-1",
+    },
+    Case {
         what: "constants stay, and half a surrogate pair is no URI",
         text: r"Math.PI = 3; delete Number.NaN; [Math.PI > 3.1, 'NaN' in Number, ...['\ud800', 'a\udc00'].map((s) => { try { return encodeURIComponent(s) } catch (e) { return e.name } })].join('|')",
         want: "true|true|URIError|URIError",
