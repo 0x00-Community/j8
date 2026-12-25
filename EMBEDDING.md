@@ -519,7 +519,8 @@ gone past the limit, not before:
   or a reactor of your own.
 - **Settlements follow the polling order.** Futures that become ready in the same turn settle in the order they
   were polled, not the order they finished. JS that cares about order (timers) has to sort it out itself.
-- **No timers in the loop.** A timer is host work like any other (a thread that sleeps, then wakes its future).
+- **No timers for JS.** `setTimeout` is the host's to define: on `Scope::after`, whose promise the loop settles when it is
+  due and `Scope::cancel_after` gives up on, or as host work like any other (a thread that sleeps, then wakes its future).
 - **No cancellation from JS.** A future cannot be dropped from the JS side. Watch a flag of your own (dune's
   `Timer::cancel`).
 - **`async fn` cannot take `&self`.** Use `Glue::spawn` (5.3).
