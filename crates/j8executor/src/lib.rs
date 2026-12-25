@@ -2695,8 +2695,7 @@ impl Executor<'_> {
             Intrinsic::CreateAsyncFromSyncIterator => {
                 let iterator = arg(0);
                 let next = a.get_named(iterator, "next")?;
-                let rec = j8framework::IterRecord { iterator, next };
-                Ok(ObjectData { kind: ObjectKind::AsyncFromSyncIterator(rec), proto: Some(a.context.async_from_sync_iterator_proto), ..ObjectData::default() }.alloc(a.mc).into())
+                Ok(a.async_from_sync_iterator(j8framework::IterRecord { iterator, next })?.iterator)
             }
             Intrinsic::GeneratorGetResumeMode => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };

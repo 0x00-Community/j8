@@ -821,6 +821,26 @@ impl<'scope> Scope<'scope, '_> {
         self.get_key(holder, Key::Str(key), receiver)
     }
 
+    /// `GetMethod` (ECMA-262 7.3.10) for a well-known symbol; undefined when there is none.
+    pub fn method_of(&mut self, v: Value<'scope>, key: JsSymbol<'scope>) -> Result<Value<'scope>, Error> {
+        let f = self.get_symbol(v, key, v)?;
+        if f.is_nullish() {
+            return Ok(Value::Undefined);
+        }
+        if self.is_callable(f) {
+            return Ok(f);
+        }
+        let name = self.symbol_descriptive(key);
+        Err(self.throw(ErrorKind::Type, &alloc::format!("The {} method is not a function", &**name)))
+    }
+
+    /// `CreateAsyncFromSyncIterator` (ECMA-262 27.1.6.1)
+    pub fn async_from_sync_iterator(&mut self, sync: IterRecord<'scope>) -> Result<IterRecord<'scope>, Error> {
+        let iterator = ObjectData { kind: ObjectKind::AsyncFromSyncIterator(sync), proto: Some(self.context.async_from_sync_iterator_proto), ..ObjectData::default() }.alloc(self.mc);
+        let next = self.get_named(iterator.into(), "next")?;
+        Ok(IterRecord { iterator: iterator.into(), next })
+    }
+
     pub fn get_named(&mut self, target: Value<'scope>, key: &str) -> Result<Value<'scope>, Error> {
         self.get_key(target, Key::Str(key), target)
     }

@@ -391,6 +391,11 @@ impl<'scope> Context<'scope> {
         func
     }
 
+    /// A native that keeps `slots`.
+    pub fn native_closure(&self, mc: &Mutation<'scope>, f: crate::ClosureFn, slots: Vec<Value<'scope>>, constructor: bool) -> JsObject<'scope> {
+        ObjectData { kind: ObjectKind::NativeClosure(crate::NativeClosure { f, slots, constructor }), proto: Some(self.function_proto), ..ObjectData::default() }.alloc(mc)
+    }
+
     pub fn method(&self, mc: &Mutation<'scope>, target: JsObject<'scope>, name: &str, f: NativeFn, length: u32) {
         let func = self.named_native(mc, f, name, length);
         target.borrow_mut(mc).define(name, Property::hidden(Value::Object(func)));

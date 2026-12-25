@@ -36,6 +36,7 @@ mod promise;
 mod reflect;
 mod regexp;
 mod string;
+mod task;
 mod text;
 mod typed;
 mod weak;
