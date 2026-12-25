@@ -155,7 +155,7 @@ impl<'scope> Scope<'scope, '_> {
         self.driven(held[0].as_object(), step)
     }
 
-    fn reenter<R>(&mut self, safe: bool, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn reenter<R>(&mut self, safe: bool, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
         if safe { self.holding(held, f).0 } else { f(self) }
     }
 
@@ -183,7 +183,14 @@ impl<'scope> Scope<'scope, '_> {
             q.len() == 1
         };
         if idle {
-            self.drive_async_generator_in(coroutine, mode, value, false)?;
+            // The first step can be collected in, as those after it can
+            let mut held = [promise.into()];
+            let (r, _) = self.holding(&mut held, |a| {
+                a.gc_safe.set(false);
+                a.drive_async_generator_in(coroutine, mode, value, true)
+            });
+            r?;
+            return Ok(held[0].as_object().expect("a held promise"));
         }
         Ok(promise)
     }

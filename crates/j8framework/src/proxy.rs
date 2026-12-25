@@ -1,6 +1,7 @@
 use crate::ValueKind;
 use alloc::vec::Vec;
 
+use crate::ops::Put;
 use crate::property::validate;
 use crate::{Descriptor, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
@@ -69,6 +70,16 @@ impl<'scope> Scope<'scope, '_> {
             Key::Str(s) => self.name_string(s).into(),
             Key::Sym(s) => s.into(),
         }
+    }
+
+    /// The target and the property key a trap was called with, from the values held over the call.
+    fn held_property(held: &[Value<'scope>]) -> (JsObject<'scope>, PropertyKey<'scope>) {
+        let key = match held[1].kind() {
+            ValueKind::Symbol(s) => PropertyKey::Symbol(s),
+            ValueKind::String(s) => PropertyKey::String(s),
+            _ => unreachable!("a property key"),
+        };
+        (held[0].as_object().expect("a proxy's target"), key)
     }
 
     fn invariant(&self, what: &str) -> Error {
@@ -240,11 +251,13 @@ impl<'scope> Scope<'scope, '_> {
         Ok(r)
     }
 
-    pub(crate) fn proxy_get(&mut self, target: JsObject<'scope>, handler: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let Some(trap) = self.trap(handler, Trap::Get)? else { return self.object_get(target, key, receiver) };
+    pub(crate) fn proxy_get(&mut self, target: JsObject<'scope>, handler: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
+        let Some(trap) = self.trap(handler, Trap::Get)? else { return self.object_get_in(target, key, receiver, safe) };
         let k = self.key_value(key);
-        let v = self.call(trap, handler.into(), &[target.into(), k, receiver])?;
-        if let Some(td) = self.get_own_property(target, key)?
+        let mut held = [target.into(), k];
+        let v = self.reenter(safe, &mut held, |a| a.call(trap, handler.into(), &[target.into(), k, receiver]))?;
+        let (target, key) = Self::held_property(&held);
+        if let Some(td) = self.get_own_property(target, key.key())?
             && !td.configurable
         {
             match td.slot {
@@ -256,14 +269,18 @@ impl<'scope> Scope<'scope, '_> {
         Ok(v)
     }
 
-    pub(crate) fn proxy_set(&mut self, target: JsObject<'scope>, handler: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
-        let Some(trap) = self.trap(handler, Trap::Set)? else { return self.object_set(target, key, value, receiver) };
+    pub(crate) fn proxy_set(&mut self, target: JsObject<'scope>, handler: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>, put: Put) -> Result<bool, Error> {
+        let Some(trap) = self.trap(handler, Trap::Set)? else { return self.object_set_in(target, key, value, receiver, put) };
         let k = self.key_value(key);
-        let r = self.call(trap, handler.into(), &[target.into(), k, value, receiver])?;
+        let mut held = [target.into(), k, value];
+        let r = self.reenter(put.safe, &mut held, |a| a.call(trap, handler.into(), &[target.into(), k, value, receiver]))?;
+        let (target, key) = Self::held_property(&held);
+        let value = held[2];
         if !self.to_boolean(r) {
-            return Ok(false);
+            // The name the caller has may have moved
+            return if put.safe && put.strict { Err(self.read_only(&self.key_text(key.key()))) } else { Ok(false) };
         }
-        if let Some(td) = self.get_own_property(target, key)?
+        if let Some(td) = self.get_own_property(target, key.key())?
             && !td.configurable
         {
             match td.slot {
@@ -354,16 +371,16 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn proxy_call(&mut self, o: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (target, handler) = self.proxy_parts(o).expect("a proxy")?;
-        let Some(trap) = self.trap(handler, Trap::Apply)? else { return self.call(target.into(), this, args) };
+        let Some(trap) = self.trap(handler, Trap::Apply)? else { return self.call_safe(target.into(), this, args) };
         let list = self.array(args.to_vec());
-        self.call(trap, handler.into(), &[target.into(), this, list.into()])
+        self.call_safe(trap, handler.into(), &[target.into(), this, list.into()])
     }
 
     pub fn proxy_construct(&mut self, o: JsObject<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let (target, handler) = self.proxy_parts(o).expect("a proxy")?;
-        let Some(trap) = self.trap(handler, Trap::Construct)? else { return self.construct(target.into(), args, new_target) };
+        let Some(trap) = self.trap(handler, Trap::Construct)? else { return self.construct_safe(target.into(), args, new_target) };
         let list = self.array(args.to_vec());
-        match (self.call(trap, handler.into(), &[target.into(), list.into(), new_target])?).kind() {
+        match (self.call_safe(trap, handler.into(), &[target.into(), list.into(), new_target])?).kind() {
             v @ ValueKind::Object(_) => Ok(v.into()),
             _ => Err(self.throw(ErrorKind::Type, "proxy [[Construct]] must return an object")),
         }

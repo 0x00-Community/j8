@@ -229,3 +229,72 @@ fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns(
 fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns_compiled() {
     nested_runs_to_the_end(true, true);
 }
+
+/// Makes about 50 MB of garbage, more than the limit has room for.
+const CHURN: &str = "globalThis.churn = (v) => { let s = 0; for (let i = 0; i < 30000; i++) s += new Array(200).fill(i).length; return v };";
+
+/// Ways the engine calls back.
+const CALLBACKS: &[(&str, &str)] = &[
+    ("after an await", "(async () => { await 1; churn() })()"),
+    ("a generator", "function* g() { churn(); yield 1 } [...g()]"),
+    ("a then callback", "Promise.resolve().then(() => churn())"),
+    ("a finally callback", "Promise.resolve().finally(() => churn())"),
+    ("a promise's executor", "new Promise((r) => { churn(); r() })"),
+    ("a getter", "({ get a() { return churn() } }).a"),
+    ("a getter by key", "const k = 'a'; ({ get a() { return churn() } })[k]"),
+    ("a class's getter", "new (class { get a() { return churn() } })().a"),
+    ("a getter called", "({ get a() { return churn(() => 1) } }).a()"),
+    ("a destructured getter", "const { a } = { get a() { return churn() } }"),
+    ("a setter", "({ set a(v) { churn() } }).a = 1"),
+    ("a setter by key", "const k = 'a'; ({ set a(v) { churn() } })[k] = 1"),
+    ("a private getter", "new (class { get #a() { return churn() } b() { return this.#a } })().b()"),
+    ("forEach", "[1].forEach(() => churn())"),
+    ("map", "[1].map(() => churn())"),
+    ("sort", "[2, 1].sort((a, b) => churn(a - b))"),
+    ("find", "[1].find(() => churn())"),
+    ("reduce", "[1, 2].reduce(() => churn())"),
+    ("reduceRight", "[1, 2].reduceRight(() => churn())"),
+    ("flatMap", "[1].flatMap(() => churn())"),
+    ("Array.from", "Array.from([1], () => churn())"),
+    ("Map.forEach", "new Map([[1, 2]]).forEach(() => churn())"),
+    ("Set.forEach", "new Set([1]).forEach(() => churn())"),
+    ("replace", "'a'.replace(/a/, () => churn('b'))"),
+    ("replace text", "'a'.replace('a', () => churn('b'))"),
+    ("replaceAll", "'aa'.replaceAll(/a/g, () => churn('b'))"),
+    ("JSON.parse", "JSON.parse('[1]', (k, v) => churn(v))"),
+    ("Reflect.apply", "Reflect.apply(churn, null, [])"),
+    ("call", "churn.call(null)"),
+    ("apply", "churn.apply(null, [])"),
+    ("bind", "churn.bind(null)()"),
+    ("a proxy's get", "new Proxy({}, { get() { return churn() } }).a"),
+    ("a proxy's set", "new Proxy({}, { set() { return churn(true) } }).a = 1"),
+    ("a proxy's apply", "new Proxy(churn, { apply() { return churn() } })()"),
+    ("an iterator", "for (const x of { [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) }) ;"),
+    ("a constructor", "new (class { constructor() { churn() } })()"),
+    ("a construct trap", "new (new Proxy(class {}, { construct() { churn(); return {} } }))()"),
+    ("an apply trap's target", "new Proxy(churn, {})()"),
+    ("an async function before its await", "(async () => { churn() })()"),
+    ("an async generator", "async function* g() { churn(); yield 1 } g().next()"),
+    ("Promise.try", "Promise.try(() => churn())"),
+    ("a derived constructor", "new (class extends Array { constructor() { super(); churn() } })()"),
+    ("Reflect.construct", "Reflect.construct(function () { churn() }, [])"),
+];
+
+#[test]
+fn garbage_inside_a_callback_is_collected_before_the_limit_stops_it() {
+    std::thread::scope(|scope| {
+        for part in CALLBACKS.chunks(CALLBACKS.len().div_ceil(4)) {
+            scope.spawn(move || {
+                for (what, text) in part {
+                    limited(false, None, |js| {
+                        assert!(run(js, CHURN, ScriptKind::Classic).is_ok());
+                        let before = collections(js);
+                        let r = run(js, text, ScriptKind::Module);
+                        assert!(r.is_ok(), "{what}: {:?}", r.err());
+                        assert!(collections(js) - before > 5, "{what}: {} collections", collections(js) - before);
+                    });
+                }
+            });
+        }
+    });
+}

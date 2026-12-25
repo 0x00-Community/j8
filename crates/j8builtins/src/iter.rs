@@ -89,6 +89,8 @@ impl Iters {
             ValueKind::Object(o) if matches!(&o.borrow().kind, ObjectKind::Coroutine(c) if c.promise.is_none() && c.requests.is_none()) => o,
             _ => return Err(a.throw(ErrorKind::Type, "Generator method called on an incompatible receiver")),
         };
+        // Nothing here is used once the generator ran, so it may be collected in: it runs for as long as its body likes
+        a.gc_safe.set(true);
         Ok(match a.resume(co, mode, v)? {
             Step::Yield(x) => return Ok(x),
             Step::Done(x) => a.iter_result(x, true),

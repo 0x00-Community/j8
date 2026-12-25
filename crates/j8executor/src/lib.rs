@@ -1046,8 +1046,12 @@ impl Executor<'_> {
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let proto = a.proto_from_ctor(new_target, a.context.object_proto)?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
-        let outer = core::mem::replace(&mut a.new_target, new_target);
-        let r = f(a, o, this, args);
+        let mut held = [this, core::mem::replace(&mut a.new_target, new_target)];
+        let (r, _) = a.holding(&mut held, |a| {
+            a.gc_safe.set(false);
+            f(a, o, this, args)
+        });
+        let [this, outer] = held;
         a.new_target = outer;
         let v = r?;
         Ok(if v.as_object().is_some() { v } else { this })
@@ -2017,14 +2021,17 @@ impl Executor<'_> {
             }
             B::GetNamedProperty => {
                 let obj = r!(0);
+                let before = a.mc.generation();
                 let name = Self::name_at(loaded, o[1]);
                 let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
                 *acc = match obj.kind() {
                     ValueKind::Object(ob) => match ic.get(ob) {
                         Some(v) => v,
                         None => {
-                            let v = a.get_named(obj, name)?;
-                            ic.fill_get(a.mc, ob, name);
+                            let v = a.get_named_safe(obj, name)?;
+                            if a.mc.generation() == before {
+                                ic.fill_get(a.mc, ob, name);
+                            }
                             v
                         }
                     },
@@ -2035,12 +2042,14 @@ impl Executor<'_> {
                     ValueKind::String(_) => match ic.string_value(a.context.string_proto) {
                         Some(v) => v,
                         None => {
-                            let v = a.get_named(obj, name)?;
-                            ic.fill_primitive(a.mc, a.context.string_proto, name);
+                            let v = a.get_named_safe(obj, name)?;
+                            if a.mc.generation() == before {
+                                ic.fill_primitive(a.mc, a.context.string_proto, name);
+                            }
                             v
                         }
                     },
-                    _ => a.get_named(obj, name)?,
+                    _ => a.get_named_safe(obj, name)?,
                 };
             }
             B::SetNamedProperty => {
@@ -2053,11 +2062,14 @@ impl Executor<'_> {
                     ValueKind::Object(ob) => {
                         if !ic.set(a.mc, ob, *acc, true) {
                             let before = ic::Before::from(ob);
-                            a.put_named(obj, name, *acc, s)?;
-                            ic.fill_set(a.mc, ob, name, before, true);
+                            let generation = a.mc.generation();
+                            a.put_named_safe(obj, name, *acc, s)?;
+                            if a.mc.generation() == generation {
+                                ic.fill_set(a.mc, ob, name, before, true);
+                            }
                         }
                     }
-                    _ => a.put_named(obj, name, *acc, s)?,
+                    _ => a.put_named_safe(obj, name, *acc, s)?,
                 }
             }
             B::DefineNamedOwnProperty => {
@@ -2071,11 +2083,11 @@ impl Executor<'_> {
                     }
                 }
             }
-            B::GetKeyedProperty => *acc = a.get_keyed(r!(0), *acc)?,
+            B::GetKeyedProperty => *acc = a.get_keyed_safe(r!(0), *acc)?,
             B::SetKeyedProperty => {
                 let slot = usize::try_from(o[2]).unwrap_or(0);
                 let s = loaded.func.bytecode.feedback.get(slot) == Some(&j8bytecode::FeedbackSlotKind::SetKeyedStrict);
-                a.put_keyed(r!(0), r!(1), *acc, s)?;
+                a.put_keyed_safe(r!(0), r!(1), *acc, s)?;
             }
             B::DefineKeyedOwnProperty | B::DefineKeyedOwnPropertyInLiteral | B::StaInArrayLiteral => {
                 if d.bytecode != B::StaInArrayLiteral
@@ -3109,17 +3121,19 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut regs = Vec::new();
         // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
-        let raw = self.raw_frame(a.stop);
+        let raw = (!safe).then(|| self.raw_frame(a.stop));
         let prepared = self.prepare(a, &mut regs, callee, args.to_vec(), new_target, level);
         drop(raw);
         match prepared? {
             Prepared::Done(v) => Ok(v),
             Prepared::Frame(f) => {
                 self.note_user();
+                self.safe_next.set(safe);
                 self.run_frame(a, regs, f, level)
             }
         }

@@ -1502,9 +1502,21 @@ impl Regexps {
                 Self::step_last_index(a, r, &units, unicode)?;
             }
         }
+        // The callback can be collected in: what the loop goes on with stays among the handles
+        let (at, count) = (a.handles.len(), results.len());
+        a.handles.extend(results);
+        a.handles.extend([with, s.into()]);
+        let out = Self::replaced(a, at, count, &units, functional);
+        a.handles.truncate(at);
+        Ok(a.string_units(&out?).into())
+    }
+
+    /// `units` with the matches replaced: the `count` handles from `at` on, with what to replace them by and the text itself after them.
+    fn replaced(a: &mut Scope<'_, '_>, at: usize, count: usize, units: &[u16], functional: bool) -> Result<Vec<u16>, Error> {
         let mut out: Vec<u16> = Vec::new();
         let mut next = 0;
-        for result in results {
+        for i in 0..count {
+            let (result, with, s) = (a.handles[at + i], a.handles[at + count], a.handles[at + count + 1]);
             let len = a.length_of_array_like(result)?;
             let n_captures = (len - 1.0).max(0.0);
             let matched = a.get_index(result, 0.0)?;
@@ -1527,16 +1539,16 @@ impl Regexps {
                 let mut call_args = alloc::vec![a.string_units(&matched).into()];
                 call_args.extend(captures.iter().copied());
                 call_args.push(pos.into());
-                call_args.push(s.into());
+                call_args.push(s);
                 if named != Value::Undefined {
                     call_args.push(named);
                 }
-                let v = a.call(with, Value::Undefined, &call_args)?;
+                let v = a.safely(|a| a.call(with, Value::Undefined, &call_args)).0?;
                 a.to_string(v)?.encode_utf16().collect()
             } else {
                 let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
                 let template: Vec<u16> = a.to_string(with)?.encode_utf16().collect();
-                Self::substitution(a, &matched, &units, position, &captures, named, &template)?
+                Self::substitution(a, &matched, units, position, &captures, named, &template)?
             };
             if position >= next {
                 out.extend_from_slice(&units[next..position]);
@@ -1547,7 +1559,7 @@ impl Regexps {
         if next < units.len() {
             out.extend_from_slice(&units[next..]);
         }
-        Ok(a.string_units(&out).into())
+        Ok(out)
     }
 
     fn replace_symbol<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1826,7 +1838,7 @@ impl Regexps {
                 return Ok(v);
             }
             if let Some(f) = Self::method_of(a, search, a.context.symbols.replace)? {
-                return a.call(f, search, &[o, with]);
+                return a.call_safe(f, search, &[o, with]);
             }
         }
         let s = a.to_string(o)?;
@@ -1885,10 +1897,12 @@ impl Regexps {
         }
         let mut out = Vec::new();
         let mut end = 0;
+        let mut held = [with, needle.into(), s.into()];
         for p in positions {
             out.extend_from_slice(&units[end..p]);
             let replacement: Vec<u16> = if functional {
-                let v = a.call(with, Value::Undefined, &[needle.into(), Self::index(p), s.into()])?;
+                let [with, needle, s] = held;
+                let v = a.holding(&mut held, |a| a.call(with, Value::Undefined, &[needle, Self::index(p), s])).0?;
                 a.to_string(v)?.encode_utf16().collect()
             } else {
                 Self::substitution(a, &needle_units, &units, p, &[], Value::Undefined, &template)?

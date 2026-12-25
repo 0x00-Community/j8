@@ -65,7 +65,7 @@ impl Reflects {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
         }
         let list = a.list_from_array_like(args.at(2))?;
-        a.call(f, args.at(1), &list)
+        a.call_safe(f, args.at(1), &list)
     }
 
     fn construct<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -80,7 +80,7 @@ impl Reflects {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a constructor")));
         }
         let list = a.list_from_array_like(args.at(1))?;
-        a.construct(f, &list, new_target)
+        a.construct_safe(f, &list, new_target)
     }
 
     fn define_property<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
