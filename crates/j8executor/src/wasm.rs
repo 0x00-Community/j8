@@ -16,7 +16,7 @@ pub use entity::{
 use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
-    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmSegmentMode, WasmStorageType,
+    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
 use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot};
@@ -410,6 +410,35 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
+    fn define_tables(&mut self, module: &WasmModule, instance: &'scope WasmInstance<'scope>, imported: usize) -> Result<(), WasmInstantiateError> {
+        let canon = |i: u32| instance.ty(i as usize);
+        for (i, t) in module.tables.iter().enumerate() {
+            let init = match t.init {
+                Some(x) => self.eval(instance, x)?.0,
+                None => 0,
+            };
+            let element = match WasmValType::Ref(t.ty.element).map(&canon) {
+                WasmValType::Ref(r) => r,
+                _ => t.ty.element,
+            };
+            let table = self.try_host_table(WasmTableType { element, ..t.ty }, init).ok_or_else(|| self.no_room())?;
+            instance.tables[imported + i].set(self.mc.gc_scope(), Some(table));
+        }
+        Ok(())
+    }
+
+    fn define_elements(&mut self, module: &WasmModule, instance: &'scope WasmInstance<'scope>) -> Result<(), WasmInstantiateError> {
+        for (i, el) in module.elements.iter().enumerate() {
+            let mut items = Vec::with_capacity(el.items.len());
+            for &x in &el.items {
+                items.push(self.eval(instance, x)?.0);
+            }
+            let cells = WasmCells::try_alloc(self.mc, self.limits.as_ref(), items.len(), items).ok_or_else(|| self.no_room())?;
+            instance.elems[i].set(self.mc.gc_scope(), Some(cells));
+        }
+        Ok(())
+    }
+
     fn no_room(&mut self) -> WasmInstantiateError {
         self.oom = true;
         WasmInstantiateError::Trap(WasmThrow::Trap(WasmTrap::OutOfMemory))
@@ -479,26 +508,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             let ty = WasmGlobalType { content: g.ty.content.map(&canon), mutable: g.ty.mutable };
             instance.globals[at[3] + i].set(mc.gc_scope(), Some(self.host_global(ty, v)));
         }
-        for (i, t) in module.tables.iter().enumerate() {
-            let init = match t.init {
-                Some(x) => self.eval(instance, x)?.0,
-                None => 0,
-            };
-            let element = match WasmValType::Ref(t.ty.element).map(&canon) {
-                WasmValType::Ref(r) => r,
-                _ => t.ty.element,
-            };
-            let table = self.try_host_table(WasmTableType { element, ..t.ty }, init).ok_or_else(|| self.no_room())?;
-            instance.tables[at[1] + i].set(mc.gc_scope(), Some(table));
-        }
-        for (i, el) in module.elements.iter().enumerate() {
-            let mut items = Vec::with_capacity(el.items.len());
-            for &x in &el.items {
-                items.push(self.eval(instance, x)?.0);
-            }
-            let cells = WasmCells::try_alloc(mc, self.limits.as_ref(), items.len(), items).ok_or_else(|| self.no_room())?;
-            instance.elems[i].set(mc.gc_scope(), Some(cells));
-        }
+        self.define_tables(module, instance, at[1])?;
+        self.define_elements(module, instance)?;
         for (i, el) in module.elements.iter().enumerate() {
             match el.mode {
                 WasmSegmentMode::Active { index, offset } => {
