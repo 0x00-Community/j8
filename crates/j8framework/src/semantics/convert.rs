@@ -4,7 +4,7 @@ use super::errors::ErrorKind;
 use super::numbers::{MAX_SAFE_INTEGER, modulo_u32, number_text, parse_number};
 use crate::ScopeLocal;
 use crate::ValueKind;
-use crate::{Error, JsObject, JsString, JsSymbol, ObjectData, ObjectKind, Scope, Value};
+use crate::{Error, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Scope, Value};
 use alloc::format;
 use num_traits::Zero;
 
@@ -33,17 +33,29 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn to_primitive(&mut self, v: Value<'scope>, hint: Hint) -> Result<Value<'scope>, Error> {
-        if v.as_object().is_none() {
-            return Ok(v);
-        }
-        let exotic = self.get_symbol(v, self.context.symbols.to_primitive, v)?;
+        if v.as_object().is_none() { Ok(v) } else { self.object_to_primitive(v, hint, false) }
+    }
+
+    /// [`Self::to_primitive`] for a caller that uses nothing it had once this returns: values may have moved.
+    ///
+    /// Everything else that converts has a `_safe` form of the same kind. What a primitive converts to runs no code, so those
+    /// convert the objects here first, and leave the rest to the plain form.
+    #[inline]
+    pub fn to_primitive_safe(&mut self, v: Value<'scope>, hint: Hint) -> Result<Value<'scope>, Error> {
+        if v.as_object().is_none() { Ok(v) } else { self.object_to_primitive(v, hint, true) }
+    }
+
+    fn object_to_primitive(&mut self, v: Value<'scope>, hint: Hint, safe: bool) -> Result<Value<'scope>, Error> {
+        let mut held = [v];
+        let key = Key::Sym(self.context.symbols.to_primitive);
+        let exotic = self.keeping(&mut held, |a| a.get_key_in(v, key, v, safe))?;
         if !exotic.is_nullish() {
             let h = self.string(match hint {
                 Hint::Default => "default",
                 Hint::Number => "number",
                 Hint::String => "string",
             });
-            let r = self.call(exotic, v, &[h.into()])?;
+            let r = self.call_in(exotic, held[0], &[h.into()], safe)?;
             if r.as_object().is_some() {
                 return Err(self.throw(ErrorKind::Type, "Cannot convert object to primitive value"));
             }
@@ -51,9 +63,11 @@ impl<'scope> Scope<'scope, '_> {
         }
         let order = if hint == Hint::String { ["toString", "valueOf"] } else { ["valueOf", "toString"] };
         for name in order {
-            let f = self.get_named(v, name)?;
+            let v = held[0];
+            let f = self.keeping(&mut held, |a| a.get_key_in(v, Key::Str(name), v, safe))?;
             if self.is_callable(f) {
-                let r = self.call(f, v, &[])?;
+                let v = held[0];
+                let r = self.keeping(&mut held, |a| a.call_in(f, v, &[], safe))?;
                 if r.as_object().is_none() {
                     return Ok(r);
                 }
@@ -76,6 +90,12 @@ impl<'scope> Scope<'scope, '_> {
                 return self.to_number(p);
             }
         })
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn to_number_safe(&mut self, v: Value<'scope>) -> Result<f64, Error> {
+        let p = self.to_primitive_safe(v, Hint::Number)?;
+        self.to_number(p)
     }
 
     pub fn to_int32(&mut self, v: Value<'scope>) -> Result<i32, Error> {
@@ -101,6 +121,12 @@ impl<'scope> Scope<'scope, '_> {
                 return self.to_string(p);
             }
         })
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn to_string_safe(&mut self, v: Value<'scope>) -> Result<JsString<'scope>, Error> {
+        let p = self.to_primitive_safe(v, Hint::String)?;
+        self.to_string(p)
     }
 
     pub fn symbol_descriptive(&self, s: JsSymbol<'scope>) -> JsString<'scope> {

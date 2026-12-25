@@ -229,12 +229,12 @@ fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns_
     nested_runs_to_the_end(true, true);
 }
 
-/// About 1.5 times the limit of garbage made inside a `valueOf`, which runs with no collection until it returns; the loop after it reaches a safe point.
+/// About 1.5 times the limit of garbage made inside a `valueOf` that `Math.max` calls, which runs with no collection until it returns; the loop after it reaches a safe point.
 const GARBAGE_WHILE_COLLECTION_WAITS: &str =
-    "+{ valueOf() { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 } }; for (let i = 0; i < 1e5; i++) globalThis.n = i";
+    "Math.max({ valueOf() { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 } }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
 
 /// The same with small objects, keeping one in 64: the little live data is spread over every block the garbage filled.
-const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; +{ valueOf() { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 } }; for (let i = 0; i < 1e5; i++) globalThis.n = i";
+const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; Math.max({ valueOf() { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 } }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
 
 #[test]
 fn garbage_made_while_collection_waits_does_not_stop_the_script() {
@@ -261,7 +261,8 @@ fn live_data_spread_over_garbage_made_while_collection_waits_does_not_stop_the_s
 #[test]
 fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
     limited(false, None, |js| {
-        let r = run(js, "globalThis.keep = []; +{ valueOf() { for (let i = 0; i < 2500; i++) keep.push(new Array(1000).fill(0)); return 0 } }; for (;;) globalThis.n = 1", ScriptKind::Classic);
+        let r =
+            run(js, "globalThis.keep = []; Math.max({ valueOf() { for (let i = 0; i < 2500; i++) keep.push(new Array(1000).fill(0)); return 0 } }); for (;;) globalThis.n = 1", ScriptKind::Classic);
         assert!(matches!(r, Err(Error::Terminated)), "{r:?}");
     });
 }
@@ -617,6 +618,19 @@ const CALLBACKS: &[(&str, &str)] = &[
     ("an async generator", "async function* g() { churn(); yield 1 } g().next()"),
     ("Promise.try", "Promise.try(() => churn())"),
     ("a derived constructor", "new (class extends Array { constructor() { super(); churn() } })()"),
+    ("toJSON", "JSON.stringify({ a: { toJSON() { return churn(1) } } })"),
+    ("a replacer", "JSON.stringify([1], (k, v) => churn(v))"),
+    ("a getter JSON.stringify reads", "JSON.stringify({ get a() { return churn(1) } })"),
+    ("a template", "`${{ toString() { return churn('a') } }}`"),
+    ("an operand", "1 + { valueOf() { return churn(1) } }"),
+    ("a compared object", "1 < { valueOf() { return churn(1) } }"),
+    ("an operand's Symbol.toPrimitive", "-{ [Symbol.toPrimitive]() { return churn(1) } }"),
+    ("an object as a key", "({})[{ toString() { return churn('a') } }]"),
+    ("String", "String({ toString() { return churn('a') } })"),
+    ("Number", "Number({ valueOf() { return churn(1) } })"),
+    ("join", "[{ toString() { return churn('a') } }].join()"),
+    ("a list in a template", "`${[{ toString() { return churn('a') } }]}`"),
+    ("instanceof", "1 instanceof { [Symbol.hasInstance]() { return churn(true) } }"),
     ("Reflect.construct", "Reflect.construct(function () { churn() }, [])"),
 ];
 

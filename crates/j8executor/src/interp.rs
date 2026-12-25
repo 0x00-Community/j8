@@ -64,7 +64,8 @@ impl Executor<'_> {
             && const { !matches!(Self::op_of(OP).spec().fmt(), Fmt::B) }
         {
             let f = st.f();
-            prepared.type_history(f.insn).record_result(operands, st.regs[f.base + usize::from(w.d())]);
+            // SAFETY: a running frame's code is alive, and stays where it is until the next collection; the instruction can have collected
+            unsafe { f.loaded.get() }.prepared().type_history(f.insn).record_result(operands, st.regs[f.base + usize::from(w.d())]);
         }
         Ok(flow)
     }
@@ -117,7 +118,7 @@ impl Executor<'_> {
                 let imm = w.imm16();
                 st.regs[d] = match v.as_number() {
                     Some(n) => Value::Number(n + f64::from(imm)),
-                    None => a.increment(v, i8::try_from(imm).map_err(|_| a.throw(ErrorKind::Range, "an increment out of range"))?)?,
+                    None => a.increment_safe(v, i8::try_from(imm).map_err(|_| a.throw(ErrorKind::Range, "an increment out of range"))?)?,
                 };
             }
             Op::AndImm => st.regs[d] = Self::binary(a, BinaryOp::BitAnd, st.regs[x], Value::Number(f64::from(w.imm16())))?,
@@ -130,10 +131,10 @@ impl Executor<'_> {
                 let v = st.regs[x];
                 st.regs[d] = match v.as_number() {
                     Some(n) => Value::Number(-n),
-                    None => a.unary(UnaryOp::Neg, v)?,
+                    None => a.unary_safe(UnaryOp::Neg, v)?,
                 };
             }
-            Op::Not => st.regs[d] = a.unary(UnaryOp::BitNot, st.regs[x])?,
+            Op::Not => st.regs[d] = a.unary_safe(UnaryOp::BitNot, st.regs[x])?,
             // ---- comparisons ----
             Op::Seq => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::StrictEq, st.regs[x], st.regs[y])?),
             Op::Sne => st.regs[d] = Value::Bool(!Self::compare(a, CompareOp::StrictEq, st.regs[x], st.regs[y])?),
@@ -143,7 +144,7 @@ impl Executor<'_> {
             Op::Sgt => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::Gt, st.regs[x], st.regs[y])?),
             Op::Sge => st.regs[d] = Value::Bool(Self::compare(a, CompareOp::Ge, st.regs[x], st.regs[y])?),
             // ---- operators with JS semantics only ----
-            Op::TypeOf => st.regs[d] = a.unary(UnaryOp::Typeof, st.regs[x])?,
+            Op::TypeOf => st.regs[d] = a.unary_safe(UnaryOp::Typeof, st.regs[x])?,
             Op::TestTypeOf => {
                 let t = a.type_of(st.regs[x]);
                 st.regs[d] = Value::Bool(TYPE_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
@@ -155,23 +156,16 @@ impl Executor<'_> {
             Op::LogicalNot => st.regs[d] = Value::Bool(!a.to_boolean(st.regs[x])),
             Op::ToNumber => {
                 let v = st.regs[x];
-                st.regs[d] = if v.is_number() { v } else { a.to_number(v)?.into() };
+                st.regs[d] = if v.is_number() { v } else { a.to_number_safe(v)?.into() };
             }
             Op::ToNumeric => {
                 let v = st.regs[x];
-                st.regs[d] = if v.is_number() {
-                    v
-                } else {
-                    match a.to_numeric(v)? {
-                        j8framework::Numeric::Number(n) => n.into(),
-                        j8framework::Numeric::BigInt(b) => Value::BigInt(b),
-                    }
-                };
+                st.regs[d] = if v.is_number() { v } else { a.to_numeric_safe(v)?.into() };
             }
-            Op::ToString => st.regs[d] = a.to_string(st.regs[x])?.into(),
+            Op::ToString => st.regs[d] = a.to_string_safe(st.regs[x])?.into(),
             Op::ToName => {
                 let v = st.regs[x];
-                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.property_key(v)?.into() };
+                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.to_string_safe(v)?.into() };
             }
             Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
             _ => return Ok(None),
@@ -220,7 +214,8 @@ impl Executor<'_> {
                 let v = Self::binary(a, BinaryOp::Add, st.regs[x], Value::Number(1.0))?;
                 st.regs[x] = v;
                 if Self::compare(a, CompareOp::Lt, v, st.regs[y])? {
-                    let n = Self::count_loop(prepared, f.insn);
+                    // SAFETY: a running frame's code is alive, and stays where it is until the next collection
+                    let n = Self::count_loop(unsafe { st.f().loaded.get() }.prepared(), f.insn);
                     jump(st, i64::from(w.off()));
                     if self.tiering.get() && self.tier_osr(a, st, budget, n, f.insn)? {
                         return Ok(Some(Flow::Frame));
@@ -359,7 +354,7 @@ impl Executor<'_> {
                 st.regs[d] = Value::Bool(ok);
             }
             Op::In => st.regs[d] = Value::Bool(a.has_keyed(st.regs[y], st.regs[x])?),
-            Op::InstanceOf => st.regs[d] = Value::Bool(a.instance_of(st.regs[x], st.regs[y])?),
+            Op::InstanceOf => st.regs[d] = Value::Bool(a.instance_of_safe(st.regs[x], st.regs[y])?),
             _ => return Ok(None),
         }
         Ok(Some(Flow::Next))
@@ -721,17 +716,19 @@ impl Executor<'_> {
         }
     }
 
+    /// The caller uses nothing it had once this returns, but for what the registers hold: a `valueOf` can be collected in.
     fn binary<'scope>(a: &mut Scope<'scope, '_>, op: BinaryOp, l: Value<'scope>, r: Value<'scope>) -> Result<Value<'scope>, Error> {
         match (l.as_number(), r.as_number()) {
             (Some(x), Some(y)) => Ok(op.numbers(x, y).into()),
-            _ => a.binary(op, l, r),
+            _ => a.binary_safe(op, l, r),
         }
     }
 
+    /// As [`Self::binary`].
     fn compare<'scope>(a: &mut Scope<'scope, '_>, op: CompareOp, l: Value<'scope>, r: Value<'scope>) -> Result<bool, Error> {
         match (l.as_number(), r.as_number()) {
             (Some(x), Some(y)) => Ok(op.numbers(x, y)),
-            _ => a.compare(op, l, r),
+            _ => a.compare_safe(op, l, r),
         }
     }
 

@@ -282,6 +282,8 @@ run('getter', () => { const r = rows(); const o = {}; Object.defineProperty(o, '
 run('proxy', () => { const r = rows(); const p = new Proxy({}, { get: churn }); return p.anything === 0 && intact(r); });
 run('toJSON', () => { const r = rows(4); return JSON.stringify({ a: r, b: { toJSON: churn }, c: r }) === JSON.stringify({ a: r, b: 0, c: r }) && intact(r, 4); });
 run('valueOf', () => { const r = rows(); return 'n' + { valueOf: churn } === 'n0' && intact(r); });
+run('ownKeys', () => { const r = rows(); return Object.keys(new Proxy(r, { ownKeys(t) { churn(); return Reflect.ownKeys(t); } })).length === 48 && intact(r); });
+run('Math.max', () => { const r = rows(); return Math.max({ valueOf: churn }, r.length) === 48 && intact(r); });
 globalThis.promised = rows();
 globalThis.promiseG0 = generation();
 Promise.resolve().then(churn).then((v) => { globalThis.promiseCheck = (v === 0 && intact(promised)) + ':' + (generation() - promiseG0 > 2 ? 'collected' : 'held'); });
@@ -317,11 +319,11 @@ fn a_native_that_collects_does_so_unless_what_calls_it_keeps_values() {
         for (name, seen) in &checks {
             assert!(seen.starts_with("true:"), "jit {jit}: {name} lost a value it kept ({text})");
         }
-        assert_eq!(checks.len(), 22, "jit {jit}: every check ran ({text})");
+        assert_eq!(checks.len(), 24, "jit {jit}: every check ran ({text})");
         if jit {
             continue;
         }
-        let held = ["toJSON", "valueOf"];
+        let held = ["ownKeys", "Math.max"];
         for (name, seen) in &checks {
             let want = if held.contains(name) { "true:held" } else { "true:collected" };
             assert_eq!(*seen, want, "{name}: a collection runs in a callback unless the built-in keeps values across it ({text})");

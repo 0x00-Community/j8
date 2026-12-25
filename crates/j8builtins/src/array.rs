@@ -485,15 +485,17 @@ impl Arrays {
             None => {}
         }
         Self::unless_joining(a, o, |a| {
+            let mut held: [Value<'scope>; 2] = [o.into(), sep.into()];
             let mut out = TextBuilder::new();
             let mut k = 0.0;
             while k < len {
                 if k > 0.0 {
+                    let ValueKind::String(sep) = held[1].kind() else { unreachable!("a held string") };
                     out.push_js(&sep).map_err(|_| a.string_too_long())?;
                 }
-                let v = a.get_index(o.into(), k)?;
+                let v = a.get_index(held[0], k)?;
                 if !v.is_nullish() {
-                    let s = a.to_string(v)?;
+                    let s = a.keeping(&mut held, |a| a.to_string_safe(v))?;
                     out.push_js(&s).map_err(|_| a.string_too_long())?;
                 }
                 k += 1.0;
@@ -594,10 +596,10 @@ impl Arrays {
         let o = a.to_object(this)?;
         let join = a.get_named(o.into(), "join")?;
         if a.is_callable(join) {
-            return a.call(join, o.into(), &[]);
+            return a.call_safe(join, o.into(), &[]);
         }
         let f = a.get_named(a.context.object_proto.into(), "toString")?;
-        a.call(f, o.into(), &[])
+        a.call_safe(f, o.into(), &[])
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1447,10 +1449,7 @@ impl Arrays {
         // The comparator can be collected in: what is sorted stays among the handles, and the sort moves places in there
         let at = a.handles.len();
         items.extend([f, (*kept).into()]);
-        let (order, _) = a.holding(&mut items, |a| {
-            a.gc_safe.set(false);
-            Self::merge_order(a, at, n)
-        });
+        let order = a.keeping(&mut items, |a| Self::merge_order(a, at, n));
         *kept = Self::object(items[n + 1]);
         Ok(order?.into_iter().map(|i| items[i]).collect())
     }

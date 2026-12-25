@@ -205,6 +205,11 @@ impl<'scope> Visiting<'scope> {
     pub fn leave(&mut self) {
         self.0.pop();
     }
+
+    /// The objects being visited, which a collection moves.
+    pub fn entries(&mut self) -> &mut [JsObject<'scope>] {
+        &mut self.0
+    }
 }
 
 impl<'scope> Scope<'scope, '_> {
@@ -485,6 +490,16 @@ impl<'scope> Scope<'scope, '_> {
         let mark = self.handles.len();
         self.handles.extend_from_slice(held);
         let r = self.safely(f);
+        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
+        self.handles.truncate(mark);
+        r
+    }
+
+    /// Keeps `held` right over `f`, for what itself says where it can be collected in: the `_safe` operations.
+    pub fn keeping<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.handles.len();
+        self.handles.extend_from_slice(held);
+        let r = f(self);
         held.copy_from_slice(&self.handles[mark..mark + held.len()]);
         self.handles.truncate(mark);
         r

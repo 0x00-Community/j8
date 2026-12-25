@@ -206,6 +206,87 @@ wait('async function', (async () => { const v = box(7); churn(); await null; chu
 ",
     ),
     (
+        "JSON.stringify",
+        r"
+const text = (n) => JSON.stringify(boxes(n));
+class Money { constructor(i) { this.i = i; } toJSON(k) { churn(); return k === this.key ? { k, v: box(this.i) } : 'key ' + k; } }
+const money = (i, key) => Object.assign(new Money(i), { key });
+const list = Array.from({ length: 12 }, (_, i) => money(i, String(i)));
+expect('toJSON in a list', JSON.stringify(list) === '[' + boxes(12).map((v, i) => '{\x22k\x22:\x22' + i + '\x22,\x22v\x22:' + JSON.stringify(v) + '}').join() + ']');
+const deep = { a: { b: [{ c: money(1, 'c'), d: box(2) }, box(3)], e: money(4, 'e') }, f: box(5) };
+const flat = JSON.parse(JSON.stringify(deep, null, 2));
+expect('toJSON down in a tree', whole(flat.a.b[0].c.v, 1) && whole(flat.a.b[0].d, 2) && whole(flat.a.b[1], 3) && whole(flat.a.e.v, 4) && whole(flat.f, 5));
+expect('indented', JSON.stringify(deep, null, 2) === JSON.stringify(flat, null, 2));
+const seen = [], from = { list: boxes(8), last: box(9) };
+const copy = JSON.stringify(from, function (k, v) { churn(); seen.push([this, k, v]); return k === 's' ? v + '!' : v; });
+expect('a replacer', JSON.parse(copy).list.every((v, i) => v.i === i && v.s === 'v' + i + '!' && v.inner[1] === 'w' + i) && JSON.parse(copy).last.s === 'v9!');
+expect('what a replacer is given', seen[0][0][''] === from && seen.slice(1).every(([o, k, v]) => o[k] === v) && seen[1][0] === from && seen[2][0] === from.list);
+expect('a replacer that makes what it returns', JSON.stringify([1, 2, 3], (k, v) => churn(typeof v === 'number' ? { n: [v] } : k === 'n' ? v.map(String) : v)) === '[{\x22n\x22:[\x221\x22]},{\x22n\x22:[\x222\x22]},{\x22n\x22:[\x223\x22]}]');
+const got = { get a() { churn(); return box(1); }, b: box(2), get c() { churn(); this.d = box(7); return [box(3)]; }, d: box(4) };
+const read = JSON.parse(JSON.stringify([got, got]));
+expect('getters', read.every((v) => whole(v.a, 1) && whole(v.b, 2) && whole(v.c[0], 3) && whole(v.d, 7)));
+expect('a list of names', JSON.stringify([got, box(3)], ['a', 'i', 's']) === '[{\x22a\x22:{\x22i\x22:1,\x22s\x22:\x22v1\x22}},{\x22i\x22:3,\x22s\x22:\x22v3\x22}]');
+const proxied = new Proxy(boxes(4), { get(t, k) { churn(); return Reflect.get(t, k); } });
+expect('through a proxy', JSON.stringify({ p: proxied, q: box(5) }) === '{\x22p\x22:' + text(4) + ',\x22q\x22:' + JSON.stringify(box(5)) + '}');
+const wrapped = Object.assign(new String('x'), { toString() { churn(); return 'said'; } }), number = Object.assign(new Number(1), { valueOf() { churn(); return 7; } });
+expect('wrapped primitives', JSON.stringify([wrapped, number, box(1), { wrapped, number }]) === '[\x22said\x22,7,' + JSON.stringify(box(1)) + ',{\x22wrapped\x22:\x22said\x22,\x22number\x22:7}]');
+const loop = { inner: [{ toJSON() { churn(); return loop.inner; } }] };
+expect('a circle after a collection', throws(() => JSON.stringify(loop)) instanceof TypeError);
+expect('thrown on the way', whole(throws(() => JSON.stringify([1, { toJSON() { churn(); throw box(3); } }])), 3) && text(3) === JSON.stringify(boxes(3)));
+let depth = 0;
+const nested = { toJSON() { churn(); return depth++ < 20 ? { depth, nested, text: JSON.stringify({ toJSON: () => churn(box(depth)) }) } : null; } };
+let at = JSON.parse(JSON.stringify(nested)), steps = 0;
+while (at) { steps++; if (at.depth !== steps || !whole(JSON.parse(at.text), 20 + 1)) break; at = at.nested; }
+expect('one in another', depth === 21 && steps >= 1);
+const shapes = Array.from({ length: 60 }, (_, i) => ({ ['k' + (i % 40)]: i, v: i % 7 === 0 ? { toJSON: () => churn(i) } : i }));
+expect('many shapes', JSON.parse(JSON.stringify(shapes)).every((o, i) => o['k' + (i % 40)] === i && o.v === i));
+",
+    ),
+    (
+        "conversions",
+        r"
+const say = (i) => ({ i, toString() { churn(); return 'said ' + this.i; }, valueOf() { churn(); return this.i; } });
+const named = (i) => ({ i, toString() { churn(); return 'n' + this.i; } });
+for (let i = 1; i < 5; i++) {
+  const a = say(i), b = say(i + 1), n = named(i), list = box(i);
+  expect('template ' + i, `${a}, ${b}; ${n}` === `said ${i}, said ${i + 1}; n${i}`);
+  expect('add ' + i, a + b === 2 * i + 1 && a + 'x' === i + 'x' && n + b === 'n' + i + (i + 1) && 'x' + n + a === 'xn' + i + i);
+  expect('arithmetic ' + i, a * b === i * (i + 1) && b - a === 1 && b % a === (i + 1) % i && a ** b === i ** (i + 1) && (a | b) === (i | (i + 1)) && a << b === i << (i + 1) && a >>> 1 === i >>> 1 && (a & 1) === (i & 1));
+  expect('compared ' + i, a < b && !(a > b) && a <= b && b >= a && a == i && i + 1 == b && a != b && !(a == null) && n == 'n' + i && a === a && !(a < i) && a < i + 1);
+  expect('unary ' + i, -a === -i && +b === i + 1 && ~a === ~i);
+  let c = a; c++; let d = b; --d; expect('steps ' + i, c === i + 1 && d === i);
+  const table = { ['n' + i]: list }; table[n] = list; const key = named('ew' + i); table[key] = list;
+  expect('keys ' + i, table[n] === list && table['new' + i] === list && whole(table[key], i) && Object.keys(table).length === 2);
+  let loops = 0; for (let k = 0; k < say(3); k++) loops++;
+  expect('a loop up to one ' + i, loops === 3);
+  expect('kept ' + i, a.i === i && b.i === i + 1 && whole(list, i));
+}
+const big = { valueOf() { churn(); return 10n ** 30n; } };
+expect('bigints', big + 1n === 10n ** 30n + 1n && big * big === 10n ** 60n && -big === -(10n ** 30n) && big > 5 && big == 10n ** 30n);
+const order = [];
+const first = { valueOf() { order.push('first'); return Symbol(); } }, second = { valueOf() { order.push('second'); return 1; } };
+expect('in order', throws(() => first - second) instanceof TypeError && order.join() === 'first');
+expect('in order when added', throws(() => first + second) instanceof TypeError && order.join() === 'first,first,second');
+const exotic = { [Symbol.toPrimitive](hint) { churn(); return hint; }, get later() { return 1; } };
+expect('Symbol.toPrimitive', `${exotic}` === 'string' && exotic + '' === 'default' && Number.isNaN(exotic * 1) && String(exotic) === 'string');
+const got = { get [Symbol.toPrimitive]() { churn(); }, get toString() { churn(); return () => churn({}); }, get valueOf() { churn(); return function () { churn(); return this === got ? 'got' : 'lost'; }; } };
+expect('found by getters', `${got}` === 'got' && got + '!' === 'got!');
+expect('no primitive', throws(() => `${{ toString() { churn(); return {}; }, valueOf() { churn(); return {}; } }}`) instanceof TypeError);
+expect('thrown', whole(throws(() => `${{ toString() { churn(); throw box(4); } }}`), 4));
+expect('String and Number', String(named(3)) === 'n3' && Number(say(4)) === 4 && isNaN(named(1)) && isFinite(say(1)) && new String(named(5)).valueOf() === 'n5' && new Number(say(6)).valueOf() === 6);
+class Text extends String {} 
+expect('a subclass of String', new Text(named(1)) instanceof Text && new Text(named(1)).length === 2);
+const words = Array.from({ length: 12 }, (_, i) => named(i));
+expect('join', words.join('-') === Array.from({ length: 12 }, (_, i) => 'n' + i).join('-') && String(words) === words.join(',') && `${[words, named(1)]}` === words + ',n1');
+const ring = [named(1)]; ring.push(ring, [ring, named(2)]);
+expect('joined in a ring', ring.join() === 'n1,,,n2' && ring.join() === 'n1,,,n2');
+class Even { static [Symbol.hasInstance](v) { churn(); return v.i % 2 === 0; } }
+expect('instanceof', box(2) instanceof Even && !(box(3) instanceof Even));
+const when = new Date(0); when.valueOf = () => churn(5); when.toString = () => churn('then');
+expect('a date', when + '' === 'then' && when - 1 === 4 && `${when}` === 'then');
+",
+    ),
+    (
         "one in another",
         r"
 const state = { list: boxes(6) };
@@ -276,5 +357,7 @@ cases! {
     text, text_compiled: "text";
     generators_and_reflect, generators_and_reflect_compiled: "generators and Reflect";
     promises, promises_compiled: "promises";
+    json, json_compiled: "JSON.stringify";
+    conversions, conversions_compiled: "conversions";
     one_in_another, one_in_another_compiled: "one in another";
 }

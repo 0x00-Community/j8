@@ -62,7 +62,7 @@ impl<'scope> Scope<'scope, '_> {
 
     /// `safe`: the caller uses nothing it had once this returns, so a getter or a proxy's trap can be collected in.
     #[inline]
-    fn get_key_in(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
+    pub(super) fn get_key_in(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if holder.is_nullish() {
             let k = self.key_text(key);
             return Err(self.nullish_error(holder, "read", &k));
@@ -129,7 +129,11 @@ impl<'scope> Scope<'scope, '_> {
     /// Out of line, so that reading and storing plain properties keep to a small frame.
     #[inline(never)]
     fn accessor_call(&mut self, f: JsObject<'scope>, receiver: Value<'scope>, args: &[Value<'scope>], safe: bool) -> Result<Value<'scope>, Error> {
-        if safe { self.call_safe(f.into(), receiver, args) } else { self.call(f.into(), receiver, args) }
+        self.call_in(f.into(), receiver, args, safe)
+    }
+
+    pub(super) fn call_in(&mut self, f: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], safe: bool) -> Result<Value<'scope>, Error> {
+        if safe { self.call_safe(f, this, args) } else { self.call(f, this, args) }
     }
 
     pub fn get(&mut self, holder: Value<'scope>, key: &str, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
@@ -311,6 +315,11 @@ impl<'scope> Scope<'scope, '_> {
 
     /// [`Self::get_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
     pub fn get_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
+        if key.as_object().is_some() && !target.is_nullish() {
+            let mut held = [target];
+            let key = self.keeping(&mut held, |a| a.to_property_key_safe(key))?;
+            return self.get_key_in(held[0], key.key(), held[0], true);
+        }
         self.get_keyed_in(target, key, true)
     }
 
@@ -453,6 +462,11 @@ impl<'scope> Scope<'scope, '_> {
 
     /// [`Self::put_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
     pub fn put_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, strict: bool) -> Result<(), Error> {
+        if key.as_object().is_some() && !target.is_nullish() {
+            let mut held = [target, value];
+            let key = self.keeping(&mut held, |a| a.to_property_key_safe(key))?;
+            return self.put_keyed_safe(held[0], key.into(), held[1], strict);
+        }
         if let Some(k) = Self::private_key(key) {
             return self.private_set(target, k, value);
         }
