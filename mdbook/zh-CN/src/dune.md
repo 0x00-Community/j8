@@ -7,8 +7,8 @@
 ## 安装
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash                 # macOS、Linux
-powershell -c "irm https://j8.app238.com/install.ps1 | iex"     # Windows
+curl -fsSL https://j8.0x00.community/install | bash                 # macOS、Linux
+powershell -c "irm https://j8.0x00.community/install.ps1 | iex"     # Windows
 npm install -g @jabberwocky238/dune
 cargo install j8dune              # crates.io 上 dune 已被占用；然后 ln -s dune ~/.cargo/bin/dunx
 dune upgrade                      # 用 GitHub 上的最新 Release 替换自己
