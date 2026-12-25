@@ -68,6 +68,19 @@ impl Code {
     }
 }
 
+/// What an object keeps outside the heap, counted in its use, when that is much. Fewer bytes are not: a charge costs more than making the object, and the heap
+/// counts the rest of it, which is about as large.
+#[derive(Default)]
+pub struct Held(#[expect(dead_code, reason = "gives the bytes back when it is dropped")] Option<ExternalCharge>);
+
+impl Held {
+    const LEAST: usize = 128;
+
+    pub fn new(mc: &Mutation<'_>, bytes: usize) -> Self {
+        Self((bytes >= Self::LEAST).then(|| mc.gc_scope().charge_held(bytes)))
+    }
+}
+
 pub struct WasmCompiled {
     pub module: Arc<WasmModule>,
     code: Box<[OnceBox<Arc<Code>>]>,
@@ -77,6 +90,9 @@ pub struct WasmCompiled {
     imports: u32,
     /// The type of each global, imported ones first.
     globals: Arc<[j8bytecode::WasmValType]>,
+    /// For the module. Every heap it is in counts it whole.
+    #[expect(dead_code, reason = "gives the bytes back when it is dropped")]
+    held: Held,
 }
 
 impl From<WasmModule> for WasmCompiled {
@@ -94,11 +110,18 @@ impl From<Arc<WasmModule>> for WasmCompiled {
         let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
         let imported = module.imports.iter().filter_map(|i| if let j8bytecode::WasmImportKind::Global(g) = &i.kind { Some(g.content) } else { None });
         let globals = imported.chain(module.globals.iter().map(|g| g.ty.content)).collect();
-        Self { module, code, inits, entries, imports, globals }
+        Self { module, code, inits, entries, imports, globals, held: Held::default() }
     }
 }
 
 impl WasmCompiled {
+    /// Counts the module in the heap of `mc`, for as long as this lives.
+    #[must_use]
+    pub fn counted(self, mc: &Mutation<'_>) -> Self {
+        let held = Held::new(mc, self.module.size());
+        Self { held, ..self }
+    }
+
     fn memory64(&self) -> Option<bool> {
         let imported = self.module.imports.iter().find_map(|i| if let j8bytecode::WasmImportKind::Memory(m) = i.kind { Some(m) } else { None });
         imported.or_else(|| self.module.memories.first().copied()).map(|m| m.memory64)
@@ -119,12 +142,23 @@ pub struct WasmTypes(pub Static<AtomicRefCell<Types>>);
 
 #[derive(Collect)]
 #[collect(no_drop)]
-pub struct WasmCells<'scope>(pub Box<[WordSlot<'scope>]>);
+pub struct WasmCells<'scope>(pub Box<[WordSlot<'scope>]>, Static<Held>);
 
 impl<'scope> WasmCells<'scope> {
-    pub fn alloc(mc: &Mutation<'scope>, words: impl IntoIterator<Item = u64>) -> ScopeLocal<'scope, Self> {
-        mc.alloc(Self(words.into_iter().map(WordSlot::new).collect()))
+    /// `n` cells for `words`. None when `has_room` refuses their bytes, or the system.
+    pub fn alloc(mc: &Mutation<'scope>, n: usize, words: impl IntoIterator<Item = u64>, has_room: impl FnOnce(usize) -> bool) -> Option<ScopeLocal<'scope, Self>> {
+        let bytes = n.checked_mul(size_of::<WordSlot<'scope>>())?;
+        if bytes >= Self::ASKED_FROM && !has_room(bytes) {
+            return None;
+        }
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(n).ok()?;
+        cells.extend(words.into_iter().map(WordSlot::new));
+        Some(mc.alloc(Self(cells.into(), Static(Held::new(mc, bytes)))))
     }
+
+    /// Fewer bytes are not worth asking for: the heap's limit sees them soon enough.
+    const ASKED_FROM: usize = 4096;
 }
 
 #[derive(Collect)]
@@ -328,6 +362,8 @@ pub struct WasmInstance<'scope> {
     pub elems: Box<[GcSlot<'scope, WasmCells<'scope>>]>,
     pub data: Box<[IsoCell<bool>]>,
     pub js: WordSlot<'scope>,
+    /// For the lists of all these.
+    pub(super) held: Static<Held>,
 }
 
 macro_rules! entity {

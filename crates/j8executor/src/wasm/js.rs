@@ -19,7 +19,7 @@ use crate::Executor;
 
 use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
-use super::types::Hierarchy;
+use super::types::{Hierarchy, Types};
 use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes};
 
 pub struct WebAssembly<I> {
@@ -130,7 +130,7 @@ impl WasmModuleHandle {
     /// installed without [`WebAssembly`].
     pub fn module<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<JsObject<'scope>, Error> {
         let realm = a.context.web_assembly.get().and_then(Realm::of).ok_or_else(|| a.throw(ErrorKind::Type, "this realm has no WebAssembly"))?;
-        let code = Arc::new(WasmCompiled::from(Arc::clone(&self.module)));
+        let code = Js::counted(a, WasmCompiled::from(Arc::clone(&self.module)))?;
         Ok(Js::module_object(a, realm, Compiled { code, options: self.options.clone() }))
     }
 }
@@ -651,9 +651,13 @@ impl Js {
         Ok(o)
     }
 
-    fn check(realm: Realm<'_>, module: &WasmModule, options: &Options) -> Result<(), String> {
-        let mut types = realm.types.get().0.borrow_mut();
-        let ids = types.canonicalize(module);
+    /// What is wrong with the imports `options` provide for; throws where there is no room for the module's types.
+    fn check<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule, options: &Options) -> Result<Result<(), String>, Error> {
+        let ids = Self::canonicalize(a, realm, module)?;
+        Ok(Self::check_imports(&mut realm.types.get().0.borrow_mut(), &ids, module, options))
+    }
+
+    fn check_imports(types: &mut Types, ids: &[u32], module: &WasmModule, options: &Options) -> Result<(), String> {
         let array = types.char_array();
         let externref = WasmValType::Ref(WasmRefType { nullable: true, heap: WasmHeapType::Extern });
         let string = WasmValType::Ref(WasmRefType { nullable: false, heap: WasmHeapType::Extern });
@@ -676,14 +680,31 @@ impl Js {
 
     fn compile_bytes<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
         let module = WasmModule::compile_wasm(bytes).map_err(|e: WasmError| Self::error(a, realm, ERROR_COMPILE, &e.message))?;
-        Self::check(realm, &module, &options).map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
-        Ok(Compiled { code: Arc::new(WasmCompiled::from(module)), options })
+        Self::check(a, realm, &module, &options)?.map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
+        Ok(Compiled { code: Self::counted(a, module.into())?, options })
+    }
+
+    fn no_room(a: &Scope<'_, '_>, what: &str) -> Error {
+        a.throw(ErrorKind::Range, &format!("WebAssembly: could not allocate {what}"))
+    }
+
+    fn counted(a: &Scope<'_, '_>, code: WasmCompiled) -> Result<Arc<WasmCompiled>, Error> {
+        if !a.has_heap_room(code.module.size()) {
+            return Err(Self::no_room(a, "the module"));
+        }
+        Ok(Arc::new(code.counted(a.mc)))
+    }
+
+    fn canonicalize<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule) -> Result<Vec<u32>, Error> {
+        let ids = realm.types.get().0.borrow_mut().canonicalize(module, &mut Types::room(a.mc, |bytes| a.has_heap_room(bytes)));
+        ids.ok_or_else(|| Self::no_room(a, "the module's types"))
     }
 
     fn validate<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let bytes = Self::bytes(a, Self::arg(args, 0))?;
         let options = Self::options(a, Self::arg(args, 1))?;
-        Ok(WasmModule::compile_wasm(&bytes).is_ok_and(|m| Self::check(realm, &m, &options).is_ok()).into())
+        let Ok(module) = WasmModule::compile_wasm(&bytes) else { return Ok(false.into()) };
+        Ok(Self::check(a, realm, &module, &options)?.is_ok().into())
     }
 
     fn settle<'scope>(a: &mut Scope<'scope, '_>, r: Result<Value<'scope>, Error>) -> Result<Value<'scope>, Error> {
@@ -835,7 +856,7 @@ impl Js {
         if imports != Value::Undefined && imports.as_object().is_none() {
             return Err(a.throw(ErrorKind::Type, "imports argument must be an object"));
         }
-        let ids = realm.types.get().0.borrow_mut().canonicalize(module);
+        let ids = Self::canonicalize(a, realm, module)?;
         let canon = |i: u32| ids[i as usize];
         let mut out = Vec::with_capacity(module.imports.len());
         for imp in &module.imports {
@@ -910,7 +931,7 @@ impl Js {
             Ok(i) => i,
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
-            Err(WasmInstantiateError::Memory) => return Err(a.throw(ErrorKind::Range, "WebAssembly.Instance(): could not allocate memory")),
+            Err(WasmInstantiateError::Memory) => return Err(Self::no_room(a, "the instance")),
         };
         let exports = Self::exports_object(a, realm, inst.get());
         let proto = proto.unwrap_or_else(|| realm.proto(Kind::Instance));
@@ -1451,6 +1472,7 @@ impl Js {
             let store = Self::store(a, realm, &mut host);
             store.host_table(ty, init.0)
         };
+        let t = t.ok_or_else(|| Self::no_room(a, "the table"))?;
         let o = Self::create(a, realm, Kind::Table, Ptr::of(t), None, &[])?;
         t.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1471,7 +1493,7 @@ impl Js {
         let delta = Self::address(a, t.ty.table64, Self::arg(args, 0), "delta")?;
         let init = Self::present(args, 1);
         let init = Self::default_value(a, realm, WasmValType::Ref(t.ty.element), init)?;
-        let old = WasmStore::grow_table(a.mc, t, init.0, delta);
+        let old = WasmStore::grow_table(a.mc, t, init.0, delta, |bytes| a.has_heap_room(bytes));
         if old == u64::MAX {
             return Err(a.throw(ErrorKind::Range, "failed to grow table"));
         }
@@ -1563,6 +1585,7 @@ impl Js {
             let store = Self::store(a, realm, &mut host);
             store.host_tag(&WasmFuncType { params: params.into(), results: Box::new([]) })
         };
+        let tag = tag.ok_or_else(|| Self::no_room(a, "the tag's type"))?;
         let o = Self::create(a, realm, Kind::Tag, Ptr::of(tag), None, &[])?;
         tag.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())

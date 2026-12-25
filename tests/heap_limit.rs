@@ -409,6 +409,13 @@ fn garbage_made_in_one_long_wasm_call_is_bounded() {
     }
 }
 
+/// What the heap uses once all that nothing holds is gone.
+fn settled(js: &EventLoop<'_>) -> usize {
+    js.reclaimer().collect(|| ());
+    assert!(run(js, "0", ScriptKind::Classic).is_ok());
+    js.heap_used()
+}
+
 /// What a WebAssembly array holds is in what the heap uses, until it dies; one there can be no memory for is a trap, not the end of the process.
 #[test]
 fn wasm_arrays_count() {
@@ -424,11 +431,6 @@ fn wasm_arrays_count() {
             let setup = format!("globalThis.made = new WebAssembly.Instance(new WebAssembly.Module({module})).exports");
             assert!(run(js, &setup, ScriptKind::Classic).is_ok());
             for (make, each) in [("words", 8), ("refs", 16), ("vectors", 16)] {
-                let settled = |js: &EventLoop<'_>| {
-                    js.reclaimer().collect(|| ());
-                    assert!(run(js, "0", ScriptKind::Classic).is_ok());
-                    js.heap_used()
-                };
                 assert!(run(js, "made.words(0)", ScriptKind::Classic).is_ok());
                 let before = settled(js);
                 assert!(run(js, &format!("made.{make}({ELEMENTS})"), ScriptKind::Classic).is_ok(), "jit {jit}: {make}");
@@ -439,6 +441,108 @@ fn wasm_arrays_count() {
                     assert!(r.is_ok(), "jit {jit}: {make} {n}: {:?}", r.err());
                 }
             }
+        });
+    }
+}
+
+/// So are the entries of a table, however it came to have them.
+#[test]
+fn wasm_tables_count() {
+    const ELEMENTS: usize = 1_000_000;
+    let module = wasm(&format!("(module (table {ELEMENTS} funcref))"));
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            assert!(run(js, &format!("globalThis.tabled = new WebAssembly.Module({module}); globalThis.held = null"), ScriptKind::Classic).is_ok());
+            let before = settled(js);
+            for make in [
+                format!("held = new WebAssembly.Table({{ element: 'anyfunc', initial: {ELEMENTS} }})"),
+                format!("held = new WebAssembly.Table({{ element: 'anyfunc', initial: 1 }}); held.grow({ELEMENTS} - 1)"),
+                "held = new WebAssembly.Instance(tabled)".into(),
+            ] {
+                assert!(run(js, &make, ScriptKind::Classic).is_ok(), "jit {jit}: {make}");
+                let held = settled(js) - before;
+                assert!((ELEMENTS * 16..ELEMENTS * 16 + 200_000).contains(&held), "jit {jit}: {make}: {held}");
+                assert!(run(js, "held = null", ScriptKind::Classic).is_ok());
+                assert!(settled(js) < before + 200_000, "jit {jit}: {make}: it is given back");
+            }
+            let kept = format!("{{ const kept = []; for (let i = 0; i < 20; i++) kept.push(new WebAssembly.Table({{ element: 'anyfunc', initial: {ELEMENTS} }})) }}");
+            assert!(matches!(run(js, &kept, ScriptKind::Classic), Err(Error::Terminated)), "jit {jit}: like arrays, more than the limit stops the script");
+            assert!(settled(js) < before + 200_000, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}
+
+/// A table that grows is copied, and nothing is collected inside a call into WebAssembly: `table.grow` gives -1 once the copies reach twice the limit, and what they held is room again.
+#[test]
+fn tables_grown_in_one_long_wasm_call_are_refused_at_the_limit() {
+    let module = wasm(
+        r#"(module (table $t 1 10000000 funcref)
+            (func (export "grow") (result i32)
+                (loop $more (br_if $more (i32.ne (table.grow $t (ref.null func) (i32.const 10000)) (i32.const -1))))
+                (table.size $t)))"#,
+    );
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let text = format!("globalThis.pages = new WebAssembly.Instance(new WebAssembly.Module({module})).exports.grow()");
+            for _ in 0..3 {
+                let r = run(js, &text, ScriptKind::Classic);
+                assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+                let bytes = pages(js) * 16.0;
+                let limit = f64::from(u32::try_from(LIMIT).unwrap());
+                assert!((limit / 16.0..=limit).contains(&bytes), "jit {jit}: it got to {bytes} bytes");
+                assert!(settled(js) < LIMIT / 4, "jit {jit}: what it left behind is collected: {}", js.heap_used());
+            }
+        });
+    }
+}
+
+/// A compiled module counts until nothing uses it, so making them over and over does not take memory without end.
+#[test]
+fn compiled_modules_count() {
+    let functions = "(func (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)) (i32.mul (i32.const 3)))".repeat(20_000);
+    let module = wasm(&format!("(module {functions})"));
+    limited(false, None, |js| {
+        assert!(run(js, &format!("globalThis.bytes = {module};"), ScriptKind::Classic).is_ok());
+        assert!(run(js, "globalThis.made = new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok());
+        let with = settled(js);
+        assert!(run(js, "globalThis.made = null;", ScriptKind::Classic).is_ok());
+        let without = settled(js);
+        assert!(with > without + 20_000 * 100, "{with} and {without}");
+        assert!(run(js, "for (let i = 0; i < 40; i++) new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok(), "dropped ones are collected");
+        assert!(settled(js) < without + 20_000 * 50);
+        let r = run(js, "(() => { const kept = []; for (let i = 0; i < 1000; i++) kept.push(new WebAssembly.Module(bytes)) })()", ScriptKind::Classic);
+        assert!(r.is_err(), "kept ones meet the limit");
+        assert!(settled(js) < LIMIT / 2, "{}", js.heap_used());
+    });
+}
+
+/// Three bytes of a module's type section are many times that in memory, and the types of a realm stay with it.
+#[test]
+fn types_and_instances_count() {
+    let types = wasm(&format!("(module {})", "(type (func))".repeat(200_000)));
+    let distinct = "const distinct = seed => { const b = [0, 97, 115, 109, 1, 0, 0, 0]; const leb = n => { const o = []; do { o.push(n > 127 ? (n & 127) | 128 : n); n >>>= 7 } while (n); return o };
+        const t = []; for (let i = 0; i < 2000; i++) { const p = []; for (let k = 0, x = seed * 2000 + i; k < 24; k++, x >>>= 1) p.push(x & 1 ? 127 : 126); t.push(96, 24, ...p, 0) }
+        const body = [...leb(2000), ...t]; return new Uint8Array([...b, 1, ...leb(body.length), ...body]) };";
+    limited(false, None, |js| {
+        assert!(run(js, &format!("globalThis.bytes = {types}; globalThis.made = new WebAssembly.Module(bytes);"), ScriptKind::Classic).is_ok());
+        let with = settled(js);
+        assert!(run(js, "new WebAssembly.Instance(made); globalThis.one = new WebAssembly.Instance(made)", ScriptKind::Classic).is_ok());
+        let instance = settled(js) - with;
+        assert!((800_000..1_000_000).contains(&instance), "{instance}");
+        assert!(run(js, "globalThis.made = globalThis.one = null;", ScriptKind::Classic).is_ok());
+        let without = settled(js);
+        assert!(with > without + 200_000 * 40, "{with} and {without}");
+    });
+    for tried in
+        ["new WebAssembly.Module(distinct(i))", "WebAssembly.validate(distinct(i))", "new WebAssembly.Tag({ parameters: Array.from({ length: 1000 }, (_, k) => i >> k % 13 & 1 ? 'i32' : 'i64') })"]
+    {
+        limited(false, None, |js| {
+            let text = format!(
+                "{distinct} globalThis.refused = 0; for (let i = 0; i < 8000 && refused < 20; i++) {{ try {{ {tried} }} catch (e) {{ if (!(e instanceof RangeError)) throw e; refused++ }} }} if (refused < 20) throw 'none refused'"
+            );
+            let r = run(js, &text, ScriptKind::Classic);
+            assert!(matches!(r, Ok(()) | Err(Error::Terminated)), "{tried}: {:?}", r.err());
+            assert!(js.heap_used() < 2 * LIMIT + LIMIT / 4, "{tried}: the types of what is gone stay, up to the limit: {}", js.heap_used());
         });
     }
 }
