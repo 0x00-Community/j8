@@ -229,12 +229,12 @@ fn garbage_in_a_script_a_host_native_runs_safely_is_collected_before_it_returns_
     nested_runs_to_the_end(true, true);
 }
 
-/// About 1.5 times the limit of garbage made inside a sort comparator, which runs with no collection until it returns; the loop after it reaches a safe point.
+/// About 1.5 times the limit of garbage made inside a `valueOf`, which runs with no collection until it returns; the loop after it reaches a safe point.
 const GARBAGE_WHILE_COLLECTION_WAITS: &str =
-    "[2, 1].sort(() => { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
+    "+{ valueOf() { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 } }; for (let i = 0; i < 1e5; i++) globalThis.n = i";
 
 /// The same with small objects, keeping one in 64: the little live data is spread over every block the garbage filled.
-const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; [2, 1].sort(() => { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
+const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; +{ valueOf() { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 } }; for (let i = 0; i < 1e5; i++) globalThis.n = i";
 
 #[test]
 fn garbage_made_while_collection_waits_does_not_stop_the_script() {
@@ -261,7 +261,7 @@ fn live_data_spread_over_garbage_made_while_collection_waits_does_not_stop_the_s
 #[test]
 fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
     limited(false, None, |js| {
-        let r = run(js, "globalThis.keep = []; [2, 1].sort(() => { for (let i = 0; i < 2500; i++) keep.push(new Array(1000).fill(0)); return 0 }); for (;;) globalThis.n = 1", ScriptKind::Classic);
+        let r = run(js, "globalThis.keep = []; +{ valueOf() { for (let i = 0; i < 2500; i++) keep.push(new Array(1000).fill(0)); return 0 } }; for (;;) globalThis.n = 1", ScriptKind::Classic);
         assert!(matches!(r, Err(Error::Terminated)), "{r:?}");
     });
 }
@@ -568,4 +568,73 @@ fn small_objects_that_die_do_not_reach_the_limit() {
             assert_eq!(js.enter(|a| a.local(&last).as_number()), Some(1_999_999.0), "jit {jit}");
         });
     }
+}
+
+/// Makes about 50 MB of garbage, more than the limit has room for.
+const CHURN: &str = "globalThis.churn = (v) => { let s = 0; for (let i = 0; i < 30000; i++) s += new Array(200).fill(i).length; return v };";
+
+/// Ways the engine calls back.
+const CALLBACKS: &[(&str, &str)] = &[
+    ("after an await", "(async () => { await 1; churn() })()"),
+    ("a generator", "function* g() { churn(); yield 1 } [...g()]"),
+    ("a then callback", "Promise.resolve().then(() => churn())"),
+    ("a finally callback", "Promise.resolve().finally(() => churn())"),
+    ("a promise's executor", "new Promise((r) => { churn(); r() })"),
+    ("a getter", "({ get a() { return churn() } }).a"),
+    ("a getter by key", "const k = 'a'; ({ get a() { return churn() } })[k]"),
+    ("a class's getter", "new (class { get a() { return churn() } })().a"),
+    ("a getter called", "({ get a() { return churn(() => 1) } }).a()"),
+    ("a destructured getter", "const { a } = { get a() { return churn() } }"),
+    ("a setter", "({ set a(v) { churn() } }).a = 1"),
+    ("a setter by key", "const k = 'a'; ({ set a(v) { churn() } })[k] = 1"),
+    ("a private getter", "new (class { get #a() { return churn() } b() { return this.#a } })().b()"),
+    ("forEach", "[1].forEach(() => churn())"),
+    ("map", "[1].map(() => churn())"),
+    ("sort", "[2, 1].sort((a, b) => churn(a - b))"),
+    ("find", "[1].find(() => churn())"),
+    ("reduce", "[1, 2].reduce(() => churn())"),
+    ("reduceRight", "[1, 2].reduceRight(() => churn())"),
+    ("flatMap", "[1].flatMap(() => churn())"),
+    ("Array.from", "Array.from([1], () => churn())"),
+    ("Map.forEach", "new Map([[1, 2]]).forEach(() => churn())"),
+    ("Set.forEach", "new Set([1]).forEach(() => churn())"),
+    ("replace", "'a'.replace(/a/, () => churn('b'))"),
+    ("replace text", "'a'.replace('a', () => churn('b'))"),
+    ("replaceAll", "'aa'.replaceAll(/a/g, () => churn('b'))"),
+    ("JSON.parse", "JSON.parse('[1]', (k, v) => churn(v))"),
+    ("Reflect.apply", "Reflect.apply(churn, null, [])"),
+    ("call", "churn.call(null)"),
+    ("apply", "churn.apply(null, [])"),
+    ("bind", "churn.bind(null)()"),
+    ("a proxy's get", "new Proxy({}, { get() { return churn() } }).a"),
+    ("a proxy's set", "new Proxy({}, { set() { return churn(true) } }).a = 1"),
+    ("a proxy's apply", "new Proxy(churn, { apply() { return churn() } })()"),
+    ("an iterator", "for (const x of { [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) }) ;"),
+    ("a constructor", "new (class { constructor() { churn() } })()"),
+    ("a construct trap", "new (new Proxy(class {}, { construct() { churn(); return {} } }))()"),
+    ("an apply trap's target", "new Proxy(churn, {})()"),
+    ("an async function before its await", "(async () => { churn() })()"),
+    ("an async generator", "async function* g() { churn(); yield 1 } g().next()"),
+    ("Promise.try", "Promise.try(() => churn())"),
+    ("a derived constructor", "new (class extends Array { constructor() { super(); churn() } })()"),
+    ("Reflect.construct", "Reflect.construct(function () { churn() }, [])"),
+];
+
+#[test]
+fn garbage_inside_a_callback_is_collected_before_the_limit_stops_it() {
+    std::thread::scope(|scope| {
+        for part in CALLBACKS.chunks(CALLBACKS.len().div_ceil(4)) {
+            scope.spawn(move || {
+                for (what, text) in part {
+                    limited(false, None, |js| {
+                        assert!(run(js, CHURN, ScriptKind::Classic).is_ok());
+                        let before = collections(js);
+                        let r = run(js, text, ScriptKind::Module);
+                        assert!(r.is_ok(), "{what}: {:?}", r.err());
+                        assert!(collections(js) - before > 5, "{what}: {} collections", collections(js) - before);
+                    });
+                }
+            });
+        }
+    });
 }

@@ -248,9 +248,9 @@ fn generation<'s>(a: &mut j8framework::Scope<'s, '_>, _: j8framework::Value<'s>,
 /// Garbage enough to cross the threshold several times, and the script's own result.
 const CHURN: &str = "(() => { let t = []; for (let i = 0; i < 20000; i++) { t.push({ i, s: 'x' + i }); if (t.length > 500) t = []; } return 0; })()";
 
-/// Every way JS can reach a native: from bytecode or from a built-in that makes the call a safe one (Array iteration),
-/// where a collection may run; and through built-ins whose Rust frames keep values across a plain call, where it must
-/// wait (a collection there would leave them pointing at moved objects). Each case checks what it keeps.
+/// Every way JS can reach a native: from bytecode or from a built-in that holds what it keeps across the call, where a
+/// collection may run; and through built-ins whose Rust frames keep values across a plain call, where it must wait (a
+/// collection there would leave them pointing at moved objects). Each case checks what it keeps.
 const REACH: &str = r"
 const rows = (n = 48) => Array.from({ length: n }, (_, i) => ({ i, s: 'v' + i }));
 const intact = (list, n = 48) => list.length === n && list.every((o, i) => o && o.i === i && o.s === 'v' + i);
@@ -280,6 +280,8 @@ run('reviver-native', () => { const parsed = JSON.parse(JSON.stringify(rows(4)),
 run('replace', () => { const r = rows(); const s = 'abcdefgh'.replace(/./g, churn); return intact(r) && s === '0'.repeat(8); });
 run('getter', () => { const r = rows(); const o = {}; Object.defineProperty(o, 'x', { get: churn }); return o.x === 0 && intact(r); });
 run('proxy', () => { const r = rows(); const p = new Proxy({}, { get: churn }); return p.anything === 0 && intact(r); });
+run('toJSON', () => { const r = rows(4); return JSON.stringify({ a: r, b: { toJSON: churn }, c: r }) === JSON.stringify({ a: r, b: 0, c: r }) && intact(r, 4); });
+run('valueOf', () => { const r = rows(); return 'n' + { valueOf: churn } === 'n0' && intact(r); });
 globalThis.promised = rows();
 globalThis.promiseG0 = generation();
 Promise.resolve().then(churn).then((v) => { globalThis.promiseCheck = (v === 0 && intact(promised)) + ':' + (generation() - promiseG0 > 2 ? 'collected' : 'held'); });
@@ -287,7 +289,7 @@ Object.entries(checks).map(([name, seen]) => name + '=' + seen).join(';')
 ";
 
 #[test]
-fn a_native_that_collects_does_so_only_when_bytecode_calls_it() {
+fn a_native_that_collects_does_so_unless_what_calls_it_keeps_values() {
     for jit in [false, true] {
         let platform = DefaultPlatform::default();
         let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
@@ -312,19 +314,17 @@ fn a_native_that_collects_does_so_only_when_bytecode_calls_it() {
             text = if text.is_empty() { part } else { format!("{text};{part}") };
         }
         let checks: std::collections::BTreeMap<&str, &str> = text.split(';').filter_map(|pair| pair.split_once('=')).collect();
-        let seen = |name: &str| checks.get(name).copied().unwrap_or("missing");
         for (name, seen) in &checks {
             assert!(seen.starts_with("true:"), "jit {jit}: {name} lost a value it kept ({text})");
         }
-        assert_eq!(checks.len(), 20, "jit {jit}: every check ran ({text})");
+        assert_eq!(checks.len(), 22, "jit {jit}: every check ran ({text})");
         if jit {
             continue;
         }
-        for name in ["direct", "call", "apply", "bound", "map", "map-native", "forEach-native", "filter-native"] {
-            assert_eq!(seen(name), "true:collected", "{name}: called from bytecode or as a safe call, so a collection may run ({text})");
-        }
-        for name in ["Reflect.apply", "Reflect.apply-map", "sort", "sort-forEach", "reviver", "reviver-native", "replace", "getter", "proxy"] {
-            assert_eq!(seen(name), "true:held", "{name}: a built-in's plain call holds collection off ({text})");
+        let held = ["toJSON", "valueOf"];
+        for (name, seen) in &checks {
+            let want = if held.contains(name) { "true:held" } else { "true:collected" };
+            assert_eq!(*seen, want, "{name}: a collection runs in a callback unless the built-in keeps values across it ({text})");
         }
     }
 }

@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use j8framework::ValueKind;
-use j8framework::{Collection, Error, ErrorKind, IterKind, JsObject, Mutation, ObjectData, ObjectKind, Scope, Value, WeakTable};
+use j8framework::{Callback, Collection, Error, ErrorKind, IterKind, JsObject, Mutation, ObjectData, ObjectKind, Scope, Value, WeakTable};
 
 use crate::{Args, Installer};
 
@@ -252,23 +252,43 @@ impl Collections {
             return Err(a.throw(ErrorKind::Type, "callback is not a function"));
         }
         let cb = a.callback(f, args.at(1));
-        let mut era = Self::with(a, o, |c| c.era(a.mc));
+        let era = Self::with(a, o, |c| c.era(a.mc));
+        // The callback can be collected in: what the loop goes on with stays among the handles
+        let at = a.handles.len();
+        a.handles.extend([this, f, args.at(1), era.into()]);
+        let r = Self::visit(a, o, cb, era, at);
+        a.handles.truncate(at);
+        r.map(|()| Value::Undefined)
+    }
+
+    /// The loop of `forEach`. The handles from `at` on are the collection, the callback, its `this`, and the era the loop is in.
+    fn visit<'scope>(a: &mut Scope<'scope, '_>, mut o: JsObject<'scope>, mut cb: Callback<'scope>, mut era: JsObject<'scope>, at: usize) -> Result<(), Error> {
         let mut i = 0;
         let mut quiet = false;
         loop {
             (era, i) = Collection::catch_up(era, i);
-            let Some((j, k, v)) = Self::entry_from(a, o, i) else { break };
-            let all = [v, k, this];
-            let args = &all[..cb.passed().map_or(3, |n| n.min(3))];
-            if quiet {
-                cb.again(a, args)?
-            } else {
-                cb.call(a, args)?
-            };
-            quiet = true;
+            let Some((j, k, v)) = Self::entry_from(a, o, i) else { return Ok(()) };
             i = j + 1;
+            let all = [v, k, o.into()];
+            if let Some(n) = cb.passed() {
+                let args = &all[..n.min(3)];
+                if quiet {
+                    cb.again(a, args)?
+                } else {
+                    cb.call(a, args)?
+                };
+                quiet = true;
+                continue;
+            }
+            a.handles[at + 3] = era.into();
+            let (r, moved) = a.safely(|a| cb.call(a, &all));
+            r?;
+            if moved {
+                let object = |v: Value<'scope>| v.as_object().expect("a held object");
+                (o, era) = (object(a.handles[at]), object(a.handles[at + 3]));
+                cb = a.callback(a.handles[at + 1], a.handles[at + 2]);
+            }
         }
-        Ok(Value::Undefined)
     }
 
     fn iterator<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, kind: IterKind, set: bool) -> Value<'scope> {

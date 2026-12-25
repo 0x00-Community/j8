@@ -102,15 +102,18 @@ impl Promises {
         let p = a.new_promise();
         p.set_proto(a.mc, Some(proto));
         let (resolve, reject) = a.promise_resolvers(p);
-        match a.call(executor, Value::Undefined, &[resolve.into(), reject.into()]) {
+        let mut held = [p.into(), reject.into()];
+        let (r, _) = a.holding(&mut held, |a| a.call(executor, Value::Undefined, &[resolve.into(), reject.into()]));
+        let [p, reject] = held;
+        match r {
             Ok(_) => {}
             Err(Error::Exception) => {
                 let reason = a.take_exception();
-                a.call(reject.into(), Value::Undefined, &[reason])?;
+                a.call(reject, Value::Undefined, &[reason])?;
             }
             Err(e) => return Err(e),
         }
-        Ok(p.into())
+        Ok(p)
     }
 
     fn this_object<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<Value<'scope>, Error> {
@@ -143,7 +146,10 @@ impl Promises {
     fn try_<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let c = Self::this_object(a, this)?;
         let cap = Self::new_capability(a, c)?;
-        match a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
+        let mut held = [cap.promise, cap.resolve, cap.reject];
+        let (r, _) = a.holding(&mut held, |a| a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])));
+        let cap = Capability { promise: held[0], resolve: held[1], reject: held[2] };
+        match r {
             Ok(v) => a.call(cap.resolve, Value::Undefined, &[v])?,
             Err(Error::Exception) => {
                 let reason = a.take_exception();
@@ -186,8 +192,10 @@ impl Promises {
 
     fn finally_step<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, v: Value<'scope>, rethrow: bool) -> Result<Value<'scope>, Error> {
         let s = Self::slots(f);
-        let result = a.call(s[0], Value::Undefined, &[])?;
-        let p = Self::resolve_with(a, s[1], result)?;
+        let mut held = [s[1], v];
+        let result = a.holding(&mut held, |a| a.call(s[0], Value::Undefined, &[])).0?;
+        let [c, v] = held;
+        let p = Self::resolve_with(a, c, result)?;
         let thunk = Self::closure(a, if rethrow { Self::thrower } else { Self::value_thunk }, alloc::vec![v], 0);
         let then = a.get_named(p, "then")?;
         a.call(then, p, &[thunk.into()])

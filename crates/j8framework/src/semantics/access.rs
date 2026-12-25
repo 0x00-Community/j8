@@ -10,6 +10,19 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// How a value is stored.
+#[derive(Clone, Copy)]
+pub(super) struct Put {
+    /// The caller uses nothing it had once the store returns, so a setter or a proxy's trap can be collected in.
+    pub(super) safe: bool,
+    /// A store that is refused throws.
+    pub(super) strict: bool,
+}
+
+impl Put {
+    const PLAIN: Self = Self { safe: false, strict: false };
+}
+
 impl<'scope> Scope<'scope, '_> {
     pub fn object(&self) -> JsObject<'scope> {
         ObjectData { proto: Some(self.context.object_proto), ..ObjectData::default() }.alloc(self.mc)
@@ -44,6 +57,12 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn get_key(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.get_key_in(holder, key, receiver, false)
+    }
+
+    /// `safe`: the caller uses nothing it had once this returns, so a getter or a proxy's trap can be collected in.
+    #[inline]
+    fn get_key_in(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if holder.is_nullish() {
             let k = self.key_text(key);
             return Err(self.nullish_error(holder, "read", &k));
@@ -59,12 +78,16 @@ impl<'scope> Scope<'scope, '_> {
             }
         }
         match self.proto_of(holder) {
-            Some(o) => self.object_get(o, key, receiver),
+            Some(o) => self.object_get_in(o, key, receiver, safe),
             None => Ok(Value::Undefined),
         }
     }
 
     pub fn object_get(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.object_get_in(o, key, receiver, false)
+    }
+
+    pub(super) fn object_get_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         let mut cur = o;
         loop {
             let fast = cur.has_ordinary_properties().then(|| (cur.own_slot(self.mc, key), cur.proto()));
@@ -72,7 +95,7 @@ impl<'scope> Scope<'scope, '_> {
                 Some((Some(p), _)) => {
                     return match p.slot {
                         Slot::Data(v) => Ok(v),
-                        Slot::Accessor { get: Some(g), .. } => self.call(g.into(), receiver, &[]),
+                        Slot::Accessor { get: Some(g), .. } => self.accessor_call(g, receiver, &[], safe),
                         Slot::Accessor { get: None, .. } => Ok(Value::Undefined),
                     };
                 }
@@ -84,7 +107,7 @@ impl<'scope> Scope<'scope, '_> {
                 None => {}
             }
             match self.exotic(cur, key)? {
-                Exotic::Proxy(t, h) => return self.proxy_get(t, h, key, receiver),
+                Exotic::Proxy(t, h) => return self.proxy_get(t, h, key, receiver, safe),
                 Exotic::Element(kind, view, i) => return Ok(self.typed_load(kind, &view, i).unwrap_or_default()),
                 Exotic::Export(name, b) => return Ok(self.namespace_own(b, name)?.and_then(|p| p.value()).unwrap_or_default()),
                 Exotic::No | Exotic::NamespaceSymbol => {}
@@ -92,7 +115,7 @@ impl<'scope> Scope<'scope, '_> {
             if let Some(p) = self.own_beside_exotic(cur, key) {
                 return match p.slot {
                     Slot::Data(v) => Ok(v),
-                    Slot::Accessor { get: Some(g), .. } => self.call(g.into(), receiver, &[]),
+                    Slot::Accessor { get: Some(g), .. } => self.accessor_call(g, receiver, &[], safe),
                     Slot::Accessor { get: None, .. } => Ok(Value::Undefined),
                 };
             }
@@ -103,12 +126,23 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// Out of line, so that reading and storing plain properties keep to a small frame.
+    #[inline(never)]
+    fn accessor_call(&mut self, f: JsObject<'scope>, receiver: Value<'scope>, args: &[Value<'scope>], safe: bool) -> Result<Value<'scope>, Error> {
+        if safe { self.call_safe(f.into(), receiver, args) } else { self.call(f.into(), receiver, args) }
+    }
+
     pub fn get(&mut self, holder: Value<'scope>, key: &str, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.get_key(holder, Key::Str(key), receiver)
     }
 
     pub fn get_named(&mut self, target: Value<'scope>, key: &str) -> Result<Value<'scope>, Error> {
         self.get_key(target, Key::Str(key), target)
+    }
+
+    /// [`Self::get_named`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn get_named_safe(&mut self, target: Value<'scope>, key: &str) -> Result<Value<'scope>, Error> {
+        self.get_key_in(target, Key::Str(key), target, true)
     }
 
     pub fn property_key(&mut self, key: Value<'scope>) -> Result<JsString<'scope>, Error> {
@@ -120,17 +154,27 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn set_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
+        self.set_key_in(target, key, value, receiver, Put::PLAIN)
+    }
+
+    #[inline]
+    fn set_key_in(&mut self, target: Value<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>, put: Put) -> Result<bool, Error> {
         if target.is_nullish() {
             let k = self.key_text(key);
             return Err(self.nullish_error(target, "set", &k));
         }
         match self.proto_of(target) {
-            Some(o) => self.object_set(o, key, value, receiver),
+            Some(o) => self.object_set_in(o, key, value, receiver, put),
             None => Ok(false),
         }
     }
 
     pub fn object_set(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
+        self.object_set_in(o, key, value, receiver, Put::PLAIN)
+    }
+
+    #[inline]
+    pub(super) fn object_set_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>, put: Put) -> Result<bool, Error> {
         let mut cur = o;
         let found = loop {
             let fast = cur.has_ordinary_properties().then(|| (cur.own_slot(self.mc, key), cur.proto()));
@@ -144,7 +188,7 @@ impl<'scope> Scope<'scope, '_> {
                 None => {}
             }
             match self.exotic(cur, key)? {
-                Exotic::Proxy(t, h) => return self.proxy_set(t, h, key, value, receiver),
+                Exotic::Proxy(t, h) => return self.proxy_set(t, h, key, value, receiver, put),
                 Exotic::Export(..) | Exotic::NamespaceSymbol => return Ok(false),
                 Exotic::Element(kind, view, i) => {
                     if Self::buffer_is_immutable(view.buffer) {
@@ -172,7 +216,7 @@ impl<'scope> Scope<'scope, '_> {
         };
         match found {
             Some(Property { slot: Slot::Accessor { set: Some(s), .. }, .. }) => {
-                self.call(s.into(), receiver, &[value])?;
+                self.accessor_call(s, receiver, &[value], put.safe)?;
                 return Ok(true);
             }
             Some(Property { slot: Slot::Accessor { set: None, .. }, .. } | Property { writable: false, .. }) => return Ok(false),
@@ -187,10 +231,6 @@ impl<'scope> Scope<'scope, '_> {
             Some(_) => self.define_own_property(r, key, Descriptor::value(value)),
             None => self.create_data_property(r, key, value),
         }
-    }
-
-    pub(crate) fn try_set_symbol(&mut self, target: Value<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> Result<bool, Error> {
-        self.set_key(target, Key::Sym(key), value, target)
     }
 
     pub fn has_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
@@ -266,11 +306,20 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn get_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.get_keyed_in(target, key, false)
+    }
+
+    /// [`Self::get_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn get_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.get_keyed_in(target, key, true)
+    }
+
+    fn get_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if let ValueKind::Symbol(k) = key.kind() {
             if k.private {
                 return self.private_get(target, k);
             }
-            return self.get_symbol(target, k, target);
+            return self.get_key_in(target, Key::Sym(k), target, safe);
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && o.is_array()
@@ -296,28 +345,42 @@ impl<'scope> Scope<'scope, '_> {
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
         {
-            return self.get_named(target, IndexText::new(i).as_str());
+            return self.get_key_in(target, Key::Str(IndexText::new(i).as_str()), target, safe);
         }
         let k = self.to_property_key(key)?;
-        self.get_key(target, k.key(), target)
+        self.get_key_in(target, k.key(), target, safe)
     }
 
     pub(crate) fn try_set_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>) -> Result<bool, Error> {
+        self.try_set_named_in(target, key, value, Put::PLAIN)
+    }
+
+    #[inline]
+    fn try_set_named_in(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, put: Put) -> Result<bool, Error> {
         if let (ValueKind::Object(o), Some(i)) = (target.kind(), index_of_str(key))
             && o.write_index(self.mc, i, value)
         {
             return Ok(true);
         }
-        self.set_key(target, Key::Str(key), value, target)
+        self.set_key_in(target, Key::Str(key), value, target, put)
     }
 
     pub fn set_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>) -> Result<(), Error> {
-        if self.try_set_named(target, key, value)? { Ok(()) } else { Err(self.set_failure(target, key)) }
+        self.set_named_in(target, key, value, Put { strict: true, ..Put::PLAIN })
+    }
+
+    fn set_named_in(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, put: Put) -> Result<(), Error> {
+        if self.try_set_named_in(target, key, value, put)? { Ok(()) } else { Err(self.set_failure(target, key)) }
     }
 
     pub(crate) fn try_set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<bool, Error> {
+        self.try_set_keyed_in(target, key, value, Put::PLAIN)
+    }
+
+    #[inline]
+    fn try_set_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, put: Put) -> Result<bool, Error> {
         if let ValueKind::Symbol(k) = key.kind() {
-            return self.try_set_symbol(target, k, value);
+            return self.set_key_in(target, Key::Sym(k), value, target, put);
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -346,16 +409,21 @@ impl<'scope> Scope<'scope, '_> {
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
         {
-            return self.try_set_named(target, IndexText::new(i).as_str(), value);
+            return self.try_set_named_in(target, IndexText::new(i).as_str(), value, put);
         }
         match self.to_property_key(key)? {
-            PropertyKey::Symbol(k) => self.try_set_symbol(target, k, value),
-            PropertyKey::String(k) => self.try_set_named(target, k.name(), value),
+            PropertyKey::Symbol(k) => self.set_key_in(target, Key::Sym(k), value, target, put),
+            PropertyKey::String(k) => self.try_set_named_in(target, k.name(), value, put),
         }
     }
 
     pub fn set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<(), Error> {
-        if self.try_set_keyed(target, key, value)? {
+        self.set_keyed_in(target, key, value, Put { strict: true, ..Put::PLAIN })
+    }
+
+    #[inline]
+    fn set_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, put: Put) -> Result<(), Error> {
+        if self.try_set_keyed_in(target, key, value, put)? {
             Ok(())
         } else {
             let k = match key.kind() {
@@ -370,11 +438,26 @@ impl<'scope> Scope<'scope, '_> {
         if strict { self.set_named(target, key, value) } else { self.try_set_named(target, key, value).map(drop) }
     }
 
+    /// [`Self::put_named`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn put_named_safe(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, strict: bool) -> Result<(), Error> {
+        let put = Put { safe: true, strict };
+        if strict { self.set_named_in(target, key, value, put) } else { self.try_set_named_in(target, key, value, put).map(drop) }
+    }
+
     pub fn put_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, strict: bool) -> Result<(), Error> {
         if let Some(k) = Self::private_key(key) {
             return self.private_set(target, k, value);
         }
         if strict { self.set_keyed(target, key, value) } else { self.try_set_keyed(target, key, value).map(drop) }
+    }
+
+    /// [`Self::put_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn put_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, strict: bool) -> Result<(), Error> {
+        if let Some(k) = Self::private_key(key) {
+            return self.private_set(target, k, value);
+        }
+        let put = Put { safe: true, strict };
+        if strict { self.set_keyed_in(target, key, value, put) } else { self.try_set_keyed_in(target, key, value, put).map(drop) }
     }
 
     pub fn define(&mut self, o: JsObject<'scope>, key: &str, prop: Property<'scope>) -> Result<(), Error> {

@@ -470,19 +470,28 @@ impl<'scope> Scope<'scope, '_> {
         invoke.require_module(self, path, text)
     }
 
-    pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
-        let mark = self.handles.len();
+    /// Lets the code `f` calls be collected in, and whether it was: the caller has everything it goes on with among the
+    /// handles, and reads it there again when it was. A loop puts its values there once instead of holding them for each call.
+    #[inline]
+    pub fn safely<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
         let before = self.mc.generation();
-        self.handles.extend_from_slice(held);
         self.gc_safe.set(true);
         let r = f(self);
         self.gc_safe.set(false);
-        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
-        self.handles.truncate(mark);
         (r, self.mc.generation() != before)
     }
 
-    pub(crate) fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
+        let mark = self.handles.len();
+        self.handles.extend_from_slice(held);
+        let r = self.safely(f);
+        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
+        self.handles.truncate(mark);
+        r
+    }
+
+    /// [`Self::call`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         self.gc_safe.set(true);
         let invoke = self.invoke;
         invoke.call(self, callee, this, args)
@@ -563,5 +572,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn construct(&mut self, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.construct(self, callee, args, new_target)
+    }
+
+    /// [`Self::construct`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn construct_safe(&mut self, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.gc_safe.set(true);
+        self.construct(callee, args, new_target)
     }
 }

@@ -346,8 +346,8 @@ impl Executor<'_> {
                 let name = a.name_string(Self::name_at(loaded, k)).into();
                 st.regs[d] = a.super_get(st.regs[x], name, st.regs[d])?;
             }
-            Op::GetKeyed => st.regs[d] = a.get_keyed(st.regs[x], st.regs[y])?,
-            Op::SetKeyed | Op::SetKeyedSloppy => a.put_keyed(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?,
+            Op::GetKeyed => st.regs[d] = a.get_keyed_safe(st.regs[x], st.regs[y])?,
+            Op::SetKeyed | Op::SetKeyedSloppy => a.put_keyed_safe(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?,
             Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral | Op::DefineInLiteralNamed | Op::DefineKeyedNamed => {
                 Self::define_literal(a, st.regs[x], st.regs[y], st.regs[d], matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed))?;
             }
@@ -615,11 +615,13 @@ impl Executor<'_> {
             }
             Op::CallNamed => {
                 let (argc, win) = (usize::from(w.a()), y);
-                let receiver = st.regs[win + 1];
                 let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = Self::get_named(a, prepared.property_ic(f.insn), receiver, name)?;
+                let callee = Self::get_named(a, prepared.property_ic(f.insn), st.regs[win + 1], name)?;
                 st.regs[win] = callee;
-                Self::record_call(prepared, f.insn, callee);
+                // A getter can have been collected in, which moves the receiver and this code
+                let receiver = st.regs[win + 1];
+                // SAFETY: a running frame's code is alive, and stays where it is until the next collection
+                Self::record_call(unsafe { st.f().loaded.get() }.prepared(), f.insn, callee);
                 Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win))
             }
             Op::CallGlobal => {
@@ -761,12 +763,16 @@ impl Executor<'_> {
         }
     }
 
+    /// The caller uses nothing it had once this returns, but for what the registers hold: a setter can be collected in.
     pub(super) fn set_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
-        let Some(o) = obj.as_object() else { return a.put_named(obj, name, v, strict) };
+        let Some(o) = obj.as_object() else { return a.put_named_safe(obj, name, v, strict) };
         if !ic.set(a.mc, o, v, true) {
             let before = ic::Before::from(o);
-            a.put_named(obj, name, v, strict)?;
-            ic.fill_set(a.mc, o, name, before, true);
+            let generation = a.mc.generation();
+            a.put_named_safe(obj, name, v, strict)?;
+            if a.mc.generation() == generation {
+                ic.fill_set(a.mc, o, name, before, true);
+            }
         }
         Ok(())
     }
@@ -780,13 +786,17 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// The caller uses nothing it had once this returns, but for what the registers hold: a getter can be collected in.
     pub(super) fn get_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
+        let before = a.mc.generation();
         Ok(match obj.kind() {
             ValueKind::Object(ob) => match ic.get(ob) {
                 Some(v) => v,
                 None => {
-                    let v = a.get_named(obj, name)?;
-                    ic.fill_get(a.mc, ob, name);
+                    let v = a.get_named_safe(obj, name)?;
+                    if a.mc.generation() == before {
+                        ic.fill_get(a.mc, ob, name);
+                    }
                     v
                 }
             },
@@ -797,12 +807,14 @@ impl Executor<'_> {
             ValueKind::String(_) => match ic.string_value(a.context.string_proto) {
                 Some(v) => v,
                 None => {
-                    let v = a.get_named(obj, name)?;
-                    ic.fill_primitive(a.mc, a.context.string_proto, name);
+                    let v = a.get_named_safe(obj, name)?;
+                    if a.mc.generation() == before {
+                        ic.fill_primitive(a.mc, a.context.string_proto, name);
+                    }
                     v
                 }
             },
-            _ => a.get_named(obj, name)?,
+            _ => a.get_named_safe(obj, name)?,
         })
     }
 

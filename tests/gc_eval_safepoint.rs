@@ -1,5 +1,5 @@
 //! The `eval` built-in marks the code it runs GC-safe, so a collection may run inside it. That is sound only when every
-//! Rust frame beneath it keeps nothing across the call. Page JS can hand `eval` (or a bound `eval`) to a built-in that
+//! Rust frame beneath it keeps nothing across the call, or holds what it keeps. Page JS can hand `eval` (or a bound `eval`) to a built-in that
 //! keeps values in Rust locals while it calls back (sort, Reflect.apply, a JSON.parse reviver, replace, a getter read by
 //! JSON.stringify, proxy traps read by Object.keys). Each case here does that with no host native, under a small
 //! collection threshold, and checks every value the built-in kept.
