@@ -59,7 +59,7 @@ impl<'a> Layout<'a> {
         let lexical = v.kind != VariableDeclarationKind::Var;
         let names: Vec<&'a str> = ds.0.iter().map(|x| x.name).collect();
         for &n in &names {
-            self.declare(n, lexical, v.kind == VariableDeclarationKind::Const);
+            self.declare(n, lexical, !matches!(v.kind, VariableDeclarationKind::Var | VariableDeclarationKind::Let));
         }
         names
     }

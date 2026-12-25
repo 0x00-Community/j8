@@ -78,6 +78,7 @@ pub enum ObjectKind<'scope> {
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
+    DisposeStack(Box<crate::DisposeStack<'scope>>),
     /// Of `JSON.rawJSON`
     RawJson,
     Host(HostData<'scope>),
@@ -244,6 +245,7 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::Proxy(_) => "Proxy",
             ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjectKind::Date(_) => "Date",
+            ObjectKind::DisposeStack(_) => "DisposableStack",
             ObjectKind::Host(_) => "Host",
             ObjectKind::ModuleNamespace(_) => "Module",
             ObjectKind::WeakRef(_) => "WeakRef",

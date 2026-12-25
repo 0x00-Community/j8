@@ -23,6 +23,7 @@ mod charged;
 mod collections;
 mod date;
 mod dfa;
+mod dispose;
 mod error;
 mod function;
 mod global;
@@ -79,6 +80,7 @@ impl Intrinsics for Builtins {
         b.date();
         b.texts();
         b.weaks();
+        b.disposables();
         b.typed_arrays();
         b.reflect();
         b.shadow_realm();

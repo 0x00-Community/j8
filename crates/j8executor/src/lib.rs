@@ -2359,6 +2359,19 @@ impl Executor<'_> {
             }
             Runtime::ThrowSymbolAsyncIteratorInvalid => Err(a.throw(ErrorKind::Type, "Result of the Symbol.asyncIterator method is not an object")),
             Runtime::ThrowThrowMethodMissing => Err(a.throw(ErrorKind::Type, "The iterator does not provide a 'throw' method")),
+            Runtime::DisposeStack => Ok(a.dispose_stack(false).into()),
+            Runtime::DisposeAdd | Runtime::DisposeFailed | Runtime::DisposeNext => {
+                let Some(stack) = arg(0).as_object() else { unreachable!("the stack of a scope with `using`") };
+                match rt {
+                    Runtime::DisposeAdd => {
+                        let asynchronous = a.to_boolean(arg(2));
+                        a.add_disposable(stack, arg(1), asynchronous)?;
+                    }
+                    Runtime::DisposeFailed => a.dispose_failed(stack, arg(1)),
+                    _ => return Ok(a.dispose_next(stack)?.map_or(Value::Undefined, Value::from)),
+                }
+                Ok(Value::Undefined)
+            }
             Runtime::ThrowIteratorResultNotAnObject => {
                 let what = a.describe(arg(0));
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Iterator result {what} is not an object")))

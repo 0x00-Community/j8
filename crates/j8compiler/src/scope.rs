@@ -78,6 +78,31 @@ impl<'a> Named<'a> for Decl<'a> {
 #[derive(Default)]
 pub(crate) struct Decls<'a>(pub Names<'a, Decl<'a>>);
 
+/// How the resources of a scope with `using` are disposed of: with `await using` it awaits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Disposes {
+    Sync,
+    Async,
+}
+
+impl Disposes {
+    pub fn of(stmts: &[Statement<'_>]) -> Option<Self> {
+        let each = stmts.iter().filter_map(|s| match s {
+            Statement::VariableDeclaration(d) => Self::of_declaration(d),
+            _ => None,
+        });
+        each.reduce(|a, b| if a == Self::Async { a } else { b })
+    }
+
+    pub fn of_declaration(d: &VariableDeclaration<'_>) -> Option<Self> {
+        match d.kind {
+            VariableDeclarationKind::Using => Some(Self::Sync),
+            VariableDeclarationKind::AwaitUsing => Some(Self::Async),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> Decls<'a> {
     pub fn key(span: Span) -> Key {
         Key::from(span.start)
@@ -200,7 +225,9 @@ impl<'a> Decls<'a> {
         for s in stmts {
             match Self::unlabeled(s) {
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Let => self.declarators(d, DeclKind::Let),
-                Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Const => self.declarators(d, DeclKind::Const),
+                Statement::VariableDeclaration(d) if matches!(d.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing) => {
+                    self.declarators(d, DeclKind::Const)
+                }
                 Statement::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {
                         self.add(Self::ident(id, DeclKind::Function(f, None)));
@@ -368,8 +395,8 @@ impl<'a> Decls<'a> {
         if let Some(ForStatementInit::VariableDeclaration(v)) = init {
             match v.kind {
                 VariableDeclarationKind::Let => d.declarators(v, DeclKind::Let),
-                VariableDeclarationKind::Const => d.declarators(v, DeclKind::Const),
-                _ => {}
+                VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing => d.declarators(v, DeclKind::Const),
+                VariableDeclarationKind::Var => {}
             }
         }
         d
@@ -380,11 +407,16 @@ impl<'a> Decls<'a> {
         if let ForStatementLeft::VariableDeclaration(v) = left {
             match v.kind {
                 VariableDeclarationKind::Let => d.declarators(v, DeclKind::Let),
-                VariableDeclarationKind::Const => d.declarators(v, DeclKind::Const),
-                _ => {}
+                VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing => d.declarators(v, DeclKind::Const),
+                VariableDeclarationKind::Var => {}
             }
         }
         d
+    }
+
+    /// The same names, none of which can be read yet.
+    pub fn unready(self) -> Self {
+        Self(self.0.iter().map(|d| Decl { ready: Some(u32::MAX), ..*d }).collect())
     }
 
     pub fn catch_param(c: &'a CatchClause<'a>) -> Self {
@@ -1000,9 +1032,14 @@ impl<'a> Resolver<'a> {
     }
 
     fn statements(&mut self, stmts: &'a [Statement<'a>]) {
+        self.disposes(Disposes::of(stmts));
         for s in stmts {
             self.statement(s);
         }
+    }
+
+    fn disposes(&mut self, d: Option<Disposes>) {
+        self.suspend_count += u32::from(d == Some(Disposes::Async));
     }
 
     fn scoped(&mut self, d: &Decls<'a>, f: impl FnOnce(&mut Self)) {
@@ -1066,7 +1103,10 @@ impl<'a> Resolver<'a> {
             }
             Statement::ForStatement(f) => self.scoped(&Decls::for_init(f.init.as_ref()), |r| {
                 match &f.init {
-                    Some(ForStatementInit::VariableDeclaration(d)) => r.declaration(d),
+                    Some(ForStatementInit::VariableDeclaration(d)) => {
+                        r.disposes(Disposes::of_declaration(d));
+                        r.declaration(d);
+                    }
                     Some(init) => {
                         if let Some(e) = init.as_expression() {
                             r.expr(e);
@@ -1127,10 +1167,13 @@ impl<'a> Resolver<'a> {
     }
 
     fn for_each(&mut self, left: &'a ForStatementLeft<'a>, right: &'a Expression<'a>, body: &'a Statement<'a>) {
-        self.expr(right);
+        self.scoped(&Decls::for_head(left), |r| r.expr(right));
         self.scoped(&Decls::for_head(left), |r| {
             match left {
-                ForStatementLeft::VariableDeclaration(d) => r.declaration(d),
+                ForStatementLeft::VariableDeclaration(d) => {
+                    r.disposes(Disposes::of_declaration(d));
+                    r.declaration(d);
+                }
                 t => {
                     if let Some(t) = t.as_assignment_target() {
                         r.target(t);

@@ -20,7 +20,7 @@ mod stmt;
 
 use std::collections::{HashMap, HashSet};
 
-use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
+use j8bytecode::{CatchPrediction, Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Directive, Statement};
@@ -37,7 +37,7 @@ use crate::layout::{Layout, ModuleName};
 use crate::names::{Named, Names};
 use crate::nesting::Nesting;
 use crate::redeclare::Redeclarations;
-use crate::scope::{Decls, Key, Resolver};
+use crate::scope::{Decls, Disposes, Key, Resolver};
 
 /// Whether to keep what a debugger needs: statement positions and local names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -195,6 +195,8 @@ struct Frame<'a> {
     label: Option<&'a str>,
     completion: Option<Reg>,
     generator: Option<Reg>,
+    /// What the innermost scope with `using` has to dispose of
+    disposables: Option<Reg>,
     suspends: u32,
     resume_table: Option<JumpTable>,
     home: Option<&'static str>,
@@ -235,6 +237,7 @@ impl Frame<'_> {
             label: None,
             completion: None,
             generator: None,
+            disposables: None,
             suspends: 0,
             resume_table: None,
             home: None,
@@ -768,7 +771,58 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn statements(&mut self, stmts: &'a [Statement<'a>]) -> Result<(), Error> {
-        stmts.iter().try_for_each(|s| self.statement(s))
+        self.disposing(Disposes::of(stmts), |c| stmts.iter().try_for_each(|s| c.statement(s)))
+    }
+
+    /// Runs `body`, whose `using` declarations are of the scope at hand, and disposes of their values on every way out of it.
+    fn disposing(&mut self, how: Option<Disposes>, body: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let Some(how) = how else { return body(self) };
+        let stack = self.temp();
+        self.runtime_with(Runtime::DisposeStack, &[], stack);
+        let outer = self.frame().disposables.replace(stack);
+        let prediction = if how == Disposes::Async { CatchPrediction::AsyncAwait } else { CatchPrediction::Uncaught };
+        self.try_finally(prediction, body, |c, token| {
+            let promise = c.temp();
+            c.on_completion(token, COMPLETION_THROW, |c| {
+                c.runtime_with(Runtime::DisposeFailed, &[stack, token.offset(1)], promise);
+                Ok(())
+            })?;
+            if how == Disposes::Sync {
+                c.runtime_with(Runtime::DisposeNext, &[stack], promise);
+            } else {
+                let header = c.e().loop_header();
+                let mut end = Label::default();
+                c.runtime_with(Runtime::DisposeNext, &[stack], promise);
+                c.branch_if(Op::JumpIfUndefined, promise, &mut end);
+                c.try_catch(
+                    prediction,
+                    |c| {
+                        c.await_value(promise, promise);
+                        Ok(())
+                    },
+                    |c, reason| {
+                        c.runtime_with(Runtime::DisposeFailed, &[stack, reason], promise);
+                        Ok(())
+                    },
+                )?;
+                c.e().branch_back(Op::JumpLoop, 0, 0, header);
+                c.bind(&mut end);
+            }
+            c.release(promise);
+            Ok(())
+        })?;
+        self.frame().disposables = outer;
+        self.release(stack);
+        Ok(())
+    }
+
+    /// The value in `v` is of a `using` or `await using` declaration of the scope at hand.
+    fn add_disposable(&mut self, v: Reg, how: Disposes) {
+        let stack = self.frame().disposables.expect("in a scope that disposes");
+        let asynchronous = self.temp();
+        self.boolean(asynchronous, how == Disposes::Async);
+        self.runtime_with(Runtime::DisposeAdd, &[stack, v, asynchronous], asynchronous);
+        self.release(asynchronous);
     }
 }
 
