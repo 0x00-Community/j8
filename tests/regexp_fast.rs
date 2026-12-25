@@ -318,3 +318,18 @@ fn a_sticky_regex_as_deep_as_the_engine_takes_stays_where_it_stands() {
         eval(&script.replace("depth = n - 3", "depth = 1").replace("depth <= n", "depth <= 1").replace("[n > 10, takes(n + 1), seen.size, [...seen][0]].join(' ')", "'true false 1 ' + [...seen][0]"));
     assert_eq!(got, near, "as one that is not deep");
 }
+
+#[test]
+fn the_v_flag_reads_code_points_and_refuses_what_the_u_flag_refuses() {
+    let got = eval(
+        r"
+        const refused = (source) => { try { new RegExp(source, 'v'); return source; } catch (e) { return e.name; } };
+        [
+            /^.$/v.test('😀'), /^[😀]$/v.test('😀'), /^\u{1F600}$/v.test('😀'), '😀a'.replace(/./gv, 'x'), 'a😀b'.split(/(?:)/v).length, /^[^x]$/v.test('😀'),
+            /\u212a/iv.test('k'), /^[\w--\d]+$/v.test('ab_'), /^[[a-z]&&[aeiou]]+$/v.test('aeb'), /^\p{RGI_Emoji}$/v.test('👍🏽'),
+            refused('\\m'), refused('\\H'), refused('\\c'), refused('a{'), refused(']'), refused('\\1'), refused('(?=a)*'), refused('\\-'), refused('[\\-]').length,
+        ].join(' ')",
+    );
+    let errors = ["SyntaxError"; 8].join(" ");
+    assert_eq!(got, format!("true true true xx 3 true true true false true {errors} 4"));
+}
