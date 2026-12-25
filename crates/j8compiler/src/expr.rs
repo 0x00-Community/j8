@@ -1514,7 +1514,8 @@ impl<'a> Compiler<'a, '_> {
                         self.b().star(v);
                     }
                     self.b().ldar(v);
-                    self.b().define_keyed_own_in_literal(obj, key, 0);
+                    let named = p.computed && (p.method || Self::anonymous_function(&p.value));
+                    self.b().define_keyed_own_in_literal(obj, key, u8::from(named));
                     self.release(v);
                 }
             }

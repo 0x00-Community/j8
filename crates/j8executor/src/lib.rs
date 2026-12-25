@@ -2106,7 +2106,7 @@ impl Executor<'_> {
                     && o[2] & SET_FUNCTION_NAME != 0
                     && let Some(fo) = acc.as_object()
                 {
-                    a.set_function_name(fo, r!(1), None)?;
+                    a.name_anonymous(fo, r!(1), None)?;
                 }
                 if let Some(ob) = r!(0).as_object() {
                     a.define_keyed(ob, r!(1), Property::data(*acc))?;
@@ -2853,9 +2853,11 @@ impl Executor<'_> {
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
                     if let Some(g) = arg(2).as_object() {
+                        a.name_anonymous(g, arg(1), Some("get"))?;
                         a.define_accessor_keyed(o, arg(1), g, false, true)?;
                     }
                     if let Some(s) = arg(3).as_object() {
+                        a.name_anonymous(s, arg(1), Some("set"))?;
                         a.define_accessor_keyed(o, arg(1), s, true, true)?;
                     }
                 }

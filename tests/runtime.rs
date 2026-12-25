@@ -1503,3 +1503,35 @@ mod atomics_wait {
         });
     }
 }
+
+/// What `text` comes to, as a string.
+fn evaluated(text: &str) -> String {
+    let platform = DefaultPlatform::default();
+    let mut isolate = j8framework::Isolate::new(&platform, j8framework::CreateParams::default());
+    let executor = Executor::default();
+    let cx = isolate.create_context(&j8builtins::Builtins);
+    let value = executor.eval(&mut isolate, &cx, &j8framework::Source { text, file: "case.js" }).expect("it runs");
+    isolate.enter(&cx, &executor, |a| {
+        let value = a.local(&value);
+        String::from(&**a.to_string(value).expect("a string"))
+    })
+}
+
+/// As V8 has it, but for a class with a static method `name`, which has that method and no string.
+#[test]
+fn what_has_no_name_in_an_object_literal_gets_that_of_its_computed_key() {
+    let names = evaluated(
+        r"
+        var q = 'Ab', y = Symbol('s'), z = Symbol();
+        var accessor = (o, key, part) => Object.getOwnPropertyDescriptor(o, key)[part];
+        [
+          ({ [q]: class {} }).Ab, ({ [q]: function () {} }).Ab, ({ [q]: () => 1 }).Ab, ({ [q]: (class {}) }).Ab, ({ [q]: async () => 1 }).Ab,
+          ({ [q]() {} }).Ab, ({ async [q]() {} }).Ab, ({ *[q]() {} }).Ab, ({ [y]() {} })[y], ({ [y]: () => 1 })[y], ({ [z]: class {} })[z], ({ [1 + 1]: () => 1 })[2],
+          accessor({ get [q]() { return 1 } }, q, 'get'), accessor({ set [q](v) {} }, q, 'set'), accessor({ get [y]() { return 1 } }, y, 'get'), accessor({ get ''() { return 1 } }, '', 'get'),
+          ({ [q]: class { static name = 5 } }).Ab, ({ [q]: class { static get name() { return 'own' } } }).Ab, ({ [q]: class { static ['na' + 'me'] = 'k' } }).Ab, ({ [q]: class { static name = '' } }).Ab,
+          ({ [q]: class Own {} }).Ab, ({ [q]: function own() {} }).Ab, ({ [q]: (0, () => 1) }).Ab, ({ ['Ab']: () => 1 }).Ab, ({ ['Ab']: class { static name = 6 } }).Ab,
+          (class { static [q] = class { static name = 7 } }).Ab, (class { static [q] = () => 1 }).Ab,
+        ].map((f) => f.name).join('|') + typeof ({ [q]: class { static name() {} } }).Ab.name",
+    );
+    assert_eq!(names, "Ab|Ab|Ab|Ab|Ab|Ab|Ab|Ab|[s]|[s]||2|get Ab|set Ab|get [s]|get |5|own|k||Own|own||Ab|6|7|Abfunction");
+}
