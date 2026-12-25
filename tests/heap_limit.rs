@@ -298,3 +298,16 @@ fn garbage_inside_a_callback_is_collected_before_the_limit_stops_it() {
         }
     });
 }
+
+#[test]
+fn large_garbage_is_collected_before_the_limit_stops_it() {
+    for jit in [false, true] {
+        for length in [200, 1000, 2000, 3000, 100_000] {
+            limited(jit, None, |js| {
+                let made = (300 << 20) / (length * 8);
+                let r = run(js, &format!("let last; for (let i = 0; i < {made}; i++) last = new Array({length}).fill(i)"), ScriptKind::Module);
+                assert!(r.is_ok(), "length {length} jit {jit}: {:?}", r.err());
+            });
+        }
+    }
+}

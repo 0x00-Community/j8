@@ -1721,8 +1721,12 @@ impl Executor<'_> {
         let codes: Box<[Code]> = states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)).collect();
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
-        let full = a.stop.take_full_collect() | a.heap_limit_pending();
-        let collected = if full {
+        let full = a.stop.take_full_collect();
+        let collected = if a.heap_limit_pending() {
+            // The limit judges what is used after this: blocks kept for the next round would count against it
+            unsafe { a.mc.shrink_here() };
+            true
+        } else if full {
             unsafe { a.mc.collect_full_here() };
             true
         } else {

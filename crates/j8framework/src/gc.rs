@@ -108,6 +108,13 @@ impl<'scope> Mutation<'scope> {
         self.generation.set(self.generation.get() + 1);
     }
 
+    /// A full collection that gives every block it empties back, so that what the heap still uses is what is alive. An ordinary one keeps as
+    /// many empty blocks as the last round took, for the next round to fill.
+    pub unsafe fn shrink_here(&self) {
+        unsafe { (*self.m.as_ptr()).shrink() };
+        self.generation.set(self.generation.get() + 1);
+    }
+
     pub unsafe fn collect_here(&self) -> bool {
         let collected = unsafe { (*self.m.as_ptr()).collect_if_needed() };
         if collected {
