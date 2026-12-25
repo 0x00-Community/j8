@@ -319,6 +319,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.mc.alloc(WasmTag { canon, js: WordSlot::new(0) })
     }
 
+    /// As [`WasmStore::host_tag`]; None when there is no room for its type.
+    pub fn try_host_tag(&self, ty: &WasmFuncType) -> Option<ScopeLocal<'scope, WasmTag<'scope>>> {
+        let canon = match &self.limits {
+            Some(limits) => self.types.0.borrow_mut().func_within(ty, self.mc, limits)?,
+            None => self.func_type_id(ty),
+        };
+        Some(self.mc.alloc(WasmTag { canon, js: WordSlot::new(0) }))
+    }
+
     pub fn export(instance: &WasmInstance<'scope>, name: &str) -> Option<WasmExtern<'scope>> {
         let e = instance.module.module.export(name)?;
         let i = e.index as usize;
@@ -449,12 +458,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         if imports.len() != module.imports.len() {
             return Err(WasmInstantiateError::Link(WasmLinkError::MissingImport));
         }
-        let ids = self.types.0.borrow_mut().canonicalize(module);
-        if let Some(limits) = &self.limits
-            && !self.types.0.borrow_mut().hold(self.mc, limits)
-        {
-            return Err(self.no_room());
-        }
+        let ids = match &self.limits {
+            Some(limits) => self.types.0.borrow_mut().canonicalize_within(module, self.mc, limits),
+            None => Some(self.types.0.borrow_mut().canonicalize(module)),
+        };
+        let ids = ids.ok_or_else(|| self.no_room())?;
         for (imp, &ext) in module.imports.iter().zip(imports) {
             self.link(&imp.kind, ext, &ids).map_err(WasmInstantiateError::Link)?;
         }

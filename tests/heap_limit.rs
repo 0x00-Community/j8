@@ -548,10 +548,18 @@ fn types_and_instances_count() {
         let without = left(js);
         assert!(with > without + 200_000 * 40, "{with} and {without}");
     });
-    limited_wasm(false, None, |js| {
-        let r = run(js, &format!("(() => {{ {distinct} for (let i = 0; i < 4000; i++) new WebAssembly.Module(distinct(i)) }})()"), ScriptKind::Classic);
-        assert!(r.is_err(), "the types of modules that are gone stay, up to the limit");
-    });
+    for tried in
+        ["new WebAssembly.Module(distinct(i))", "WebAssembly.validate(distinct(i))", "new WebAssembly.Tag({ parameters: Array.from({ length: 1000 }, (_, k) => i >> k % 13 & 1 ? 'i32' : 'i64') })"]
+    {
+        limited_wasm(false, None, |js| {
+            let text = format!(
+                "{distinct} globalThis.refused = 0; for (let i = 0; i < 8000 && refused < 20; i++) {{ try {{ {tried} }} catch (e) {{ if (!(e instanceof RangeError)) throw e; refused++ }} }} if (refused < 20) throw 'none refused'"
+            );
+            let r = run(js, &text, ScriptKind::Classic);
+            assert!(matches!(r, Ok(()) | Err(Error::Terminated)), "{tried}: {:?}", r.err());
+            assert!(js.heap_used() < 2 * LIMIT + LIMIT / 4, "{tried}: the types of what is gone stay, up to the limit: {}", js.heap_used());
+        });
+    }
 }
 
 /// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: one that would take the heap past twice the limit is refused.

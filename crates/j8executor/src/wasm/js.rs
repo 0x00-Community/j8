@@ -17,7 +17,7 @@ use num_traits::ToPrimitive;
 
 use super::entity::{Held, Ptr};
 use super::gc::{WasmObject, Word};
-use super::types::Hierarchy;
+use super::types::{Hierarchy, Types};
 use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
 
 type Tier = Arc<dyn WasmTier + Send + Sync>;
@@ -661,9 +661,18 @@ impl Js {
         Ok(o)
     }
 
-    fn check(realm: Realm<'_>, module: &WasmModule, options: &Options) -> Result<(), String> {
-        let mut types = realm.types.get().0.borrow_mut();
-        let ids = types.canonicalize(module);
+    /// What is wrong with the imports `options` provide for; throws where there is no room for the module's types.
+    fn check<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule, options: &Options) -> Result<Result<(), String>, Error> {
+        let ids = Self::canonicalize(a, realm, module)?;
+        Ok(Self::check_imports(&mut realm.types.get().0.borrow_mut(), &ids, module, options))
+    }
+
+    fn canonicalize<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule) -> Result<Vec<u32>, Error> {
+        let ids = realm.types.get().0.borrow_mut().canonicalize_within(module, a.mc, &a.limits());
+        ids.ok_or_else(|| Self::out_of_memory(a, "no memory for the module's types"))
+    }
+
+    fn check_imports(types: &mut Types, ids: &[u32], module: &WasmModule, options: &Options) -> Result<(), String> {
         let array = types.char_array();
         let externref = WasmValType::Ref(WasmRefType { nullable: true, heap: WasmHeapType::Extern });
         let string = WasmValType::Ref(WasmRefType { nullable: false, heap: WasmHeapType::Extern });
@@ -686,10 +695,7 @@ impl Js {
 
     fn compile_bytes<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
         let module = WasmModule::compile_wasm(bytes).map_err(|e: WasmError| Self::error(a, realm, ERROR_COMPILE, &e.message))?;
-        Self::check(realm, &module, &options).map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
-        if !realm.types.get().0.borrow_mut().hold(a.mc, &a.limits()) {
-            return Err(Self::out_of_memory(a, "no memory for the module's types"));
-        }
+        Self::check(a, realm, &module, &options)?.map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
         Ok(Compiled { code: Self::counted(a, Arc::new(module))?, options })
     }
 
@@ -701,7 +707,8 @@ impl Js {
     fn validate<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let bytes = Self::bytes(a, Self::arg(args, 0))?;
         let options = Self::options(a, Self::arg(args, 1))?;
-        Ok(WasmModule::compile_wasm(&bytes).is_ok_and(|m| Self::check(realm, &m, &options).is_ok()).into())
+        let Ok(module) = WasmModule::compile_wasm(&bytes) else { return Ok(false.into()) };
+        Ok(Self::check(a, realm, &module, &options)?.is_ok().into())
     }
 
     fn settle<'scope>(a: &mut Scope<'scope, '_>, r: Result<Value<'scope>, Error>) -> Result<Value<'scope>, Error> {
@@ -858,7 +865,7 @@ impl Js {
         if imports != Value::Undefined && imports.as_object().is_none() {
             return Err(a.throw(ErrorKind::Type, "imports argument must be an object"));
         }
-        let ids = realm.types.get().0.borrow_mut().canonicalize(module);
+        let ids = Self::canonicalize(a, realm, module)?;
         let canon = |i: u32| ids[i as usize];
         let mut out = Vec::with_capacity(module.imports.len());
         for imp in &module.imports {
@@ -1594,8 +1601,9 @@ impl Js {
         let tag = {
             let mut host = None;
             let store = Self::store(a, realm, &mut host);
-            store.host_tag(&WasmFuncType { params: params.into(), results: Box::new([]) })
+            store.try_host_tag(&WasmFuncType { params: params.into(), results: Box::new([]) })
         };
+        let Some(tag) = tag else { return Err(Self::out_of_memory(a, "no memory for the tag's type")) };
         let o = Self::create(a, realm, Kind::Tag, Ptr::of(tag), None, &[])?;
         tag.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())

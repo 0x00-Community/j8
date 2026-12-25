@@ -73,6 +73,11 @@ pub struct TypeInfo {
     pub layout: Arc<Layout>,
 }
 
+const COUNTED_STEP: usize = 4096;
+
+/// Whether there is room for so many bytes of types; what the heap counts of them is in the charge.
+type Room<'a> = &'a mut dyn FnMut(&mut Option<Charge>, usize) -> bool;
+
 #[derive(Default)]
 pub struct Types {
     list: Vec<TypeInfo>,
@@ -87,37 +92,66 @@ impl Types {
         &self.list[id as usize]
     }
 
-    /// Count in the heap what was added since the last time: a type stays as long as its realm. False when `limits` has no room for it.
-    pub fn hold(&mut self, mc: &Mutation<'_>, limits: &Limits<'_>) -> bool {
-        limits.hold_up_to(&mut self.held, mc, self.size)
+    pub fn canonicalize(&mut self, module: &WasmModule) -> Vec<u32> {
+        self.ids(module, &mut |_, _| true).unwrap_or_else(|| unreachable!("nothing refuses a type"))
     }
 
-    pub fn canonicalize(&mut self, module: &WasmModule) -> Vec<u32> {
+    /// As [`Types::canonicalize`], where the heap counts what is new, since a type stays as long as its realm. None when `limits` has no room for a type, which
+    /// is not added.
+    pub fn canonicalize_within(&mut self, module: &WasmModule, mc: &Mutation<'_>, limits: &Limits<'_>) -> Option<Vec<u32>> {
+        self.ids(module, &mut Self::counting(mc, limits))
+    }
+
+    fn counting<'a>(mc: &'a Mutation<'_>, limits: &'a Limits<'_>) -> impl FnMut(&mut Option<Charge>, usize) -> bool + 'a {
+        |held, size| limits.hold_up_to(held, mc, size.next_multiple_of(COUNTED_STEP))
+    }
+
+    fn ids(&mut self, module: &WasmModule, room: Room<'_>) -> Option<Vec<u32>> {
         let mut ids: Vec<u32> = Vec::with_capacity(module.types.len());
         let mut start = 0u32;
         for &n in &module.groups {
             let end = start + n;
             let key: Box<[WasmSubType]> = module.types[start as usize..end as usize].iter().map(|t| t.map(&|i| if (start..end).contains(&i) { REC | (i - start) } else { ids[i as usize] })).collect();
-            let base = self.group(key);
+            let base = self.group(key, room)?;
             ids.extend(base..base + n);
             start = end;
         }
-        ids
+        Some(ids)
     }
 
     pub fn char_array(&mut self) -> u32 {
         let field = WasmFieldType { storage: WasmStorageType::I16, mutable: true };
-        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite: WasmCompositeType::Array(field) }]))
+        self.alone(WasmCompositeType::Array(field), &mut |_, _| true).unwrap_or_else(|| unreachable!("nothing refuses a type"))
     }
 
     pub fn func(&mut self, ty: &WasmFuncType) -> u32 {
-        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite: WasmCompositeType::Func(ty.clone()) }]))
+        self.alone(WasmCompositeType::Func(ty.clone()), &mut |_, _| true).unwrap_or_else(|| unreachable!("nothing refuses a type"))
     }
 
-    fn group(&mut self, key: Box<[WasmSubType]>) -> u32 {
+    /// As [`Types::func`], counted as [`Types::canonicalize_within`] has it.
+    pub fn func_within(&mut self, ty: &WasmFuncType, mc: &Mutation<'_>, limits: &Limits<'_>) -> Option<u32> {
+        self.alone(WasmCompositeType::Func(ty.clone()), &mut Self::counting(mc, limits))
+    }
+
+    fn alone(&mut self, composite: WasmCompositeType, room: Room<'_>) -> Option<u32> {
+        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite }]), room)
+    }
+
+    /// About how many bytes `list` and `groups` take for one more type.
+    fn cost(t: &WasmSubType) -> usize {
+        let fields = if let WasmCompositeType::Struct(fields) = &t.composite { fields.len() } else { 1 };
+        2 * t.size() + size_of::<TypeInfo>() + size_of::<Layout>() + fields * size_of::<Field>()
+    }
+
+    fn group(&mut self, key: Box<[WasmSubType]>, room: Room<'_>) -> Option<u32> {
         if let Some(&base) = self.groups.get(&key) {
-            return base;
+            return Some(base);
         }
+        let size = self.size + key.iter().map(Self::cost).sum::<usize>();
+        if !room(&mut self.held, size) {
+            return None;
+        }
+        self.size = size;
         let base = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
         for t in &key {
             let sub = t.map(&|i| if i & REC == 0 { i } else { base + (i & !REC) });
@@ -126,11 +160,10 @@ impl Types {
                 WasmCompositeType::Array(f) => core::iter::once(&f.storage).collect(),
                 WasmCompositeType::Func(_) => Layout::default(),
             };
-            self.size += t.size() + sub.size() + size_of::<TypeInfo>() + size_of::<Layout>() + size_of_val(&*layout.fields);
             self.list.push(TypeInfo { sub, layout: Arc::new(layout) });
         }
         self.groups.insert(key, base);
-        base
+        Some(base)
     }
 
     pub fn sub(&self, a: u32, b: u32) -> bool {
