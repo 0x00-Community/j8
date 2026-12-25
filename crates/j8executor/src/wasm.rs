@@ -23,7 +23,7 @@ use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static,
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
-pub use js::WebAssembly;
+pub use js::{WasmModuleHandle, WebAssembly};
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -171,6 +171,8 @@ pub struct Context<'scope> {
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
     /// The constructors of `Intl`: the first slot of each is its prototype.
     pub services: Cow<'scope, Vec<JsObject<'scope>>>,
+    /// What the interfaces of `WebAssembly` share in this realm, once they are installed.
+    pub web_assembly: Cow<'scope, Option<JsObject<'scope>>>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
     pub host: Cow<'scope, Option<JsObject<'scope>>>,
     /// The embedder's word (`Scope::realm_host`).
@@ -372,6 +374,7 @@ impl<'scope> Context<'scope> {
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             builtin_nexts: Cow::new(mc, [None, None]),
             services: Cow::new(mc, Vec::new()),
+            web_assembly: Cow::new(mc, None),
             host: Cow::new(mc, None),
             host_word: AtomicU64::new(0),
             indexed_cache: AtomicU64::new(0),
