@@ -38,6 +38,7 @@ mod reflect;
 mod regexp;
 mod shadow_realm;
 mod string;
+mod task;
 mod text;
 mod typed;
 mod weak;
