@@ -60,6 +60,17 @@ fn receive(js: &EventLoop<'_>, handle: &WasmModuleHandle) {
 }
 
 #[test]
+fn handles_tell_a_module_from_another_and_how_large_it_is() {
+    with_js(false, &WebAssembly::from(Builtins), |js| {
+        let made = format!("globalThis.bytes = new Uint8Array({:?}); globalThis.module = new WebAssembly.Module(bytes)", bytes());
+        let first = handle(js, &made).expect("a module");
+        let (same, other) = (handle(js, "module").expect("a module"), handle(js, "new WebAssembly.Module(bytes)").expect("a module"));
+        assert!(first.address() == same.address() && first.address() != other.address());
+        assert!(first.size() > bytes().len(), "{}", first.size());
+    });
+}
+
+#[test]
 fn a_module_goes_to_other_threads_and_outlives_where_it_was_compiled() {
     for jit in [false, true] {
         let handle = with_js(jit, &WebAssembly::from(Builtins), |js| {

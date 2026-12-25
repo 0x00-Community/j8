@@ -147,6 +147,11 @@ impl<'x> Limits<'x> {
         self.external.bytes()
     }
 
+    /// What the heap's objects keep outside it (see [`Limits::hold`]), part of what the heap uses but not of what [`GcScope::used`] or its stats say.
+    pub fn held_memory(&self) -> usize {
+        self.external.held()
+    }
+
     fn used(&self, gc: &GcScope<'_>) -> usize {
         gc.used().saturating_add(self.outside())
     }

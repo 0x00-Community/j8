@@ -511,6 +511,26 @@ fn wasm_arrays_and_tables_count() {
     }
 }
 
+/// A compiled module counts until nothing uses it, so making them over and over does not take memory without end.
+#[test]
+fn compiled_modules_count() {
+    let functions = "(func (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)) (i32.mul (i32.const 3)))".repeat(20_000);
+    let module = wasm(&format!("(module {functions})"));
+    limited_wasm(false, None, |js| {
+        assert!(run(js, &format!("globalThis.bytes = {module};"), ScriptKind::Classic).is_ok());
+        assert!(run(js, "globalThis.made = new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok());
+        let with = left(js);
+        assert!(run(js, "globalThis.made = null;", ScriptKind::Classic).is_ok());
+        let without = left(js);
+        assert!(with > without + 20_000 * 100, "{with} and {without}");
+        assert!(run(js, "for (let i = 0; i < 40; i++) new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok(), "dropped ones are collected");
+        assert!(left(js) < without + 20_000 * 50);
+        let r = run(js, "(() => { const kept = []; for (let i = 0; i < 1000; i++) kept.push(new WebAssembly.Module(bytes)) })()", ScriptKind::Classic);
+        assert!(r.is_err(), "kept ones meet the limit");
+        assert!(left(js) < LIMIT / 2, "{}", js.heap_used());
+    });
+}
+
 /// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: one that would take the heap past twice the limit is refused.
 #[test]
 fn large_garbage_made_in_one_long_wasm_call_is_refused() {

@@ -315,7 +315,25 @@ pub struct WasmModule {
     pub customs: Vec<WasmCustom>,
 }
 
+impl WasmFunction {
+    fn size(&self) -> usize {
+        let tables: usize = self.tables.iter().map(|t| size_of_val(&**t) + size_of_val(t)).sum();
+        size_of::<Self>() + self.code.len() + size_of_val(&*self.bits) + tables + size_of_val(&*self.handlers)
+    }
+}
+
 impl WasmModule {
+    /// About how many bytes it takes in memory.
+    pub fn size(&self) -> usize {
+        let code: usize = self.functions.iter().chain(&self.inits).map(WasmFunction::size).sum();
+        let imports: usize = self.imports.iter().map(|i| size_of_val(i) + i.module.len() + i.name.len()).sum();
+        let exports: usize = self.exports.iter().map(|e| size_of_val(e) + e.name.len()).sum();
+        let elements: usize = self.elements.iter().map(|e| size_of_val(e) + size_of_val(&*e.items)).sum();
+        let data: usize = self.data.iter().map(|d| size_of_val(d) + d.bytes.len()).sum();
+        let customs: usize = self.customs.iter().map(|c| size_of_val(c) + c.name.len() + c.bytes.len()).sum();
+        code + imports + exports + elements + data + customs
+    }
+
     pub fn imported(&self, kind: WasmExternKind) -> impl Iterator<Item = &WasmImport> {
         self.imports.iter().filter(move |i| WasmExternKind::from(&i.kind) == kind)
     }

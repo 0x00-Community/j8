@@ -15,7 +15,7 @@ use j8framework::{
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use super::entity::Ptr;
+use super::entity::{Held, Ptr};
 use super::gc::{WasmObject, Word};
 use super::types::Hierarchy;
 use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
@@ -140,8 +140,18 @@ impl WasmModuleHandle {
     /// installed without [`WebAssembly`].
     pub fn module<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<JsObject<'scope>, Error> {
         let realm = a.context.web_assembly.get().and_then(Realm::of).ok_or_else(|| a.throw(ErrorKind::Type, "this realm has no WebAssembly"))?;
-        let code = Arc::new(WasmCompiled::from(Arc::clone(&self.module)));
+        let code = Js::counted(a, Arc::clone(&self.module))?;
         Ok(Js::module_object(a, realm, Compiled { code, options: self.options.clone() }))
+    }
+
+    /// About how many bytes the module takes in memory, which all its handles share.
+    pub fn size(&self) -> usize {
+        self.module.size()
+    }
+
+    /// Where the module is in memory: the same for all handles of one compilation, and no other's while one of them is there.
+    pub fn address(&self) -> usize {
+        Arc::as_ptr(&self.module).addr()
     }
 }
 
@@ -677,7 +687,12 @@ impl Js {
     fn compile_bytes<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
         let module = WasmModule::compile_wasm(bytes).map_err(|e: WasmError| Self::error(a, realm, ERROR_COMPILE, &e.message))?;
         Self::check(realm, &module, &options).map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
-        Ok(Compiled { code: Arc::new(WasmCompiled::from(module)), options })
+        Ok(Compiled { code: Self::counted(a, Arc::new(module))?, options })
+    }
+
+    fn counted(a: &Scope<'_, '_>, module: Arc<WasmModule>) -> Result<Arc<WasmCompiled>, Error> {
+        let held = Held::of(a.mc, Some(&a.limits()), module.size()).ok_or_else(|| Self::out_of_memory(a, "no memory for the module"))?;
+        Ok(Arc::new(WasmCompiled::counted(module, held)))
     }
 
     fn validate<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -813,8 +828,11 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "customSections requires a section name"));
         }
         let name = a.to_string(Self::arg(args, 1))?.units().to_vec();
-        let items: Vec<Value<'scope>> =
-            m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())).map(|c| Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false)).into()).collect();
+        let mut items: Vec<Value<'scope>> = Vec::new();
+        for c in m.code.module.customs.iter().filter(|c| c.name.encode_utf16().eq(name.iter().copied())) {
+            let charge = a.charge_buffer(c.bytes.len())?;
+            items.push(Self::buffer(a, BufferData::new(c.bytes.to_vec().into(), None, false).charged(charge)).into());
+        }
         Ok(a.array_from_slice(&items).into())
     }
 

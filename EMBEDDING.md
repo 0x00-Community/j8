@@ -525,9 +525,10 @@ gone past the limit, not before:
   is needed than was granted, and told when a collection leaves the room mostly unused (`wanted` is less than `held`),
   when the limit or the callback goes and when the isolate is dropped, so isolates can share a budget. The limit is
   then the GC heap's alone.
-- WebAssembly arrays, structures and tables keep their fields outside the GC heap. From 128 bytes on they are part of
-  `heap_used()`, whether or not buffers have room of their own. One that would take the heap past twice the limit is
-  refused: a `RuntimeError` for an object, a `RangeError` for a table, -1 from `table.grow`.
+- WebAssembly arrays, structures and tables keep their fields outside the GC heap, and a compiled module its code. From
+  128 bytes on they are part of `heap_used()` (`Limits::held_memory` is their share), whether or not buffers have room
+  of their own. One that would take the heap past twice the limit is
+  refused: a `RuntimeError` for an object, a `RangeError` for a table or a module, -1 from `table.grow`.
 - A wasm call cannot be collected under (its frames hold values the collector does not see), so while one runs the
   limit is judged at twice its value at the guest's checks (5.7), as for compiled code that called JS through a helper.
 - A host charges its own memory the same way: `scope.limits().charge(mc, bytes)` returns a `j8framework::Charge` that
@@ -660,6 +661,7 @@ a browser):
 ```rust,ignore
 let handle = j8::executor::WasmModuleHandle::of(value);        // None unless it is a module itself. Send + Sync
 let module = handle.module(a)?;                                // there: a module of the running realm, nothing compiled again
+let (bytes, key) = (handle.size(), handle.address());          // for a host that counts what it queues
 ```
 
 ## 9. Sharing objects across processes (Linux, feature `crossheap`)

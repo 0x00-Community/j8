@@ -80,6 +80,8 @@ pub struct WasmCompiled {
     inits: Box<[OnceBox<Arc<Code>>]>,
     entries: Box<[AtomicU64]>,
     imports: u32,
+    #[expect(dead_code, reason = "only dropped along with the module")]
+    charge: Option<Charge>,
 }
 
 impl From<WasmModule> for WasmCompiled {
@@ -91,15 +93,20 @@ impl From<WasmModule> for WasmCompiled {
 /// The bytecode is shared. What is made from it when it runs is not: machine code belongs to the tier that made it.
 impl From<Arc<WasmModule>> for WasmCompiled {
     fn from(module: Arc<WasmModule>) -> Self {
-        let code = module.functions.iter().map(|_| OnceBox::default()).collect();
-        let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
-        let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
-        let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
-        Self { module, code, inits, entries, imports }
+        Self::counted(module, Held(None))
     }
 }
 
 impl WasmCompiled {
+    /// The module in memory that `held` counts.
+    pub(super) fn counted(module: Arc<WasmModule>, held: Held) -> Self {
+        let code = module.functions.iter().map(|_| OnceBox::default()).collect();
+        let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
+        let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
+        let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
+        Self { module, code, inits, entries, imports, charge: held.0 }
+    }
+
     fn memory64(&self) -> Option<bool> {
         let imported = self.module.imports.iter().find_map(|i| if let j8bytecode::WasmImportKind::Memory(m) = i.kind { Some(m) } else { None });
         imported.or_else(|| self.module.memories.first().copied()).map(|m| m.memory64)
