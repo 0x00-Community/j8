@@ -818,7 +818,7 @@ impl Executor<'_> {
     /// Defines `v` under `key` in what a literal or a class makes; `named`: `v`, a function, takes its name from it.
     pub(crate) fn define_literal<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
         if named && let Some(f) = v.as_object() {
-            a.set_function_name(f, key, None)?;
+            a.name_anonymous(f, key, None)?;
         }
         if let Some(o) = target.as_object() {
             a.define_keyed(o, key, Property::data(v))?;
