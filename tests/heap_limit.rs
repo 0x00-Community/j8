@@ -378,30 +378,28 @@ fn grow_in_wasm(pages: u32, keep: bool) -> String {
     }
 }
 
-#[test]
-fn wasm_memory_grown_from_js_counts() {
+/// Grows a memory to what the limit leaves; the refusal is the script's to handle, and the isolate goes on.
+fn wasm_memory_stops_at_the_limit(text: &str, refused: fn(&Result<(), Error>) -> bool) {
     for jit in [false, true] {
         let calls = Arc::new(Mutex::new(Vec::new()));
         limited_wasm(jit, Some(recording(&calls)), |js| {
-            let r = run(js, &grow_from_js(true), ScriptKind::Module);
-            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+            let r = run(js, text, ScriptKind::Module);
+            assert!(refused(&r), "jit {jit}: {:?}", r.as_ref().err());
             assert!((LIMIT / 8 * 7..=LIMIT).contains(&js.external_memory()), "jit {jit}: the memory grew up to the limit and no further: {}", js.external_memory());
+            assert!(run(js, "globalThis.after = 1", ScriptKind::Classic).is_ok(), "jit {jit}: the isolate goes on");
         });
         assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)), "jit {jit}: the callback heard of it");
     }
 }
 
 #[test]
+fn wasm_memory_grown_from_js_counts() {
+    wasm_memory_stops_at_the_limit(&grow_from_js(true), |r| matches!(r, Err(Error::Exception)));
+}
+
+#[test]
 fn wasm_memory_grown_in_wasm_counts() {
-    for jit in [false, true] {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        limited_wasm(jit, Some(recording(&calls)), |js| {
-            let r = run(js, &grow_in_wasm(8192, true), ScriptKind::Module);
-            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
-            assert!((LIMIT / 8 * 7..=LIMIT).contains(&js.external_memory()), "jit {jit}: the memory grew up to the limit and no further: {}", js.external_memory());
-        });
-        assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)), "jit {jit}: the callback heard of it");
-    }
+    wasm_memory_stops_at_the_limit(&grow_in_wasm(8192, true), Result::is_ok);
 }
 
 #[test]
@@ -409,8 +407,7 @@ fn wasm_memory_left_behind_is_collected() {
     for jit in [false, true] {
         for text in [grow_from_js(false), grow_in_wasm(8192, false)] {
             limited_wasm(jit, None, |js| {
-                let r = run(js, &text, ScriptKind::Module);
-                assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+                let _refused = run(js, &text, ScriptKind::Module);
                 assert!(run(js, "globalThis.after = new Array(1000).fill(1).length", ScriptKind::Classic).is_ok(), "jit {jit}: the loop stays usable");
                 assert_eq!(js.external_memory(), 0, "jit {jit}: the memory left behind is collected");
             });

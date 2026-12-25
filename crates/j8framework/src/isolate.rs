@@ -80,10 +80,19 @@ const COLLECT_FRACTION: usize = 2;
 
 pub type HeapLimitCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
 
+/// Grants memory outside the heap (buffers, WebAssembly memories) room of its own: called with the room held and the room wanted, returns the room
+/// there is from now on. Wanting less than is held gives the rest back.
+pub type HeapRoomCallback<'p> = Box<dyn FnMut(usize, usize) -> usize + Send + 'p>;
+
+/// Room kept past what is in use after a collection, so that a few new buffers do not ask the host again at once.
+const ROOM_KEPT: usize = 8 << 20;
+
 pub(crate) struct HeapLimit<'p> {
     current: Cell<usize>,
     initial: usize,
     callback: RefCell<Option<HeapLimitCallback<'p>>>,
+    rooms: RefCell<Option<HeapRoomCallback<'p>>>,
+    room: Cell<usize>,
     collected_at: Cell<usize>,
     pending: Cell<bool>,
 }
@@ -107,6 +116,44 @@ impl HeapLimit<'_> {
     pub(crate) fn current(&self) -> usize {
         self.current.get()
     }
+
+    fn ask(&self, want: usize) -> bool {
+        let mut rooms = self.rooms.borrow_mut();
+        let Some(ask) = rooms.as_mut() else { return false };
+        self.room.set(ask(self.room.get(), want));
+        self.room.get() >= want
+    }
+
+    pub(crate) fn settle(&self, external: usize) {
+        let keep = external.saturating_add(external / 2).saturating_add(ROOM_KEPT);
+        if self.room.get() > keep.saturating_mul(2) {
+            self.ask(keep);
+        }
+    }
+
+    fn give_back(&self) {
+        if self.room.get() > 0 {
+            self.ask(0);
+        }
+        self.room.set(0);
+    }
+}
+
+impl<'p> HeapLimit<'p> {
+    fn set_rooms(&self, rooms: Option<HeapRoomCallback<'p>>, external: usize) -> Option<HeapRoomCallback<'p>> {
+        self.give_back();
+        let before = self.rooms.replace(rooms);
+        if external > 0 {
+            self.ask(external);
+        }
+        before
+    }
+}
+
+impl Drop for HeapLimit<'_> {
+    fn drop(&mut self) {
+        self.give_back();
+    }
 }
 
 impl crate::limits::Judge for HeapLimit<'_> {
@@ -120,6 +167,14 @@ impl crate::limits::Judge for HeapLimit<'_> {
 
     fn exceeded(&self, used: usize) -> bool {
         HeapLimit::exceeded(self, used)
+    }
+
+    fn has_rooms(&self) -> bool {
+        self.rooms.borrow().is_some()
+    }
+
+    fn grants(&self, want: usize) -> bool {
+        want <= self.room.get() || self.ask(want)
     }
 }
 
@@ -135,6 +190,7 @@ pub struct Isolate<'p> {
     parked: core::cell::RefCell<Parked<'p>>,
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
+    heap_rooms: Option<HeapRoomCallback<'p>>,
     external: Arc<ExternalMemory>,
     stack_size: usize,
     allow_atomics_wait: bool,
@@ -164,6 +220,7 @@ impl<'p> Isolate<'p> {
             parked: core::cell::RefCell::default(),
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
+            heap_rooms: None,
             external: Arc::default(),
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
@@ -295,8 +352,15 @@ impl<'p> Isolate<'p> {
             self.generation += 1;
             self.shares.settle(&mut self.heap);
         }
-        if self.heap.collect_if_needed() {
+        if self.external.idle_collection_due() {
+            self.collect();
+        } else if self.heap.collect_if_needed() {
             self.generation += 1;
+        }
+        let stats = self.heap.stats();
+        self.external.collected(stats.collections - stats.young_collections, false);
+        if let Some(limit) = &self.heap_limit {
+            limit.settle(self.external.bytes());
         }
         self.rearm_heap_limit();
     }
@@ -309,15 +373,57 @@ impl<'p> Isolate<'p> {
         self.external.bytes()
     }
 
+    /// What outside the heap takes the heap's room: nothing once it has room of its own.
+    fn shared_external(&self) -> usize {
+        if self.heap_limit.as_ref().is_some_and(crate::limits::Judge::has_rooms) { 0 } else { self.external_memory() }
+    }
+
     fn limited_used(&self) -> usize {
-        self.heap_used().saturating_add(self.external_memory())
+        self.heap_used().saturating_add(self.shared_external())
+    }
+
+    /// Give buffers and WebAssembly memories room of their own beside the heap limit, granted by `rooms` from a budget the host keeps: the limit is then the
+    /// heap's alone, and what `rooms` refuses fails with a `RangeError` (`memory.grow` with -1) instead of ending the isolate. It holds while there is a
+    /// heap limit, and is kept when the limit changes.
+    pub fn set_heap_room(&mut self, rooms: Option<HeapRoomCallback<'p>>) {
+        match &self.heap_limit {
+            Some(limit) => {
+                limit.set_rooms(rooms, self.external.bytes());
+            }
+            None => self.heap_rooms = rooms,
+        }
+        if let Some(current) = self.heap_limit.as_ref().map(HeapLimit::current) {
+            self.heap.set_limit(Some(current.saturating_sub(self.shared_external())));
+        }
     }
 
     pub fn set_heap_limit(&mut self, limit: Option<NonZeroUsize>, callback: Option<HeapLimitCallback<'p>>, interrupt: impl Fn() + Send + Sync + 'p) {
+        let rooms = match self.heap_limit.take() {
+            Some(before) => before.set_rooms(None, 0),
+            None => self.heap_rooms.take(),
+        };
+        match limit {
+            Some(l) => {
+                let limit = HeapLimit {
+                    current: Cell::new(l.get()),
+                    initial: l.get(),
+                    callback: RefCell::new(callback),
+                    rooms: RefCell::default(),
+                    room: Cell::new(0),
+                    collected_at: Cell::new(0),
+                    pending: Cell::new(false),
+                };
+                limit.set_rooms(rooms, self.external.bytes());
+                self.heap_limit = Some(limit);
+            }
+            None => self.heap_rooms = rooms,
+        }
         let used = self.limited_used();
-        self.heap_limit = limit.map(|l| HeapLimit { current: Cell::new(l.get()), initial: l.get(), callback: RefCell::new(callback), collected_at: Cell::new(used), pending: Cell::new(false) });
+        if let Some(limit) = &self.heap_limit {
+            limit.collected_at.set(used);
+        }
         self.heap.on_limit(interrupt);
-        self.heap.set_limit(limit.map(|l| l.get().saturating_sub(self.external_memory())));
+        self.heap.set_limit(limit.map(|l| l.get().saturating_sub(self.shared_external())));
     }
 
     fn rearm_heap_limit(&mut self) {
@@ -330,7 +436,7 @@ impl<'p> Isolate<'p> {
                 limit.collected_at.set(used);
             }
         }
-        self.heap.set_limit(Some(current.saturating_sub(self.external_memory())));
+        self.heap.set_limit(Some(current.saturating_sub(self.shared_external())));
     }
 
     pub fn collect(&mut self) {

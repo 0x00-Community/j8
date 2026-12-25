@@ -53,9 +53,13 @@ impl Buffers {
         if len > MAX_BYTES || max.is_some_and(|m| m > MAX_BYTES) {
             return Err(a.throw(ErrorKind::Range, "Array buffer allocation failed"));
         }
-        let bytes =
-            if shared { j8framework::SharedMemory::new(len, max).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?.into() } else { Backing::from(alloc::vec![0; len]) };
-        let data = BufferData::new(bytes, max, shared);
+        let charge = a.charge_buffer(len)?;
+        let data = if shared {
+            let memory = j8framework::SharedMemory::charged(len, max, charge).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
+            BufferData::new(memory.into(), max, true)
+        } else {
+            BufferData::new(alloc::vec![0; len].into(), max, false).charged(charge)
+        };
         Ok(Self::buffer_object(a, proto, data))
     }
 
@@ -179,7 +183,14 @@ impl Buffers {
         };
         let n = a.to_index(args.at(0))?;
         let resized = match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes_mut().map(|bytes| n <= max && !(shared && n < bytes.len()) && bytes.resize(n)),
+            ObjectKind::ArrayBuffer(b) => b.bytes().map(Backing::len).map(|before| {
+                if n > max || (shared && n < before) {
+                    return false;
+                }
+                // shared memory counts what it was made with, wherever it goes: the buffer that grows it counts the rest
+                let counted = if shared { b.charge_mut().as_ref().map_or(0, j8framework::Charge::bytes) + n - before } else { n };
+                a.recharge_buffer(b.charge_mut(), counted) && b.bytes_mut().is_some_and(|bytes| bytes.resize(n))
+            }),
             _ => None,
         };
         match resized {
@@ -288,8 +299,9 @@ impl Buffers {
         if last > src.len() {
             return Err(a.throw(ErrorKind::Range, "ArrayBuffer shrank below the end of the slice"));
         }
+        let charge = a.charge_buffer(last.saturating_sub(first))?;
         let bytes = src.get(first..last).unwrap_or_default().to_vec();
-        Ok(Self::buffer_object(a, a.context.array_buffer_proto, BufferData::new_immutable(bytes)).into())
+        Ok(Self::buffer_object(a, a.context.array_buffer_proto, BufferData::new_immutable(bytes).charged(charge)).into())
     }
 
     fn transfer_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], mode: Transfer) -> Result<Value<'scope>, Error> {
@@ -310,6 +322,7 @@ impl Buffers {
             return Err(a.throw(ErrorKind::Range, "Invalid ArrayBuffer transfer length"));
         }
         let data = if mode == Transfer::Immutable {
+            let charge = a.charge_buffer(new_len)?;
             let mut bytes = alloc::vec::Vec::new();
             bytes.try_reserve_exact(new_len).map_err(|_| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
             bytes.resize(new_len, 0);
@@ -319,15 +332,26 @@ impl Buffers {
                 bytes[..copy].copy_from_slice(&src[..copy]);
             }
             Self::take_bytes(a, o);
-            BufferData::new_immutable(bytes)
+            BufferData::new_immutable(bytes).charged(charge)
         } else {
+            let charge = match &mut o.borrow_mut(a.mc).kind {
+                ObjectKind::ArrayBuffer(b) => {
+                    let mut charge = b.charge_mut().take();
+                    if !a.recharge_buffer(&mut charge, new_len) {
+                        *b.charge_mut() = charge;
+                        return Err(a.throw(ErrorKind::Range, "Array buffer allocation failed"));
+                    }
+                    charge
+                }
+                _ => unreachable!("checked ArrayBuffer"),
+            };
             let mut bytes = Self::take_bytes(a, o).expect("checked attached mutable buffer");
             if !bytes.resize(new_len) {
                 let mut v = bytes.into_vec();
                 v.resize(new_len, 0);
                 bytes = v.into();
             }
-            BufferData::new(bytes, max, false)
+            BufferData::new(bytes, max, false).charged(charge)
         };
         Ok(Self::buffer_object(a, a.context.array_buffer_proto, data).into())
     }

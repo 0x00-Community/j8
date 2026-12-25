@@ -1762,6 +1762,7 @@ impl Executor<'_> {
         }
         a.context = a.mc.fetch(&context);
         drop(codes);
+        a.settle_external();
         a.recheck_heap_limit();
         collected
     }

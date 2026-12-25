@@ -822,15 +822,26 @@ pub struct BufferData {
     pub shared: bool,
     immutable: bool,
     wasm_memory: bool,
+    charge: Option<crate::Charge>,
 }
 
 impl BufferData {
     pub fn new(bytes: Backing, max: Option<usize>, shared: bool) -> Self {
-        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false }
+        Self { bytes: Some(bytes), max, shared, immutable: false, wasm_memory: false, charge: None }
     }
 
     pub fn new_immutable(bytes: Vec<u8>) -> Self {
-        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false }
+        Self { bytes: Some(bytes.into()), max: None, shared: false, immutable: true, wasm_memory: false, charge: None }
+    }
+
+    #[must_use]
+    pub fn charged(self, charge: Option<crate::Charge>) -> Self {
+        Self { charge, ..self }
+    }
+
+    /// What the bytes are counted as, to change along with them (see [`crate::Scope::recharge_buffer`]).
+    pub fn charge_mut(&mut self) -> &mut Option<crate::Charge> {
+        &mut self.charge
     }
 
     pub fn for_wasm_memory(bytes: Backing) -> Self {
@@ -854,7 +865,11 @@ impl BufferData {
     }
 
     pub fn detach(&mut self) -> Option<Backing> {
-        if self.is_detachable() { self.bytes.take() } else { None }
+        if !self.is_detachable() {
+            return None;
+        }
+        self.charge = None;
+        self.bytes.take()
     }
 
     pub fn detach_wasm_memory(&mut self) {

@@ -139,11 +139,10 @@ Untrusted modules run within these limits (`tests/wasm_memory.rs`):
   chain of (tail) calls as it stops a JS `for (;;) {}`: with `Error::Terminated`, which no handler catches
   (`tests/terminate.rs`).
 - **Heap limit.** A memory's bytes count against the isolate's heap limit (`EventLoop::set_heap_limit`) together with
-  the GC heap, whether the memory is created or grown from JS or by `memory.grow`. A memory that alone would be
-  larger than the limit, or that would take the total past twice the limit, asks the limit callback first; if the
-  callback does not raise the limit, the allocation fails and the isolate is terminated, as it is when the GC heap goes
-  over. Below that the total is judged like the GC heap: garbage memories are collected first, and inside a wasm
-  call, where nothing can be collected, the limit is held at twice its value (`tests/heap_limit.rs`).
+  the GC heap and buffers, or against room of their own (`EventLoop::set_heap_room`), whether the memory is created or
+  grown from JS or by `memory.grow`. What would go past it fails as when the allocator has none, after the limit
+  callback was asked, and the isolate goes on. Garbage made inside a wasm call cannot be collected before it returns,
+  so there the limit is held at twice its value (`tests/heap_limit.rs`, `tests/buffer_memory.rs`).
 
 ## ✍️ Conventions
 

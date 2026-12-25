@@ -133,8 +133,9 @@ the first one past the limit calls the hook, and the event loop's hook queues an
 but called after the limit is passed): JS goes on under it and is terminated over it, where V8 would crash out of
 memory. An interrupt served while no JS runs does nothing. At each safe point the isolate runs a full collection once the
 heap has grown by half the limit since the last one, then arms the limit again: garbage from earlier tasks does not
-count, and a heap whose live data stays large is not collected every turn. Memory outside the GC heap (`ArrayBuffer`
-bytes) is not counted.
+count, and a heap whose live data stays large is not collected every turn. The bytes of
+buffers and WebAssembly memories count too (`limits.rs`: a `Charge` lives with the bytes), unless
+`EventLoop::set_heap_room` gives them room of their own; what does not fit is refused with a `RangeError`.
 
 ## Other parts
 

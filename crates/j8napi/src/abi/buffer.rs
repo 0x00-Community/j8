@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use core::ffi::c_void;
 
-use j8framework::{Backing, BufferData, CodeKind, ElementKind, External, JsObject, ObjectData, ObjectKind, ScopeGlobal, Value, ValueBrand, ViewData};
+use j8framework::{Backing, BufferData, Charge, CodeKind, ElementKind, External, JsObject, ObjectData, ObjectKind, ScopeGlobal, Value, ValueBrand, ViewData};
 
 use crate::convert::Ffi;
 use crate::{Env, Finalize, Handle, Status, TypedArrayType, napi};
@@ -12,8 +12,16 @@ pub struct Deferred<'e> {
 }
 
 impl Env<'_> {
-    fn array_buffer<'scope>(a: &j8framework::Scope<'scope, '_>, bytes: Backing) -> JsObject<'scope> {
-        let data = BufferData::new(bytes, None, false);
+    /// Counts the bytes of a buffer the add-on asks for, before they are taken.
+    pub(super) fn charge(&self, a: &j8framework::Scope<'_, '_>, bytes: usize) -> Result<Option<Charge>, Status> {
+        a.charge_buffer(bytes).map_err(|e| {
+            self.throw(e);
+            Status::PendingException
+        })
+    }
+
+    fn array_buffer<'scope>(a: &j8framework::Scope<'scope, '_>, bytes: Backing, charge: Option<Charge>) -> JsObject<'scope> {
+        let data = BufferData::new(bytes, None, false).charged(charge);
         ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc)
     }
 
@@ -60,16 +68,17 @@ impl Env<'_> {
 napi! {
     fn napi_create_arraybuffer(env, byte_length: usize, data: *mut *mut c_void, result: *mut Handle) {
         let a = env.scope()?;
+        let charge = env.charge(a, byte_length)?;
         let mut bytes = alloc::vec![0u8; byte_length];
         Ffi::put_opt(data, bytes.as_mut_ptr().cast());
-        env.out(result, Env::array_buffer(a, bytes.into()).into())
+        env.out(result, Env::array_buffer(a, bytes.into(), charge).into())
     }
 
     fn napi_create_external_arraybuffer(env, external_data: *mut c_void, byte_length: usize, finalize_cb: Finalize, finalize_hint: *mut c_void, result: *mut Handle) {
         let a = env.scope()?;
         let owner = Box::new(env.finalizer(finalize_cb, external_data, finalize_hint));
         let e = unsafe { External::from_raw(external_data.cast(), byte_length, owner) };
-        env.out(result, Env::array_buffer(a, e.into()).into())
+        env.out(result, Env::array_buffer(a, e.into(), None).into())
     }
 
     fn napi_get_arraybuffer_info(env, arraybuffer: Handle, data: *mut *mut c_void, byte_length: *mut usize) {

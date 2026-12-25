@@ -39,6 +39,9 @@ impl Backing {
     pub fn resize(&mut self, len: usize) -> bool {
         match self {
             Self::Owned(v) => {
+                if v.try_reserve_exact(len.saturating_sub(v.len())).is_err() {
+                    return false;
+                }
                 v.resize(len, 0);
                 true
             }
@@ -170,6 +173,8 @@ pub struct SharedMemory {
     len: AtomicUsize,
     cap: usize,
     max: Option<usize>,
+    #[expect(dead_code, reason = "only dropped along with the memory")]
+    charge: Option<crate::Charge>,
     waiters: OnceLock<Arc<waiters::WaitQueues>>,
 }
 
@@ -179,6 +184,11 @@ unsafe impl Sync for SharedMemory {}
 
 impl SharedMemory {
     pub fn new(len: usize, max: Option<usize>) -> Option<Arc<Self>> {
+        Self::charged(len, max, None)
+    }
+
+    /// As [`SharedMemory::new`], counted as `charge` until the last buffer on any thread lets go of it.
+    pub fn charged(len: usize, max: Option<usize>, charge: Option<crate::Charge>) -> Option<Arc<Self>> {
         let cap = max.unwrap_or(len).max(len);
         let ptr = if cap == 0 {
             NonNull::<u64>::dangling().cast()
@@ -186,7 +196,7 @@ impl SharedMemory {
             let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
             NonNull::new(unsafe { alloc_zeroed(layout) })?
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceLock::new() }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, charge, waiters: OnceLock::new() }))
     }
 
     pub fn len(&self) -> usize {

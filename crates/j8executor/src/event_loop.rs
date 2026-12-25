@@ -17,8 +17,8 @@ use j8lockfree::{AtomicRefCell, Fifo, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
 use j8framework::{
-    AsyncJob, ContextBrand, CreateParams, Error, ErrorKind, HeapLimitCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source, TimerRequest,
-    Value, ValueBrand,
+    AsyncJob, ContextBrand, CreateParams, Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source,
+    TimerRequest, Value, ValueBrand,
 };
 
 use crate::interrupt::Interrupts;
@@ -985,6 +985,10 @@ impl<'p> EventLoop<'p> {
             };
             unsafe { l.js.state() }.isolate.set_heap_limit(limit, callback, interrupt);
         });
+    }
+
+    pub fn set_heap_room(&self, rooms: Option<HeapRoomCallback<'p>>) {
+        self.set.call(&self.bell, move |l| unsafe { l.js.state() }.isolate.set_heap_room(rooms));
     }
 
     pub fn heap_used(&self) -> usize {

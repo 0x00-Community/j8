@@ -46,7 +46,7 @@ pub use gc::{
 };
 pub use handle::{ContextBrand, ValueBrand};
 pub(crate) use isolate::HeapLimit;
-pub use isolate::{CreateParams, HeapLimitCallback, Isolate, Parked};
+pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Parked};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 pub use isolate::{ErasedBrand, Shares};
 pub use j8macros::heap;

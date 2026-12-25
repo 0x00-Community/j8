@@ -512,19 +512,26 @@ gone past the limit, not before:
   request is served at the next check (the next back edge, call or return) instead of up to 1024 instructions later,
   as JIT helpers already do: one call can allocate far more than 1024 instructions of JS.
 - Besides the GC heap, the isolate's external memory counts: `heap_used() + external_memory()` is what the limit is
-  held against. WebAssembly memories are charged to it as they are created and grown, and released when the collector
-  frees them. A memory that alone would be larger than the limit, or that would take the total past twice the limit,
-  asks the callback at once and is refused when the limit stays below it: `new WebAssembly.Memory` and `grow()` fail,
-  `memory.grow` returns -1, instantiation fails, and the isolate is terminated as it would be over the limit. Below
-  that, a memory is admitted and the total is judged like the GC heap's, so memories left as garbage are collected
-  before they stop anything.
+  held against. The bytes of buffers (from 256 bytes on; those an add-on or `j8::Bytes` makes too, not those of another
+  owner such as `napi_create_external_arraybuffer`) and WebAssembly memories are charged to it as they are made and
+  grown, and released when the collector frees them. What would go past the limit is refused with an error the script
+  can catch, and the isolate goes on: `new ArrayBuffer`, `resize`, `new WebAssembly.Memory`, `grow()` and
+  instantiation throw a `RangeError`, `memory.grow` returns -1. A memory asks the limit callback first, a buffer does
+  not. A refusal asks for a full collection, and so does a lot taken since the last one, so what was dropped seldom
+  makes the next one fail; straight-line code and compiled code that called JS through a helper have no safe point
+  where it could run.
+- `EventLoop::set_heap_room(callback)` gives buffers and memories room of their own instead, so that a page with a
+  small limit can hold a large picture. `callback` is `Box<dyn FnMut(held, wanted) -> granted>`: it is asked when more
+  is needed than was granted, and told when a collection leaves the room mostly unused (`wanted` is less than `held`),
+  when the limit or the callback goes and when the isolate is dropped, so isolates can share a budget. The limit is
+  then the GC heap's alone.
 - A wasm call cannot be collected under (its frames hold values the collector does not see), so while one runs the
   limit is judged at twice its value at the guest's checks (5.7), as for compiled code that called JS through a helper.
 - A host charges its own memory the same way: `scope.limits().charge(mc, bytes)` returns a `j8framework::Charge` that
   keeps the bytes counted until it is dropped, or `None` when the limit refuses them; `Limits::grow(&mut charge, mc,
   bytes)` grows it under the same rule and `Charge::resize` changes it unchecked.
-- Other memory objects own outside the GC heap does not count: `ArrayBuffer` bytes, host objects' `Vec`s. Within one
-  task garbage counts, because j8 collects only at safe points.
+- Other memory objects own outside the GC heap does not count: host objects' `Vec`s, buffers of another owner. Within
+  one task garbage counts, because j8 collects only at safe points.
 - The limit needs an event loop: it is enforced by interrupts. `Isolate::set_heap_limit` is the piece the event loop
   builds on; an isolate run without one only collects at safe points.
 

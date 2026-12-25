@@ -13,7 +13,9 @@ impl<'scope> IntoJs<'scope> for ArrayBuffer {
         let max = self.0.shared().and_then(|s| s.max());
         let shared = self.0.shared().is_some();
         let proto = if shared { a.context.shared_array_buffer_proto } else { a.context.array_buffer_proto };
-        let data = BufferData::new(self.0, max, shared);
+        // shared memory is counted where it was made, and bytes of another owner are that owner's
+        let charge = if matches!(self.0, Backing::Owned(_)) { a.charge_buffer(self.0.len())? } else { None };
+        let data = BufferData::new(self.0, max, shared).charged(charge);
         Ok(ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into())
     }
 }

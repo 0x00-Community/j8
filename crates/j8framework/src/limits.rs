@@ -1,15 +1,52 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::{GcScope, Mutation, Scope, Termination};
+use crate::{Error, ErrorKind, GcScope, Mutation, Scope, Termination};
 
-#[derive(Debug, Default)]
-pub struct ExternalMemory(AtomicUsize);
+/// How much more memory objects may take outside the heap after a full collection before another one is due.
+const COLLECT_STEP: usize = 64 << 20;
+/// Smaller buffers are not counted: the object that owns one takes about as much of the heap.
+const SMALLEST_COUNTED: usize = 256;
+
+#[derive(Debug)]
+pub struct ExternalMemory {
+    bytes: AtomicUsize,
+    /// taken since the last full collection, whatever was given back meanwhile
+    taken: AtomicUsize,
+    due: AtomicUsize,
+    full_collections: AtomicU64,
+    /// the last full collection ran inside a script, whose registers may have held what is garbage once it ends
+    in_script: AtomicBool,
+}
+
+impl Default for ExternalMemory {
+    fn default() -> Self {
+        Self { bytes: AtomicUsize::new(0), taken: AtomicUsize::new(0), due: AtomicUsize::new(COLLECT_STEP), full_collections: AtomicU64::new(0), in_script: AtomicBool::new(false) }
+    }
+}
 
 impl ExternalMemory {
     pub fn bytes(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn collection_due(&self) -> bool {
+        self.taken.load(Ordering::Relaxed) >= self.due.load(Ordering::Relaxed)
+    }
+
+    /// As [`ExternalMemory::collection_due`], between tasks.
+    pub(crate) fn idle_collection_due(&self) -> bool {
+        self.collection_due() || (self.in_script.load(Ordering::Relaxed) && self.bytes() >= COLLECT_STEP)
+    }
+
+    /// Only a full collection frees all that nothing holds, so only one moves the point where the next is due.
+    pub(crate) fn collected(&self, full_collections: u64, in_script: bool) {
+        if self.full_collections.swap(full_collections, Ordering::Relaxed) != full_collections {
+            self.in_script.store(in_script, Ordering::Relaxed);
+            self.taken.store(0, Ordering::Relaxed);
+            self.due.store(COLLECT_STEP.max(self.bytes() / 2), Ordering::Relaxed);
+        }
     }
 }
 
@@ -26,9 +63,10 @@ impl Charge {
 
     pub fn resize(&mut self, bytes: usize) {
         if bytes > self.bytes {
-            self.account.0.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+            self.account.bytes.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+            self.account.taken.fetch_add(bytes - self.bytes, Ordering::Relaxed);
         } else {
-            self.account.0.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            self.account.bytes.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
         }
         self.bytes = bytes;
     }
@@ -36,7 +74,7 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.account.0.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.account.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -46,6 +84,12 @@ pub(crate) trait Judge {
     fn pending(&self) -> &Cell<bool>;
 
     fn exceeded(&self, used: usize) -> bool;
+
+    /// Whether memory outside the heap has room of its own, so that the limit is the heap's alone.
+    fn has_rooms(&self) -> bool;
+
+    /// Whether the host grants room for `want` bytes outside the heap.
+    fn grants(&self, want: usize) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -69,11 +113,16 @@ impl<'x> Limits<'x> {
     }
 
     fn used(&self, gc: &GcScope<'_>) -> usize {
-        gc.used().saturating_add(self.external.bytes())
+        gc.used().saturating_add(self.shared_bytes())
     }
 
     fn arm(&self, gc: &GcScope<'_>, limit: usize) {
-        gc.set_limit(Some(limit.saturating_sub(self.external.bytes())));
+        gc.set_limit(Some(limit.saturating_sub(self.shared_bytes())));
+    }
+
+    /// The memory outside the heap that takes the heap's room.
+    fn shared_bytes(&self) -> usize {
+        if self.heap.is_some_and(Judge::has_rooms) { 0 } else { self.external.bytes() }
     }
 
     #[must_use]
@@ -82,20 +131,43 @@ impl<'x> Limits<'x> {
         self.grow(&mut charge, mc, bytes).then_some(charge)
     }
 
+    /// Change `charge` to `bytes`. False, and nothing changed, when that takes more than there is: past the room the host grants, or without one past the
+    /// limit, which the callback may raise.
     #[must_use]
     pub fn grow(&self, charge: &mut Charge, mc: &Mutation<'_>, bytes: usize) -> bool {
+        self.grow_unless(charge, mc, bytes, |limit, used| limit.exceeded(used))
+    }
+
+    /// As [`Limits::grow`], but a buffer does not raise the limit.
+    fn grow_buffer(&self, charge: &mut Charge, mc: &Mutation<'_>, bytes: usize) -> bool {
+        self.grow_unless(charge, mc, bytes, |limit, used| used > limit.current())
+    }
+
+    fn grow_unless(&self, charge: &mut Charge, mc: &Mutation<'_>, bytes: usize, over: impl FnOnce(&dyn Judge, usize) -> bool) -> bool {
         debug_assert!(Arc::ptr_eq(&charge.account, self.external), "a charge grows on the isolate it was made on");
         let gc = mc.gc_scope();
-        if let Some(limit) = self.heap {
-            let used = self.used(gc).saturating_add(bytes.saturating_sub(charge.bytes));
-            if (bytes > limit.current() && limit.exceeded(bytes)) || (used > limit.current().saturating_mul(2) && limit.exceeded(used)) {
-                self.stop.request();
+        let more = bytes.saturating_sub(charge.bytes);
+        if more > 0
+            && let Some(limit) = self.heap
+        {
+            let refused = if limit.has_rooms() { !limit.grants(self.external.bytes().saturating_add(more)) } else { over(limit, self.used(gc).saturating_add(more)) };
+            if refused {
+                // what is garbage by now is gone when it is asked for again
+                self.stop.request_full_collect();
                 return false;
             }
         }
         charge.resize(bytes);
+        if self.external.collection_due() || self.could_fill_the_limit(gc) {
+            self.stop.request_full_collect();
+        }
         self.check(gc);
         true
+    }
+
+    /// Whether what was taken since the last full collection could fill what the limit leaves: then the next refusal may be for garbage.
+    fn could_fill_the_limit(&self, gc: &GcScope<'_>) -> bool {
+        self.heap.is_some_and(|limit| !limit.has_rooms() && self.external.taken.load(Ordering::Relaxed) >= limit.current().saturating_sub(self.used(gc)))
     }
 
     #[must_use]
@@ -150,5 +222,34 @@ impl<'x> Limits<'x> {
 impl<'x> Scope<'_, 'x> {
     pub fn limits(&self) -> Limits<'x> {
         Limits::new(self.stop, self.heap_limit.map(|l| l as &'x (dyn Judge + 'x)), self.external)
+    }
+
+    /// Count the bytes a buffer is about to own, or refuse them with a `RangeError`. The buffer keeps the charge: dropping it gives the bytes back.
+    pub fn charge_buffer(&self, bytes: usize) -> Result<Option<Charge>, Error> {
+        let mut charge = None;
+        if self.recharge_buffer(&mut charge, bytes) { Ok(charge) } else { Err(self.throw(ErrorKind::Range, "Array buffer allocation failed")) }
+    }
+
+    /// Change what a buffer is charged to `bytes`. False, and nothing changed, when they are refused.
+    pub fn recharge_buffer(&self, charge: &mut Option<Charge>, bytes: usize) -> bool {
+        if let Some(charge) = charge {
+            return self.limits().grow_buffer(charge, self.mc, bytes);
+        }
+        if bytes < SMALLEST_COUNTED {
+            return true;
+        }
+        let mut made = Charge { account: Arc::clone(self.external), bytes: 0 };
+        let granted = self.limits().grow_buffer(&mut made, self.mc, bytes);
+        *charge = granted.then_some(made);
+        granted
+    }
+
+    /// After a collection: when the next is due for what buffers take, and room they no longer need goes back to the host.
+    pub fn settle_external(&self) {
+        let stats = self.mc.gc_scope().stats();
+        self.external.collected(stats.collections - stats.young_collections, true);
+        if let Some(limit) = self.heap_limit {
+            limit.settle(self.external.bytes());
+        }
     }
 }

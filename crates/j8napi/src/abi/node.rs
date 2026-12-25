@@ -24,10 +24,14 @@ impl<T> Raw<T> {
 }
 
 impl Env<'_> {
-    fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing) -> j8framework::JsObject<'scope> {
+    fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing, charge: Option<j8framework::Charge>) -> j8framework::JsObject<'scope> {
         let len = bytes.len();
-        let buffer =
-            ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        let buffer = ObjectData {
+            kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false).charged(charge))),
+            proto: Some(a.context.array_buffer_proto),
+            ..ObjectData::default()
+        }
+        .alloc(a.mc);
         let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
         let view = ViewData { buffer, offset: 0, length: Some(len) };
         ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc)
@@ -246,23 +250,26 @@ impl Tsfn {
 napi! {
     fn napi_create_buffer(env, size: usize, data: *mut *mut c_void, result: *mut Handle) {
         let a = env.scope()?;
+        let charge = env.charge(a, size)?;
         let mut bytes = alloc::vec![0u8; size];
         Ffi::put_opt(data, bytes.as_mut_ptr().cast());
-        env.out(result, Env::uint8_array(a, bytes.into()).into())
+        env.out(result, Env::uint8_array(a, bytes.into(), charge).into())
     }
 
     fn napi_create_buffer_copy(env, length: usize, data: *const c_void, result_data: *mut *mut c_void, result: *mut Handle) {
         let a = env.scope()?;
-        let mut bytes = Ffi::slice(data.cast::<u8>(), length)?.to_vec();
+        let source = Ffi::slice(data.cast::<u8>(), length)?;
+        let charge = env.charge(a, length)?;
+        let mut bytes = source.to_vec();
         Ffi::put_opt(result_data, bytes.as_mut_ptr().cast());
-        env.out(result, Env::uint8_array(a, bytes.into()).into())
+        env.out(result, Env::uint8_array(a, bytes.into(), charge).into())
     }
 
     fn napi_create_external_buffer(env, length: usize, data: *mut c_void, finalize_cb: Finalize, finalize_hint: *mut c_void, result: *mut Handle) {
         let a = env.scope()?;
         let owner = Box::new(env.finalizer(finalize_cb, data, finalize_hint));
         let e = unsafe { External::from_raw(data.cast(), length, owner) };
-        env.out(result, Env::uint8_array(a, e.into()).into())
+        env.out(result, Env::uint8_array(a, e.into(), None).into())
     }
 
     fn node_api_create_buffer_from_arraybuffer(env, arraybuffer: Handle, byte_offset: usize, byte_length: usize, result: *mut Handle) {
