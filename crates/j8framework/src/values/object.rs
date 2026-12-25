@@ -78,6 +78,8 @@ pub enum ObjectKind<'scope> {
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
+    /// Of `JSON.rawJSON`
+    RawJson,
     Host(HostData<'scope>),
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
     WeakRef(crate::WeakTarget<'scope>),
@@ -235,7 +237,7 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::RawJson | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",

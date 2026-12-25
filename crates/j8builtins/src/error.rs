@@ -47,6 +47,10 @@ impl Errors {
         Ok(a.error_text(this)?.into())
     }
 
+    fn is_error<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(args.at(0).as_object().is_some_and(|o| matches!(o.borrow().kind, ObjectKind::Error(_))).into())
+    }
+
     fn capture_stack_trace<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let target = args.at(0);
         let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, "Invalid argument")) };
@@ -98,6 +102,7 @@ impl Installer<'_, '_> {
             };
             match base {
                 None => {
+                    self.method(ctor, "isError", Errors::is_error, 1);
                     self.method(ctor, "captureStackTrace", Errors::capture_stack_trace, 2);
                     ctor.define(self.mc, "stackTraceLimit", Property::data(Value::from(STACK_TRACE_LIMIT)));
                     base = Some(ctor);

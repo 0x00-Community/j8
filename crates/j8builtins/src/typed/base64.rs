@@ -210,10 +210,14 @@ pub(super) fn from_base64<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, a
     let tail = Tail::option(a, options)?;
     let mut bytes = Vec::new();
     decode(input.as_str().as_bytes(), alphabet, tail, usize::MAX, &mut bytes).map_err(|()| a.throw(ErrorKind::Syntax, "Invalid base64 input"))?;
+    array_of(a, &bytes)
+}
+
+fn array_of<'scope>(a: &mut Scope<'scope, '_>, bytes: &[u8]) -> Result<Value<'scope>, Error> {
     let kind = ElementKind::Uint8;
     let result = Typed::create(a, kind, a.context.typed_protos[Typed::index_of_kind(kind)], bytes.len())?;
     let (_, view) = Scope::typed_array(result).expect("new Uint8Array");
-    write(a, view, &bytes);
+    write(a, view, bytes);
     Ok(result.into())
 }
 
@@ -244,24 +248,63 @@ pub(super) fn set_from_hex<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope
     a.require_mutable_buffer(view.buffer)?;
     let input = input(a, args.at(0))?;
     let max = length(a, &view)?;
+    let mut bytes = Vec::new();
+    let read = decode_hex(input, max, &mut bytes);
+    write(a, view, &bytes);
+    read.map_err(|()| a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"))?;
+    Ok(written(a, bytes.len() * 2, bytes.len()))
+}
+
+pub(super) fn from_hex<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let input = input(a, args.at(0))?;
+    let mut bytes = Vec::new();
+    decode_hex(input, usize::MAX, &mut bytes).map_err(|()| a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"))?;
+    array_of(a, &bytes)
+}
+
+/// Reads at most `max` bytes; those before a character that is no digit are in `bytes` all the same
+fn decode_hex(input: JsString<'_>, max: usize, bytes: &mut Vec<u8>) -> Result<(), ()> {
     let len = input.utf16_len();
     if !len.is_multiple_of(2) {
-        return Err(a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"));
+        return Err(());
     }
     let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|c| c.to_digit(16));
     let mut units = input.units().iter();
-    let mut bytes = Vec::new();
     for _ in 0..max.min(len / 2) {
         let hi = units.next().and_then(digit);
         let lo = units.next().and_then(digit);
-        let (Some(hi), Some(lo)) = (hi, lo) else {
-            write(a, view, &bytes);
-            return Err(a.throw(ErrorKind::Syntax, "Invalid hexadecimal input"));
-        };
-        bytes.push(u8::try_from(hi * 16 + lo).expect("two hex digits fit in one byte"));
+        bytes.push(u8::try_from(hi.ok_or(())? * 16 + lo.ok_or(())?).expect("two hex digits fit in one byte"));
     }
-    write(a, view, &bytes);
-    Ok(written(a, bytes.len() * 2, bytes.len()))
+    Ok(())
+}
+
+pub(super) fn to_hex<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    let view = view(a, this)?;
+    let len = length(a, &view)?;
+    if len.saturating_mul(2) > j8framework::MAX_STRING_LENGTH {
+        return Err(a.string_too_long());
+    }
+    let encoded = encoded(a, &view, |byte_at| {
+        let mut out = String::with_capacity(len * 2);
+        for byte in (0..len).map(byte_at) {
+            out.extend([byte >> 4, byte & 15].map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)])));
+        }
+        out
+    });
+    Ok(a.try_string(&encoded)?.into())
+}
+
+/// The text `f` makes of the bytes of `view`, which it gets by their index
+fn encoded<'scope>(a: &Scope<'scope, '_>, view: &ViewData<'scope>, f: impl FnOnce(&mut dyn FnMut(usize) -> u8) -> String) -> String {
+    let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
+        unreachable!("typed array backing");
+    };
+    if let Some(backing @ Backing::Shared(_)) = buffer.bytes_mut() {
+        f(&mut |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"))
+    } else {
+        let backing = buffer.bytes().expect("validated attached buffer");
+        f(&mut |i| backing[view.offset + i])
+    }
 }
 
 pub(super) fn to_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -274,16 +317,6 @@ pub(super) fn to_base64<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, 
     if len.div_ceil(3) * 4 > j8framework::MAX_STRING_LENGTH {
         return Err(a.string_too_long());
     }
-    let encoded = {
-        let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
-            unreachable!("typed array backing");
-        };
-        if let Some(backing @ Backing::Shared(_)) = buffer.bytes_mut() {
-            encode(len, |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"), alphabet, omit_padding)
-        } else {
-            let backing = buffer.bytes().expect("validated attached buffer");
-            encode(len, |i| backing[view.offset + i], alphabet, omit_padding)
-        }
-    };
+    let encoded = encoded(a, &view, |byte_at| encode(len, byte_at, alphabet, omit_padding));
     Ok(a.try_string(&encoded)?.into())
 }
