@@ -25,7 +25,8 @@ defer, decorators, source phase imports.
 - Annex B block-level functions inside eval code;
 - string storage that can represent lone surrogates (UTF-8 for now);
 - real weak references for `WeakRef` / `FinalizationRegistry` (strong for now);
-- Intl where ICU4X has no data: the long and narrow forms of `dayPeriod`.
+- Intl where ICU4X has no data: names of months and weekdays, and digits, of about 75 languages with few speakers
+  (`agq`, `bem`, `dz`); they are written in the generic form for now.
 
 ## JIT
 

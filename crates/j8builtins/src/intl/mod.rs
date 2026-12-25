@@ -1,13 +1,18 @@
 mod affix;
+mod calendar;
 mod cldr;
 mod collator;
 mod datetime;
 mod displaynames;
 mod durationformat;
 mod ilocale;
+mod interval;
 mod listformat;
 mod locale;
 mod number;
+mod numerals;
+mod pattern;
+mod periods;
 mod plural;
 mod relativetime;
 mod segmenter;
@@ -104,6 +109,15 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(date, "formatRange", DateTimeFormats::format_range, 2);
         self.method(date, "formatRangeToParts", DateTimeFormats::format_range_to_parts, 2);
         self.method(date, "resolvedOptions", DateTimeFormats::resolved_options, 0);
+
+        let methods: [(&str, j8framework::ClosureFn); 3] =
+            [("toLocaleString", DateTimeFormats::to_locale_string), ("toLocaleDateString", DateTimeFormats::to_locale_date_string), ("toLocaleTimeString", DateTimeFormats::to_locale_time_string)];
+        for (name, f) in methods {
+            let closure = NativeClosure { f, slots: alloc::vec![Value::Undefined], constructor: false };
+            let method = ObjectData { kind: ObjectKind::NativeClosure(closure), proto: Some(r.function_proto), ..ObjectData::default() }.alloc(self.mc);
+            r.name_function(self.mc, method, name, Some(0));
+            self.set(r.date_proto, name, method.into());
+        }
 
         let plural = self.service(intl, "PluralRules", PluralRulesBuiltins::construct, Some(PluralRulesBuiltins::supported_locales_of), "Intl.PluralRules", 0);
         self.method(plural, "select", PluralRulesBuiltins::select, 1);

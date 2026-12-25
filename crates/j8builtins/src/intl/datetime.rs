@@ -2,26 +2,29 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fixed_decimal::Decimal;
+use icu_calendar::Date;
 use icu_calendar::types::RataDie;
-use icu_calendar::{AnyCalendarKind, Date};
-use icu_datetime::fieldbag::DateTimeFieldBag;
-use icu_datetime::fieldbag::field;
-use icu_datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
-use icu_datetime::fieldsets::enums::CompositeFieldSet;
-use icu_datetime::options::{Length, TimePrecision};
+use icu_datetime::DateTimeFormatterPreferences;
 use icu_datetime::preferences::{CalendarAlgorithm, HourCycle, NumberingSystem};
-use icu_datetime::range::DateRangeFormatter;
-use icu_datetime::{DateTimeFormatter, DateTimeFormatterPreferences};
-use icu_locale_core::Locale;
+use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
+use icu_decimal::{DecimalFormatter, DecimalFormatterPreferences};
+use icu_locale::LocaleExpander;
 use icu_locale_core::extensions::unicode::{Key, Value as Keyword};
+use icu_locale_core::{LanguageIdentifier, Locale};
+use icu_provider::DataLocale;
 use icu_time::zone::{UtcOffset, ZoneNameTimestamp};
 use icu_time::{Time, ZonedDateTime};
 use j8framework::{Error, ErrorKind, JsObject, ObjectKind, Scope, Value, ValueKind};
-use writeable::{Part, Writeable};
+use writeable::Writeable;
 
+use super::calendar::{Calendar, Moment, Numbers, Signs, Writer};
+use super::cldr::{Cldr, Dates};
+use super::interval::{Difference, Interval, Intervals};
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 use super::number::NumberFormat;
-
+use super::numerals::Numerals;
+use super::pattern::{Hour, Pattern, Patterns, Skeleton};
 use super::service::{Hosted, LITERAL, Pieces, RangePieces, Service, Source, TARGET_SLOT};
 use super::zone::Zone;
 use crate::Args;
@@ -41,8 +44,8 @@ const MS_PER_SECOND: f64 = 1000.0;
 /// 1970-01-01 as a day of the calendar that counts from 0001-01-01
 const EPOCH_DAY: i64 = 719_163;
 const NS_PER_MS: u32 = 1_000_000;
-const TWO_DIGITS: u8 = 10;
-const NARROW_SPACE: char = '\u{202f}';
+const NOON: u8 = 12;
+const KEPT_SLOT: usize = 0;
 const MAX_TIME: f64 = 8.64e15;
 const KEY_CALENDAR: usize = 0;
 const KEY_CYCLE: usize = 1;
@@ -109,14 +112,6 @@ impl Components {
         self.day_period.is_some() || self.hour.is_some() || self.minute.is_some() || self.second.is_some() || self.fraction.is_some()
     }
 
-    /// With the whole time where only a part of it is asked for
-    fn whole(mut self) -> Self {
-        if PartialTime::of(&self).is_some() {
-            (self.hour, self.minute, self.second) = (Some(Digits2::Numeric), Some(Digits2::TwoDigit), Some(Digits2::TwoDigit));
-        }
-        self
-    }
-
     fn defaults(&mut self, required: Required, defaults: Defaults) {
         let need = match required {
             Required::Date => !self.has_date(),
@@ -131,66 +126,49 @@ impl Components {
         }
     }
 
-    fn bag(&self, clock12: Option<bool>) -> DateTimeFieldBag {
-        let width = |w: Width| match w {
-            Width::Narrow => (field::Weekday::Narrow, field::Era::Narrow, field::DayPeriod::FlexibleNarrow),
-            Width::Short => (field::Weekday::Short, field::Era::Short, field::DayPeriod::FlexibleShort),
-            Width::Long => (field::Weekday::Long, field::Era::Long, field::DayPeriod::FlexibleLong),
+    /// The fields of a pattern that are asked for
+    fn skeleton(&self, hour: char) -> Skeleton {
+        let name = |width: Width| match width {
+            Width::Narrow => 5,
+            Width::Short => 3,
+            Width::Long => 4,
         };
-        let two = |d: Digits2| d == Digits2::TwoDigit;
-        let mut b = DateTimeFieldBag::default();
-        b.weekday = self.weekday.map(|w| width(w).0);
-        b.era = self.era.map(|w| width(w).1);
-        b.year = self.year.map(|y| if two(y) { field::Year::TwoDigit } else { field::Year::Numeric });
-        b.month = self.month.map(|m| match m {
-            MonthStyle::Numeric => field::Month::Numeric,
-            MonthStyle::TwoDigit => field::Month::TwoDigit,
-            MonthStyle::Narrow => field::Month::Narrow,
-            MonthStyle::Short => field::Month::Short,
-            MonthStyle::Long => field::Month::Long,
-        });
-        b.day = self.day.map(|d| if two(d) { field::Day::TwoDigit } else { field::Day::Numeric });
-        b.day_period = self.day_period.map(|w| width(w).2);
-        b.hour = self.hour.map(|h| if two(h) { field::Hour::TwoDigit } else { field::Hour::Numeric });
-        b.hour_kind = clock12.map(|c| if c { field::HourKind::Clock12 } else { field::HourKind::Clock24 });
-        b.minute = self.minute.map(|m| if two(m) { field::Minute::TwoDigit } else { field::Minute::Numeric });
-        b.second = self.second.map(|s| if two(s) { field::Second::TwoDigit } else { field::Second::Numeric });
-        b.fractional_second_digits = self.fraction.map(|f| match f {
-            1 => field::FractionalSecondDigits::F1,
-            2 => field::FractionalSecondDigits::F2,
-            _ => field::FractionalSecondDigits::F3,
-        });
-        b.time_zone_name = self.zone_name.map(ZoneName::field);
-        b
+        let digits = |digits: Digits2| if digits == Digits2::TwoDigit { 2 } else { 1 };
+        let month = |month: MonthStyle| match month {
+            MonthStyle::Numeric => 1,
+            MonthStyle::TwoDigit => 2,
+            MonthStyle::Short => 3,
+            MonthStyle::Long => 4,
+            MonthStyle::Narrow => 5,
+        };
+        let fields = [
+            self.weekday.map(|w| ('E', name(w))),
+            self.era.map(|w| ('G', name(w))),
+            self.year.map(|d| ('y', digits(d))),
+            self.month.map(|m| ('M', month(m))),
+            self.day.map(|d| ('d', digits(d))),
+            self.day_period.map(|w| ('B', if w == Width::Short { 1 } else { name(w) })),
+            self.hour.map(|d| (hour, digits(d))),
+            self.minute.map(|d| ('m', digits(d))),
+            self.second.map(|d| ('s', digits(d))),
+            self.fraction.map(|f| ('S', usize::try_from(f).unwrap_or_default())),
+            self.zone_name.map(ZoneName::field),
+        ];
+        Skeleton::of(fields.into_iter().flatten())
     }
 
-    fn from_pattern(pattern: &str) -> Self {
+    fn of(pattern: &Pattern) -> Self {
         let mut c = Self::default();
-        let chars: Vec<char> = pattern.chars().collect();
-        let mut i = 0;
-        let mut quoted = false;
-        while i < chars.len() {
-            let ch = chars[i];
-            let mut n = 1;
-            while i + n < chars.len() && chars[i + n] == ch {
-                n += 1;
-            }
-            i += n;
-            if ch == '\'' {
-                quoted ^= n % 2 == 1;
-                continue;
-            }
-            if quoted {
-                continue;
-            }
+        for (letter, n) in pattern.fields() {
             let digits = if n >= 2 { Digits2::TwoDigit } else { Digits2::Numeric };
             let width = match n {
                 4 => Width::Long,
                 5 => Width::Narrow,
                 _ => Width::Short,
             };
-            match ch {
-                'G' => c.era = Some(width),
+            match letter {
+                // One letter is what a calendar has by itself, not what is asked for
+                'G' => c.era = (n > 1).then_some(width),
                 'y' | 'Y' | 'u' | 'r' => c.year = Some(if n == 2 { Digits2::TwoDigit } else { Digits2::Numeric }),
                 'M' | 'L' => {
                     c.month = Some(match n {
@@ -219,24 +197,24 @@ impl Components {
 }
 
 impl ZoneName {
-    fn field(self) -> field::TimeZoneName {
+    fn field(self) -> (char, usize) {
         match self {
-            Self::Short => field::TimeZoneName::ShortSpecific,
-            Self::Long => field::TimeZoneName::LongSpecific,
-            Self::ShortOffset => field::TimeZoneName::ShortOffset,
-            Self::LongOffset => field::TimeZoneName::LongOffset,
-            Self::ShortGeneric => field::TimeZoneName::ShortGeneric,
-            Self::LongGeneric => field::TimeZoneName::LongGeneric,
+            Self::Short => ('z', 1),
+            Self::Long => ('z', 4),
+            Self::ShortOffset => ('O', 1),
+            Self::LongOffset => ('O', 4),
+            Self::ShortGeneric => ('v', 1),
+            Self::LongGeneric => ('v', 4),
         }
     }
 }
 
-impl Style {
-    fn length(self) -> Length {
+impl Cycle {
+    fn letter(self) -> char {
         match self {
-            Self::Full | Self::Long => Length::Long,
-            Self::Medium => Length::Medium,
-            Self::Short => Length::Short,
+            Self::H11 => 'K',
+            Self::H12 => 'h',
+            Self::H23 | Self::H24 => 'H',
         }
     }
 }
@@ -263,78 +241,18 @@ struct Settings {
     time_style: Option<Style>,
 }
 
-type Input = ZonedDateTime<icu_calendar::Iso, icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>>;
-
-/// The part of a time that is asked for without its hour: ICU4X formats no such time, so it is
-/// cut out of a whole one
-#[derive(Clone, Copy)]
-struct PartialTime {
-    minute: bool,
-    second: bool,
-    fraction: bool,
-}
-
-impl PartialTime {
-    const TIME: [&'static str; 5] = ["hour", "minute", "second", "fractionalSecond", "dayPeriod"];
-
-    fn of(c: &Components) -> Option<Self> {
-        let (minute, second, fraction) = (c.minute.is_some(), c.second.is_some(), c.fraction.is_some());
-        (c.hour.is_none() && c.day_period.is_none() && (minute || second || fraction)).then_some(Self { minute, second: second || (minute && fraction), fraction })
-    }
-
-    fn wants(self, kind: &str) -> bool {
-        match kind {
-            "minute" => self.minute,
-            "second" => self.second,
-            "fractionalSecond" => self.fraction,
-            _ => false,
-        }
-    }
-
-    /// A minute and a second have two digits together, and as few as they need alone
-    fn is_padded(self) -> bool {
-        self.minute && self.second
-    }
-
-    fn is_short(self, time: Time) -> bool {
-        !self.is_padded() && if self.minute { time.minute.number() < TWO_DIGITS } else { time.second.number() < TWO_DIGITS }
-    }
-
-    fn cut(self, pieces: Pieces, time: Time) -> Pieces {
-        let is_time = |(kind, _): &(&'static str, String)| Self::TIME.contains(kind);
-        let (Some(first), Some(last)) = (pieces.0.iter().position(is_time), pieces.0.iter().rposition(is_time)) else { return pieces };
-        let wanted = |(kind, _): &(&'static str, String)| self.wants(kind);
-        let kept = pieces.0.iter().position(wanted).zip(pieces.0.iter().rposition(wanted));
-        let mut out = Pieces::default();
-        for (i, (kind, text)) in pieces.0.iter().enumerate() {
-            let inside = i >= first && i <= last;
-            if inside && !kept.is_some_and(|(from, to)| i >= from && i <= to) {
-                continue;
-            }
-            let mut digits = text.chars();
-            if inside && self.is_short(time) && matches!(*kind, "minute" | "second") {
-                digits.next();
-            }
-            out.push(kind, digits.as_str());
-        }
-        out
-    }
-
-    fn shown(self, c: &mut Components) {
-        let digits = if self.is_padded() { Digits2::TwoDigit } else { Digits2::Numeric };
-        c.hour = None;
-        c.day_period = None;
-        c.minute = self.minute.then_some(digits);
-        c.second = self.second.then_some(digits);
-    }
-}
-
 pub(crate) struct DateTimeFormat {
-    formatter: DateTimeFormatter<CompositeFieldSet>,
+    writer: Box<dyn Writer>,
+    /// Of one a method of a date keeps: the locale asked for, and those of the platform it was made with
+    key: Option<[Option<String>; 3]>,
+    numbers: Numbers,
     prefs: DateTimeFormatterPreferences,
-    fields: CompositeFieldSet,
-    partial: Option<PartialTime>,
-    shown: Components,
+    calendar: Calendar,
+    /// The locale the patterns are of
+    data: DataLocale,
+    /// The fields of its pattern, and the letter of its hour
+    skeleton: String,
+    hour: char,
     zone: Zone,
     settings: Settings,
 }
@@ -364,27 +282,6 @@ impl LocaleData for DateTimeData {
 impl DateTimeFormat {
     pub(crate) fn calendars() -> &'static [&'static str] {
         &CALENDARS
-    }
-
-    fn calendar_name(kind: AnyCalendarKind) -> &'static str {
-        match kind {
-            AnyCalendarKind::Buddhist => "buddhist",
-            AnyCalendarKind::Chinese => "chinese",
-            AnyCalendarKind::Coptic => "coptic",
-            AnyCalendarKind::Dangi => "dangi",
-            AnyCalendarKind::Ethiopian => "ethiopic",
-            AnyCalendarKind::EthiopianAmeteAlem => "ethioaa",
-            AnyCalendarKind::Hebrew => "hebrew",
-            AnyCalendarKind::Indian => "indian",
-            AnyCalendarKind::HijriTabularTypeIIFriday => "islamic-civil",
-            AnyCalendarKind::HijriTabularTypeIIThursday => "islamic-tbla",
-            AnyCalendarKind::HijriUmmAlQura => "islamic-umalqura",
-            AnyCalendarKind::Iso => "iso8601",
-            AnyCalendarKind::Japanese => "japanese",
-            AnyCalendarKind::Persian => "persian",
-            AnyCalendarKind::Roc => "roc",
-            _ => "gregory",
-        }
     }
 
     pub(crate) fn new<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>, options: Value<'scope>, required: Required, defaults: Defaults) -> Result<Self, Error> {
@@ -427,10 +324,6 @@ impl DateTimeFormat {
             components.defaults(required, defaults);
         }
         let cycle = if hour12.is_some() { None } else { resolved.value(KEY_CYCLE).and_then(|c| Cycle::try_from(c).ok()) };
-        let clock12 = hour12.or_else(|| cycle.map(|c| matches!(c, Cycle::H11 | Cycle::H12)));
-        let partial = if styled { None } else { PartialTime::of(&components) };
-        let fields = if styled { Self::styled(date_style, time_style) } else { components.whole().bag(clock12).to_field_set_builder() };
-        let fields = fields.build_composite().map_err(|_| a.throw(ErrorKind::Range, "Unsupported date-time format options"))?;
         let mut prefs = DateTimeFormatterPreferences::from(&Locale::from(resolved.locale.id.clone()));
         prefs.numbering_system = resolved.value(KEY_NUMBERING).and_then(|n| Keyword::try_from_str(n).ok()).and_then(|k| NumberingSystem::try_from(&k).ok());
         prefs.calendar_algorithm = resolved.value(KEY_CALENDAR).and_then(|c| Keyword::try_from_str(c).ok()).and_then(|k| CalendarAlgorithm::try_from(&k).ok());
@@ -439,55 +332,44 @@ impl DateTimeFormat {
             Some(false) => Some(HourCycle::Clock24),
             None => cycle.map(HourCycle::from),
         };
-        let formatter = DateTimeFormatter::try_new(prefs, fields).map_err(|_| a.throw(ErrorKind::Range, "Unsupported date-time format options"))?;
-        let calendar = String::from(resolved.value(KEY_CALENDAR).unwrap_or_else(|| Self::calendar_name(formatter.calendar().kind())));
-        let numbering_system = String::from(resolved.value(KEY_NUMBERING).unwrap_or("latn"));
-        let settings = Settings { locale: resolved.tag(), calendar, numbering_system, time_zone: zone.identifier(), cycle: None, components: Components::default(), date_style, time_style };
-        let mut dtf = Self { formatter, prefs, fields, partial, shown: Components::default(), zone, settings };
-        let pattern = dtf.pattern();
-        let mut shown = Components::from_pattern(&pattern);
-        if shown.hour.is_some() && shown.day_period.is_none() {
-            shown.day_period = components.day_period;
-        }
-        if let Some(p) = partial {
-            p.shown(&mut shown);
-        }
-        dtf.settings.cycle = shown.hour.and_then(|_| Self::cycle_of(&pattern, cycle));
-        dtf.shown = shown;
-        dtf.settings.components = if styled { Components::default() } else { shown };
-        Ok(dtf)
-    }
-
-    fn styled(date: Option<Style>, time: Option<Style>) -> FieldSetBuilder {
-        let mut b = FieldSetBuilder::default();
-        b.length = date.or(time).map(Style::length);
-        b.date_fields = date.map(|d| if d == Style::Full { DateFields::YMDE } else { DateFields::YMD });
-        b.time_precision = time.map(|t| if t == Style::Short { TimePrecision::Minute } else { TimePrecision::Second });
-        b.zone_style = time.and_then(|t| match t {
-            Style::Full => Some(ZoneStyle::SpecificLong),
-            Style::Long => Some(ZoneStyle::SpecificShort),
-            _ => None,
-        });
-        b
-    }
-
-    fn cycle_of(pattern: &str, requested: Option<Cycle>) -> Option<Cycle> {
-        let mut quoted = false;
-        for ch in pattern.chars() {
-            match ch {
-                '\'' => quoted = !quoted,
-                _ if quoted => {}
-                'h' => return Some(Cycle::H12),
-                'K' => return Some(Cycle::H11),
-                'k' => return Some(Cycle::H24),
-                'H' => return Some(if requested == Some(Cycle::H24) { Cycle::H24 } else { Cycle::H23 }),
-                _ => {}
+        let id = resolved.locale.id.clone();
+        let hour = match hour12 {
+            Some(false) => 'H',
+            Some(true) => {
+                let is_from_zero = id.region.is_some_and(|region| region.as_str() == "JP");
+                if is_from_zero { 'K' } else { 'h' }
             }
+            None => cycle.unwrap_or_else(|| Cycle::of(&id)).letter(),
+        };
+        let kind = Calendar::of(prefs);
+        let calendar = String::from(resolved.value(KEY_CALENDAR).unwrap_or_else(|| kind.name()));
+        let numbering_system = String::from(resolved.value(KEY_NUMBERING).unwrap_or("latn"));
+        let data = DataLocale::from(&id);
+        let dates = Dates::load(&data, kind.name());
+        let patterns = Patterns::new(&dates);
+        let mut pattern = if styled { patterns.styled(date_style.map(Style::name), time_style.map(Style::name)) } else { patterns.best(&components.skeleton(hour), Hour::AsAsked) };
+        let mut numbers =
+            Numbers { numerals: date_style.and_then(|style| dates.get(&alloc::format!("numbers {}", style.name()))).and_then(Numerals::of), digits: digits_of(prefs), signs: Signs::of(&dates) };
+        if styled && (hour12.is_some() || cycle.is_some()) && pattern.fields().any(|(letter, _)| matches!(letter, 'h' | 'H' | 'K' | 'k') && letter != hour) {
+            let skeleton = Skeleton::of(Pattern::parse(&Intervals::skeleton(&pattern, hour)).fields());
+            pattern = patterns.best(&skeleton, Hour::AsAsked);
+            numbers.numerals = None;
         }
-        None
+        pattern.set_hour(hour);
+        let writer = kind.writer(prefs, &dates, numbers, &pattern).ok_or_else(|| a.throw(ErrorKind::Range, "Unsupported date-time format options"))?;
+        let shown = Components::of(&pattern);
+        let cycle = shown.hour.map(|_| match hour {
+            'K' => Cycle::H11,
+            'h' => Cycle::H12,
+            _ if cycle == Some(Cycle::H24) => Cycle::H24,
+            _ => Cycle::H23,
+        });
+        let shown = if styled { Components::default() } else { shown };
+        let settings = Settings { locale: resolved.tag(), calendar, numbering_system, time_zone: zone.identifier(), cycle, components: shown, date_style, time_style };
+        Ok(Self { writer, key: None, prefs, numbers, calendar: kind, data, skeleton: Intervals::skeleton(&pattern, hour), hour, zone, settings })
     }
 
-    fn input(&self, t: f64) -> Option<Input> {
+    fn input(&self, t: f64) -> Option<Moment> {
         let offset = self.zone.offset_seconds(t);
         let c = Civil::from(t + f64::from(offset) * MS_PER_SECOND);
         // Not from a year: ICU4X takes four digits of it, and a time value goes to the year 275760
@@ -496,94 +378,73 @@ impl DateTimeFormat {
         #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
         let seconds = libm::floor(t / MS_PER_SECOND) as i64;
         let zone = self.zone.id().with_offset(UtcOffset::try_from_seconds(offset).ok()).with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(seconds));
-        Some(ZonedDateTime { date, time, zone })
-    }
-
-    fn pattern(&self) -> String {
-        self.input(0.0).map_or_default(|i| self.formatter.format(&i).pattern().write_to_string().into_owned())
-    }
-
-    fn part(parts: &[&Part]) -> &'static str {
-        let Some(inner) = parts.iter().rev().find(|p| p.category == "datetime" && !p.value.ends_with("Range")) else { return LITERAL };
-        if inner.value == "second" {
-            match parts.last() {
-                Some(p) if p.category == "decimal" && p.value == "fraction" => return "fractionalSecond",
-                Some(p) if p.category == "decimal" && p.value == "decimal" => return LITERAL,
-                _ => {}
-            }
-        }
-        inner.value
-    }
-
-    /// V8 writes a plain space where CLDR has a narrow one, for the sake of what reads dates back
-    fn plain(mut pieces: Pieces) -> Pieces {
-        for (_, text) in &mut pieces.0 {
-            if text.contains(NARROW_SPACE) {
-                *text = text.replace(NARROW_SPACE, " ");
-            }
-        }
-        pieces
+        Some(Moment { at: ZonedDateTime { date, time, zone }, is_steady: self.zone.is_steady(t) })
     }
 
     pub(crate) fn pieces(&self, t: f64) -> Pieces {
-        let Some(input) = self.input(t) else { return Pieces::default() };
-        let pieces = Pieces::collect(&self.formatter.format(&input), Self::part);
-        Self::plain(match self.partial {
-            Some(p) => p.cut(pieces, input.time),
-            None => pieces,
-        })
+        self.input(t).map_or_else(Pieces::default, |moment| self.writer.write(&moment))
     }
 
-    /// Times on two days are told apart by their date, and days in two years by the year
-    fn widened(&self, from: &Input, to: &Input) -> Option<Self> {
-        let mut c = self.shown;
-        let same_month = from.date.year() == to.date.year() && from.date.month() == to.date.month();
-        let is_day = c.day.is_some() && c.month.is_none() && !same_month;
-        if (!c.has_date() && from.date != to.date) || is_day {
-            (c.year, c.month, c.day) = (Some(Digits2::Numeric), Some(MonthStyle::Numeric), Some(Digits2::Numeric));
-        } else if c.year.is_none() && c.month.is_some() && c.day.is_some() && from.date.year() != to.date.year() {
-            c.year = Some(Digits2::Numeric);
-        } else {
-            return None;
-        }
-        let clock12 = self.settings.cycle.map(|c| matches!(c, Cycle::H11 | Cycle::H12));
-        let fields = c.whole().bag(clock12).to_field_set_builder().build_composite().ok()?;
-        let formatter = DateTimeFormatter::try_new(self.prefs, fields).ok()?;
-        Some(Self { formatter, prefs: self.prefs, fields, partial: PartialTime::of(&c), shown: c, zone: self.zone.clone(), settings: self.settings.clone() })
+    /// The largest field in which two moments differ
+    fn difference(&self, from: &Moment, to: &Moment) -> Option<Difference> {
+        let (start, end) = (self.calendar.date(from), self.calendar.date(to));
+        let (first, last) = (from.at.time, to.at.time);
+        [
+            (Difference::Era, start.0 != end.0),
+            (Difference::Year, start.1 != end.1),
+            (Difference::Month, start.2 != end.2),
+            (Difference::Day, start.3 != end.3),
+            (Difference::DayPeriod, (first.hour.number() < NOON) != (last.hour.number() < NOON)),
+            (Difference::Hour, first.hour != last.hour),
+            (Difference::Minute, first.minute != last.minute),
+            (Difference::Second, first.second != last.second),
+            (Difference::Fraction, first.subsecond != last.subsecond),
+        ]
+        .into_iter()
+        .find_map(|(difference, is_there)| is_there.then_some(difference))
     }
 
     fn range(&self, start: f64, end: f64) -> Option<RangePieces> {
         let (from, to) = (self.input(start)?, self.input(end)?);
-        if let Some(wide) = self.widened(&from, &to) {
-            return wide.range(start, end);
-        }
-        let formatter = DateRangeFormatter::try_new(self.prefs, self.fields).ok()?;
-        // ICU4X compares nothing across time zones, and the zone holds the moment it is asked
-        // about; what it does not compare it writes in full, twice
-        let apart = |mut to: Input| {
-            to.zone = self.zone.id().with_offset(None).with_zone_name_timestamp(ZoneNameTimestamp::far_in_past());
-            Self::plain(Pieces::collect(&formatter.format(&from, &to), Self::part))
+        let dates = Dates::load(&self.data, self.calendar.name());
+        let write = |pattern: &Pattern, moment: &Moment| {
+            let mut pattern = pattern.clone();
+            pattern.set_hour(self.hour);
+            Some(self.calendar.writer(self.prefs, &dates, Numbers { numerals: None, ..self.numbers }, &pattern)?.write(moment))
         };
-        let mut near = to;
-        if from.zone.offset() == to.zone.offset() || self.shown.zone_name.is_none() {
-            near.zone = from.zone;
-        }
-        if self.partial.is_some() {
-            let (first, last) = (self.pieces(start), self.pieces(end));
-            let minute = self.shown.minute.is_some() || from.time.minute == to.time.minute;
-            if first == last && from.date == to.date && from.time.hour == to.time.hour && minute {
-                return Some(RangePieces::halves(first));
+        let patterns = Patterns::new(&dates);
+        let intervals = Intervals::new(&dates, &patterns);
+        let Some(difference) = self.difference(&from, &to) else { return Some(RangePieces::halves(self.pieces(start))) };
+        let both = |pattern: &Pattern, out: &mut RangePieces| {
+            for token in Pattern::slots(intervals.separator()) {
+                match token {
+                    Ok(0) => out.push_fields(Source::Start, write(pattern, &from)?),
+                    Ok(_) => out.push_fields(Source::End, write(pattern, &to)?),
+                    Err(text) => out.push(Source::Shared, &Pieces(alloc::vec![(LITERAL, String::from(text))])),
+                }
             }
-            let mut out = RangePieces::default();
-            out.push(Source::Start, &first);
-            out.push(Source::Shared, &RangePieces::halves(apart(to)).separator());
-            out.push(Source::End, &last);
-            return Some(out);
+            Some(())
+        };
+        let mut out = RangePieces::default();
+        match intervals.find(&self.skeleton, difference) {
+            Interval::Same => return Some(RangePieces::halves(self.pieces(start))),
+            Interval::Halves(first, second) => {
+                let mut pieces = write(&first, &from)?;
+                pieces.extend(&write(&second, &to)?);
+                return Some(RangePieces::halves(pieces));
+            }
+            Interval::Whole(pattern) => both(&pattern, &mut out)?,
+            Interval::Times { date, time } => {
+                for token in Pattern::slots(intervals.glue()) {
+                    match token {
+                        Ok(0) => both(&time, &mut out)?,
+                        Ok(_) => out.push(Source::Shared, &write(&date, &from)?),
+                        Err(text) => out.push(Source::Shared, &Pieces(alloc::vec![(LITERAL, String::from(text))])),
+                    }
+                }
+            }
         }
-        // It loads the names of a date alone, and the pattern of a range may have the month or the
-        // weekday in another width
-        let pieces = Pieces::complete(&formatter.format(&from, &near), Self::part);
-        Some(RangePieces::halves(pieces.map_or_else(|| apart(to), Self::plain)))
+        Some(out)
     }
 
     pub(crate) fn format(&self, t: f64) -> String {
@@ -731,35 +592,70 @@ impl DateTimeFormats {
         }
     }
 
-    fn date_text<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], required: Required, defaults: Defaults) -> Result<Value<'scope>, Error> {
+    /// What `f`, one of the methods of a date, writes without options: it keeps the format it had last for that
+    fn date_text<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>], required: Required, defaults: Defaults) -> Result<Value<'scope>, Error> {
         let t = Self::this_time(a, this)?;
         if t.is_nan() {
             return Ok(a.string("Invalid Date").into());
         }
-        let dtf = DateTimeFormat::new(a, args.at(0), args.at(1), required, defaults)?;
-        Ok(a.string(&dtf.format(t)).into())
+        let locale = match args.at(0).kind() {
+            ValueKind::Undefined => Some(None),
+            ValueKind::String(locale) => Some(Some(String::from(locale.as_str()))),
+            _ => None,
+        };
+        let key = locale.filter(|_| matches!(args.at(1).kind(), ValueKind::Undefined)).map(|locale| [locale, a.platform.locale(), a.platform.time_zone()]);
+        if let Some(key) = &key {
+            let kept = Hosted::slot(f, KEPT_SLOT).unwrap_or_default();
+            let text = Hosted::with(a, kept, |hosted| match &hosted.service {
+                Service::DateTime(kept) if kept.key.as_ref() == Some(key) => Some(kept.format(t)),
+                _ => None,
+            });
+            if let Some(text) = text {
+                return Ok(a.string(&text).into());
+            }
+        }
+        let mut made = DateTimeFormat::new(a, args.at(0), args.at(1), required, defaults)?;
+        let text = a.string(&made.format(t));
+        if key.is_some() {
+            made.key = key;
+            let made = Hosted::alloc(a, Service::DateTime(Box::new(made)), a.context.object_proto);
+            if let ObjectKind::NativeClosure(closure) = &mut f.borrow_mut(a.mc).kind {
+                closure.slots[KEPT_SLOT] = made.into();
+            }
+        }
+        Ok(text.into())
     }
 
-    pub(crate) fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::date_text(a, this, args, Required::Any, Defaults::All)
+    pub(super) fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::date_text(a, f, this, args, Required::Any, Defaults::All)
     }
 
-    pub(crate) fn to_locale_date_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::date_text(a, this, args, Required::Date, Defaults::Date)
+    pub(super) fn to_locale_date_string<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::date_text(a, f, this, args, Required::Date, Defaults::Date)
     }
 
-    pub(crate) fn to_locale_time_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Self::date_text(a, this, args, Required::Time, Defaults::Time)
+    pub(super) fn to_locale_time_string<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::date_text(a, f, this, args, Required::Time, Defaults::Time)
     }
 }
 
-impl DateTimeFormat {
-    pub(crate) fn preferred_cycle(locale: &Locale) -> Option<&'static str> {
-        let f = icu_datetime::NoCalendarFormatter::try_new(DateTimeFormatterPreferences::from(locale), icu_datetime::fieldsets::T::hm()).ok()?;
-        let afternoon = Time::try_new(PROBE_HOUR, 0, 0, 0).ok()?;
-        let pattern = f.format(&afternoon).pattern().write_to_string().into_owned();
-        Self::cycle_of(&pattern, None).map(Cycle::name)
-    }
+/// The digits of the numbering system of a locale
+fn digits_of(prefs: DateTimeFormatterPreferences) -> [char; 10] {
+    let formatter = DecimalFormatter::try_new(DecimalFormatterPreferences::from(&prefs), DecimalFormatterOptions::from(GroupingStrategy::Never)).ok();
+    ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'].map(|latin| {
+        let digit = Decimal::from(latin.to_digit(10).unwrap_or_default());
+        formatter.as_ref().and_then(|f| f.format(&digit).write_to_string().chars().next()).unwrap_or(latin)
+    })
 }
 
-const PROBE_HOUR: u8 = 13;
+impl Cycle {
+    /// How the hours are counted where the language is spoken
+    pub(crate) fn of(id: &LanguageIdentifier) -> Self {
+        let mut full = id.clone();
+        if full.region.is_none() {
+            LocaleExpander::new_extended().maximize(&mut full);
+        }
+        let is_12 = full.region.is_some_and(|region| Cldr::is_12_hours(full.language.as_str(), region.as_str()));
+        if is_12 { Self::H12 } else { Self::H23 }
+    }
+}

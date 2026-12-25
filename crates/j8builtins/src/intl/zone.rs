@@ -85,6 +85,20 @@ impl Zone {
         }
     }
 
+    /// Whether there is no daylight saving time within half a year of `t`
+    pub(super) fn is_steady(&self, t: f64) -> bool {
+        const NEAR: jiff::SignedDuration = jiff::SignedDuration::from_hours(184 * 24);
+        let Self::Named(_, tz) = self else { return true };
+        #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
+        let Ok(at) = jiff::Timestamp::from_millisecond(t as i64) else { return true };
+        let is_saving = |at: jiff::Timestamp| tz.to_offset_info(at).dst().is_dst();
+        let is_near = |other: jiff::Timestamp| at.duration_until(other).abs() < NEAR;
+        // What was in force before the last change is told by the moment before it
+        let before = tz.preceding(at).next().filter(|change| is_near(change.timestamp())).and_then(|change| change.timestamp().checked_sub(jiff::SignedDuration::from_secs(1)).ok());
+        let after = tz.following(at).next().map(|change| change.timestamp()).filter(|change| is_near(*change));
+        !is_saving(at) && !before.is_some_and(is_saving) && !after.is_some_and(is_saving)
+    }
+
     pub(crate) fn abbreviation(&self, t: f64) -> Option<String> {
         match self {
             Self::Utc => None,
