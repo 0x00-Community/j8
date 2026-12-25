@@ -1012,9 +1012,11 @@ impl Json {
         Self::revive(a, root.into(), key, reviver)
     }
 
+    /// Nothing the caller had is used once this returned: the reviver can be collected in, which moves values.
     fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>) -> Result<Value<'scope>, Error> {
         a.check_stack()?;
         let v = a.get_named(holder, key.name())?;
+        let mut held = [holder, key.into(), reviver, v];
         if let Some(o) = v.as_object() {
             let keys = if a.is_array(v)? { None } else { Some(Writer::keys(a, o)?) };
             let n = match &keys {
@@ -1023,19 +1025,30 @@ impl Json {
             };
             for i in 0..n {
                 a.check_stop()?;
-                let k = match &keys {
-                    Some(keys) => a.name_string(&keys[i as usize].0),
-                    None => a.string(fmt_index(i, &mut [0; 10])),
+                let mut digits = [0; 10];
+                let (name, k) = match &keys {
+                    Some(keys) => (&*keys[i as usize].0, a.name_string(&keys[i as usize].0)),
+                    None => {
+                        let name = fmt_index(i, &mut digits);
+                        (name, a.string(name))
+                    }
                 };
-                let nv = Self::revive(a, v, k, reviver)?;
+                let (v, reviver) = (held[3], held[2]);
+                let (nv, _) = a.holding(&mut held, |a| {
+                    a.gc_safe.set(false);
+                    Self::revive(a, v, k, reviver)
+                });
+                let nv = nv?;
+                let o = held[3].as_object().expect("a held object");
                 if nv == Value::Undefined {
-                    a.delete(v, k.name())?;
+                    a.delete(o.into(), name)?;
                 } else {
-                    a.create_data_property(o, j8framework::Key::Str(k.name()), nv)?;
+                    a.create_data_property(o, j8framework::Key::Str(name), nv)?;
                 }
             }
         }
-        a.call(reviver, holder, &[key.into(), v])
+        let [holder, key, reviver, v] = held;
+        a.call_safe(reviver, holder, &[key, v])
     }
 
     fn stringify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

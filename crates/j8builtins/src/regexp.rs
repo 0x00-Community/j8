@@ -1734,9 +1734,22 @@ impl Regexps {
         }
         let template: Vec<u16> = if functional { Vec::new() } else { a.to_string(with)?.encode_utf16().collect() };
         let (results, _charge) = results.into_parts();
+        // The callback can be collected in: what the loop goes on with stays among the handles
+        let (at, count) = (a.handles.len(), results.len());
+        a.handles.extend(results);
+        a.handles.extend([with, s.into()]);
+        let out = Self::replaced(a, at, count, &units, (!functional).then_some(&*template));
+        a.handles.truncate(at);
+        Ok(a.try_string_units(&out?.0)?.into())
+    }
+
+    /// `units` with the matches replaced, by what `template` makes or else by what the callback returns. The `count` handles from `at` on are the
+    /// matches, and the callback and the text itself are after them.
+    fn replaced<'scope>(a: &mut Scope<'scope, '_>, at: usize, count: usize, units: &[u16], template: Option<&[u16]>) -> Result<Spliced, Error> {
         let mut out = Spliced::with_capacity(units.len());
         let mut next = 0;
-        for result in results {
+        for i in 0..count {
+            let (result, with, s) = (a.handles[at + i], a.handles[at + count], a.handles[at + count + 1]);
             let len = a.length_of_array_like(result)?;
             let n_captures = (len - 1.0).max(0.0);
             let matched = a.get_index(result, 0.0)?;
@@ -1755,21 +1768,22 @@ impl Regexps {
                 k += 1.0;
             }
             let named = a.get_named(result, "groups")?;
-            let replacement = if functional {
+            let width = matched.utf16_len();
+            let replacement = if let Some(template) = template {
+                let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
+                let t = Template::read(template, captures.len(), named != Value::Undefined);
+                let names = Self::names(a, &t, named)?;
+                Err((t, names))
+            } else {
                 let mut call_args = alloc::vec![matched.into()];
                 call_args.extend(captures.iter().map(|c| c.map_or(Value::Undefined, Value::from)));
                 call_args.push(pos.into());
-                call_args.push(s.into());
+                call_args.push(s);
                 if named != Value::Undefined {
                     call_args.push(named);
                 }
-                let v = a.call(with, Value::Undefined, &call_args)?;
+                let v = a.safely(|a| a.call(with, Value::Undefined, &call_args)).0?;
                 Ok(a.to_string(v)?)
-            } else {
-                let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
-                let t = Template::read(&template, captures.len(), named != Value::Undefined);
-                let names = Self::names(a, &t, named)?;
-                Err((t, names))
             };
             if position >= next {
                 out.put_units(&units[next..position]).map_err(|StringTooLong| a.string_too_long())?;
@@ -1777,16 +1791,16 @@ impl Regexps {
                     Ok(r) => out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?,
                     Err((t, names)) => {
                         let captures: Vec<Option<Taken<'_, 'scope>>> = captures.iter().map(|c| c.map(Taken::Text)).collect();
-                        Self::fill(a, &mut out, &t, &Filling { units: &units, position, matched: Taken::Text(matched), captures: &captures, names: &names })?;
+                        Self::fill(a, &mut out, &t, &Filling { units, position, matched: Taken::Text(matched), captures: &captures, names: &names })?;
                     }
                 }
-                next = (position + matched.utf16_len()).min(units.len());
+                next = (position + width).min(units.len());
             }
         }
         if next < units.len() {
             out.put_units(&units[next..]).map_err(|StringTooLong| a.string_too_long())?;
         }
-        Ok(a.try_string_units(&out.0)?.into())
+        Ok(out)
     }
 
     fn replace_symbol<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -2065,7 +2079,7 @@ impl Regexps {
                 return Ok(v);
             }
             if let Some(f) = Self::method_of(a, search, a.context.symbols.replace)? {
-                return a.call(f, search, &[o, with]);
+                return a.call_safe(f, search, &[o, with]);
             }
         }
         let s = a.to_string(o)?;
@@ -2138,10 +2152,12 @@ impl Regexps {
         }
         let mut out = Spliced::with_capacity(total);
         let mut end = 0;
+        let mut held = [with, needle.into(), s.into()];
         for &p in positions.iter() {
             out.put_units(&units[end..p]).map_err(|StringTooLong| a.string_too_long())?;
             if functional {
-                let v = a.call(with, Value::Undefined, &[needle.into(), Self::index(p), s.into()])?;
+                let [with, needle, s] = held;
+                let v = a.holding(&mut held, |a| a.call(with, Value::Undefined, &[needle, Self::index(p), s])).0?;
                 let r = a.to_string(v)?;
                 out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?;
             } else if let Some(text) = t.plain() {

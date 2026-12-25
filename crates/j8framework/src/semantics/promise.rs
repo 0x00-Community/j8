@@ -151,7 +151,7 @@ impl<'scope> Scope<'scope, '_> {
         self.driven(held[0].as_object(), step)
     }
 
-    fn reenter<R>(&mut self, safe: bool, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn reenter<R>(&mut self, safe: bool, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
         if safe { self.holding(held, f).0 } else { f(self) }
     }
 

@@ -1097,8 +1097,12 @@ impl Executor<'_> {
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let proto = a.proto_from_ctor(new_target, |c| c.closure_proto(f))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
-        let outer = core::mem::replace(&mut a.new_target, new_target);
-        let r = f(a, o, this, args);
+        let mut held = [this, core::mem::replace(&mut a.new_target, new_target)];
+        let (r, _) = a.holding(&mut held, |a| {
+            a.gc_safe.set(false);
+            f(a, o, this, args)
+        });
+        let [this, outer] = held;
         a.new_target = outer;
         let v = r?;
         Ok(if v.as_object().is_some() { v } else { this })
@@ -2738,16 +2742,18 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut st = self.state(a);
         // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
-        let raw = self.raw_frame(a.stop);
+        let raw = (!safe).then(|| self.raw_frame(a.stop));
         let prepared = self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, false);
         drop(raw);
         match prepared {
             Ok(Prepared::Frame(f)) => {
                 st.frames.push(f);
+                self.safe_next.set(safe);
                 self.run_frame(a, &mut st, level)
             }
             r => {

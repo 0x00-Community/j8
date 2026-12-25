@@ -170,36 +170,47 @@ impl Arrays {
                 return Err(a.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
             }
             let next = a.get_named(iterator, "next")?;
-            let it = j8framework::IterRecord { iterator, next };
+            let mut held = [arr.into(), mapper, this_arg, iterator, next];
             let mut k = 0.0;
-            while let Some(v) = a.iterator_step(it)? {
+            while let Some(v) = a.iterator_step(j8framework::IterRecord { iterator: held[3], next: held[4] })? {
                 let r = (|| {
                     if k >= MAX_LENGTH {
                         return Err(a.throw(ErrorKind::Type, "Array.from: too many elements"));
                     }
-                    let v = if mapping { a.call(mapper, this_arg, &[v, k.into()])? } else { v };
-                    a.create_index(arr, k, v)
+                    let v = if mapping { Self::mapped(a, &mut held, v, k)? } else { v };
+                    a.create_index(Self::object(held[0]), k, v)
                 })();
                 if let Err(e) = r {
-                    return Err(a.iterator_close_abrupt(iterator, e));
+                    return Err(a.iterator_close_abrupt(held[3], e));
                 }
                 k += 1.0;
             }
-            Self::set_length(a, arr, k)?;
-            return Ok(arr.into());
+            Self::set_length(a, Self::object(held[0]), k)?;
+            return Ok(held[0]);
         }
         let like = a.to_object(items)?;
         let len = a.length_of_array_like(like.into())?;
         let arr = Self::construct_this(a, this, Some(len))?;
+        let mut held = [arr.into(), mapper, this_arg, like.into()];
         let mut k = 0.0;
         while k < len {
-            let v = a.get_index(like.into(), k)?;
-            let v = if mapping { a.call(mapper, this_arg, &[v, k.into()])? } else { v };
-            a.create_index(arr, k, v)?;
+            let v = a.get_index(held[3], k)?;
+            let v = if mapping { Self::mapped(a, &mut held, v, k)? } else { v };
+            a.create_index(Self::object(held[0]), k, v)?;
             k += 1.0;
         }
-        Self::set_length(a, arr, len)?;
-        Ok(arr.into())
+        Self::set_length(a, Self::object(held[0]), len)?;
+        Ok(held[0])
+    }
+
+    /// What the mapper of `from` makes of `v`. `held` is what the loop goes on with: the array it fills, the mapper, its `this`, and what it reads.
+    fn mapped<'scope>(a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>], v: Value<'scope>, k: f64) -> Result<Value<'scope>, Error> {
+        let (mapper, this_arg) = (held[1], held[2]);
+        a.holding(held, |a| a.call(mapper, this_arg, &[v, k.into()])).0
+    }
+
+    fn object(v: Value<'_>) -> JsObject<'_> {
+        v.as_object().expect("a held object")
     }
 
     fn species<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1103,7 +1114,6 @@ impl Arrays {
         let (o, len) = Self::target(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
         Self::callback(a, f)?;
-        let backward = matches!(how, Find::LastValue | Find::LastIndex);
         let cb = a.callback(f, this_arg);
         if o.is_array()
             && let Some(n) = Self::span(len)
@@ -1111,10 +1121,28 @@ impl Arrays {
         {
             return Self::find_fast(a, o, n, &cb, arity, how);
         }
+        let at = a.handles.len();
+        a.handles.extend([o.into(), f, this_arg, Value::Undefined]);
+        let r = Self::find_slow(a, o, cb, len, how, at);
+        a.handles.truncate(at);
+        r
+    }
+
+    /// [`Self::find_by`] through the interpreter, or over what is no array. The handles from `at` on are the array, the callback, its `this`, and the element being looked at.
+    fn find_slow<'scope>(a: &mut Scope<'scope, '_>, mut o: JsObject<'scope>, mut cb: Callback<'scope>, len: f64, how: Find, at: usize) -> Result<Value<'scope>, Error> {
+        let backward = matches!(how, Find::LastValue | Find::LastIndex);
         let mut run = None;
         let mut hit = |a: &mut Scope<'scope, '_>, k: f64, idx: Option<u32>| -> Result<Option<Value<'scope>>, Error> {
             let Some(v) = Self::load(a, o, k, idx, &mut run, false)? else { return Ok(None) };
-            let r = Self::apply(a, &cb, 3, v, || Value::from(k), || o.into(), || Value::Undefined)?;
+            a.handles[at + 3] = v;
+            let (r, moved) = a.safely(|a| Self::apply(a, &cb, 3, v, || Value::from(k), || o.into(), || Value::Undefined));
+            let r = r?;
+            if moved {
+                o = Self::object(a.handles[at]);
+                cb = a.callback(a.handles[at + 1], a.handles[at + 2]);
+                run = None;
+            }
+            let v = a.handles[at + 3];
             Ok(a.to_boolean(r).then_some(if matches!(how, Find::Value | Find::LastValue) { v } else { Value::from(k) }))
         };
         if let Some(n) = Self::span(len) {
@@ -1153,6 +1181,29 @@ impl Arrays {
         Self::find_by(a, this, args, Find::LastIndex)
     }
 
+    /// One call of the callback of `reduce`. The array and the callback are the handles from `at` on.
+    #[expect(clippy::too_many_arguments, reason = "one step of a folding loop")]
+    #[inline]
+    fn fold_step<'scope>(
+        a: &mut Scope<'scope, '_>,
+        cb: &mut Callback<'scope>,
+        o: &mut JsObject<'scope>,
+        run: &mut Option<j8framework::ElementRun<'scope>>,
+        at: usize,
+        acc: Value<'scope>,
+        v: Value<'scope>,
+        k: f64,
+    ) -> Result<Value<'scope>, Error> {
+        let source = *o;
+        let (r, moved) = a.safely(|a| Self::apply(a, cb, 4, acc, || v, || Value::from(k), || source.into()));
+        if moved {
+            *o = Self::object(a.handles[at]);
+            *cb = a.callback(a.handles[at + 1], Value::Undefined);
+            *run = None;
+        }
+        r
+    }
+
     fn fold<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], right: bool) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         let f = args.at(0);
@@ -1165,11 +1216,20 @@ impl Arrays {
             let init = (args.len() >= 2).then(|| args[1]);
             return Self::fold_fast(a, o, n, right, &cb, arity, init);
         }
+        let at = a.handles.len();
+        a.handles.extend([o.into(), f]);
+        let r = Self::fold_slow(a, o, cb, len, right, args.get(1).copied(), at);
+        a.handles.truncate(at);
+        r
+    }
+
+    /// [`Self::fold`] through the interpreter, or over what is no array. The array and the callback are the handles from `at` on.
+    fn fold_slow<'scope>(a: &mut Scope<'scope, '_>, mut o: JsObject<'scope>, mut cb: Callback<'scope>, len: f64, right: bool, init: Option<Value<'scope>>, at: usize) -> Result<Value<'scope>, Error> {
         let mut run = None;
         if let Some(n) = Self::span(len) {
             let mut i = 0u32;
-            let mut acc = if args.len() >= 2 {
-                args[1]
+            let mut acc = if let Some(v) = init {
+                v
             } else {
                 loop {
                     if i >= n {
@@ -1185,7 +1245,7 @@ impl Arrays {
             while i < n {
                 let k = if right { n - 1 - i } else { i };
                 if let Some(v) = Self::load(a, o, f64::from(k), Some(k), &mut run, true)? {
-                    acc = Self::apply(a, &cb, 4, acc, || v, || Value::from(f64::from(k)), || o.into())?;
+                    acc = Self::fold_step(a, &mut cb, &mut o, &mut run, at, acc, v, f64::from(k))?;
                 }
                 i += 1;
             }
@@ -1193,8 +1253,8 @@ impl Arrays {
         }
         let index = |i: f64| if right { len - 1.0 - i } else { i };
         let mut i = 0.0;
-        let mut acc = if args.len() >= 2 {
-            args[1]
+        let mut acc = if let Some(v) = init {
+            v
         } else {
             loop {
                 if i >= len {
@@ -1210,7 +1270,7 @@ impl Arrays {
         while i < len {
             let k = index(i);
             if let Some(v) = Self::load(a, o, k, None, &mut run, true)? {
-                acc = Self::apply(a, &cb, 4, acc, || v, || Value::from(k), || o.into())?;
+                acc = Self::fold_step(a, &mut cb, &mut o, &mut run, at, acc, v, k)?;
             }
             i += 1.0;
         }
@@ -1256,13 +1316,13 @@ impl Arrays {
     #[expect(clippy::too_many_arguments, reason = "these are exactly the parameters of the spec's abstract operation")]
     fn flatten<'scope>(
         a: &mut Scope<'scope, '_>,
-        target: JsObject<'scope>,
-        source: JsObject<'scope>,
+        target: &mut JsObject<'scope>,
+        mut source: JsObject<'scope>,
         len: f64,
         start: f64,
         depth: f64,
-        mapper: Value<'scope>,
-        this_arg: Value<'scope>,
+        mut mapper: Value<'scope>,
+        mut this_arg: Value<'scope>,
     ) -> Result<f64, Error> {
         let mut to = start;
         let mut k = 0.0;
@@ -1270,7 +1330,9 @@ impl Arrays {
             if a.has_index(source, k)? {
                 let mut v = a.get_index(source.into(), k)?;
                 if mapper != Value::Undefined {
-                    v = a.call(mapper, this_arg, &[v, k.into(), source.into()])?;
+                    let mut held = [(*target).into(), source.into(), mapper, this_arg];
+                    v = a.holding(&mut held, |a| a.call(mapper, this_arg, &[v, k.into(), source.into()])).0?;
+                    (*target, source, mapper, this_arg) = (Self::object(held[0]), Self::object(held[1]), held[2], held[3]);
                 }
                 if depth > 0.0 && a.is_array(v)? {
                     let Some(inner) = v.as_object() else { unreachable!("arrays are objects") };
@@ -1281,7 +1343,7 @@ impl Arrays {
                     if to >= MAX_LENGTH {
                         return Err(a.throw(ErrorKind::Type, "Flattened array exceeds 2^53 - 1 length"));
                     }
-                    a.create_index(target, to, v)?;
+                    a.create_index(*target, to, v)?;
                     to += 1.0;
                 }
             }
@@ -1296,16 +1358,16 @@ impl Arrays {
             ValueKind::Undefined => 1.0,
             d => a.to_integer_or_infinity(Value::from(d))?.max(0.0),
         };
-        let (arr, _) = Self::species_create(a, o, 0.0)?;
-        Self::flatten(a, arr, o, len, 0.0, depth, Value::Undefined, Value::Undefined)?;
+        let (mut arr, _) = Self::species_create(a, o, 0.0)?;
+        Self::flatten(a, &mut arr, o, len, 0.0, depth, Value::Undefined, Value::Undefined)?;
         Ok(arr.into())
     }
 
     fn flat_map<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         Self::callback(a, args.at(0))?;
-        let (arr, _) = Self::species_create(a, o, 0.0)?;
-        Self::flatten(a, arr, o, len, 0.0, 1.0, args.at(0), args.at(1))?;
+        let (mut arr, _) = Self::species_create(a, o, 0.0)?;
+        Self::flatten(a, &mut arr, o, len, 0.0, 1.0, args.at(0), args.at(1))?;
         Ok(arr.into())
     }
 
@@ -1319,7 +1381,8 @@ impl Arrays {
                     let r = match cmp.passed() {
                         Some(0) => Self::pass(a, cmp, *quiet, &[])?,
                         Some(1) => Self::pass(a, cmp, *quiet, &[x])?,
-                        _ => Self::pass(a, cmp, *quiet, &[x, y])?,
+                        Some(_) => Self::pass(a, cmp, *quiet, &[x, y])?,
+                        None => a.safely(|a| cmp.call(a, &[x, y])).0?,
                     };
                     let n = match r.as_number() {
                         Some(n) => {
@@ -1375,13 +1438,33 @@ impl Arrays {
         Ok(Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect()))
     }
 
-    fn merge_sort<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, mut v: Vec<Value<'scope>>) -> Result<Vec<Value<'scope>>, Error> {
-        let n = v.len();
+    /// `items` in the order `f` gives them. `kept` is an object the caller goes on with, which may have moved.
+    fn merge_sort<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, mut items: Vec<Value<'scope>>, kept: &mut JsObject<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        let n = items.len();
         if n <= 1 {
-            return Ok(v);
+            return Ok(items);
         }
-        let cmp = (f != Value::Undefined).then(|| a.callback(f, Value::Undefined));
+        // The comparator can be collected in: what is sorted stays among the handles, and the sort moves places in there
+        let at = a.handles.len();
+        items.extend([f, (*kept).into()]);
+        let (order, _) = a.holding(&mut items, |a| {
+            a.gc_safe.set(false);
+            Self::merge_order(a, at, n)
+        });
+        *kept = Self::object(items[n + 1]);
+        Ok(order?.into_iter().map(|i| items[i]).collect())
+    }
+
+    /// The order of the `n` handles from `at` on, by the comparator in the handle after them.
+    fn merge_order<'scope>(a: &mut Scope<'scope, '_>, at: usize, n: usize) -> Result<Vec<usize>, Error> {
+        let comparator = |a: &mut Scope<'scope, '_>| {
+            let f = a.handles[at + n];
+            (f != Value::Undefined).then(|| a.callback(f, Value::Undefined))
+        };
+        let mut generation = a.mc.generation();
+        let mut cmp = comparator(a);
         let mut quiet = false;
+        let mut v: Vec<usize> = (0..n).collect();
         let mut out = v.clone();
         let mut width = 1;
         while width < n {
@@ -1391,7 +1474,12 @@ impl Arrays {
                 let hi = (lo + 2 * width).min(n);
                 let (mut i, mut j, mut k) = (lo, mid, lo);
                 while i < mid && j < hi {
-                    if Self::order(a, cmp.as_ref(), &mut quiet, v[i], v[j])? == Ordering::Greater {
+                    if a.mc.generation() != generation {
+                        generation = a.mc.generation();
+                        cmp = comparator(a);
+                    }
+                    let (x, y) = (a.handles[at + v[i]], a.handles[at + v[j]]);
+                    if Self::order(a, cmp.as_ref(), &mut quiet, x, y)? == Ordering::Greater {
                         out[k] = v[j];
                         j += 1;
                     } else {
@@ -1421,7 +1509,7 @@ impl Arrays {
     fn sort<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
         Self::comparator(a, f)?;
-        let (o, len) = Self::target(a, this)?;
+        let (mut o, len) = Self::target(a, this)?;
         let mut items = Vec::new();
         let mut k = 0.0;
         while k < len {
@@ -1434,7 +1522,7 @@ impl Arrays {
         let plain = if f == Value::Undefined { Self::sort_plain(a, &items)? } else { None };
         let sorted = match plain {
             Some(s) => s,
-            None => Self::merge_sort(a, f, items)?,
+            None => Self::merge_sort(a, f, items, &mut o)?,
         };
         #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
         let count = sorted.len() as f64;
@@ -1453,7 +1541,7 @@ impl Arrays {
         let f = args.at(0);
         Self::comparator(a, f)?;
         let (o, len) = Self::target(a, this)?;
-        let arr = Self::create(a, len, None)?;
+        let mut arr = Self::create(a, len, None)?;
         let mut items = Vec::new();
         let mut k = 0.0;
         while k < len {
@@ -1464,7 +1552,7 @@ impl Arrays {
         let plain = if f == Value::Undefined { Self::sort_plain(a, &items)? } else { None };
         let sorted = match plain {
             Some(s) => s,
-            None => Self::merge_sort(a, f, items)?,
+            None => Self::merge_sort(a, f, items, &mut arr)?,
         };
         for (j, v) in (0..).zip(sorted) {
             a.create_index(arr, f64::from(j), v)?;
