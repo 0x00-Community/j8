@@ -112,7 +112,8 @@ impl Numbers for CompareOp {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 9] = [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate, ErrorKind::Suppressed];
+    pub const ALL: [ErrorKind; 9] =
+        [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate, ErrorKind::Suppressed];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -257,9 +258,55 @@ fn fmod(a: f64, b: f64) -> f64 {
     a % b
 }
 
+/// `a` to a whole power, rounded once: libm is one bit off for a tenth of the powers of ten.
+fn whole_power(a: f64, b: f64) -> Option<f64> {
+    const SPLIT: f64 = 134_217_729.0;
+    let halves = |x: f64| {
+        let t = SPLIT * x;
+        let high = t - (t - x);
+        (high, x - high)
+    };
+    // Products of two numbers and what each lacks to be exact
+    let times = |(x, dx): (f64, f64), (y, dy): (f64, f64)| {
+        let p = x * y;
+        let ((xh, xl), (yh, yl)) = (halves(x), halves(y));
+        let lacks = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl + (x * dy + dx * y);
+        let sum = p + lacks;
+        (sum, lacks - (sum - p))
+    };
+    if libm::trunc(b) != b || b.abs() > 1024.0 || a == 0.0 || !a.is_finite() {
+        return None;
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a whole number up to 1024")]
+    let mut n = b.abs() as u32;
+    let mut square = (a, 0.0);
+    let mut power = (1.0, 0.0);
+    while n != 0 {
+        if n & 1 == 1 {
+            power = times(power, square);
+        }
+        n >>= 1;
+        if n != 0 {
+            square = times(square, square);
+        }
+    }
+    if b < 0.0 {
+        let (p, dp) = power;
+        let quotient = 1.0 / p;
+        let (back, lacks) = times((quotient, 0.0), (p, 0.0));
+        power = (quotient, quotient * ((1.0 - back) - lacks - quotient * dp));
+    }
+    let result = power.0 + power.1;
+    // Where a part left the range of normal numbers, nothing is exact
+    (result.is_normal() && result.abs() > 1e-290 && result.abs() < 1e299).then_some(result)
+}
+
 #[inline(never)]
 fn pow(a: f64, b: f64) -> f64 {
-    if b.is_nan() || ((a == 1.0 || a == -1.0) && b.is_infinite()) { f64::NAN } else { libm::pow(a, b) }
+    if b.is_nan() || ((a == 1.0 || a == -1.0) && b.is_infinite()) {
+        return f64::NAN;
+    }
+    whole_power(a, b).unwrap_or_else(|| libm::pow(a, b))
 }
 
 fn index_of_number(x: f64) -> Option<u32> {

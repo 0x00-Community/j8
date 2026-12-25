@@ -4,6 +4,7 @@ use j8framework::ValueKind;
 
 use j8framework::{Error, Scope, Value};
 
+use crate::string::Strings;
 use crate::{Args, Installer};
 
 struct Global;
@@ -27,7 +28,7 @@ impl Global {
         const DECIMAL: u32 = 10;
         const HEX: u32 = 16;
         let s = a.to_string(args.at(0))?;
-        let mut t = s.trim_start();
+        let mut t = s.trim_start_matches(Strings::is_space);
         let negative = t.starts_with('-');
         if t.starts_with(['-', '+']) {
             t = &t[1..];
@@ -50,20 +51,49 @@ impl Global {
         if digits.is_empty() {
             return Ok(f64::NAN.into());
         }
+        if radix == DECIMAL {
+            let n = t[..digits.len()].parse().unwrap_or(f64::INFINITY);
+            return Ok((if negative { -n } else { n }).into());
+        }
         let n = digits.iter().fold(0.0, |acc, &d| acc * f64::from(radix) + f64::from(d));
         Ok((if negative { -n } else { n }).into())
     }
 
+    /// How long the decimal number is that `b` begins with.
+    fn decimal(b: &[u8]) -> usize {
+        let digits = |from: usize| b.iter().skip(from).take_while(|c| c.is_ascii_digit()).count();
+        let sign = |at: usize| usize::from(matches!(b.get(at), Some(b'+' | b'-')));
+        let start = sign(0);
+        let whole = digits(start);
+        let mut end = start + whole;
+        if b.get(end) == Some(&b'.') {
+            let fraction = digits(end + 1);
+            if whole + fraction == 0 {
+                return 0;
+            }
+            end += 1 + fraction;
+        } else if whole == 0 {
+            return 0;
+        }
+        if matches!(b.get(end), Some(b'e' | b'E')) {
+            let from = end + 1 + sign(end + 1);
+            let exponent = digits(from);
+            if exponent > 0 {
+                end = from + exponent;
+            }
+        }
+        end
+    }
+
     fn parse_float<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = a.to_string(args.at(0))?;
-        let t = s.trim_start();
+        let t = s.trim_start_matches(Strings::is_space);
         for (inf, x) in [("Infinity", f64::INFINITY), ("+Infinity", f64::INFINITY), ("-Infinity", f64::NEG_INFINITY)] {
             if t.starts_with(inf) {
                 return Ok(x.into());
             }
         }
-        let end = (1..=t.len()).rev().find(|&i| t.is_char_boundary(i) && t[..i].bytes().all(|c| c.is_ascii_digit() || b"+-.eE".contains(&c)) && t[..i].parse::<f64>().is_ok());
-        Ok(end.map_or(f64::NAN, |i| t[..i].parse().unwrap_or(f64::NAN)).into())
+        Ok(t[..Self::decimal(t.as_bytes())].parse().unwrap_or(f64::NAN).into())
     }
 }
 

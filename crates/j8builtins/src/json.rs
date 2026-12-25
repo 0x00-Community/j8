@@ -550,9 +550,11 @@ impl<'scope> Writer<'scope> {
             ValueKind::String(s) => Self::quote_string(out, j8framework::ScopeLocal::get(s)),
             ValueKind::Number(x) => push_number(out, x),
             ValueKind::BigInt(_) => return Err(a.throw(ErrorKind::Type, "Do not know how to serialize a BigInt")),
-            ValueKind::Object(o) if matches!(o.borrow().kind, ObjectKind::RawJson) => if let Some(raw) = a.get_named(v, RAW)?.as_string() {
-                out.push_str(raw.as_str());
-            },
+            ValueKind::Object(o) if matches!(o.borrow().kind, ObjectKind::RawJson) => {
+                if let Some(raw) = a.get_named(v, RAW)?.as_string() {
+                    out.push_str(raw.as_str());
+                }
+            }
             ValueKind::Object(o) if !o.is_callable() => {
                 a.check_stack()?;
                 if !self.stack.enter(o) {

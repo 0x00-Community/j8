@@ -269,6 +269,11 @@ impl<'scope> Property<'scope> {
         Self { enumerable: false, ..Self::data(v) }
     }
 
+    /// Neither writable, enumerable nor configurable.
+    pub fn fixed(v: Value<'scope>) -> Self {
+        Self { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false }
+    }
+
     pub fn value(&self) -> Option<Value<'scope>> {
         match self.slot {
             Slot::Data(v) => Some(v),

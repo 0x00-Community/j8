@@ -30,6 +30,31 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        what: "a character before a string is none, and NaN is its start",
+        text: r"const at = [-1, NaN, 5]; at.map((i) => JSON.stringify(['abc'.charAt(i), 'abc'.charCodeAt(i), 'abc'.slice(i), 'abc'.slice(NaN, i)])).join('|')",
+        want: r#"["",null,"c","ab"]|["a",97,"abc",""]|["",null,"","abc"]"#,
+    },
+    Case {
+        what: "a number in another base has the digits that tell it from the next one",
+        text: r"[(0.1).toString(3), (0.1).toString(36), (1 / 3).toString(16), (2 ** 60 * 1.37).toString(7), (0.999999999999999999).toString(2), (-7.25).toString(2), (2 ** 32 + 10), (() => { try { return (1).toString(2 ** 32 + 10) } catch (e) { return e.name } })()].join('|')",
+        want: "0.0022002200220022002200220022002201|0.3lllllllllm|0.55555555555554|2553651425665004432600|1|-111.01|4294967306|RangeError",
+    },
+    Case {
+        what: "numbers are read as far as they go",
+        text: r"[parseFloat('1.2.3'), parseFloat('1e+'), parseFloat('.e1'), parseFloat('\ufeff.5e1x'), parseInt('\ufeff12px'), parseInt('9007199254740993'), Object.is(parseFloat('-0'), -0)].join('|')",
+        want: "1.2|1|NaN|5|12|9007199254740992|true",
+    },
+    Case {
+        what: "powers of ten and lengths are rounded once",
+        text: r"const off = []; for (let e = -280; e < 299; e++) if (10 ** e !== Number('1e' + e)) off.push(e); [off, Math.hypot(1e200, 1e200), Math.hypot(NaN, -Infinity), Math.exp(1) === Math.E, (9.999999999999999e-22).toPrecision(16)].join('|')",
+        want: "|1.414213562373095e+200|Infinity|true|9.999999999999999e-22",
+    },
+    Case {
+        what: "constants stay, and half a surrogate pair is no URI",
+        text: r"Math.PI = 3; delete Number.NaN; [Math.PI > 3.1, 'NaN' in Number, ...['\ud800', 'a\udc00'].map((s) => { try { return encodeURIComponent(s) } catch (e) { return e.name } })].join('|')",
+        want: "true|true|URIError|URIError",
+    },
+    Case {
         what: "string and number in either order, including -0, fractions, non-finite and exponent forms",
         text: "function nums() { const xs = [0, -0, 1, -4, 12, 1.5, NaN, Infinity, -Infinity, 1e21, 1e-7, 9007199254740991, -9007199254740991, 2 ** 53]; const out = []; for (const x of xs) out.push('k' + x, x + 'k'); out.push('' + (-0), '' + '', 'a' + '', '' + 'b'); return out.join(','); } nums()",
         want: "k0,0k,k0,0k,k1,1k,k-4,-4k,k12,12k,k1.5,1.5k,kNaN,NaNk,kInfinity,Infinityk,k-Infinity,-Infinityk,k1e+21,1e+21k,k1e-7,1e-7k,k9007199254740991,9007199254740991k,k-9007199254740991,-9007199254740991k,k9007199254740992,9007199254740992k,0,,a,b",
