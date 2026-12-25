@@ -198,3 +198,58 @@ fn a_weak_map_lets_go_of_the_value_of_a_dead_key() {
         });
     }
 }
+
+#[test]
+fn an_entry_whose_value_reaches_its_key_goes_with_the_key() {
+    for (jit, threshold) in MODES {
+        with_js(jit, threshold, |js| {
+            js.run(
+                "globalThis.wm = new WeakMap(); globalThis.held = {}; globalThis.refs = {}; \
+                 { const own = {}; wm.set(own, { own }); refs.own = new WeakRef(own); } \
+                 { const s = Symbol('s'); wm.set(s, () => s); refs.symbol = new WeakRef(s); } \
+                 { const a = {}, b = {}; wm.set(a, { b }); wm.set(b, { a }); refs.a = new WeakRef(a); refs.b = new WeakRef(b); } \
+                 { const other = new WeakMap(), a = {}, b = {}; wm.set(a, { b, other }); other.set(b, { a }); refs.across = new WeakRef(a); refs.other = new WeakRef(other); } \
+                 wm.set(held, { held, big: [1, 2, 3] });",
+            );
+            js.collect();
+            let left = js.eval("Object.entries(refs).filter(([, r]) => r.deref() !== undefined).map(([k]) => k).join()", |v| format!("{v:?}"));
+            assert!(js.truth("Object.values(refs).every((r) => r.deref() === undefined)"), "left: {left}, jit {jit} threshold {threshold:?}");
+            assert!(js.truth("wm.get(held).held === held && wm.get(held).big.length === 3"), "a key held elsewhere keeps its value: jit {jit} threshold {threshold:?}");
+        });
+    }
+}
+
+#[test]
+fn a_dead_key_lets_its_value_go_in_the_same_collection() {
+    for (jit, threshold) in MODES {
+        with_js(jit, threshold, |js| {
+            js.run("globalThis.wm = new WeakMap(); { const v = {}; wm.set({}, v); globalThis.value = new WeakRef(v); }");
+            js.collect();
+            assert!(js.truth("value.deref() === undefined"), "jit {jit} threshold {threshold:?}");
+        });
+    }
+}
+
+#[test]
+fn a_value_reached_through_a_chain_of_entries_stays() {
+    for (jit, threshold) in MODES {
+        with_js(jit, threshold, |js| {
+            js.run(
+                "globalThis.maps = [new WeakMap(), new WeakMap(), new WeakMap()]; globalThis.first = {}; \
+                 { const keys = [first]; for (let i = 1; i < 300; i++) keys.push({ i }); \
+                   for (let i = 299; i > 0; i--) maps[i % 3].set(keys[i - 1], { next: keys[i], text: 'v' + i }); }",
+            );
+            js.collect();
+            js.run("globalThis.filler = []; for (let i = 0; i < 20000; i++) filler.push({ i }); filler = null;");
+            js.collect();
+            assert!(
+                js.truth("(() => { let k = first; for (let i = 1; i < 300; i++) { const v = maps[i % 3].get(k); if (v?.text !== 'v' + i || v.next.i !== i) return i; k = v.next } return true })()"),
+                "jit {jit} threshold {threshold:?}"
+            );
+            js.run("first = null");
+            js.run("globalThis.last = new WeakRef(maps[2]); maps = null");
+            js.collect();
+            assert!(js.truth("last.deref() === undefined"), "a table that dies with its entries: jit {jit} threshold {threshold:?}");
+        });
+    }
+}

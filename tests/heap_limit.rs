@@ -569,3 +569,29 @@ fn small_objects_that_die_do_not_reach_the_limit() {
         });
     }
 }
+
+#[test]
+fn large_garbage_is_collected_before_the_limit_stops_it() {
+    for jit in [false, true] {
+        for length in [200, 1000, 2000, 3000, 100_000] {
+            limited(jit, None, |js| {
+                let made = (300 << 20) / (length * 8);
+                let r = run(js, &format!("let last; for (let i = 0; i < {made}; i++) last = new Array({length}).fill(i)"), ScriptKind::Module);
+                assert!(r.is_ok(), "length {length} jit {jit}: {:?}", r.err());
+            });
+        }
+    }
+}
+
+#[test]
+fn entries_of_a_weak_map_that_nothing_else_holds_do_not_reach_the_limit() {
+    let made = |value: &str| format!("const wm = new WeakMap(); for (let i = 0; i < 4000; i++) {{ const k = {{}}; wm.set(k, {{ {value} big: new Array(2000).fill(i) }}) }}");
+    for jit in [false, true] {
+        for value in ["", "k,"] {
+            limited(jit, None, |js| {
+                let r = run(js, &made(value), ScriptKind::Module);
+                assert!(r.is_ok(), "value {value:?} jit {jit}: {:?}", r.err());
+            });
+        }
+    }
+}
