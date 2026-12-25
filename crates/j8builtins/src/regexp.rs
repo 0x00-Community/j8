@@ -355,8 +355,10 @@ impl Regexps {
 
     fn compile_units(a: &Scope<'_, '_>, units: impl Iterator<Item = u16>, source: &str, flags: &str) -> Result<Program, Error> {
         Self::check_flags(a, flags)?;
-        let engine: String = flags.chars().filter(|&c| ENGINE_FLAGS.contains(c)).collect();
-        let points = Self::shared_names(Self::pattern_points(units, flags.contains('u') || flags.contains('v')));
+        let unicode = flags.contains('u') || flags.contains('v');
+        // To the engine `v` is only the syntax of the classes
+        let engine: String = flags.chars().filter(|&c| c != 'u' && ENGINE_FLAGS.contains(c)).chain(unicode.then_some('u')).collect();
+        let points = Self::shared_names(Self::pattern_points(units, unicode));
         if points.iter().filter(|&&c| c == u32::from(b'(')).count() > Self::MAX_GROUPS {
             return Err(a.throw(ErrorKind::Syntax, "Invalid regular expression: too many groups"));
         }
