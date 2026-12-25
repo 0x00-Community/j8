@@ -1,11 +1,16 @@
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, ObjectData, Property, Scope, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, ShapeRef, Slot, SmallStr, Value};
 
 use crate::{Args, Installer};
+
+/// The property of an object of `JSON.rawJSON`
+const RAW: &str = "rawJSON";
 
 const MAX_GAP: usize = 10;
 
@@ -545,6 +550,9 @@ impl<'scope> Writer<'scope> {
             ValueKind::String(s) => Self::quote_string(out, j8framework::ScopeLocal::get(s)),
             ValueKind::Number(x) => push_number(out, x),
             ValueKind::BigInt(_) => return Err(a.throw(ErrorKind::Type, "Do not know how to serialize a BigInt")),
+            ValueKind::Object(o) if matches!(o.borrow().kind, ObjectKind::RawJson) => if let Some(raw) = a.get_named(v, RAW)?.as_string() {
+                out.push_str(raw.as_str());
+            },
             ValueKind::Object(o) if !o.is_callable() => {
                 a.check_stack()?;
                 if !self.stack.enter(o) {
@@ -853,43 +861,176 @@ impl<'scope> Writer<'scope> {
     }
 }
 
+/// Where the values of a parsed text are in it: what a reviver gets as `context.source`.
+enum Node {
+    Primitive(core::ops::Range<usize>),
+    /// The place of the array or object among those of the text, and its children
+    Array(usize, Vec<Node>),
+    Object(usize, BTreeMap<String, Node>),
+}
+
+/// Reads the text once more, along with the value it gave
+struct Parsed<'s, 'scope> {
+    text: &'s str,
+    pos: usize,
+    objects: Vec<Value<'scope>>,
+}
+
+impl<'scope> Parsed<'_, 'scope> {
+    fn byte(&self) -> u8 {
+        self.text.as_bytes().get(self.pos).copied().unwrap_or_default()
+    }
+
+    fn skip(&mut self, of: impl Fn(u8) -> bool) {
+        while self.pos < self.text.len() && of(self.byte()) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        self.skip(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    }
+
+    fn string(&mut self) {
+        self.pos += 1;
+        while self.pos < self.text.len() && self.byte() != b'"' {
+            self.pos += if self.byte() == b'\\' { 2 } else { 1 };
+        }
+        self.pos += 1;
+    }
+
+    /// `value` is None for one that a later property of the same name took the place of
+    fn node(&mut self, a: &mut Scope<'scope, '_>, value: Option<Value<'scope>>) -> Result<Node, Error> {
+        a.check_stack()?;
+        self.skip_ws();
+        let start = self.pos;
+        let close = match self.byte() {
+            b'{' => b'}',
+            b'[' => b']',
+            b'"' => {
+                self.string();
+                return Ok(Node::Primitive(start..self.pos));
+            }
+            _ => {
+                self.skip(|b| !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'));
+                return Ok(Node::Primitive(start..self.pos));
+            }
+        };
+        let place = self.objects.len();
+        self.objects.push(value.unwrap_or_default());
+        let own = value.and_then(Value::as_object);
+        let (mut items, mut properties) = (Vec::new(), BTreeMap::new());
+        self.pos += 1;
+        loop {
+            self.skip_ws();
+            match self.byte() {
+                b if b == close => break,
+                b',' => self.pos += 1,
+                _ if close == b']' => {
+                    let item = own.and_then(|o| o.elements().get(items.len()));
+                    items.push(self.node(a, item)?);
+                }
+                _ => {
+                    let from = self.pos;
+                    self.string();
+                    let name = Json::parse_text(a, &self.text[from..self.pos])?;
+                    let name = a.to_string(name)?;
+                    self.skip_ws();
+                    self.pos += 1;
+                    let property = own.map(|o| a.get_named(o.into(), name.name())).transpose()?;
+                    let node = self.node(a, property)?;
+                    properties.insert(name.name().into(), node);
+                }
+            }
+        }
+        self.pos += 1;
+        Ok(if close == b']' { Node::Array(place, items) } else { Node::Object(place, properties) })
+    }
+}
+
 struct Json;
 
 impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
-        let text = text.name();
-        let mut p = Parser { a, text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
-        let v = p.value()?;
-        if p.pos != text.len() {
-            return Err(p.error("unexpected trailing input"));
-        }
+        let v = Self::parse_text(a, text.name())?;
         let reviver = args.at(1);
         if !a.is_callable(reviver) {
             return Ok(v);
         }
+        let text = String::from(text.name());
+        let mut parsed = Parsed { text: &text, pos: 0, objects: Vec::new() };
+        let node = parsed.node(a, Some(v))?;
+        let objects = a.array(parsed.objects);
         let root = a.object();
         root.borrow_mut(a.mc).set("", v);
         let key = a.string("");
-        Self::revive(a, root.into(), key, reviver)
+        Self::revive(a, [root.into(), key.into(), reviver, objects.into()], &text, Some(&node))
     }
 
-    /// Nothing the caller had is used once this returned: the reviver can be collected in, which moves values.
-    fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>) -> Result<Value<'scope>, Error> {
+    fn parse_text<'scope>(a: &mut Scope<'scope, '_>, text: &str) -> Result<Value<'scope>, Error> {
+        let mut p = Parser { a, text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
+        let v = p.value()?;
+        if p.pos == text.len() { Ok(v) } else { Err(p.error("unexpected trailing input")) }
+    }
+
+    /// `JSON.rawJSON`: a frozen object that `stringify` writes as the text it was made of, which is the JSON of a primitive.
+    fn raw_json<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let text = a.to_string(args.at(0))?;
+        let name = text.name();
+        let edge = |b: Option<&u8>| b.is_none_or(|b| matches!(b, b'\t' | b'\n' | b'\r' | b' '));
+        if edge(name.as_bytes().first()) || edge(name.as_bytes().last()) || matches!(name.as_bytes().first(), Some(b'{' | b'[')) {
+            return Err(a.throw(ErrorKind::Syntax, "Invalid value for JSON.rawJSON"));
+        }
+        Self::parse_text(a, name)?;
+        let o = ObjectData { kind: ObjectKind::RawJson, ..ObjectData::default() }.alloc(a.mc);
+        o.define(a.mc, RAW, Property::data(text.into()));
+        a.set_integrity_level(o, j8framework::Integrity::Frozen)?;
+        Ok(o.into())
+    }
+
+    fn is_raw_json<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(args.at(0).as_object().is_some_and(|o| matches!(o.borrow().kind, ObjectKind::RawJson)).into())
+    }
+
+    /// Whether `v` is still what the text gave at `node`.
+    fn unchanged<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, text: &str, node: &Node, objects: Value<'scope>) -> Result<bool, Error> {
+        Ok(match node {
+            Node::Primitive(_) if v.as_object().is_some() => false,
+            Node::Primitive(at) => Self::parse_text(a, &text[at.clone()])?.same_value(v),
+            #[expect(clippy::cast_precision_loss, reason = "a text has fewer objects than 2^53")]
+            Node::Array(place, _) | Node::Object(place, _) => a.get_index(objects, *place as f64)?.same_value(v),
+        })
+    }
+
+    /// `given` is the holder, the key, the reviver and the arrays and objects of the text. Nothing the caller had is used once this returned: the reviver can
+    /// be collected in, which moves values.
+    fn revive<'scope>(a: &mut Scope<'scope, '_>, given: [Value<'scope>; 4], text: &str, node: Option<&Node>) -> Result<Value<'scope>, Error> {
         a.check_stack()?;
-        let v = a.get_named(holder, key.name())?;
-        let mut held = [holder, key.into(), reviver, v];
+        let [holder, key, reviver, objects] = given;
+        let name = a.to_string(key)?;
+        let v = a.get_named(holder, name.name())?;
+        let node = match node {
+            Some(node) if Self::unchanged(a, v, text, node, objects)? => Some(node),
+            _ => None,
+        };
+        let mut held = [holder, key, reviver, objects, v];
         if let Some(o) = v.as_object() {
             let keys = Writer::keys(o);
-            for (name, _) in keys {
+            for (i, (name, _)) in keys.into_iter().enumerate() {
                 let k = a.name_string(&name);
-                let (v, reviver) = (held[3], held[2]);
+                let child = match node {
+                    Some(Node::Array(_, items)) => items.get(i),
+                    Some(Node::Object(_, properties)) => properties.get(&*name),
+                    _ => None,
+                };
+                let given = [held[4], k.into(), held[2], held[3]];
                 let (nv, _) = a.holding(&mut held, |a| {
                     a.gc_safe.set(false);
-                    Self::revive(a, v, k, reviver)
+                    Self::revive(a, given, text, child)
                 });
                 let nv = nv?;
-                let o = held[3].as_object().expect("a held object");
+                let o = held[4].as_object().expect("a held object");
                 if nv == Value::Undefined {
                     a.delete(o.into(), &name)?;
                 } else {
@@ -897,8 +1038,13 @@ impl Json {
                 }
             }
         }
-        let [holder, key, reviver, v] = held;
-        a.call_safe(reviver, holder, &[key, v])
+        let [holder, key, reviver, _, v] = held;
+        let context = a.object();
+        if let Some(Node::Primitive(at)) = node {
+            let source = a.name_string(&text[at.clone()]);
+            context.set(a.mc, "source", source.into());
+        }
+        a.call_safe(reviver, holder, &[key, v, context.into()])
     }
 
     fn stringify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -957,6 +1103,8 @@ impl Installer<'_, '_> {
     pub(crate) fn json(&mut self) {
         let j = self.plain();
         self.method(j, "parse", Json::parse, 2);
+        self.method(j, "rawJSON", Json::raw_json, 1);
+        self.method(j, "isRawJSON", Json::is_raw_json, 1);
         self.method(j, "stringify", Json::stringify, 3);
         self.set(self.context.global, "JSON", j.into());
     }

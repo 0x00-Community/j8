@@ -199,6 +199,30 @@ impl Collections {
         Ok(Self::with(a, o, |c| c.delete(a.mc, args.at(0))).into())
     }
 
+    fn callback<'scope>(a: &Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
+        if a.is_callable(f) { Ok(()) } else { Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(f)))) }
+    }
+
+    fn map_get_or_insert<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(v) = Self::read(a, this, Shape::Map, |c| c.get(args.at(0)))? {
+            return Ok(v);
+        }
+        Self::map_set(a, this, args)?;
+        Ok(args.at(1))
+    }
+
+    fn map_get_or_insert_computed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let o = Self::this(a, this, Shape::Map, false)?;
+        Self::callback(a, args.at(1))?;
+        let key = Self::canonical(args.at(0));
+        if let Some(v) = Self::read(a, this, Shape::Map, |c| c.get(key))? {
+            return Ok(v);
+        }
+        let v = a.call(args.at(1), Value::Undefined, &[key])?;
+        Self::with(a, o, |c| c.set(key, v));
+        Ok(v)
+    }
+
     fn set_add<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, false)?;
         let v = args.at(0);
@@ -549,6 +573,10 @@ impl Collections {
         Ok(true.into())
     }
 
+    fn species<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(this)
+    }
+
     fn weak_get<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Map, true)?;
         Ok(Self::weak(a, o, |t, _| t.get(args.at(0))).unwrap_or_default())
@@ -559,6 +587,28 @@ impl Collections {
         Self::weak_key(a, args.at(0), "as weak map key")?;
         Self::weak(a, o, |t, mc| t.set(mc, args.at(0), args.at(1)));
         Ok(this)
+    }
+
+    fn weak_get_or_insert<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let o = Self::this(a, this, Shape::Map, true)?;
+        if let Some(v) = Self::weak(a, o, |t, _| t.get(args.at(0))) {
+            return Ok(v);
+        }
+        Self::weak_set_entry(a, this, args)?;
+        Ok(args.at(1))
+    }
+
+    fn weak_get_or_insert_computed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let o = Self::this(a, this, Shape::Map, true)?;
+        let key = args.at(0);
+        Self::weak_key(a, key, "as weak map key")?;
+        Self::callback(a, args.at(1))?;
+        if let Some(v) = Self::weak(a, o, |t, _| t.get(key)) {
+            return Ok(v);
+        }
+        let v = a.call(args.at(1), Value::Undefined, &[key])?;
+        Self::weak(a, o, |t, mc| t.set(mc, key, v));
+        Ok(v)
     }
 
     fn weak_map_has<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -590,15 +640,24 @@ impl Collections {
     }
 }
 
-impl Installer<'_, '_> {
+impl<'scope> Installer<'_, 'scope> {
+    fn species(&self, ctor: JsObject<'scope>) {
+        let get = self.context.named_native(self.mc, Collections::species, "get [Symbol.species]", 0);
+        let accessor = j8framework::Property { slot: j8framework::Slot::Accessor { get: Some(get), set: None }, enumerable: false, writable: false, configurable: true };
+        ctor.borrow_mut(self.mc).define_symbol(self.context.symbols.species, accessor);
+    }
+
     pub(crate) fn collections(&mut self) {
         let r = self.context;
         let iter = r.symbols.iterator;
         let map = r.map_proto;
         let map_ctor = self.constructor("Map", Collections::map, map, 0);
         self.method(map_ctor, "groupBy", Collections::group_by, 2);
-        let methods: [(&str, j8framework::NativeFn, u32); 8] = [
+        self.species(map_ctor);
+        let methods: [(&str, j8framework::NativeFn, u32); 10] = [
             ("get", Collections::map_get, 1),
+            ("getOrInsert", Collections::map_get_or_insert, 2),
+            ("getOrInsertComputed", Collections::map_get_or_insert_computed, 2),
             ("set", Collections::map_set, 2),
             ("has", Collections::map_has, 1),
             ("delete", Collections::map_delete, 1),
@@ -618,7 +677,8 @@ impl Installer<'_, '_> {
         map.borrow_mut(self.mc).define_symbol(iter, j8framework::Property::hidden(entries.into()));
         self.getter(map, "size", Collections::size::<false>);
         let set = r.set_proto;
-        self.constructor("Set", Collections::set_ctor, set, 0);
+        let set_ctor = self.constructor("Set", Collections::set_ctor, set, 0);
+        self.species(set_ctor);
         let methods: [(&str, j8framework::NativeFn, u32); 13] = [
             ("add", Collections::set_add, 1),
             ("has", Collections::set_has, 1),
@@ -649,6 +709,8 @@ impl Installer<'_, '_> {
         let wm = r.weakmap_proto;
         self.constructor("WeakMap", Collections::weak_map, wm, 0);
         self.method(wm, "get", Collections::weak_get, 1);
+        self.method(wm, "getOrInsert", Collections::weak_get_or_insert, 2);
+        self.method(wm, "getOrInsertComputed", Collections::weak_get_or_insert_computed, 2);
         self.method(wm, "set", Collections::weak_set_entry, 2);
         self.method(wm, "has", Collections::weak_map_has, 1);
         self.method(wm, "delete", Collections::weak_map_delete, 1);
