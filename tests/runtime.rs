@@ -239,6 +239,21 @@ fn an_entry_module_gets_the_registry_as_its_argument_only() {
 }
 
 #[test]
+fn a_native_call_runs_the_microtasks_it_leaves() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.boot_module("export default (native) => { native.start = (x) => { import('demo:calc').then((ns) => { globalThis.got = ns.add(x, 1) }) } }", "start.mjs").expect("boots");
+        rt.call_native("start", 2.0).expect("called");
+        let got = rt.enter(|a| {
+            let global = a.context.global;
+            a.get_named(global.into(), "got").expect("got").as_number()
+        });
+        assert_eq!(got, Some(3.0));
+    });
+}
+
+#[test]
 fn script_cannot_change_a_native_module_the_host_also_uses() {
     let platform = Child::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {

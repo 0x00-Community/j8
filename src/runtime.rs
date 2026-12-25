@@ -112,13 +112,14 @@ impl<'p> Runtime<'p> {
                     return Err(a.throw(ErrorKind::Type, &format!("{name}: a prelude is a function expression; j8 calls it with the native registry")));
                 }
                 let natives = crate::Glue::natives(a);
-                a.call(prelude, Value::Undefined, &[natives.into()]).map(drop)
+                a.call(prelude, Value::Undefined, &[natives.into()])?;
+                a.run_jobs_safe()
             })?;
         }
         Ok(rt)
     }
 
-    /// Call `name` on the native registry with one argument: how a host starts what its prelude put there.
+    /// Call `name` on the native registry with one argument, and run the microtasks it leaves: how a host starts what its prelude put there.
     pub fn call_native<A: for<'g> crate::IntoJs<'g> + Send>(&self, name: &str, arg: A) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
         self.enter(|a| {
             let natives = crate::Glue::natives(a);
@@ -128,7 +129,9 @@ impl<'p> Runtime<'p> {
             }
             let arg = arg.into_js(a)?;
             let out = a.call(f, Value::Undefined, &[arg])?;
-            Ok(a.global(out))
+            let out = a.global(out);
+            a.run_jobs_safe()?;
+            Ok(out)
         })
     }
 
