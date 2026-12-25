@@ -193,6 +193,12 @@ impl<'scope> Scope<'scope, '_> {
         self.limits().check(self.mc.gc_scope());
     }
 
+    /// Whether what [`Scope::stop`] asks for should be served at the next check, not once the interpreter's budget is spent.
+    #[inline]
+    pub fn stops_soon(&self) -> bool {
+        self.stop.is_set() && (self.stop.is_urgent() || self.heap_limit_pending())
+    }
+
     pub fn heap_limit_pending(&self) -> bool {
         self.heap_limit.is_some_and(|l| l.pending().get())
     }

@@ -437,7 +437,7 @@ fn native<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, callee: 
     }
     sync(cx, pc);
     let r = cx.exe.native_at(cx.a, cx.st.level() + 1, Value::Undefined, |a| (n.f)(a, this, args));
-    if cx.a.stop.is_set() {
+    if cx.a.stops_soon() {
         cx.budget.expire();
     }
     Some(r)
@@ -642,7 +642,7 @@ fn slow<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, _: *mut Va
     st.acc = acc;
     let d = unsafe { &*pc };
     let r = cx.exe.step(cx.a, st, cx.loaded, cx.prepared, d, cx.budget);
-    if cx.a.stop.is_set() {
+    if cx.a.stops_soon() {
         cx.budget.expire();
     }
     match r {

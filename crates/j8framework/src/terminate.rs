@@ -82,6 +82,15 @@ impl Termination {
         self.state.load(Ordering::Relaxed) & TERMINATE != 0
     }
 
+    /// Whether more is asked for than a collection the collector's growth is due: that one can wait for the next check there would be anyway.
+    pub fn is_urgent(&self) -> bool {
+        match self.state.load(Ordering::Relaxed) {
+            0 => false,
+            COLLECT => self.full.load(Ordering::Relaxed),
+            _ => true,
+        }
+    }
+
     pub fn observe(&self) -> bool {
         if !self.is_set() {
             return false;
