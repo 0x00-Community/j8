@@ -235,3 +235,18 @@ fn regexp_literals_in_two_realms() {
         assert_eq!(b.text(&vb), "3|ab|g|i|true");
     });
 }
+
+#[test]
+fn the_v_flag_reads_code_points_and_refuses_what_the_u_flag_refuses() {
+    let got = eval(
+        r"
+        const refused = (source) => { try { new RegExp(source, 'v'); return source; } catch (e) { return e.name; } };
+        [
+            /^.$/v.test('😀'), /^[😀]$/v.test('😀'), /^\u{1F600}$/v.test('😀'), '😀a'.replace(/./gv, 'x'), 'a😀b'.split(/(?:)/v).length, /^[^x]$/v.test('😀'),
+            /\u212a/iv.test('k'), /^[\w--\d]+$/v.test('ab_'), /^[[a-z]&&[aeiou]]+$/v.test('aeb'), /^\p{RGI_Emoji}$/v.test('👍🏽'),
+            refused('\\m'), refused('\\H'), refused('\\c'), refused('a{'), refused(']'), refused('\\1'), refused('(?=a)*'), refused('\\-'), refused('[\\-]').length,
+        ].join(' ')",
+    );
+    let errors = ["SyntaxError"; 8].join(" ");
+    assert_eq!(got, format!("true true true xx 3 true true true false true {errors} 4"));
+}
