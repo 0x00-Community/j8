@@ -7,7 +7,7 @@
 **字节码解释器 + JIT + 并行回收的堆 ([paragc](https://crates.io/crates/paragc)).**
 
 [![Rust](https://img.shields.io/badge/Rust-100%25-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
-[![test262](https://img.shields.io/badge/test262-43%2C983%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#test262)
+[![test262](https://img.shields.io/badge/test262-46%2C129%20%E9%80%9A%E8%BF%87-success?style=for-the-badge)](#test262)
 [![License](https://img.shields.io/badge/License-BSD--3--Clause-brightgreen?style=for-the-badge)](#许可证)
 
 [English](README.md) · 简体中文
@@ -30,7 +30,7 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| test262 基线 | **45,405** 条通过, 解释器与 JIT 都跑, 不许回归 |
+| test262 基线 | **46,129** 条通过, 解释器与 JIT 都跑, 不许回归 |
 | 对 V8 jitless | 不开 JIT, 耗时 **2.4×** |
 | 对 V8 (带 JIT) | 耗时 **3.0×** |
 

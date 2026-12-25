@@ -176,7 +176,7 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          const fails = (f) => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }; \
          const kept = names.every((k) => fails(() => { Symbol[k] = 1; }) && fails(() => delete Symbol[k]) && fails(() => Object.defineProperty(Symbol, k, { value: 1 })) && !Object.getOwnPropertyDescriptor(Symbol, k).enumerable); \
          const d = Object.getOwnPropertyDescriptor(Symbol, 'for'); return [names.length, kept, names.every((k, i) => Symbol[k] === before[i]), d.writable, d.configurable, d.enumerable].join(); })()",
-        "13,true,true,true,true,false",
+        "15,true,true,true,true,false",
     ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
