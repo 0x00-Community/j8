@@ -226,7 +226,7 @@ impl<'a> Decls<'a> {
             match Self::unlabeled(s) {
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Let => self.declarators(d, DeclKind::Let),
                 Statement::VariableDeclaration(d) if matches!(d.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing) => {
-                    self.declarators(d, DeclKind::Const)
+                    self.declarators(d, DeclKind::Const);
                 }
                 Statement::FunctionDeclaration(f) => {
                     if let Some(id) = &f.id {

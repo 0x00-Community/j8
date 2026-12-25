@@ -100,6 +100,11 @@ impl<'scope> Installer<'_, 'scope> {
         target.define(self.mc, name, j8framework::Property::hidden(v));
     }
 
+    /// A constant.
+    fn fixed(&self, target: JsObject<'scope>, name: &str, v: Value<'scope>) {
+        target.define(self.mc, name, j8framework::Property::fixed(v));
+    }
+
     fn method(&self, target: JsObject<'scope>, name: &str, f: j8framework::NativeFn, n: u32) {
         self.context.method(self.mc, target, name, f, n);
     }
