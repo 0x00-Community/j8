@@ -463,3 +463,97 @@ fn garbage_memories_are_collected_before_the_limit_stops_them() {
         });
     }
 }
+
+fn left(js: &EventLoop<'_>) -> usize {
+    js.enter(|a| a.stop.request_full_collect());
+    assert!(run(js, "for (let i = 0; i < 10; i++) ({});", ScriptKind::Classic).is_ok());
+    js.heap_used()
+}
+
+/// What a WebAssembly array or table holds is in what the heap uses until it dies; one there can be no memory for is an error, not the end of the process.
+#[test]
+fn wasm_arrays_and_tables_count() {
+    const ELEMENTS: usize = 1_000_000;
+    let module = wasm(
+        r#"(module (type $a (array (mut i64))) (type $r (array (mut anyref))) (type $v (array (mut v128))) (global $held (mut anyref) (ref.null any))
+            (func (export "none") (global.set $held (ref.null any)))
+            (func (export "words") (param i32) (global.set $held (array.new $a (i64.const 7) (local.get 0))))
+            (func (export "refs") (param i32) (global.set $held (array.new_default $r (local.get 0))))
+            (func (export "vectors") (param i32) (global.set $held (array.new_default $v (local.get 0)))))"#,
+    );
+    let table = wasm(&format!("(module (table {ELEMENTS} funcref))"));
+    for jit in [false, true] {
+        limited_wasm(jit, None, |js| {
+            let setup = format!("globalThis.made = new WebAssembly.Instance(new WebAssembly.Module({module})).exports; globalThis.tabled = new WebAssembly.Module({table});");
+            assert!(run(js, &setup, ScriptKind::Classic).is_ok());
+            let before = left(js);
+            for (make, each) in [
+                (format!("made.words({ELEMENTS})"), 8),
+                (format!("made.refs({ELEMENTS})"), 16),
+                (format!("made.vectors({ELEMENTS})"), 16),
+                (format!("globalThis.held = new WebAssembly.Table({{ element: 'anyfunc', initial: {ELEMENTS} }})"), 16),
+                (format!("globalThis.held = new WebAssembly.Table({{ element: 'anyfunc', initial: 1 }}); held.grow({ELEMENTS} - 1)"), 16),
+                ("globalThis.held = new WebAssembly.Instance(tabled)".into(), 16),
+            ] {
+                assert!(run(js, &make, ScriptKind::Classic).is_ok(), "jit {jit}: {make}");
+                let held = left(js) - before;
+                assert!((ELEMENTS * each..ELEMENTS * each + 200_000).contains(&held), "jit {jit}: {make}: {held}");
+                assert!(run(js, "made.none(); globalThis.held = null", ScriptKind::Classic).is_ok());
+                assert!(left(js) < before + 200_000, "jit {jit}: {make}: it is given back");
+            }
+            for make in ["words", "refs", "vectors"] {
+                for n in ["4294967295", "2147483648", "536870912"] {
+                    let r = run(js, &format!("{{ let said = ''; try {{ made.{make}({n}) }} catch (e) {{ said = e.name }} if (said !== 'RuntimeError') throw said }}"), ScriptKind::Classic);
+                    assert!(r.is_ok(), "jit {jit}: {make} {n}: {:?}", r.err());
+                }
+            }
+        });
+    }
+}
+
+/// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: one that would take the heap past twice the limit is refused.
+#[test]
+fn large_garbage_made_in_one_long_wasm_call_is_refused() {
+    let module = wasm(
+        r#"(module (type $a (array (mut i64))) (table $t 1 100000 funcref) (memory 1)
+            (func (export "arrays") (param $n i32) (result i32)
+                (loop $more (drop (array.new_default $a (i32.const 100000))) (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                (i32.const 1))
+            (func (export "tables") (param $n i32) (result i32)
+                (loop $more
+                    (if (i32.eq (table.grow $t (ref.null func) (i32.const 100)) (i32.const -1)) (then (return (i32.const 0))))
+                    (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                (i32.const 1)))"#,
+    );
+    for jit in [false, true] {
+        limited_wasm(jit, None, |js| {
+            let text = format!(
+                "const {{ arrays, tables }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports;
+                if (arrays(30) !== 1) throw 'less than the limit';
+                let said = '';
+                try {{ arrays(2000) }} catch (e) {{ said = e.name + ': ' + e.message }}
+                if (said !== 'RuntimeError: no memory for an object') throw 'arrays: ' + said;
+                globalThis.after = () => {{ if (tables(900) !== 0) throw 'the tables were not refused' }};"
+            );
+            let r = run(js, &text, ScriptKind::Module);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(left(js) < LIMIT / 4, "jit {jit}: what it left behind is collected: {}", js.heap_used());
+            let r = run(js, "after()", ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(left(js) < LIMIT / 4, "jit {jit}: what it left behind is collected: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn held_wasm_arrays_stop_at_the_limit() {
+    let module = wasm(r#"(module (type $a (array (mut i64))) (func (export "make") (result anyref) (array.new_default $a (i32.const 1000))))"#);
+    let text = format!("const {{ make }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports; (() => {{ const kept = []; for (let i = 0; i < 100_000; i++) kept.push(make()) }})()");
+    for jit in [false, true] {
+        limited_wasm(jit, None, |js| {
+            let r = run(js, &text, ScriptKind::Module);
+            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {:?}", r.as_ref().err());
+            assert!(left(js) < LIMIT / 4, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}

@@ -118,13 +118,42 @@ impl WasmCompiled {
 #[collect(no_drop)]
 pub struct WasmTypes(pub Static<AtomicRefCell<Types>>);
 
+/// What an object keeps outside the heap, when that is much.
+pub struct Held(pub Option<Charge>);
+
+impl Held {
+    /// Fewer bytes are not counted: a charge costs more than making the object, and the heap counts the rest of it, which is as large.
+    const LEAST: usize = 128;
+
+    /// None when `limits` has no room for them.
+    pub fn of(mc: &Mutation<'_>, limits: Option<&Limits<'_>>, bytes: usize) -> Option<Self> {
+        match limits {
+            Some(limits) if bytes >= Self::LEAST => limits.hold(mc, bytes).map(|charge| Self(Some(charge))),
+            _ => Some(Self(None)),
+        }
+    }
+
+    pub fn few(mc: &Mutation<'_>, limits: Option<&Limits<'_>>, bytes: usize) -> Self {
+        Self(limits.filter(|_| bytes >= Self::LEAST).map(|limits| limits.hold_few(mc, bytes)))
+    }
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
-pub struct WasmCells<'scope>(pub Box<[WordSlot<'scope>]>);
+pub struct WasmCells<'scope>(pub Box<[WordSlot<'scope>]>, Static<Option<Charge>>);
 
 impl<'scope> WasmCells<'scope> {
     pub fn alloc(mc: &Mutation<'scope>, words: impl IntoIterator<Item = u64>) -> ScopeLocal<'scope, Self> {
-        mc.alloc(Self(words.into_iter().map(WordSlot::new).collect()))
+        mc.alloc(Self(words.into_iter().map(WordSlot::new).collect(), Static(None)))
+    }
+
+    /// As [`WasmCells::alloc`] for `n` cells, counted in the heap. None when `limits` or the system has no room for them.
+    pub fn try_alloc(mc: &Mutation<'scope>, limits: Option<&Limits<'_>>, n: usize, words: impl IntoIterator<Item = u64>) -> Option<ScopeLocal<'scope, Self>> {
+        let charge = Held::of(mc, limits, n.checked_mul(size_of::<WordSlot<'scope>>())?)?;
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(n).ok()?;
+        cells.extend(words.into_iter().map(WordSlot::new));
+        Some(mc.alloc(Self(cells.into(), Static(charge.0))))
     }
 }
 

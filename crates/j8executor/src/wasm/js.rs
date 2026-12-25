@@ -911,7 +911,7 @@ impl Js {
         };
         let inst = match r {
             Ok(i) => i,
-            Err(_) if oom => return Err(Self::out_of_memory(a, "could not allocate the module's memory")),
+            Err(_) if oom => return Err(Self::out_of_memory(a, "could not allocate the module's memories and tables")),
             Err(WasmInstantiateError::Link(_)) => return Err(Self::error(a, realm, ERROR_LINK, "incompatible import")),
             Err(WasmInstantiateError::Trap(t)) => return Err(Self::raise(a, realm, t)),
         };
@@ -1460,8 +1460,9 @@ impl Js {
         let t = {
             let mut host = None;
             let store = Self::store(a, realm, &mut host);
-            store.host_table(ty, init.0)
+            store.try_host_table(ty, init.0)
         };
+        let Some(t) = t else { return Err(Self::out_of_memory(a, "could not allocate the table")) };
         let o = Self::create(a, realm, Kind::Table, Ptr::of(t), None, &[])?;
         t.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1482,7 +1483,7 @@ impl Js {
         let delta = Self::address(a, t.ty.table64, Self::arg(args, 0), "delta")?;
         let init = Self::present(args, 1);
         let init = Self::default_value(a, realm, WasmValType::Ref(t.ty.element), init)?;
-        let old = WasmStore::grow_table(a.mc, t, init.0, delta);
+        let old = WasmStore::grow_table_within(a.mc, t, init.0, delta, &a.limits());
         if old == u64::MAX {
             return Err(a.throw(ErrorKind::Range, "failed to grow table"));
         }

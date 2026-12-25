@@ -44,6 +44,8 @@ pub enum WasmTrap {
     NullI31,
     CastFailure,
     OutOfBoundsArray,
+    /// no room for an object
+    OutOfMemory,
     Exception,
     Unsupported,
 }
@@ -67,6 +69,7 @@ impl WasmTrap {
             Self::NullI31 => "null i31 reference",
             Self::CastFailure => "cast failure",
             Self::OutOfBoundsArray => "out of bounds array access",
+            Self::OutOfMemory => "no memory for an object",
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
         }
@@ -284,6 +287,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) })
     }
 
+    /// As [`WasmStore::host_table`]; None when there is no room for it.
+    pub fn try_host_table(&self, ty: WasmTableType, init: u64) -> Option<ScopeLocal<'scope, WasmTable<'scope>>> {
+        let n = usize::try_from(ty.limits.min).ok()?;
+        let cells = WasmCells::try_alloc(self.mc, self.limits.as_ref(), n, core::iter::repeat_n(init, n))?;
+        Some(self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) }))
+    }
+
     pub fn host_memory(&self, ty: WasmMemoryType) -> ScopeLocal<'scope, WasmMemory<'scope>> {
         self.mc.alloc(WasmMemory::new(ty))
     }
@@ -394,13 +404,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn define_memories(&mut self, types: &[WasmMemoryType], slots: &mut [GcSlot<'scope, WasmMemory<'scope>>]) -> Result<(), WasmInstantiateError> {
         self.oom = false;
         for (slot, &ty) in slots.iter_mut().zip(types) {
-            let Some(memory) = self.try_host_memory(ty) else {
-                self.oom = true;
-                return Err(WasmInstantiateError::Trap(WasmThrow::Trap(WasmTrap::Unsupported)));
-            };
+            let memory = self.try_host_memory(ty).ok_or_else(|| self.no_room())?;
             *slot = GcSlot::from(memory);
         }
         Ok(())
+    }
+
+    fn no_room(&mut self) -> WasmInstantiateError {
+        self.oom = true;
+        WasmInstantiateError::Trap(WasmThrow::Trap(WasmTrap::OutOfMemory))
     }
 
     pub fn instantiate(&mut self, compiled: &Arc<WasmCompiled>, imports: &[WasmExtern<'scope>]) -> Result<ScopeLocal<'scope, WasmInstance<'scope>>, WasmInstantiateError> {
@@ -467,14 +479,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmValType::Ref(r) => r,
                 _ => t.ty.element,
             };
-            instance.tables[at[1] + i].set(mc.gc_scope(), Some(self.host_table(WasmTableType { element, ..t.ty }, init)));
+            let table = self.try_host_table(WasmTableType { element, ..t.ty }, init).ok_or_else(|| self.no_room())?;
+            instance.tables[at[1] + i].set(mc.gc_scope(), Some(table));
         }
         for (i, el) in module.elements.iter().enumerate() {
             let mut items = Vec::with_capacity(el.items.len());
             for &x in &el.items {
                 items.push(self.eval(instance, x)?.0);
             }
-            instance.elems[i].set(mc.gc_scope(), Some(WasmCells::alloc(mc, items)));
+            let cells = WasmCells::try_alloc(mc, self.limits.as_ref(), items.len(), items).ok_or_else(|| self.no_room())?;
+            instance.elems[i].set(mc.gc_scope(), Some(cells));
         }
         for (i, el) in module.elements.iter().enumerate() {
             match el.mode {
@@ -638,13 +652,24 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64) -> u64 {
-        let words: Vec<u64> = table.cells().iter().map(WordSlot::get).collect();
+        Self::table_grown(mc, table, init, delta, None)
+    }
+
+    pub fn grow_table_within(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, limits: &Limits<'_>) -> u64 {
+        Self::table_grown(mc, table, init, delta, Some(limits))
+    }
+
+    fn table_grown(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, limits: Option<&Limits<'_>>) -> u64 {
+        let words = table.cells();
         let old = u64::try_from(words.len()).unwrap_or(0);
         let limit = table.ty.limits.max.unwrap_or(u64::from(u32::MAX)).min(MAX_TABLE);
         match old.checked_add(delta) {
+            Some(_) if delta == 0 => old,
             Some(n) if n <= limit => {
                 let extra = usize::try_from(delta).unwrap_or(0);
-                table.cells.set(mc.gc_scope(), Some(WasmCells::alloc(mc, words.into_iter().chain(core::iter::repeat_n(init, extra)))));
+                let cells = words.iter().map(WordSlot::get).chain(core::iter::repeat_n(init, extra));
+                let Some(cells) = WasmCells::try_alloc(mc, limits, words.len() + extra, cells) else { return u64::MAX };
+                table.cells.set(mc.gc_scope(), Some(cells));
                 old
             }
             _ => u64::MAX,
@@ -660,7 +685,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let tag = instance.tags[usize::try_from(tag).unwrap_or(0)].get();
         let Some(tag) = tag else { return WasmTrap::Unsupported };
         let layout = self.tag_layout(tag.get());
-        let w = WasmObject::exception(self.mc, tag, &layout);
+        let w = WasmObject::exception(self.mc, self.limits.as_ref(), tag, &layout);
         if let Some(obj) = WasmObject::get(w) {
             for (i, &f) in layout.fields.iter().enumerate() {
                 obj.write(self.mc, f, 0, &layout, (self.stack[base + i], self.vstack[base + i]));
@@ -672,7 +697,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     pub fn exception(&self, tag: ScopeLocal<'scope, WasmTag<'scope>>, payload: &[(u64, u128)]) -> u64 {
         let layout = self.tag_layout(tag.get());
-        let w = WasmObject::exception(self.mc, tag, &layout);
+        let w = WasmObject::exception(self.mc, self.limits.as_ref(), tag, &layout);
         if let Some(obj) = WasmObject::get(w) {
             for (&f, &v) in layout.fields.iter().zip(payload) {
                 obj.write(self.mc, f, 0, &layout, v);
@@ -942,7 +967,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmBytecode::TableGrow => {
                     let t = f.instance.table(o[3]);
                     let (init, n) = (r!(f, o[1]), t.index(r!(f, o[2])));
-                    let old = Self::grow_table(mc, t, init, n);
+                    let old = Self::table_grown(mc, t, init, n, self.limits.as_ref());
                     r!(f, o[0]) = t.index(old);
                 }
                 WasmBytecode::TableFill => {
