@@ -12,6 +12,8 @@ const SMALLEST_COUNTED: usize = 256;
 #[derive(Debug)]
 pub struct ExternalMemory {
     bytes: AtomicUsize,
+    /// what the heap's objects keep outside it, part of the heap as far as its limit goes
+    held: AtomicUsize,
     /// taken since the last full collection, whatever was given back meanwhile
     taken: AtomicUsize,
     due: AtomicUsize,
@@ -22,7 +24,14 @@ pub struct ExternalMemory {
 
 impl Default for ExternalMemory {
     fn default() -> Self {
-        Self { bytes: AtomicUsize::new(0), taken: AtomicUsize::new(0), due: AtomicUsize::new(COLLECT_STEP), full_collections: AtomicU64::new(0), in_script: AtomicBool::new(false) }
+        Self {
+            bytes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            taken: AtomicUsize::new(0),
+            due: AtomicUsize::new(COLLECT_STEP),
+            full_collections: AtomicU64::new(0),
+            in_script: AtomicBool::new(false),
+        }
     }
 }
 
@@ -31,13 +40,21 @@ impl ExternalMemory {
         self.bytes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    fn all(&self) -> usize {
+        self.bytes().saturating_add(self.held())
+    }
+
     pub(crate) fn collection_due(&self) -> bool {
         self.taken.load(Ordering::Relaxed) >= self.due.load(Ordering::Relaxed)
     }
 
     /// As [`ExternalMemory::collection_due`], between tasks.
     pub(crate) fn idle_collection_due(&self) -> bool {
-        self.collection_due() || (self.in_script.load(Ordering::Relaxed) && self.bytes() >= COLLECT_STEP)
+        self.collection_due() || (self.in_script.load(Ordering::Relaxed) && self.all() >= COLLECT_STEP)
     }
 
     /// Only a full collection frees all that nothing holds, so only one moves the point where the next is due.
@@ -45,7 +62,7 @@ impl ExternalMemory {
         if self.full_collections.swap(full_collections, Ordering::Relaxed) != full_collections {
             self.in_script.store(in_script, Ordering::Relaxed);
             self.taken.store(0, Ordering::Relaxed);
-            self.due.store(COLLECT_STEP.max(self.bytes() / 2), Ordering::Relaxed);
+            self.due.store(COLLECT_STEP.max(self.all() / 2), Ordering::Relaxed);
         }
     }
 }
@@ -54,27 +71,45 @@ impl ExternalMemory {
 pub struct Charge {
     account: Arc<ExternalMemory>,
     bytes: usize,
+    held: bool,
 }
 
 impl Charge {
+    fn nothing(account: &Arc<ExternalMemory>, held: bool) -> Self {
+        Self { account: Arc::clone(account), bytes: 0, held }
+    }
+
+    fn counter(&self) -> &AtomicUsize {
+        if self.held { &self.account.held } else { &self.account.bytes }
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
     }
 
     pub fn resize(&mut self, bytes: usize) {
         if bytes > self.bytes {
-            self.account.bytes.fetch_add(bytes - self.bytes, Ordering::Relaxed);
+            self.counter().fetch_add(bytes - self.bytes, Ordering::Relaxed);
             self.account.taken.fetch_add(bytes - self.bytes, Ordering::Relaxed);
         } else {
-            self.account.bytes.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            self.counter().fetch_sub(self.bytes - bytes, Ordering::Relaxed);
         }
         self.bytes = bytes;
+    }
+
+    /// Take over what `other` counts, unless it is counted somewhere else: then it comes back.
+    pub(crate) fn merge(&mut self, mut other: Self) -> Option<Self> {
+        if !Arc::ptr_eq(&self.account, &other.account) || self.held != other.held {
+            return Some(other);
+        }
+        self.bytes += core::mem::take(&mut other.bytes);
+        None
     }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.account.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.counter().fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -113,22 +148,44 @@ impl<'x> Limits<'x> {
     }
 
     fn used(&self, gc: &GcScope<'_>) -> usize {
-        gc.used().saturating_add(self.shared_bytes())
+        gc.used().saturating_add(self.outside())
     }
 
     fn arm(&self, gc: &GcScope<'_>, limit: usize) {
-        gc.set_limit(Some(limit.saturating_sub(self.shared_bytes())));
+        gc.set_limit(Some(limit.saturating_sub(self.outside())));
     }
 
     /// The memory outside the heap that takes the heap's room.
-    fn shared_bytes(&self) -> usize {
-        if self.heap.is_some_and(Judge::has_rooms) { 0 } else { self.external.bytes() }
+    fn outside(&self) -> usize {
+        self.external.held().saturating_add(if self.heap.is_some_and(Judge::has_rooms) { 0 } else { self.external.bytes() })
     }
 
     #[must_use]
     pub fn charge(&self, mc: &Mutation<'_>, bytes: usize) -> Option<Charge> {
-        let mut charge = Charge { account: Arc::clone(self.external), bytes: 0 };
+        let mut charge = Charge::nothing(self.external, false);
         self.grow(&mut charge, mc, bytes).then_some(charge)
+    }
+
+    /// Count `bytes` that an object of the heap keeps outside it, as a WebAssembly array does, as part of the heap. None when they would take it past twice
+    /// the limit: that is where [`Limits::poll`] stops what grows it in small steps while nothing can be collected.
+    #[must_use]
+    pub fn hold(&self, mc: &Mutation<'_>, bytes: usize) -> Option<Charge> {
+        if let Some(limit) = self.heap
+            && self.used(mc.gc_scope()).saturating_add(bytes) > limit.current().saturating_mul(2)
+        {
+            self.stop.request_full_collect();
+            return None;
+        }
+        Some(self.hold_few(mc, bytes))
+    }
+
+    /// As [`Limits::hold`] for so few bytes that they need not be refused: the next check of the limit sees them.
+    #[must_use]
+    pub fn hold_few(&self, mc: &Mutation<'_>, bytes: usize) -> Charge {
+        let mut charge = Charge::nothing(self.external, true);
+        charge.resize(bytes);
+        self.took(mc.gc_scope());
+        charge
     }
 
     /// Change `charge` to `bytes`. False, and nothing changed, when that takes more than there is: past the room the host grants, or without one past the
@@ -158,11 +215,15 @@ impl<'x> Limits<'x> {
             }
         }
         charge.resize(bytes);
+        self.took(gc);
+        true
+    }
+
+    fn took(&self, gc: &GcScope<'_>) {
         if self.external.collection_due() || self.could_fill_the_limit(gc) {
             self.stop.request_full_collect();
         }
         self.check(gc);
-        true
     }
 
     /// Whether what was taken since the last full collection could fill what the limit leaves: then the next refusal may be for garbage.
@@ -238,10 +299,17 @@ impl<'x> Scope<'_, 'x> {
         if bytes < SMALLEST_COUNTED {
             return true;
         }
-        let mut made = Charge { account: Arc::clone(self.external), bytes: 0 };
+        let mut made = Charge::nothing(self.external, false);
         let granted = self.limits().grow_buffer(&mut made, self.mc, bytes);
         *charge = granted.then_some(made);
         granted
+    }
+
+    /// Grow `memory` to `len` bytes, which it counts itself: other buffers, on this thread or another, may keep it when the one that grew it is gone. False,
+    /// and nothing changed, when it cannot be that long or the bytes are refused.
+    pub fn grow_shared_buffer(&self, memory: &crate::SharedMemory, len: usize) -> bool {
+        let mut charge = Charge::nothing(self.external, false);
+        self.limits().grow_buffer(&mut charge, self.mc, len.saturating_sub(memory.len())) && memory.grow_charged(len, charge)
     }
 
     /// After a collection: when the next is due for what buffers take, and room they no longer need goes back to the host.

@@ -7,7 +7,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod wait_async;
 pub(crate) mod waiters;
@@ -43,6 +43,8 @@ impl Backing {
                     return false;
                 }
                 v.resize(len, 0);
+                // the bytes given up are not counted any more, so they must be gone
+                v.shrink_to_fit();
                 true
             }
             Self::External(e) => e.len == len,
@@ -173,8 +175,8 @@ pub struct SharedMemory {
     len: AtomicUsize,
     cap: usize,
     max: Option<usize>,
-    #[expect(dead_code, reason = "only dropped along with the memory")]
-    charge: Option<crate::Charge>,
+    /// one for each isolate that made or grew it
+    charges: Mutex<Vec<crate::Charge>>,
     waiters: OnceLock<Arc<waiters::WaitQueues>>,
 }
 
@@ -196,7 +198,7 @@ impl SharedMemory {
             let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
             NonNull::new(unsafe { alloc_zeroed(layout) })?
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, charge, waiters: OnceLock::new() }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, charges: Mutex::new(charge.into_iter().collect()), waiters: OnceLock::new() }))
     }
 
     pub fn len(&self) -> usize {
@@ -213,6 +215,25 @@ impl SharedMemory {
 
     pub fn grow(&self, len: usize) -> bool {
         len <= self.cap && self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+    }
+
+    /// As [`SharedMemory::grow`], with `charge` for the new bytes: it stays until the last buffer on any thread lets go of them.
+    pub(crate) fn grow_charged(&self, len: usize, charge: crate::Charge) -> bool {
+        let mut charges = self.charges.lock().expect("charges are unpoisoned");
+        let before = self.len();
+        if !self.grow(len) {
+            return false;
+        }
+        let mut charge = Some(charge);
+        if let Some(charge) = &mut charge {
+            // another thread may have grown it since the charge was made
+            charge.resize(len - before);
+        }
+        for own in charges.iter_mut() {
+            charge = charge.and_then(|c| own.merge(c));
+        }
+        charges.extend(charge);
+        true
     }
 
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {

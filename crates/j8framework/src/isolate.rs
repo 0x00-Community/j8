@@ -365,8 +365,9 @@ impl<'p> Isolate<'p> {
         self.rearm_heap_limit();
     }
 
+    /// What the heap uses, with what its objects keep outside it (WebAssembly arrays and tables).
     pub fn heap_used(&self) -> usize {
-        self.heap.used()
+        self.heap.used().saturating_add(self.external.held())
     }
 
     pub fn external_memory(&self) -> usize {
@@ -382,6 +383,11 @@ impl<'p> Isolate<'p> {
         self.heap_used().saturating_add(self.shared_external())
     }
 
+    /// The limit of what the collector itself counts.
+    fn own_limit(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.external.held()).saturating_sub(self.shared_external())
+    }
+
     /// Give buffers and WebAssembly memories room of their own beside the heap limit, granted by `rooms` from a budget the host keeps: the limit is then the
     /// heap's alone, and what `rooms` refuses fails with a `RangeError` (`memory.grow` with -1) instead of ending the isolate. It holds while there is a
     /// heap limit, and is kept when the limit changes.
@@ -393,7 +399,7 @@ impl<'p> Isolate<'p> {
             None => self.heap_rooms = rooms,
         }
         if let Some(current) = self.heap_limit.as_ref().map(HeapLimit::current) {
-            self.heap.set_limit(Some(current.saturating_sub(self.shared_external())));
+            self.heap.set_limit(Some(self.own_limit(current)));
         }
     }
 
@@ -423,7 +429,7 @@ impl<'p> Isolate<'p> {
             limit.collected_at.set(used);
         }
         self.heap.on_limit(interrupt);
-        self.heap.set_limit(limit.map(|l| l.get().saturating_sub(self.shared_external())));
+        self.heap.set_limit(limit.map(|l| self.own_limit(l.get())));
     }
 
     fn rearm_heap_limit(&mut self) {
@@ -436,7 +442,7 @@ impl<'p> Isolate<'p> {
                 limit.collected_at.set(used);
             }
         }
-        self.heap.set_limit(Some(current.saturating_sub(self.shared_external())));
+        self.heap.set_limit(Some(self.own_limit(current)));
     }
 
     pub fn collect(&mut self) {

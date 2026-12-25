@@ -454,3 +454,42 @@ fn the_room_callback_grants_room_for_wasm_memory() {
         });
     }
 }
+
+/// Shared memory a second buffer has too stays counted, however it grew, when the buffer that grew it is gone.
+#[test]
+fn shared_memory_that_grew_counts_until_the_last_buffer_goes() {
+    with_loop(false, Some(LIMIT), |js| {
+        assert!(run(js, "globalThis.kept = new SharedArrayBuffer(0, { maxByteLength: 64 << 20 });").is_ok());
+        let before = settled(js);
+        let shared = {
+            let v = js.eval(&Source { text: "kept", file: "check.js" }, ScriptKind::Classic).expect("the buffer is there");
+            js.enter(|a| match &a.local(&v).as_object().expect("an object").borrow().kind {
+                j8framework::ObjectKind::ArrayBuffer(b) => Arc::clone(b.bytes().and_then(j8framework::Backing::shared).expect("shared memory")),
+                _ => panic!("not a buffer"),
+            })
+        };
+        assert!(run(js, "for (let n = 100; n < 1 << 20; n += 100) kept.grow(n); kept.grow(48 << 20); globalThis.kept = null;").is_ok());
+        let held = settled(js) - before;
+        assert!((48 * MIB..49 * MIB).contains(&held), "steps too small to count alone count too, and the memory outlives its buffer: {held}");
+        drop(shared);
+        assert!(settled(js) < before + MIB, "the last one gives it back");
+    });
+}
+
+#[test]
+fn a_buffer_made_smaller_gives_its_memory_back() {
+    for text in ["b.resize(1 << 20)", "globalThis.b = b.transfer(1 << 20)", "globalThis.b = b.transferToFixedLength(1 << 20)"] {
+        with_loop(false, Some(LIMIT), |js| {
+            assert!(run(js, "globalThis.b = new ArrayBuffer(64 << 20, { maxByteLength: 64 << 20 });").is_ok());
+            assert!(run(js, text).is_ok());
+            let v = js.eval(&Source { text: "b", file: "check.js" }, ScriptKind::Classic).expect("the buffer is there");
+            js.enter(|a| match &mut a.local(&v).as_object().expect("an object").borrow_mut(a.mc).kind {
+                j8framework::ObjectKind::ArrayBuffer(b) => match b.bytes_mut() {
+                    Some(j8framework::Backing::Owned(bytes)) => assert!(bytes.len() == MIB && bytes.capacity() < 2 * MIB, "{text}: {} of {}", bytes.len(), bytes.capacity()),
+                    other => panic!("{other:?}"),
+                },
+                _ => panic!("not a buffer"),
+            });
+        });
+    }
+}

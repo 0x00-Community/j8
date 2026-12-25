@@ -187,9 +187,10 @@ impl Buffers {
                 if n > max || (shared && n < before) {
                     return false;
                 }
-                // shared memory counts what it was made with, wherever it goes: the buffer that grows it counts the rest
-                let counted = if shared { b.charge_mut().as_ref().map_or(0, j8framework::Charge::bytes) + n - before } else { n };
-                a.recharge_buffer(b.charge_mut(), counted) && b.bytes_mut().is_some_and(|bytes| bytes.resize(n))
+                match b.bytes().and_then(Backing::shared) {
+                    Some(memory) => a.grow_shared_buffer(memory, n),
+                    None => a.recharge_buffer(b.charge_mut(), n) && b.bytes_mut().is_some_and(|bytes| bytes.resize(n)),
+                }
             }),
             _ => None,
         };
@@ -349,6 +350,7 @@ impl Buffers {
             if !bytes.resize(new_len) {
                 let mut v = bytes.into_vec();
                 v.resize(new_len, 0);
+                v.shrink_to_fit();
                 bytes = v.into();
             }
             BufferData::new(bytes, max, false).charged(charge)
