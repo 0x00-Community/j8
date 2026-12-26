@@ -1791,3 +1791,81 @@ fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
         assert!(rested * 10 <= spent, "idle for {rested:?} against {spent:?}");
     });
 }
+
+fn note<'scope>(a: &mut j8::frame::Scope<'scope, '_>, what: &str) -> Result<(), j8::frame::Error> {
+    let global = a.context.global.into();
+    let note = a.get_named(global, "note")?;
+    let what = j8::IntoJs::into_js(what, a)?;
+    a.call(note, j8::frame::Value::Undefined, &[what]).map(drop)
+}
+
+#[test]
+fn submitted_natives_run_in_order_with_the_runtime_own_tasks() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let setup = "globalThis.log = []; globalThis.note = (what) => log.push(what);
+            globalThis.later = (what) => Promise.resolve().then(() => note(what));
+            Promise.resolve().then(() => note('micro'));";
+        rt.eval(setup, "order.js").unwrap();
+        let mut first = rt.submit(|a| {
+            note(a, "a")?;
+            let global = a.context.global.into();
+            let later = a.get_named(global, "later")?;
+            let what = j8::IntoJs::into_js("a micro", a)?;
+            a.call(later, j8::frame::Value::Undefined, &[what])?;
+            j8::IntoJs::into_js("first", a)
+        });
+        let second = rt.submit(|a| {
+            note(a, "b")?;
+            j8::IntoJs::into_js("second", a)
+        });
+        let first = loop {
+            if let Some(done) = first.try_take() {
+                break done.unwrap();
+            }
+            std::thread::yield_now();
+        };
+        let second = second.take().unwrap();
+        assert_eq!((rt.text(&first), rt.text(&second)), (String::from("first"), String::from("second")));
+        let log = rt.eval("log.join()", "log.js").unwrap();
+        assert_eq!(rt.text(&log), "micro,a,a micro,b");
+        let failed = rt.submit(|a| Err(a.throw(j8::frame::ErrorKind::Type, "refused")));
+        assert!(matches!(failed.take(), Err(j8::frame::Error::Exception)));
+        assert!(rt.exception_text().contains("refused"));
+    });
+}
+
+#[test]
+fn one_thread_drives_many_runtimes_by_submitting_and_polling() {
+    const RUNTIMES: usize = 3;
+    const ROUNDS: usize = 10;
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let runtimes: Vec<_> = (0..RUNTIMES).map(|_| Base::runtime(set, Executor::default()).unwrap()).collect();
+        for round in 0..ROUNDS {
+            let mut pending: Vec<_> = runtimes
+                .iter()
+                .enumerate()
+                .map(|(i, rt)| {
+                    let n = f64::from(u32::try_from(round * 10 + i).unwrap());
+                    (i, rt.submit(move |a| j8::IntoJs::into_js(n, a)))
+                })
+                .collect();
+            let mut answers = vec![String::new(); RUNTIMES];
+            while !pending.is_empty() {
+                pending.retain_mut(|(i, ticket)| match ticket.try_take() {
+                    Some(done) => {
+                        answers[*i] = runtimes[*i].text(&done.unwrap());
+                        false
+                    }
+                    None => true,
+                });
+                std::thread::yield_now();
+            }
+            let expected: Vec<String> = (0..RUNTIMES).map(|i| (round * 10 + i).to_string()).collect();
+            assert_eq!(answers, expected);
+        }
+    });
+}

@@ -324,7 +324,7 @@ impl<'p> JsState<'p> {
     /// Has `start` run after all JavaScript that already waits.
     fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Task<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
         let after = self.last.take().into_iter().collect();
-        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, reply, keep_alive })));
+        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, held: None, reply, keep_alive })));
     }
 
     fn take_timers(&mut self) {
@@ -403,10 +403,13 @@ fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Task<'p>) -> TaskId<'p
     }
 }
 
+type Native<'p> = Box<dyn for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p>;
+
 /// How a task enters JavaScript.
 enum Start<'p> {
     Source { text: String, file: String, kind: ScriptKind },
     Job(Job<'p>),
+    Native(Native<'p>),
 }
 
 struct Busy<'b>(&'b Bell, Instant);
@@ -430,6 +433,7 @@ struct JsTask<'p> {
     after: Vec<TaskId<'p>>,
     start: Option<Start<'p>>,
     job: Option<Job<'p>>,
+    held: Option<ScopeGlobal<'p, ValueBrand>>,
     reply: Option<Answer<'p>>,
     /// The loop is not quiet before this task ends.
     keep_alive: bool,
@@ -460,6 +464,13 @@ impl<'p> ITask<'p> for JsTask<'p> {
                 Err(e) => return self.finish(st, Err(e)),
             },
             Some(Start::Job(job)) => self.job = Some(job),
+            Some(Start::Native(native)) => match st.enter(|a| native(a).map(|v| a.global(v))) {
+                Ok(value) => {
+                    self.held = Some(value);
+                    self.job = Some(Executor::checkpoint());
+                }
+                Err(e) => return self.finish(st, Err(e)),
+            },
             None => {}
         }
         let Some(job) = &mut self.job else { return Flow::Done };
@@ -472,7 +483,10 @@ impl<'p> ITask<'p> for JsTask<'p> {
         st.take_woken(&self.js, |t| drop(add(t)));
         match r {
             Ok(None) => Flow::Yield,
-            Ok(Some(g)) => self.finish(st, Ok(g)),
+            Ok(Some(g)) => {
+                let answer = self.held.take().unwrap_or(g);
+                self.finish(st, Ok(answer))
+            }
             Err(e) => self.finish(st, Err(e)),
         }
     }
@@ -1019,6 +1033,10 @@ impl<'p> Ticket<'p> {
             Poll::Pending => None,
         }
     }
+
+    pub fn take(self) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        block_on(self.0).expect(GONE)
+    }
 }
 
 /// Asks an event loop's isolate, from any thread, for a full collection: running code collects at its next safe point, and an idle loop is woken to
@@ -1049,6 +1067,10 @@ pub struct EventLoop<'p> {
 impl<'p> EventLoop<'p> {
     pub fn submit(&self, src: &Source<'_>, kind: ScriptKind) -> Ticket<'p> {
         self.queue(Start::Source { text: src.text.into(), file: src.file.into(), kind })
+    }
+
+    pub fn submit_native(&self, native: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
+        self.queue(Start::Native(Box::new(native)))
     }
 
     fn queue(&self, start: Start<'p>) -> Ticket<'p> {

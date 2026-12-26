@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+pub use j8executor::Ticket;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
 use j8framework::{Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, ModuleLoad, ModuleLookup, Platform, Pool, Scope, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
 
@@ -156,6 +157,10 @@ impl<'p> Runtime<'p> {
 
     pub fn enter<R: Send>(&self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R + Send) -> R {
         self.js.enter(f)
+    }
+
+    pub fn submit(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
+        self.js.submit_native(f)
     }
 
     pub fn text(&self, g: &ScopeGlobal<'p, ValueBrand>) -> String {
