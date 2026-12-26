@@ -7,7 +7,7 @@ const AT: f64 = 1_795_611_907_000.0;
 
 fn text(locale: &str, skeleton: &str) -> String {
     let parts = DateWriter::new(locale, skeleton).unwrap().parts(AT);
-    parts.iter().map(|(kind, text)| format!("{}{text}", if *kind == "literal" { "" } else { &kind[..1] })).collect()
+    parts.iter().flat_map(|(kind, text)| [if *kind == "literal" { "" } else { &kind[..1] }, text]).collect()
 }
 
 #[test]
