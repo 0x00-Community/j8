@@ -370,15 +370,7 @@ impl DateTimeFormat {
     }
 
     fn input(&self, t: f64) -> Option<Moment> {
-        let offset = self.zone.offset_seconds(t);
-        let c = Civil::from(t + f64::from(offset) * MS_PER_SECOND);
-        // Not from a year: ICU4X takes four digits of it, and a time value goes to the year 275760
-        let date = Date::from_rata_die(RataDie::new(EPOCH_DAY + c.day), icu_calendar::Iso);
-        let time = Time::try_new(c.hour, c.minute, c.second, u32::from(c.millisecond) * NS_PER_MS).ok()?;
-        #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
-        let seconds = libm::floor(t / MS_PER_SECOND) as i64;
-        let zone = self.zone.id().with_offset(UtcOffset::try_from_seconds(offset).ok()).with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(seconds));
-        Some(Moment { at: ZonedDateTime { date, time, zone }, is_steady: self.zone.is_steady(t) })
+        Moment::at(t, &self.zone)
     }
 
     pub(crate) fn pieces(&self, t: f64) -> Pieces {
@@ -449,6 +441,68 @@ impl DateTimeFormat {
 
     pub(crate) fn format(&self, t: f64) -> String {
         self.pieces(t).text()
+    }
+}
+
+impl Moment {
+    /// The time value `t` where `zone` is
+    fn at(t: f64, zone: &Zone) -> Option<Self> {
+        let offset = zone.offset_seconds(t);
+        let c = Civil::from(t + f64::from(offset) * MS_PER_SECOND);
+        // Not from a year: ICU4X takes four digits of it, and a time value goes to the year 275760
+        let date = Date::from_rata_die(RataDie::new(EPOCH_DAY + c.day), icu_calendar::Iso);
+        let time = Time::try_new(c.hour, c.minute, c.second, u32::from(c.millisecond) * NS_PER_MS).ok()?;
+        #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
+        let seconds = libm::floor(t / MS_PER_SECOND) as i64;
+        let info = zone.id().with_offset(UtcOffset::try_from_seconds(offset).ok()).with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(seconds));
+        Some(Self { at: ZonedDateTime { date, time, zone: info }, is_steady: zone.is_steady(t) })
+    }
+}
+
+/// Writes days and times (in UTC, of the Gregorian calendar) as a locale does, in no realm: for what an embedder shows of
+/// its own, such as the fields of a date control.
+///
+/// ```
+/// let date = j8builtins::DateWriter::new("de", "yMMdd").unwrap();
+/// let text: String = date.parts(0.0).into_iter().map(|(_, text)| text).collect();
+/// assert_eq!(text, "01.01.1970");
+/// ```
+pub struct DateWriter(Box<dyn Writer>);
+
+impl core::fmt::Debug for DateWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DateWriter")
+    }
+}
+
+impl DateWriter {
+    /// `skeleton` has the fields wanted, by the letters of CLDR and as wide as they are to be: `yMMdd`, `yMMMM`, `jjmm` (`j`
+    /// is the hour as the locale counts it). `None` for what is no language tag, or a skeleton without a field.
+    #[must_use]
+    pub fn new(locale: &str, skeleton: &str) -> Option<Self> {
+        let id = Locale::try_from_str(locale).ok()?.id;
+        let hour = Cycle::of(&id).letter();
+        let asked: String = skeleton.chars().map(|letter| if letter == 'j' { hour } else { letter }).collect();
+        let hour = asked.chars().find(|letter| matches!(letter, 'h' | 'H' | 'K' | 'k')).unwrap_or(hour);
+        let mut prefs = DateTimeFormatterPreferences::from(&Locale::from(id.clone()));
+        prefs.calendar_algorithm = Some(CalendarAlgorithm::Gregory);
+        prefs.hour_cycle = Some(if matches!(hour, 'h' | 'K') { HourCycle::Clock12 } else { HourCycle::Clock24 });
+        let kind = Calendar::of(prefs);
+        let dates = Dates::load(&DataLocale::from(&id), kind.name());
+        let mut pattern = Patterns::new(&dates).best(&Skeleton::read(&asked), Hour::AsAsked);
+        pattern.fields().next()?;
+        pattern.set_hour(hour);
+        let numbers = Numbers { numerals: None, digits: digits_of(prefs), signs: Signs::of(&dates) };
+        kind.writer(prefs, &dates, numbers, &pattern).map(Self)
+    }
+
+    /// The time value `t` as `Intl.DateTimeFormat.prototype.formatToParts` gives it: the types of the parts and their text
+    #[must_use]
+    pub fn parts(&self, t: f64) -> Vec<(&'static str, String)> {
+        if libm::fabs(t) > MAX_TIME || t.is_nan() {
+            return Vec::new();
+        }
+        Moment::at(t, &Zone::Utc).map_or_else(Vec::new, |moment| self.0.write(&moment).0)
     }
 }
 

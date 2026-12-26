@@ -74,6 +74,10 @@ wast = "263"
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
 [[test]]
+name = "date_writer"
+required-features = ["intl"]
+
+[[test]]
 name = "test262"
 path = "tests/test262.rs"
 harness = false
