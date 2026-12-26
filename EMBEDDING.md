@@ -201,6 +201,14 @@ For lower-level work use `rt.enter(|a| …)`, which gives you the `Scope` of the
 `a.local`, `a.to_string` …). `Value`s cannot leave the closure. Root them with `a.global(v)` (a
 `ScopeGlobal<'p, ValueBrand>`) if you need them afterwards.
 
+### 3.3 State of the host, per runtime: `Runtime::on_with`
+
+A host that runs several runtimes side by side often gives each its own state (a working directory, an environment, a
+file system view) that its natives look up. `Runtime::on_with::<X>(set, executor, setup)` runs `setup(&mut Scope)` in
+the new realm after the natives are installed and before the preludes run, so the preludes already see that state; put
+it in the registry (`Glue::natives`), for instance as an instance of a `#[j8::class]` made with `Glue::wrap`.
+`X::runtime(set, executor)` is `on_with` with nothing to set up.
+
 ## 4. Writing bindings
 
 ### 4.1 Parameters and return values
@@ -258,6 +266,10 @@ runtime thread, this also works for the results of `async fn`s.
   TypeError instead of panicking.
 - JS values in a class are traced edges, not roots: a cycle through a host object is collected like any other.
   Outside the heap (a thread, a channel) keep a `ScopeGlobal` root instead.
+- To return a new instance from Rust (a copy of `this`, an object a native hands out), make it with
+  `Glue::wrap(a, value, proto)`, taking `proto` from an existing instance or the constructor. To reach the `T` inside a
+  value that is not `this` (an instance kept in the registry), use what the generated methods use:
+  `Glue::host::<T>(a, v)`, then `Glue::borrow` and `Glue::cast::<T>` (or their `_mut` forms).
 
 ### 4.4 Stack traces
 
@@ -472,7 +484,10 @@ impl Platform for MyPlatform {
 ```
 
 A handler attached before the microtasks drain (`await`, `then`, `catch`) takes the promise off the list. One attached
-on a later turn does not take back a report.
+on a later turn does not take back a report, but the first handler attached to any rejected promise that had none
+calls `Platform::rejection_handled(scope, promise)` (Node's `rejectionHandled`, the Web's `rejectionhandled`): a host
+that reports these keeps the promises it passed to `unhandled_rejection` (a `WeakSet` in its prelude, say) and checks
+the promise against them.
 
 ### 5.7 Running code on the JS thread from another thread
 
@@ -483,6 +498,9 @@ loop is idle. JIT code leaves to the interpreter at the check, so `f` may run JS
 assumed. A long-running native builtin (a big `sort`, regular expression backtracking, a big `JSON.parse`) delays `f`
 until it returns. A debugger that sets a breakpoint or pauses a busy loop needs exactly this. Without a request the
 checks cost what they did before. See the book's Framework chapter.
+
+To stop a runtime from another thread, `Runtime::handle()` gives its `IsolateHandle`: `terminate()` ends what runs with
+`Error::Terminated` at the next check, a wait of the host's included.
 
 ### 5.8 A heap limit
 

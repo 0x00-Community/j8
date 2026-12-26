@@ -87,6 +87,10 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
     fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, promise: j8framework::JsObject<'scope>, reason: Value<'scope>) {
         self.inner.unhandled_rejection(scope, promise, reason);
     }
+
+    fn rejection_handled<'scope>(&self, scope: &mut Scope<'scope, '_>, promise: j8framework::JsObject<'scope>) {
+        self.inner.rejection_handled(scope, promise);
+    }
 }
 
 pub struct Runtime<'p> {
@@ -95,9 +99,18 @@ pub struct Runtime<'p> {
 
 impl<'p> Runtime<'p> {
     pub fn on<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>) -> Result<Self, Error> {
+        Self::on_with::<H>(set, executor, |_| {})
+    }
+
+    /// As [`Runtime::on`], with `setup` run in the new realm once the natives are installed and before the preludes run: where a host
+    /// puts state of its own for this runtime (in the registry, `Glue::natives`) that its natives read while the preludes run.
+    pub fn on_with<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>, setup: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) + Send) -> Result<Self, Error> {
         let wasm = WebAssembly::from(j8builtins::Builtins);
         let rt = Self { js: set.spawn(executor, &wasm) };
-        rt.enter(|a| H::install(a));
+        rt.enter(|a| {
+            H::install(a);
+            setup(a);
+        });
         let mut preludes = Vec::new();
         H::preludes(&mut preludes);
         for (name, text) in preludes {
@@ -179,6 +192,11 @@ impl<'p> Runtime<'p> {
 
     pub fn run_until_idle(&self) -> Result<(), Error> {
         self.js.run()
+    }
+
+    /// A handle any thread can terminate this runtime's isolate with ([`IsolateHandle::terminate`](j8framework::IsolateHandle::terminate)).
+    pub fn handle(&self) -> j8framework::IsolateHandle {
+        self.js.handle()
     }
 
     pub fn interrupter(&self) -> j8executor::Interrupter<'p> {

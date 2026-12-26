@@ -1680,3 +1680,82 @@ fn whatever_way_code_is_entered_its_microtasks_have_run_on_return() {
         });
     }
 }
+
+#[test]
+fn on_with_runs_setup_between_the_natives_and_the_preludes() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = j8::Runtime::on_with::<Child>(set, Executor::default(), |a| {
+            let natives = j8::Glue::natives(a);
+            let seen = a.get_named(natives.into(), "greeter").map(|g| g != j8::frame::Value::Undefined).unwrap_or(false);
+            a.context.global.define(a.mc, "setupSawNatives", j8::frame::Property::data(seen.into()));
+        })
+        .expect("runtime");
+        let answer = rt.eval("[setupSawNatives, layers.join()].join('|')", "setup.js").unwrap();
+        assert_eq!(rt.text(&answer), "true|base,child,function,true");
+    });
+}
+
+#[test]
+fn handle_terminates_a_runaway_runtime() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let handle = rt.handle();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            handle.terminate();
+        });
+        assert!(matches!(rt.eval("for (;;) {}", "loop.js"), Err(j8::frame::Error::Terminated)));
+        stop.join().unwrap();
+    });
+}
+
+#[derive(Default)]
+struct Tracking {
+    inner: DefaultPlatform,
+    events: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl j8::frame::Pool for Tracking {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.inner.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for Tracking {
+    fn now(&self) -> std::time::Duration {
+        self.inner.now()
+    }
+
+    fn print(&self, line: &str) {
+        self.inner.print(line);
+    }
+
+    fn unhandled_rejection<'scope>(&self, _: &mut j8::frame::Scope<'scope, '_>, _: j8::frame::JsObject<'scope>, _: j8::frame::Value<'scope>) {
+        self.events.lock().unwrap().push("unhandled");
+    }
+
+    fn rejection_handled<'scope>(&self, _: &mut j8::frame::Scope<'scope, '_>, _: j8::frame::JsObject<'scope>) {
+        self.events.lock().unwrap().push("handled");
+    }
+}
+
+#[test]
+fn rejection_handled_follows_a_late_handler() {
+    let platform = Base::platform(Tracking::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval("globalThis.late = Promise.reject(new Error('late'))", "reject.js").unwrap();
+        rt.run_until_idle().unwrap();
+        rt.eval("late.catch(() => {})", "catch.js").unwrap();
+        rt.run_until_idle().unwrap();
+        rt.eval("Promise.reject(1).catch(() => {})", "early.js").unwrap();
+        rt.run_until_idle().unwrap();
+    });
+    assert_eq!(*platform.inner().events.lock().unwrap(), ["unhandled", "handled", "handled"]);
+}
