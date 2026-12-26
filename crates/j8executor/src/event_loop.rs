@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::thread::Thread;
+use std::time::Instant;
 
 use j8lockfree::{Fifo, OnceBox, OnceVec, Oneshot, Receiver, SegVec, Sender};
 use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
@@ -114,6 +115,7 @@ pub(crate) struct Bell {
     idle: Fifo<Thread>,
     weight: AtomicUsize,
     spent: AtomicU64,
+    busy_nanos: AtomicU64,
     units: Units,
     handle: IsolateHandle,
 }
@@ -127,6 +129,10 @@ impl Bell {
 
     fn door(&self) -> &Door {
         self.doors.get(self.home.load(Ordering::Acquire))
+    }
+
+    fn busy(&self) -> Duration {
+        Duration::from_nanos(self.busy_nanos.load(Ordering::Relaxed))
     }
 
     pub(crate) fn units(&self) -> &Units {
@@ -403,6 +409,21 @@ enum Start<'p> {
     Job(Job<'p>),
 }
 
+struct Busy<'b>(&'b Bell, Instant);
+
+impl<'b> Busy<'b> {
+    fn start(bell: &'b Bell) -> Self {
+        Self(bell, Instant::now())
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let nanos = u64::try_from(self.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.busy_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
+
 /// All JavaScript of an event loop runs in one of these, one after the other.
 struct JsTask<'p> {
     js: Arc<Js<'p>>,
@@ -432,6 +453,7 @@ impl<'p> ITask<'p> for JsTask<'p> {
             quota.spend(quota.left());
             return Flow::Yield;
         }
+        let _busy = Busy::start(&bell);
         match self.start.take() {
             Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
@@ -484,6 +506,7 @@ impl<'p> ITask<'p> for PollTask<'p> {
         let st = unsafe { self.js.state() };
         let bell = Arc::clone(&st.bell);
         let _serving = Serving(bell.door());
+        let _busy = Busy::start(&bell);
         let Some(Some(p)) = st.pending.get_mut(self.job) else { return Flow::Done };
         let ready = p.future.as_mut().poll(&mut Context::from_waker(&p.waker));
         if let Poll::Ready(settle) = ready
@@ -529,6 +552,7 @@ impl<'p> Lane<'p> {
             idle: Fifo::default(),
             weight: AtomicUsize::new(1),
             spent: AtomicU64::new(0),
+            busy_nanos: AtomicU64::new(0),
             units: Units::default(),
             handle: isolate.handle(),
         });
@@ -576,6 +600,8 @@ impl<'p> Lane<'p> {
 
     fn turn(&mut self, budget: NonZeroUsize, check: NonZeroUsize) {
         if self.bell.handle.0.has_interrupt() {
+            let bell = Arc::clone(&self.bell);
+            let _busy = Busy::start(&bell);
             let st = unsafe { self.js.state() };
             let JsState { isolate, engine, cx, .. } = st;
             isolate.enter(cx, engine, |a| engine.serve_interrupts(a));
@@ -594,6 +620,8 @@ impl<'p> Lane<'p> {
     }
 
     fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
+        let bell = Arc::clone(&self.bell);
+        let _busy = Busy::start(&bell);
         let st = unsafe { self.js.state() };
         let r = st.enter(f);
         self.entered();
@@ -1080,6 +1108,10 @@ impl<'p> EventLoop<'p> {
 
     pub fn spent(&self) -> u64 {
         self.bell.spent.load(Ordering::Relaxed)
+    }
+
+    pub fn busy(&self) -> Duration {
+        self.bell.busy()
     }
 
     pub fn thread(&self) -> usize {

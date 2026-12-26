@@ -343,7 +343,8 @@ script, `enter`), and wait for the answer.
   between turns, with its isolate, engine, paused script and pending futures; wakes and messages follow it.
 - **One quota.** Every turn runs the set's slice of steps (`set.set_slice`) times the event loop's weight
   (`EventLoop::set_weight`), checking the queue every `set.set_check` steps. `set.loads()`, `set.spent()` and
-  `EventLoop::spent()` show where the work went.
+  `EventLoop::spent()` show where the work went. `EventLoop::busy()` (and `Runtime::busy()`) is the wall time an event
+  loop's tasks, lent scopes and interrupts have taken on its thread, readable from any thread without waiting for it.
 
 Many runtimes run the same preludes and import the same modules: give their executors one `CodeCache`, and each such
 source is parsed and compiled once (preludes run as `ScriptKind::Shared`; one-off scripts are not kept).

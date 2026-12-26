@@ -223,6 +223,10 @@ impl<'p> Runtime<'p> {
     pub fn heap_used(&self) -> usize {
         self.js.heap_used()
     }
+
+    pub fn busy(&self) -> Duration {
+        self.js.busy()
+    }
 }
 
 #[macro_export]

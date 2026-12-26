@@ -1759,3 +1759,35 @@ fn rejection_handled_follows_a_late_handler() {
     });
     assert_eq!(*platform.inner().events.lock().unwrap(), ["unhandled", "handled", "handled"]);
 }
+
+#[test]
+fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let busy = Base::runtime(set, Executor::default()).unwrap();
+        let idle = Base::runtime(set, Executor::default()).unwrap();
+        let (busy_before, idle_before) = (busy.busy(), idle.busy());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut seen = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    seen.push(busy.busy());
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            busy.eval("let sum = 0; for (let i = 0; i < 2e7; i++) sum += i % 7; sum", "busy.js").unwrap();
+            idle.eval("1", "idle.js").unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reader.join().unwrap()
+        });
+        assert!(!seen.is_empty());
+        assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]));
+        let spent = busy.busy() - busy_before;
+        let rested = idle.busy() - idle_before;
+        assert!(spent >= std::time::Duration::from_millis(20), "busy for {spent:?}");
+        assert!(rested * 10 <= spent, "idle for {rested:?} against {spent:?}");
+    });
+}

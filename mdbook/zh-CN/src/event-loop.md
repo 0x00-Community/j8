@@ -35,7 +35,8 @@ j8::EventLoopSet::scope(&platform, NonZeroUsize::new(8).unwrap(), |set| {
   `set.rebalance()` 按需拉平，`set.split(thread)` 新起一个线程、分走某线程一半的事件循环。事件循环只在回合之间迁移，
   它的 isolate、执行器、暂停的脚本和挂起的 future 一起走。
 - **统一配额。** 每个回合跑集合的切片步数（`set.set_slice`）乘以事件循环的权重（`EventLoop::set_weight`），每
-  `set.set_check` 步检查一次队列；`set.loads()`、`set.spent()`、`EventLoop::spent()` 显示活都花在了哪里。长脚本不会
+  `set.set_check` 步检查一次队列；`set.loads()`、`set.spent()`、`EventLoop::spent()` 显示活都花在了哪里，`EventLoop::busy()`
+  （也有 `Runtime::busy()`）给出它的任务、借出的作用域和中断占用的墙钟时间，任意线程都能读、不用等它。长脚本不会
   卡住同线程的其他事件循环。
 
 宿主怎么用它写异步绑定，见[异步与 Promise](async.md)。
