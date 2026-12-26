@@ -44,6 +44,8 @@ mod text;
 mod typed;
 mod weak;
 
+#[cfg(feature = "intl")]
+pub use intl::DateWriter;
 use j8framework::Mutation;
 use j8framework::{Context, Error, Intrinsics, JsObject, Scope, Value};
 

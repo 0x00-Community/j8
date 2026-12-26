@@ -261,7 +261,7 @@ impl Skeleton {
     }
 
     /// Of one that is written as a skeleton: `yMMMd`
-    fn read(text: &str) -> Self {
+    pub(super) fn read(text: &str) -> Self {
         Self::of(text.as_bytes().chunk_by(|a, b| a == b).filter_map(|run| run.first().map(|letter| (char::from(*letter), run.len()))))
     }
 

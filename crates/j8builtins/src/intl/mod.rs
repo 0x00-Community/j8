@@ -29,6 +29,7 @@ use collator::Collation;
 pub(crate) use collator::{Cases, Collators};
 use datetime::DateTimeFormat;
 pub(crate) use datetime::DateTimeFormats;
+pub use datetime::DateWriter;
 use displaynames::{DisplayNames, DisplayNamesBuiltins};
 use durationformat::DurationFormats;
 use ilocale::Locales;
