@@ -12,6 +12,7 @@ mod scope;
 mod stack;
 mod terminate;
 
+pub(crate) use context::Checkpoint;
 pub use context::{Agent, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;

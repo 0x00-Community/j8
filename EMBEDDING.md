@@ -474,6 +474,15 @@ impl Platform for MyPlatform {
 A handler attached before the microtasks drain (`await`, `then`, `catch`) takes the promise off the list. One attached
 on a later turn does not take back a report.
 
+A host with a queue of its own that runs around the microtasks, as Node's `process.nextTick`, sets a checkpoint hook:
+`Scope::set_checkpoint_hook(f)` (`undefined` removes it). A checkpoint is the draining of the microtasks that ends
+each task of an event loop: a script, a `call`, a timer, the settling of host work. The event loop calls `f` with
+`undefined` before the first microtask of every checkpoint, and again whenever the microtasks have drained after one
+ran, until a call leaves none behind; unhandled rejections are reported only after that, so the hook's queue runs
+before them, as Node's `processTicksAndRejections` does. Code run by `EventLoop::enter` is not such a task: a hook runs
+there only when it leaves microtasks behind. The call is a promise reaction without a promise of its own, so `f`
+catches what its callbacks throw itself.
+
 ### 5.7 Running code on the JS thread from another thread
 
 `EventLoop::interrupter()` (or `Runtime::interrupter()`) gives an `Interrupter`, `Clone + Send`. `interrupt(f)` runs

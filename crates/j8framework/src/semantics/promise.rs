@@ -328,18 +328,62 @@ impl<'scope> Scope<'scope, '_> {
         !self.context.agent.jobs.is_empty() || !self.context.agent.rejections.is_empty()
     }
 
+    /// Sets the function a host runs at each microtask checkpoint, or removes it with `undefined`. It is called with `undefined` before the first
+    /// job of a checkpoint, and again whenever the job queue has emptied after a job ran, until a call leaves no job behind; rejections without a
+    /// handler are reported only after that. A host runs its own queue there, as Node runs `process.nextTick` callbacks before promise jobs and
+    /// again after them (`processTicksAndRejections`). It runs as a promise reaction without a promise of its own, so what it throws is dropped.
+    pub fn set_checkpoint_hook(&mut self, hook: Value<'scope>) {
+        let mut checkpoint = self.context.agent.checkpoint.borrow_mut(self.mc);
+        checkpoint.hook = hook;
+        if matches!(hook.kind(), ValueKind::Undefined) {
+            checkpoint.due = false;
+        }
+    }
+
+    /// Starts a microtask checkpoint: the checkpoint hook runs before its first job, whatever the last checkpoint left behind when it ended with
+    /// an error. For what drains the job queue (the event loop, [`Scope::run_jobs`]).
+    #[doc(hidden)]
+    pub fn begin_checkpoint(&mut self) {
+        let mut checkpoint = self.context.agent.checkpoint.borrow_mut(self.mc);
+        checkpoint.fresh = true;
+        checkpoint.due = false;
+    }
+
     pub fn next_job(&mut self) -> Option<Job<'scope>> {
+        if let Some(job) = self.checkpoint_hook(|c| core::mem::take(&mut c.fresh)) {
+            return Some(job);
+        }
         loop {
             if let Some(job) = self.context.agent.jobs.pop(self.mc) {
+                self.context.agent.checkpoint.borrow_mut(self.mc).due = true;
                 return Some(job);
             }
-            if !self.report_rejections() && !self.finalization_due() {
+            if let Some(job) = self.checkpoint_hook(|c| core::mem::take(&mut c.due)) {
+                return Some(job);
+            }
+            if self.report_rejections() {
+                self.context.agent.checkpoint.borrow_mut(self.mc).due = true;
+            } else if !self.finalization_due() {
+                self.context.agent.checkpoint.borrow_mut(self.mc).fresh = true;
                 return None;
             }
         }
     }
 
+    /// A call of the checkpoint hook, when the host set one and `when` (which clears what it checks) says it is time.
+    fn checkpoint_hook(&self, when: impl FnOnce(&mut crate::runtime::Checkpoint<'scope>) -> bool) -> Option<Job<'scope>> {
+        let hook = {
+            let mut checkpoint = self.context.agent.checkpoint.borrow_mut(self.mc);
+            if !when(&mut checkpoint) || matches!(checkpoint.hook.kind(), ValueKind::Undefined) {
+                return None;
+            }
+            checkpoint.hook
+        };
+        Some(Job::Reaction { reaction: Reaction::Then { on_fulfilled: hook, on_rejected: Value::Undefined, capability: None }, value: Value::Undefined, rejected: false })
+    }
+
     pub fn run_jobs(&mut self) -> Result<(), Error> {
+        self.begin_checkpoint();
         while let Some(job) = self.next_job() {
             self.run_job(job)?;
         }
@@ -347,6 +391,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn run_jobs_safe(&mut self) -> Result<(), Error> {
+        self.begin_checkpoint();
         while let Some(job) = self.next_job() {
             self.run_job_safe(job)?;
         }
