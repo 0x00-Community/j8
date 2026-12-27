@@ -210,6 +210,21 @@ let executor = Executor::default().with_tier(j8::jit::Jit::default());
 let rt = MyHost::runtime(set, executor)?;
 ```
 
+## 结构化克隆
+
+把一个值送到另一个 realm、运行时或线程（结构化克隆：`postMessage`、worker、`structuredClone`）：
+
+```rust,ignore
+let packed = j8::serialize_value(a, value, &transfer, &mut j8::Plain)?;     // 字节、共享内存、移走的缓冲。可以 Send
+let copy = j8::deserialize_value(b, packed, &mut j8::Plain)?;              // 那边：当前 realm 的值
+```
+
+- 原始值与 BigInt、包装对象、`Date`、`RegExp`、带空位和自有属性的数组、普通对象、`Map`、`Set`、错误（name、message、stack、cause）、`ArrayBuffer`（含可变长）、`SharedArrayBuffer`、类型化数组和 `DataView`。同一个对象只写一次、之后写引用，所以环和同一缓冲上的多个视图保持一体。
+- `transfer` 列出要移走的 `ArrayBuffer`，整个值写完后才分离。`SharedArrayBuffer` 以它的内存过去，两边看到同一份字节。
+- 拒绝时是 `CloneError::DataClone(文本)`，文本与 V8 相同；getter 抛出时是 `CloneError::Thrown`。读取时检查每个长度、下标和视图边界：坏字节得到 `CloneError`，不会 panic。
+- **平台对象**经 `Delegate`（`is_host_object`、`write_host_object`、`read_host_object`；`Plain` 一律拒绝）处理，它用 `Serializer` / `Deserializer`（`write_varint`、`write_bytes`、`write_value` 等）读写。序列化在整个调用期间持有对象指针，所以要回调 JavaScript 的 delegate 用 `Scope::call`，不能用 `call_safe` 或 `get_named_safe`：后两者可能让移动式回收在中途发生。
+- 标签沿用 V8 `ValueSerializer` 的，但头部带自己的版本号：字节不是给 V8 读的。
+
 ## 样例里去哪找
 
 | 你想…… | 看 |

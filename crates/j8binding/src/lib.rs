@@ -2,12 +2,14 @@ extern crate alloc;
 
 mod buffer;
 mod class;
+mod clone;
 mod convert;
 mod handles;
 mod module;
 
 pub use buffer::{ArrayBuffer, BufferRef, Shared, Transfer};
 pub use class::{Class, ClassHandle, Member, Object};
+pub use clone::{CloneError, Delegate, Deserializer, Plain, Serialized, Serializer, deserialize_value, serialize_value};
 pub use convert::{FromJs, IntoJs, Rest, This};
 #[cfg(feature = "json")]
 pub use handles::Json;
