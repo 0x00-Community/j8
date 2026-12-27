@@ -159,8 +159,10 @@ impl<'p> Runtime<'p> {
         self.js.enter(f)
     }
 
-    pub fn submit(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
-        self.js.submit_native(f)
+    /// The submitting twin of [`Runtime::enter`]: a native closure that runs once, unsliced, on the runtime's thread; see
+    /// [`EventLoop::submit_enter`].
+    pub fn submit_enter(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
+        self.js.submit_enter(f)
     }
 
     pub fn text(&self, g: &ScopeGlobal<'p, ValueBrand>) -> String {

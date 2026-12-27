@@ -1069,8 +1069,11 @@ impl<'p> EventLoop<'p> {
         self.queue(Start::Source { text: src.text.into(), file: src.file.into(), kind })
     }
 
-    pub fn submit_native(&self, native: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
-        self.queue(Start::Native(Box::new(native)))
+    /// The submitting twin of [`EventLoop::enter`]: queues `f`, which runs once, unsliced, on the loop's thread with the isolate's scope when its turn
+    /// comes after what was submitted before it, and returns at once. The ticket answers what `f` returns once the microtasks it left have run. JavaScript
+    /// that should run in slices is better submitted as a script.
+    pub fn submit_enter(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
+        self.queue(Start::Native(Box::new(f)))
     }
 
     fn queue(&self, start: Start<'p>) -> Ticket<'p> {

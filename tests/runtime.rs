@@ -1800,7 +1800,7 @@ fn note<'scope>(a: &mut j8::frame::Scope<'scope, '_>, what: &str) -> Result<(), 
 }
 
 #[test]
-fn submitted_natives_run_in_order_with_the_runtime_own_tasks() {
+fn submitted_enters_run_in_order_with_the_runtime_own_tasks() {
     let platform = Base::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).unwrap();
@@ -1808,7 +1808,7 @@ fn submitted_natives_run_in_order_with_the_runtime_own_tasks() {
             globalThis.later = (what) => Promise.resolve().then(() => note(what));
             Promise.resolve().then(() => note('micro'));";
         rt.eval(setup, "order.js").unwrap();
-        let mut first = rt.submit(|a| {
+        let mut first = rt.submit_enter(|a| {
             note(a, "a")?;
             let global = a.context.global.into();
             let later = a.get_named(global, "later")?;
@@ -1816,7 +1816,7 @@ fn submitted_natives_run_in_order_with_the_runtime_own_tasks() {
             a.call(later, j8::frame::Value::Undefined, &[what])?;
             j8::IntoJs::into_js("first", a)
         });
-        let second = rt.submit(|a| {
+        let second = rt.submit_enter(|a| {
             note(a, "b")?;
             j8::IntoJs::into_js("second", a)
         });
@@ -1830,7 +1830,7 @@ fn submitted_natives_run_in_order_with_the_runtime_own_tasks() {
         assert_eq!((rt.text(&first), rt.text(&second)), (String::from("first"), String::from("second")));
         let log = rt.eval("log.join()", "log.js").unwrap();
         assert_eq!(rt.text(&log), "micro,a,a micro,b");
-        let failed = rt.submit(|a| Err(a.throw(j8::frame::ErrorKind::Type, "refused")));
+        let failed = rt.submit_enter(|a| Err(a.throw(j8::frame::ErrorKind::Type, "refused")));
         assert!(matches!(failed.take(), Err(j8::frame::Error::Exception)));
         assert!(rt.exception_text().contains("refused"));
     });
@@ -1850,7 +1850,7 @@ fn one_thread_drives_many_runtimes_by_submitting_and_polling() {
                 .enumerate()
                 .map(|(i, rt)| {
                     let n = f64::from(u32::try_from(round * 10 + i).unwrap());
-                    (i, rt.submit(move |a| j8::IntoJs::into_js(n, a)))
+                    (i, rt.submit_enter(move |a| j8::IntoJs::into_js(n, a)))
                 })
                 .collect();
             let mut answers = vec![String::new(); RUNTIMES];
