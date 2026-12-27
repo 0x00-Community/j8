@@ -197,6 +197,13 @@ rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 
+Every blocking entry point has a submitting twin that returns a `j8::Ticket` at once: `rt.submit` (a script, as
+`eval`), `rt.submit_module`, `rt.submit_boot_module`, `rt.submit_native` (as `call_native`), `rt.submit_call` (any
+function the closure picks, with its arguments) and `rt.submit_enter` (a native closure run once, unsliced, as `enter`).
+What is submitted runs in order, after everything submitted before it; a closure runs on the loop thread when its turn
+comes, so submitting never waits for the isolate, even one stuck in a loop. Poll the ticket with `try_take` or wait
+with `take`; an exited isolate (`IsolateHandle::exit`) answers every outstanding ticket with `Error::Terminated`.
+
 For lower-level work use `rt.enter(|a| …)`, which gives you the `Scope` of the context (`a.get_named`, `a.call`,
 `a.local`, `a.to_string` …). `Value`s cannot leave the closure. Root them with `a.global(v)` (a
 `ScopeGlobal<'p, ValueBrand>`) if you need them afterwards.
@@ -334,7 +341,7 @@ reactor, and wake the waker from there.
 `threads` loop threads for the duration of the closure; `j8::Runtime::on::<Host>(set, executor)` (or `set.spawn`)
 puts an event loop there. Each event loop lives on one thread and is not shared, so a thread runs its event loops
 with no locks: 8 threads and 1000 event loops make 125 on each. Host threads reach them by messages (submitting a
-script, `enter`), and wait for the answer.
+script or a call, `enter`), and wait for the answer or poll its ticket.
 
 - **Load balancing.** A new event loop goes to the least loaded thread (event loops there plus those waiting for a
   turn). A thread with nothing to run asks the busiest one for half of the event loops waiting in its queue (work

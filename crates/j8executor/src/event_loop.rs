@@ -403,13 +403,19 @@ fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Task<'p>) -> TaskId<'p
     }
 }
 
+/// A closure submitted to run once, unsliced, with the isolate's scope; it answers what it returns.
 type Native<'p> = Box<dyn for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p>;
 
-/// How a task enters JavaScript.
+/// A closure submitted to pick a function and its arguments, which then run in slices as a call.
+type CallTarget<'p> = Box<dyn for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p>;
+
+/// How a task enters JavaScript. `Native` and `Call` are deferred: the loop's thread runs their closure when the task's turn comes, never the thread that
+/// submitted it, so submitting does not wait for the isolate and keeps its place in the order.
 enum Start<'p> {
     Source { text: String, file: String, kind: ScriptKind },
     Job(Job<'p>),
     Native(Native<'p>),
+    Call(CallTarget<'p>),
 }
 
 struct Busy<'b>(&'b Bell, Instant);
@@ -458,6 +464,11 @@ impl<'p> ITask<'p> for JsTask<'p> {
             return Flow::Yield;
         }
         let _busy = Busy::start(&bell);
+        // A closure of a deferred start may only call natives and never reach a check of its own, so an exit is seen before anything starts
+        if self.start.is_some() && bell.handle.has_exited() {
+            self.start = None;
+            return self.finish(st, Err(Error::Terminated));
+        }
         match self.start.take() {
             Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
@@ -469,6 +480,13 @@ impl<'p> ITask<'p> for JsTask<'p> {
                     self.held = Some(value);
                     self.job = Some(Executor::checkpoint());
                 }
+                Err(e) => return self.finish(st, Err(e)),
+            },
+            Some(Start::Call(target)) => match st.enter(|a| {
+                let (callee, args) = target(a)?;
+                Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
+            }) {
+                Ok(job) => self.job = Some(job),
                 Err(e) => return self.finish(st, Err(e)),
             },
             None => {}
@@ -1070,8 +1088,8 @@ impl<'p> EventLoop<'p> {
     }
 
     /// The submitting twin of [`EventLoop::enter`]: queues `f`, which runs once, unsliced, on the loop's thread with the isolate's scope when its turn
-    /// comes after what was submitted before it, and returns at once. The ticket answers what `f` returns once the microtasks it left have run. JavaScript
-    /// that should run in slices is better submitted as a script.
+    /// comes after what was submitted before it, and returns at once. The ticket answers what `f` returns once the microtasks it left have run. To run a
+    /// JavaScript function in slices use [`EventLoop::submit_call`].
     pub fn submit_enter(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
         self.queue(Start::Native(Box::new(f)))
     }
@@ -1097,14 +1115,16 @@ impl<'p> EventLoop<'p> {
         self.wait(ticket)
     }
 
-    /// Calls the function `target` gives with the arguments it gives. The call is on a par with [`EventLoop::eval`]: it waits for what runs, runs in
-    /// slices, and returns when its microtasks have run.
-    pub fn call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        let job = self.enter(|a| {
-            let (callee, args) = target(a)?;
-            Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
-        })?;
-        self.wait(self.queue(Start::Job(job)))
+    /// Queues a call of the function `target` gives with the arguments it gives, and returns at once. The call is on a par with
+    /// [`EventLoop::submit`]: it runs after what was submitted before it, in slices, and its answer comes once its microtasks have run. `target`
+    /// itself runs on the loop's thread when the call's turn comes, so submitting never waits for the isolate, even one that is busy or stuck.
+    pub fn submit_call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p) -> Ticket<'p> {
+        self.queue(Start::Call(Box::new(target)))
+    }
+
+    /// [`EventLoop::submit_call`], waiting for the answer.
+    pub fn call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        self.wait(self.submit_call(target))
     }
 
     pub fn run(&self) -> Result<(), Error> {

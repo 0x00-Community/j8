@@ -684,3 +684,56 @@ fn a_panic_leaves_the_loops_of_other_threads_alone() {
         the_rest_after(name, end);
     }
 }
+
+/// Waits for a ticket's answer without blocking on it.
+fn taken<'p>(ticket: &mut j8executor::Ticket<'p>) -> Result<ScopeGlobal<'p, ValueBrand>, j8framework::Error> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = ticket.try_take() {
+            return answer;
+        }
+        assert!(Instant::now() < end, "the ticket is answered in time");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn submitting_to_a_stuck_isolate_never_waits_and_its_exit_answers_every_ticket() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let stuck = set.spawn(Executor::default(), &Builtins);
+        let other = set.spawn(Executor::default(), &Builtins);
+        let mut spin = stuck.submit(&Source { text: "for (;;) {}", file: "spin.js" }, ScriptKind::Classic);
+        let start = Instant::now();
+        let mut script = stuck.submit(&Source { text: "1", file: "after.js" }, ScriptKind::Classic);
+        let mut call = stuck.submit_call(|a| Ok((a.get_named(j8framework::Value::Object(a.context.global), "String")?, Vec::new())));
+        assert!(start.elapsed() < Duration::from_secs(1), "submitting does not wait for the isolate");
+        let mut fine = other.submit(&Source { text: "6 * 7", file: "other.js" }, ScriptKind::Classic);
+        let answer = taken(&mut fine).expect("another isolate of the set goes on");
+        assert_eq!(text(&other, &answer), "42");
+        assert!(spin.try_take().is_none() && script.try_take().is_none() && call.try_take().is_none(), "nothing ends the loop yet");
+        stuck.handle().exit();
+        for (name, ticket) in [("the loop", &mut spin), ("a script", &mut script), ("a call", &mut call)] {
+            assert!(matches!(taken(ticket), Err(j8framework::Error::Terminated)), "{name} is answered by the exit");
+        }
+    });
+}
+
+#[test]
+fn a_submitted_call_runs_after_what_was_submitted_before_it() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let mut first = lp.submit(&Source { text: "globalThis.log = []; globalThis.note = (x) => log.push(x); for (let i = 0; i < 100000; i++);", file: "first.js" }, ScriptKind::Classic);
+        let mut call = lp.submit_call(|a| {
+            let note = a.get_named(j8framework::Value::Object(a.context.global), "note")?;
+            Ok((note, vec![j8framework::Value::from(1.0)]))
+        });
+        let mut last = lp.submit(&Source { text: "note(2); log.join()", file: "last.js" }, ScriptKind::Classic);
+        taken(&mut first).expect("the first script runs");
+        taken(&mut call).expect("the call finds what the first script defined");
+        assert_eq!(text(&lp, &taken(&mut last).expect("the last script runs")), "1,2");
+        let failing = lp.submit_call(|a| Err(a.throw(j8framework::ErrorKind::Type, "no target")));
+        assert!(lp.wait(failing).is_err(), "a target's error is the call's answer");
+    });
+}

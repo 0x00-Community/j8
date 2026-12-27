@@ -1687,7 +1687,7 @@ fn on_with_runs_setup_between_the_natives_and_the_preludes() {
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = j8::Runtime::on_with::<Child>(set, Executor::default(), |a| {
             let natives = j8::Glue::natives(a);
-            let seen = a.get_named(natives.into(), "greeter").map(|g| g != j8::frame::Value::Undefined).unwrap_or(false);
+            let seen = a.get_named(natives.into(), "greeter").is_ok_and(|g| g != j8::frame::Value::Undefined);
             a.context.global.define(a.mc, "setupSawNatives", j8::frame::Property::data(seen.into()));
         })
         .expect("runtime");
@@ -1783,16 +1783,16 @@ fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
             done.store(true, std::sync::atomic::Ordering::Release);
             reader.join().unwrap()
         });
-        assert!(!seen.is_empty());
+        assert_ne!(seen, [] as [std::time::Duration; 0]);
         assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]));
-        let spent = busy.busy() - busy_before;
-        let rested = idle.busy() - idle_before;
+        let spent = busy.busy().saturating_sub(busy_before);
+        let rested = idle.busy().saturating_sub(idle_before);
         assert!(spent >= std::time::Duration::from_millis(20), "busy for {spent:?}");
         assert!(rested * 10 <= spent, "idle for {rested:?} against {spent:?}");
     });
 }
 
-fn note<'scope>(a: &mut j8::frame::Scope<'scope, '_>, what: &str) -> Result<(), j8::frame::Error> {
+fn note(a: &mut j8::frame::Scope<'_, '_>, what: &str) -> Result<(), j8::frame::Error> {
     let global = a.context.global.into();
     let note = a.get_named(global, "note")?;
     let what = j8::IntoJs::into_js(what, a)?;
@@ -1867,5 +1867,62 @@ fn one_thread_drives_many_runtimes_by_submitting_and_polling() {
             let expected: Vec<String> = (0..RUNTIMES).map(|i| (round * 10 + i).to_string()).collect();
             assert_eq!(answers, expected);
         }
+    });
+}
+
+/// Polls `ticket` until it is answered and reads the answer as text.
+fn answered<'p>(rt: &j8::Runtime<'p>, mut ticket: j8::Ticket<'p>) -> Result<String, j8::frame::Error> {
+    loop {
+        if let Some(answer) = ticket.try_take() {
+            return answer.map(|g| rt.text(&g));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn runtime_submissions_answer_on_their_tickets_in_order() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        rt.eval("globalThis.note = (x) => { log += x; return x; }", "setup.js").expect("setup");
+        rt.enter(|a| {
+            let note = a.get_named(j8::frame::Value::Object(a.context.global), "note").expect("defined");
+            let natives = j8::Glue::natives(a);
+            natives.define(a.mc, "note", j8::frame::Property::data(note));
+        });
+        let script = rt.submit("log = 's'", "script.js");
+        let module = rt.submit_module("log += 'm';", "module.mjs");
+        let native = rt.submit_native("note", "n".to_owned());
+        let call = rt.submit_call(|a| Ok((a.get_named(j8::frame::Value::Object(a.context.global), "String")?, vec![a.string("c").into()])));
+        let boot = rt.submit_boot_module("export default function () { log += 'b'; return log; }", "boot.mjs");
+        let absent = rt.submit_native("absent", 1.0);
+        answered(&rt, script).expect("the script runs");
+        answered(&rt, module).expect("the module runs");
+        assert_eq!(answered(&rt, native).expect("the native call runs"), "n");
+        assert_eq!(answered(&rt, call).expect("the call runs"), "c");
+        answered(&rt, boot).expect("the entry module runs");
+        assert!(answered(&rt, absent).is_err(), "a missing native is the ticket's error");
+        let log = rt.eval("log", "log.js").expect("the log");
+        assert_eq!(rt.text(&log), "smnb");
+    });
+}
+
+#[test]
+fn a_runtime_handle_terminates_and_exits_the_runtime() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let handle = rt.handle();
+        let spin = rt.submit("for (;;) {}", "spin.js");
+        handle.terminate();
+        assert!(matches!(answered(&rt, spin), Err(j8::frame::Error::Terminated)), "a termination ends the running script");
+        assert_eq!(answered(&rt, rt.submit("1 + 1", "after.js")).expect("the runtime stays usable"), "2");
+        let spin = rt.submit("for (;;) {}", "spin.js");
+        let queued = rt.submit("1 + 1", "queued.js");
+        handle.exit();
+        assert!(matches!(answered(&rt, spin), Err(j8::frame::Error::Terminated)), "an exit ends the running script");
+        assert!(matches!(answered(&rt, queued), Err(j8::frame::Error::Terminated)), "and what was queued behind it");
+        assert!(handle.has_exited());
     });
 }

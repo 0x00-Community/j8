@@ -116,7 +116,7 @@ impl<'p> Runtime<'p> {
         H::preludes(&mut preludes);
         for (name, text) in preludes {
             let prelude = rt.js.eval(&Source { text, file: name }, ScriptKind::Shared)?;
-            rt.js.call(|a| {
+            rt.js.call(move |a| {
                 let prelude = a.local(&prelude);
                 if !a.is_callable(prelude) {
                     return Err(a.throw(ErrorKind::Type, &format!("{name}: a prelude is a function expression; j8 calls it with the native registry")));
@@ -129,15 +129,41 @@ impl<'p> Runtime<'p> {
 
     /// Call `name` on the native registry with one argument: how a host starts what its prelude put there. As `eval`, it returns once the microtasks
     /// have run, among them the imports the call started.
-    pub fn call_native<A: for<'g> crate::IntoJs<'g> + Send>(&self, name: &str, arg: A) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        self.js.call(|a| {
+    pub fn call_native<A: for<'g> crate::IntoJs<'g> + Send + 'p>(&self, name: &str, arg: A) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        self.js.wait(self.submit_native(name, arg))
+    }
+
+    /// [`Runtime::call_native`] without waiting: the call is queued behind what was submitted before it and the ticket has its answer.
+    pub fn submit_native<A: for<'g> crate::IntoJs<'g> + Send + 'p>(&self, name: &str, arg: A) -> Ticket<'p> {
+        let name = name.to_owned();
+        self.js.submit_call(move |a| {
             let natives = crate::Glue::natives(a);
-            let f = a.get_named(natives.into(), name)?;
+            let f = a.get_named(natives.into(), &name)?;
             if !a.is_callable(f) {
                 return Err(a.throw(ErrorKind::Type, &format!("the native registry has no function {name}")));
             }
             Ok((f, vec![arg.into_js(a)?]))
         })
+    }
+
+    /// Queues a call of the function `target` gives with the arguments it gives, and returns at once; see [`EventLoop::submit_call`].
+    pub fn submit_call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p) -> Ticket<'p> {
+        self.js.submit_call(target)
+    }
+
+    /// [`Runtime::eval`] without waiting: the script is queued behind what was submitted before it and the ticket has its answer.
+    pub fn submit(&self, text: &str, file: &str) -> Ticket<'p> {
+        self.js.submit(&Source { text, file }, ScriptKind::Classic)
+    }
+
+    /// [`Runtime::eval_module`] without waiting.
+    pub fn submit_module(&self, text: &str, file: &str) -> Ticket<'p> {
+        self.js.submit(&Source { text, file }, ScriptKind::Module)
+    }
+
+    /// [`Runtime::boot_module`] without waiting.
+    pub fn submit_boot_module(&self, text: &str, file: &str) -> Ticket<'p> {
+        self.js.submit(&Source { text, file }, ScriptKind::Entry)
     }
 
     /// Boot `text` as an entry module (`ScriptKind::Entry`): a self-contained module evaluated synchronously whose
@@ -160,7 +186,7 @@ impl<'p> Runtime<'p> {
     }
 
     /// The submitting twin of [`Runtime::enter`]: a native closure that runs once, unsliced, on the runtime's thread; see
-    /// [`EventLoop::submit_enter`].
+    /// [`EventLoop::submit_enter`]. To run JavaScript in slices use [`Runtime::submit_call`] or [`Runtime::submit_native`].
     pub fn submit_enter(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
         self.js.submit_enter(f)
     }
@@ -201,7 +227,8 @@ impl<'p> Runtime<'p> {
         self.js.run()
     }
 
-    /// A handle any thread can terminate this runtime's isolate with ([`IsolateHandle::terminate`](j8framework::IsolateHandle::terminate)).
+    /// A handle any thread can terminate this runtime's isolate with ([`IsolateHandle::terminate`](j8framework::IsolateHandle::terminate), which cuts
+    /// the running code short) or end it for good ([`IsolateHandle::exit`](j8framework::IsolateHandle::exit), which answers every outstanding ticket).
     pub fn handle(&self) -> j8framework::IsolateHandle {
         self.js.handle()
     }
