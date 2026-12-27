@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
-use j8framework::{Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, ModuleLoad, ModuleLookup, Platform, Pool, Scope, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
+use j8framework::{CreateParams, Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, ModuleLoad, ModuleLookup, Platform, Pool, Scope, ScopeGlobal, ScriptKind, Source, Task, Value, ValueBrand};
 
 pub trait Host {
     fn install(a: &mut Scope<'_, '_>);
@@ -95,8 +95,19 @@ pub struct Runtime<'p> {
 
 impl<'p> Runtime<'p> {
     pub fn on<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>) -> Result<Self, Error> {
+        Self::start::<H>(|wasm| set.spawn(executor, wasm))
+    }
+
+    /// As [`Runtime::on`], with the isolate made from `params`, as [`EventLoopSet::spawn_with_params`] makes it: for example
+    /// `allow_atomics_wait`, which lets this runtime's scripts block in `Atomics.wait` (and its loop thread with them, so the other event loops on
+    /// that thread wait as long).
+    pub fn on_with_params<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>, params: CreateParams) -> Result<Self, Error> {
+        Self::start::<H>(|wasm| set.spawn_with_params(executor, wasm, params))
+    }
+
+    fn start<H: Host>(spawn: impl FnOnce(&WebAssembly<j8builtins::Builtins>) -> EventLoop<'p>) -> Result<Self, Error> {
         let wasm = WebAssembly::from(j8builtins::Builtins);
-        let rt = Self { js: set.spawn(executor, &wasm) };
+        let rt = Self { js: spawn(&wasm) };
         rt.enter(|a| H::install(a));
         let mut preludes = Vec::new();
         H::preludes(&mut preludes);

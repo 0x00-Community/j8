@@ -315,6 +315,19 @@ fn wasm_jsapi_harness_reports_falsy_failures() {
 }
 
 #[test]
+fn runtimes_block_in_atomics_wait_only_when_their_params_allow_it() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let source = "try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10) } catch (e) { e.constructor.name }";
+        let default = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        assert_eq!(default.text(&default.eval(source, "wait.js").unwrap()), "TypeError");
+        let params = j8::frame::CreateParams { allow_atomics_wait: true, ..j8::frame::CreateParams::default() };
+        let allowed = j8::Runtime::on_with_params::<Host>(set, Executor::default(), params).unwrap();
+        assert_eq!(allowed.text(&allowed.eval(source, "wait.js").unwrap()), "timed-out");
+    });
+}
+
+#[test]
 fn atomics_wait_async_resolves_in_fifo_order_across_agents() {
     let platform = DefaultPlatform::default();
     let shared = j8::Shared(j8::SharedMemory::new(16, None).unwrap());

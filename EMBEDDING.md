@@ -322,7 +322,9 @@ reactor, and wake the waker from there.
 `threads` loop threads for the duration of the closure; `j8::Runtime::on::<Host>(set, executor)` (or `set.spawn`)
 puts an event loop there. Each event loop lives on one thread and is not shared, so a thread runs its event loops
 with no locks: 8 threads and 1000 event loops make 125 on each. Host threads reach them by messages (submitting a
-script, `enter`), and wait for the answer.
+script, `enter`), and wait for the answer. `j8::Runtime::on_with_params::<Host>(set, executor, params)` (or
+`set.spawn_with_params`) makes the isolate from a `j8::frame::CreateParams`; with `allow_atomics_wait` its scripts may
+block in `Atomics.wait`, as a Node main thread may, and hold up the other event loops on its thread while they do.
 
 - **Load balancing.** A new event loop goes to the least loaded thread (event loops there plus those waiting for a
   turn). A thread with nothing to run asks the busiest one for half of the event loops waiting in its queue (work
