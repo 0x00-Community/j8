@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
@@ -248,6 +248,64 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         lp.run().expect("settles");
         let log = lp.eval(&Source { text: "log.join(' | ')", file: "b.js" }, ScriptKind::Classic).expect("runs");
         assert_eq!(text(&lp, &log), "long done | settled 7 after long done");
+    });
+}
+
+/// Whether a gate is open, and the waker of the job waiting on it.
+type GateSide = (Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>);
+
+/// Host work that is ready once its gate opens, settling with its number.
+struct Gate {
+    open: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    number: f64,
+}
+
+impl Future for Gate {
+    type Output = j8framework::Settle;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.open.load(Ordering::Acquire) {
+            let number = self.number;
+            return Poll::Ready(Box::new(move |_| Ok(j8framework::Value::from(number))));
+        }
+        *self.waker.lock().expect("not poisoned") = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[test]
+fn jobs_woken_together_settle_in_wake_order() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let gates: Vec<GateSide> = (0..2).map(|_| (Arc::default(), Arc::default())).collect();
+        let spawned = gates.clone();
+        lp.enter(move |a| {
+            for ((open, waker), (name, number)) in spawned.into_iter().zip([("p0", 0.0), ("p1", 1.0)]) {
+                let promise = a.new_promise();
+                let (resolve, reject) = a.promise_resolvers(promise);
+                let gate = Gate { open, waker, number };
+                let job = j8framework::AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(gate));
+                assert!(a.spawn(job).is_ok(), "the event loop takes host work");
+                let p = a.global(promise.into());
+                let v = a.local(&p);
+                a.context.global.define(a.mc, name, j8framework::Property::data(v));
+            }
+        });
+        lp.eval(&Source { text: "globalThis.log = []; p0.then(v => log.push(v)); p1.then(v => log.push(v));", file: "a.js" }, ScriptKind::Classic).expect("runs");
+        assert!(until(|| gates.iter().all(|(_, waker)| waker.lock().expect("not poisoned").is_some())), "both jobs were polled");
+        // Both wakes come while a script runs, so the loop takes them in one batch; the job in the later slot is woken first
+        let t = lp.submit(&Source { text: &long(0), file: "long.js" }, ScriptKind::Classic);
+        std::thread::sleep(Duration::from_millis(1));
+        for (open, waker) in gates.iter().rev() {
+            open.store(true, Ordering::Release);
+            waker.lock().expect("not poisoned").take().expect("polled").wake();
+        }
+        lp.wait(t).expect("runs");
+        lp.run().expect("settles");
+        let log = lp.eval(&Source { text: "log.join()", file: "b.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "1,0");
     });
 }
 

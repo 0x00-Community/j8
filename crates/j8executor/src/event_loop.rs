@@ -376,10 +376,11 @@ impl<'p> JsState<'p> {
         }
     }
 
+    /// Polls the woken jobs in the order they were woken, as an event loop handles ready I/O in the order it became ready; a job woken again
+    /// before it was polled is polled once, at its first place.
     fn take_woken(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>)) {
-        let mut woken: Vec<usize> = core::iter::from_fn(|| self.bell.woken.pop()).collect();
-        woken.sort_unstable();
-        woken.dedup();
+        let mut seen = BTreeSet::new();
+        let woken = core::iter::from_fn(|| self.bell.woken.pop()).filter(|job| seen.insert(*job));
         for job in woken {
             add(Box::new(PollTask { js: Arc::clone(js), job }));
         }
