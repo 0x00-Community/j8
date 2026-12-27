@@ -121,6 +121,10 @@ name = "bindings_more"
 path = "tests/bindings_more.rs"
 
 [[test]]
+name = "structured_clone"
+path = "tests/structured_clone.rs"
+
+[[test]]
 name = "event_loop"
 path = "tests/event_loop.rs"
 
