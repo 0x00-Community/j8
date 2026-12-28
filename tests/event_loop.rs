@@ -62,9 +62,49 @@ impl Leaving {
     }
 }
 
+/// Lanes that block in a native, each until its gate opens.
+struct Gates {
+    state: std::sync::Mutex<(std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>)>,
+    changed: std::sync::Condvar,
+}
+
+static GATES: Gates = Gates { state: std::sync::Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeSet::new())), changed: std::sync::Condvar::new() };
+
+impl Gates {
+    fn wait(&self, id: u32) {
+        let mut state = self.state.lock().expect("gates");
+        state.0.insert(id);
+        self.changed.notify_all();
+        while !state.1.contains(&id) {
+            state = self.changed.wait(state).expect("gates");
+        }
+        state.0.remove(&id);
+        state.1.remove(&id);
+    }
+
+    fn waiting(&self, id: u32) -> bool {
+        self.state.lock().expect("gates").0.contains(&id)
+    }
+
+    fn open(&self, id: u32) {
+        self.state.lock().expect("gates").1.insert(id);
+        self.changed.notify_all();
+    }
+}
+
+struct Park;
+
+#[j8::object("park")]
+impl Park {
+    fn wait(id: f64) -> f64 {
+        j8::park_current_lane(|| GATES.wait(id as u32));
+        id
+    }
+}
+
 j8::runtime! {
     Host {
-        globals: [Later, Leaving],
+        globals: [Later, Leaving, Park],
     }
 }
 
@@ -683,4 +723,73 @@ fn a_panic_leaves_the_loops_of_other_threads_alone() {
     for (name, end) in ends {
         the_rest_after(name, end);
     }
+}
+
+/// Blocks `blocked` in a native until `gate` opens, checks that every other runtime still runs meanwhile, then opens the gate.
+fn others_run_while_one_blocks(blocked: &j8::Runtime<'_>, others: &[j8::Runtime<'_>], gate: u32) {
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| blocked.text(&blocked.eval(&format!("park.wait({gate})"), "park.js").expect("the wait returns")));
+        assert!(until(|| GATES.waiting(gate)), "the runtime blocks");
+        for (i, rt) in others.iter().enumerate() {
+            let g = rt.eval(&format!("{i} * 2"), "other.js").expect("another runtime runs while one is blocked");
+            assert_eq!(rt.text(&g), (i * 2).to_string());
+        }
+        GATES.open(gate);
+        assert_eq!(waiting.join().expect("the blocked runtime"), gate.to_string());
+    });
+}
+
+#[test]
+fn a_blocked_lane_sends_the_lanes_of_its_thread_to_another_one() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::new(2).expect("threads"), |set| {
+        let runtimes: Vec<j8::Runtime<'_>> = (0..4).map(|_| j8::Runtime::on::<Host>(set, Executor::default()).expect("runtime")).collect();
+        assert_eq!(set.loads(), vec![2, 2], "two on each thread");
+        others_run_while_one_blocks(&runtimes[0], &runtimes[1..], 101);
+        assert_eq!(set.threads(), 2, "a thread that serves took them, none was started");
+        let g = runtimes[0].eval("21 * 2", "after.js").expect("the blocked runtime runs again");
+        assert_eq!(runtimes[0].text(&g), "42");
+    });
+}
+
+#[test]
+fn with_no_other_thread_free_one_more_is_started_and_only_once() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let runtimes: Vec<j8::Runtime<'_>> = (0..3).map(|_| j8::Runtime::on::<Host>(set, Executor::default()).expect("runtime")).collect();
+        for round in 0..20 {
+            let (blocked, others) = (round % runtimes.len(), runtimes.iter().enumerate().filter(|(i, _)| *i != round % runtimes.len()).map(|(_, r)| r));
+            let others: Vec<&j8::Runtime<'_>> = others.collect();
+            std::thread::scope(|s| {
+                let gate = 200 + round as u32;
+                let rt = &runtimes[blocked];
+                let waiting = s.spawn(move || rt.eval(&format!("park.wait({gate})"), "park.js").map(drop));
+                assert!(until(|| GATES.waiting(gate)), "the runtime blocks");
+                for rt in &others {
+                    rt.eval("1 + 1", "other.js").expect("another runtime runs while one is blocked");
+                }
+                GATES.open(gate);
+                waiting.join().expect("the blocked runtime").expect("the wait returns");
+            });
+        }
+        assert_eq!(set.threads(), 2, "one thread was started for the first block, and the later ones found it");
+    });
+}
+
+#[test]
+fn opening_and_closing_runtimes_that_block_starts_no_threads() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::new(2).expect("threads"), |set| {
+        for round in 0..30_u32 {
+            let runtimes: Vec<j8::Runtime<'_>> = (0..3).map(|_| j8::Runtime::on::<Host>(set, Executor::default()).expect("runtime")).collect();
+            others_run_while_one_blocks(&runtimes[0], &runtimes[1..], 300 + round);
+            drop(runtimes);
+        }
+        assert_eq!(set.threads(), 2);
+    });
+}
+
+#[test]
+fn off_a_lane_a_parked_call_just_runs() {
+    assert_eq!(j8::park_current_lane(|| 7), 7);
 }
