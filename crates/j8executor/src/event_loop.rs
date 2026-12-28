@@ -42,6 +42,8 @@ struct Door {
     queued: AtomicUsize,
     spent: AtomicU64,
     asked: AtomicBool,
+    /// How deep its thread is in [`park_current_lane`]: while above 0 it runs nothing else and takes no new lanes.
+    blocked: AtomicUsize,
 }
 
 impl Door {
@@ -55,7 +57,12 @@ impl Door {
             queued: AtomicUsize::new(0),
             spent: AtomicU64::new(0),
             asked: AtomicBool::new(false),
+            blocked: AtomicUsize::new(0),
         }
+    }
+
+    fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire) > 0
     }
 
     fn load(&self) -> usize {
@@ -667,7 +674,11 @@ struct Set<'p> {
     check: AtomicUsize,
     /// The stack scripts may use on the set's threads, when the host chose it.
     stack: Option<NonZeroUsize>,
+    /// Starts one more thread of the set, for lanes that have nowhere else to go while every thread is blocked.
+    launcher: OnceBox<Launcher<'p>>,
 }
+
+type Launcher<'p> = Box<dyn Fn() -> Option<usize> + Send + Sync + 'p>;
 
 impl<'p> Set<'p> {
     fn new(platform: &'p dyn Platform, stack: Option<NonZeroUsize>) -> Self {
@@ -680,6 +691,7 @@ impl<'p> Set<'p> {
             next: AtomicUsize::new(0),
             slice: AtomicUsize::new(SLICE),
             check: AtomicUsize::new(CHECK),
+            launcher: OnceBox::new(),
         }
     }
 
@@ -710,7 +722,25 @@ impl<'p> Set<'p> {
     fn least_loaded(&self) -> usize {
         let n = self.threads();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        (0..n).map(|k| (start + k) % n).min_by_key(|&i| (self.doors.get(i).gone.load(Ordering::Acquire), self.doors.get(i).load())).expect("at least one thread")
+        (0..n)
+            .map(|k| (start + k) % n)
+            .min_by_key(|&i| {
+                let door = self.doors.get(i);
+                (door.gone.load(Ordering::Acquire), door.blocked(), door.load())
+            })
+            .expect("at least one thread")
+    }
+
+    /// A thread other than `me` that serves and is not blocked, the least loaded first; one more thread when there is none.
+    fn refuge(&self, me: usize) -> Option<usize> {
+        let found = (0..self.threads())
+            .filter(|&i| i != me)
+            .filter(|&i| {
+                let door = self.doors.get(i);
+                !door.gone.load(Ordering::Acquire) && !door.blocked() && !door.closing.load(Ordering::Acquire)
+            })
+            .min_by_key(|&i| self.doors.get(i).load());
+        found.or_else(|| self.launcher.get().and_then(|launch| launch()))
     }
 
     fn call<R: Send>(&self, bell: &Arc<Bell>, f: impl FnOnce(&mut Lane<'p>) -> R + Send) -> R {
@@ -733,6 +763,48 @@ impl<'p> Set<'p> {
         if n > 0 && from != to {
             self.port(from).send(Msg::Give { n, to });
         }
+    }
+}
+
+enum Next<'p> {
+    Idle,
+    Skip,
+    Run(Picked<'p>),
+}
+
+struct Picked<'p> {
+    lane: Box<Lane<'p>>,
+    slot: usize,
+    budget: NonZeroUsize,
+    check: NonZeroUsize,
+}
+
+std::thread_local! {
+    /// The loop state of this thread while one of its lanes runs, so that the lane may block without holding the others.
+    static RUNNING: core::cell::Cell<*mut ()> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+}
+
+/// Runs `f`, which may block for long (a modal dialog, a synchronous request), from code a lane of an [`EventLoopSet`] runs: first the other lanes of
+/// this thread go to other threads of the set, which keep running them, and new lanes go elsewhere until `f` returns. When every other thread is
+/// blocked too, the set starts one more thread for them. Off a lane, `f` just runs.
+pub fn park_current_lane<R>(f: impl FnOnce() -> R) -> R {
+    let state = RUNNING.get();
+    if state.is_null() {
+        return f();
+    }
+    // SAFETY: `RUNNING` is set only while `serve` runs a lane it took out of the state, and nothing else of the state is borrowed then; the state
+    // outlives the call, which runs on its thread.
+    unsafe { (*state.cast::<LoopState<'_>>()).evacuate() };
+    let _unblock = Unblock(state);
+    f()
+}
+
+struct Unblock(*mut ());
+
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        // SAFETY: as in `park_current_lane`, which made this on the same thread while the state was running the lane.
+        unsafe { (*self.0.cast::<LoopState<'_>>()).unblock() };
     }
 }
 
@@ -898,18 +970,49 @@ impl<'p> LoopState<'p> {
         self.door().queued.store(self.ready.len(), Ordering::Relaxed);
     }
 
-    fn turn(&mut self) -> bool {
-        let Some(bell) = self.ready.pop_front() else { return false };
+    /// Takes the next lane to run out of its slot, so that it runs with nothing of the thread borrowed, and [`park_current_lane`] may move the others.
+    fn pick(&mut self) -> Next<'p> {
+        let Some(bell) = self.ready.pop_front() else { return Next::Idle };
+        if self.lane(&bell).is_none() {
+            return Next::Skip;
+        }
+        let slot = bell.slot.load(Ordering::Acquire);
+        let Some(lane) = self.lanes[slot].take() else { return Next::Skip };
+        lane.bell.scheduled.swap(false, Ordering::AcqRel);
         let (slice, check) = (self.set.slice.load(Ordering::Relaxed), self.set.check.load(Ordering::Relaxed));
-        let Some(l) = self.lane(&bell) else { return true };
-        l.bell.scheduled.swap(false, Ordering::AcqRel);
-        let budget = slice.saturating_mul(l.bell.weight.load(Ordering::Relaxed)).max(1);
-        l.turn(NonZeroUsize::new(budget).unwrap_or(NonZeroUsize::MIN), NonZeroUsize::new(check).unwrap_or(NonZeroUsize::MIN));
-        let work = l.has_work();
+        let budget = slice.saturating_mul(lane.bell.weight.load(Ordering::Relaxed)).max(1);
+        let budget = NonZeroUsize::new(budget).unwrap_or(NonZeroUsize::MIN);
+        Next::Run(Picked { lane, slot, budget, check: NonZeroUsize::new(check).unwrap_or(NonZeroUsize::MIN) })
+    }
+
+    fn put_back(&mut self, picked: Picked<'p>) {
+        let Picked { lane, slot, .. } = picked;
+        let bell = Arc::clone(&lane.bell);
+        let work = lane.has_work();
+        self.lanes[slot] = Some(lane);
         if work {
             self.schedule(&bell);
         }
-        true
+    }
+
+    /// Sends every lane of this thread but the one running to other threads, and marks the thread blocked, until [`LoopState::unblock`].
+    fn evacuate(&mut self) {
+        self.door().blocked.fetch_add(1, Ordering::AcqRel);
+        let bells: Vec<Arc<Bell>> = self.lanes.iter().flatten().map(|l| Arc::clone(&l.bell)).collect();
+        for bell in bells {
+            let Some(to) = self.set.refuge(self.me) else { return };
+            if let Some(lane) = self.take(&bell) {
+                lane.bell.home.store(to, Ordering::Release);
+                lane.bell.scheduled.swap(false, Ordering::AcqRel);
+                Arc::clone(self.set.port(to)).send(Msg::Arrive(lane));
+            }
+        }
+        self.ready.retain(|bell| bell.home.load(Ordering::Acquire) == self.me);
+        self.door().queued.store(self.ready.len(), Ordering::Relaxed);
+    }
+
+    fn unblock(&self) {
+        self.door().blocked.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn wake_due(&mut self) -> Option<Duration> {
@@ -940,7 +1043,7 @@ impl<'p> LoopState<'p> {
         if n < 2 {
             return;
         }
-        let Some(busiest) = (0..n).filter(|&i| i != self.me).max_by_key(|&i| self.set.doors.get(i).load()) else { return };
+        let Some(busiest) = (0..n).filter(|&i| i != self.me && !self.set.doors.get(i).blocked()).max_by_key(|&i| self.set.doors.get(i).load()) else { return };
         let them = self.set.doors.get(busiest);
         let waiting = them.queued.load(Ordering::Relaxed);
         let (theirs, mine) = (them.lanes.load(Ordering::Relaxed), self.door().lanes.load(Ordering::Relaxed));
@@ -963,8 +1066,17 @@ impl<'p> LoopState<'p> {
             if done(self) {
                 return;
             }
-            if self.turn() {
-                continue;
+            match self.pick() {
+                Next::Idle => {}
+                Next::Skip => continue,
+                Next::Run(mut picked) => {
+                    let me: *mut Self = self;
+                    let previous = RUNNING.replace(me.cast());
+                    picked.lane.turn(picked.budget, picked.check);
+                    RUNNING.set(previous);
+                    self.put_back(picked);
+                    continue;
+                }
             }
             self.pull();
             let next = self.wake_due();
@@ -1181,6 +1293,18 @@ impl<'p> EventLoopSet<'_, 'p> {
         let set = Arc::new(Set::new(platform, stack));
         std::thread::scope::<'p, _, _>(|scope| {
             let lp = EventLoopSet { set: Arc::clone(&set), scope };
+            let (weak, at) = (Arc::downgrade(&set), core::ptr::from_ref(scope) as usize);
+            set.launcher.get_or_init(|| {
+                Box::new(move || {
+                    let set = weak.upgrade()?;
+                    if set.doors.get(0).closing.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    // SAFETY: only the set's own threads launch, and they all end before the scope does.
+                    let scope = unsafe { &*(at as *const std::thread::Scope<'_, 'p>) };
+                    Some(EventLoopSet { set, scope }.launch())
+                })
+            });
             // Before the first thread: should one fail to start, those that did are told to end, and the scope does not wait for them forever.
             let _close = Close(Arc::clone(&set));
             for _ in 0..threads.get() {
