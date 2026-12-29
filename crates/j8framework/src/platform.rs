@@ -135,6 +135,12 @@ pub trait Platform: Sync + Pool {
         Err(scope.module_not_found("", path))
     }
 
+    /// Fill `import.meta` of the module of `path`, when it first asks for it. `meta` is an object without a prototype.
+    fn import_meta<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, path: &str, meta: crate::JsObject<'scope>) -> Result<(), crate::Error> {
+        let url = scope.string(path);
+        scope.set_named(meta.into(), "url", url.into())
+    }
+
     fn locale(&self) -> Option<alloc::string::String> {
         None
     }

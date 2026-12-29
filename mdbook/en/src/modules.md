@@ -79,6 +79,12 @@ j8 itself doesn't know CommonJS. dune's `require`, `module`, and `node_modules` 
 `exports` / `imports`) are JavaScript in the prelude (`dune/src/node/loader.js`); bare specifiers on the ESM side are
 resolved in `dune/src/node/esm.rs`. See [dune](dune.md).
 
+## `import.meta`
+
+`import.meta` is made when a module first asks for it. The engine calls `Platform::import_meta(scope, path, meta)` with an
+object that has no prototype; by default it gets `url`, the path of the module. A host that has more to say (a browser's
+`resolve`) writes the properties itself. An error is what `import.meta` throws, and the host is asked again the next time.
+
 ## Import attributes
 
 `import data from "./a.json" with { type: "json" }` and `import("./a.json", { with: { type: "json" } })` ask the host

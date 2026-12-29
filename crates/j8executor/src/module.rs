@@ -319,10 +319,14 @@ impl Executor<'_> {
             return Ok(meta.into());
         }
         let meta = ObjectData::default().alloc(a.mc);
-        let url = a.modules()[m as usize].path;
-        meta.borrow_mut(a.mc).set("url", url.into());
         a.update_module(m, |r| r.meta = Some(meta));
-        Ok(meta.into())
+        let path = String::from(&**a.modules()[m as usize].path);
+        let platform = a.platform;
+        if let Err(error) = platform.import_meta(a, &path, meta) {
+            a.update_module(m, |r| r.meta = None);
+            return Err(error);
+        }
+        Ok(a.modules()[m as usize].meta.unwrap_or(meta).into())
     }
 
     pub fn import<'scope>(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {

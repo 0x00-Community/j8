@@ -78,6 +78,10 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
         }
     }
 
+    fn import_meta<'scope>(&self, scope: &mut Scope<'scope, '_>, path: &str, meta: j8framework::JsObject<'scope>) -> Result<(), Error> {
+        self.inner.import_meta(scope, path, meta)
+    }
+
     fn locale(&self) -> Option<String> {
         self.inner.locale()
     }

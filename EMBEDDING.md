@@ -648,6 +648,12 @@ be a source, a JSON and a text module at once; each is made once, and `cached(pa
 `type` is the only attribute; another one is a `SyntaxError` in an import declaration and a `TypeError` from `import()`.
 `Scope::parse_json` is `JSON.parse` for hosts.
 
+### 6.5 `import.meta`
+
+`import.meta` is made when a module first asks for it. The engine calls `Platform::import_meta(scope, path, meta)` with an
+object that has no prototype; by default it gets `url`, the path of the module. A host that has more to say (a browser's
+`resolve`) writes the properties itself. An error is what `import.meta` throws, and the host is asked again the next time.
+
 ## 7. Building on another runtime
 
 ```rust,ignore

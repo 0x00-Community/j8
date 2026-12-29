@@ -72,6 +72,11 @@ import 失败，报 `Error::Syntax("… Cannot find module '…'")`。
 j8 本身不知道 CommonJS。dune 的 `require`、`module`、`node_modules` 与 `package.json`（`main` / `exports` / `imports`）解析
 都是序言里的 JavaScript（`dune/src/node/loader.js`），ESM 侧的裸说明符解析在 `dune/src/node/esm.rs`。见 [dune](dune.md)。
 
+## `import.meta`
+
+模块第一次用到 `import.meta` 时才建。引擎拿一个没有原型的对象调用 `Platform::import_meta(scope, path, meta)`；默认只写 `url`，值是模块的路径。
+宿主要给更多东西（比如浏览器的 `resolve`）就自己写这些属性。返回的错误由 `import.meta` 抛出，下次用到时会再问宿主。
+
 ## 导入属性
 
 `import data from "./a.json" with { type: "json" }` 和 `import("./a.json", { with: { type: "json" } })` 向宿主要一个带类型的模块。
