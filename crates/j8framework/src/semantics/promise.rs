@@ -101,19 +101,24 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn perform_then(&mut self, promise: JsObject<'scope>, reaction: Reaction<'scope>) {
-        let settled = {
+        let (settled, was_handled) = {
             let mut d = promise.borrow_mut(self.mc);
             let ObjectKind::Promise { state, reactions, handled } = &mut d.kind else { return };
-            *handled = true;
-            match *state {
+            let was_handled = core::mem::replace(handled, true);
+            let settled = match *state {
                 Settled::Pending => {
                     reactions.push(reaction);
                     None
                 }
                 Settled::Fulfilled(v) => Some((v, false)),
                 Settled::Rejected(v) => Some((v, true)),
-            }
+            };
+            (settled, was_handled)
         };
+        if matches!(settled, Some((_, true))) && !was_handled {
+            let platform = self.platform;
+            platform.rejection_handled(self, promise);
+        }
         if let Some((value, rejected)) = settled {
             self.enqueue_job(Job::Reaction { reaction, value, rejected });
         }

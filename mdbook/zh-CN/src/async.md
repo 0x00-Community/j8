@@ -111,6 +111,8 @@ impl Math {
 
 微任务排空后，被拒绝、到这时还没有处理函数的 promise 逐个交给 `Platform::unhandled_rejection(scope, promise, reason)`（相当于 Node 的 `unhandledRejection`）；在这之前挂上的处理函数（`await`、`then`、`catch`）会把它从名单里拿掉，之后的回合才挂上的不会撤回已经报告的。默认什么也不做，`HostPlatform` 转给它包着的平台。要打印的文字用 `scope.stack_text(reason)` 取。
 
+给一个已经被拒绝、此前没有处理函数的 promise 挂上处理函数时，`Platform::rejection_handled(scope, promise)` 被调用一次（对应 HostPromiseRejectionTracker 的 `"handle"`），无论它报告过没有；宿主拿它和自己报告过的 promise 对照，即可发出 Node 的 `rejectionHandled` 或 Web 的 `rejectionhandled`。
+
 ## 事件循环还不做的事
 
 - **没有反应堆**：需要 tokio（或别的运行时）反应堆的 future 永远不醒。

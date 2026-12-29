@@ -127,4 +127,8 @@ pub trait Platform: Sync + Pool {
     fn unhandled_rejection<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, promise: crate::JsObject<'scope>, reason: crate::Value<'scope>) {
         let _ = (scope, promise, reason);
     }
+
+    fn rejection_handled<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, promise: crate::JsObject<'scope>) {
+        let _ = (scope, promise);
+    }
 }

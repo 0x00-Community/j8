@@ -87,6 +87,10 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
     fn unhandled_rejection<'scope>(&self, scope: &mut Scope<'scope, '_>, promise: j8framework::JsObject<'scope>, reason: Value<'scope>) {
         self.inner.unhandled_rejection(scope, promise, reason);
     }
+
+    fn rejection_handled<'scope>(&self, scope: &mut Scope<'scope, '_>, promise: j8framework::JsObject<'scope>) {
+        self.inner.rejection_handled(scope, promise);
+    }
 }
 
 pub struct Runtime<'p> {

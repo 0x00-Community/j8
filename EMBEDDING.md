@@ -474,6 +474,11 @@ impl Platform for MyPlatform {
 A handler attached before the microtasks drain (`await`, `then`, `catch`) takes the promise off the list. One attached
 on a later turn does not take back a report.
 
+Whenever a handler is attached to a promise that is already rejected and had none, `Platform::rejection_handled` gets
+that promise, once (ECMA-262 HostPromiseRejectionTracker with `"handle"`). It also comes for a promise handled before
+the microtasks drained, which was never reported; a host that keeps the promises it reported can match against them
+to emit Node's `rejectionHandled` or the Web's `rejectionhandled`. The default does nothing.
+
 ### 5.7 Running code on the JS thread from another thread
 
 `EventLoop::interrupter()` (or `Runtime::interrupter()`) gives an `Interrupter`, `Clone + Send`. `interrupt(f)` runs

@@ -35,6 +35,7 @@ pub trait Platform: Pool {
     fn print(&self, line: &str);                  // console.log
     fn load_module(&self, scope: &mut Scope, referrer: &str, specifier: &str) -> Result<(String, String), Error>;  // (normalized name, source), or the error to throw
     fn unhandled_rejection(&self, scope: &mut Scope, promise: JsObject, reason: Value);           // default: nothing
+    fn rejection_handled(&self, scope: &mut Scope, promise: JsObject);                           // default: nothing
     fn locale(&self) -> Option<String>;           // BCP 47 tag, default None (en-US)
     fn time_zone(&self) -> Option<String>;        // IANA name or ±HH:MM, default None (UTC)
 }
