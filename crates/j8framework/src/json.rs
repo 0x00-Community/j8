@@ -96,6 +96,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     }
 
     fn value(&mut self) -> Result<Value<'scope>, Error> {
+        self.a.check_stop()?;
         self.skip_ws();
         let v = match self.peek() {
             Some(b'{') => self.object()?,
