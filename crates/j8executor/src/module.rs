@@ -112,7 +112,18 @@ impl Executor<'_> {
             let _guard = ResolvingGuard(&self.resolving);
             self.resolving.set(true);
             match module_type {
-                Some(module_type) => platform.load_typed_module(a, referrer, specifier, module_type),
+                Some(module_type) => platform.load_typed_module(a, referrer, specifier, module_type, &|path| {
+                    let ctx = mc.fetch(&request_context);
+                    let of_type = |kind: ModuleKind| match kind {
+                        ModuleKind::Json => module_type == "json",
+                        ModuleKind::Text => module_type == "text",
+                        ModuleKind::Host => true,
+                        ModuleKind::Source | ModuleKind::Entry => false,
+                    };
+                    let found = ctx.module_table().iter().enumerate().find(|(_, m)| of_type(m.kind) && **m.path == *path).and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
+                    last_match.set(found);
+                    found.map(|(id, _)| id)
+                }),
                 None => platform.load_module_with_cache(a, referrer, specifier, &|path, fingerprint| {
                     let ctx = mc.fetch(&request_context);
                     let found = ctx

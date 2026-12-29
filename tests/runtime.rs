@@ -380,7 +380,7 @@ fn the_registry_survives_collections_between_install_and_use() {
 }
 
 /// Gives the typed import of `./data` one module per type it knows, and the untyped one a source module.
-struct TypedPlatform(DefaultPlatform);
+struct TypedPlatform(DefaultPlatform, std::sync::atomic::AtomicUsize);
 
 impl j8::frame::Pool for TypedPlatform {
     fn threads(&self) -> usize {
@@ -409,8 +409,19 @@ impl j8::frame::Platform for TypedPlatform {
         }
     }
 
-    fn load_typed_module(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+    fn load_typed_module(
+        &self,
+        scope: &mut j8::frame::Scope<'_, '_>,
+        referrer: &str,
+        specifier: &str,
+        module_type: &str,
+        cached: &j8::frame::TypedModuleLookup<'_>,
+    ) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+        if let Some(id) = cached(&format!("data ({module_type})")) {
+            return Ok(j8::frame::ModuleLoad::Cached(id));
+        }
         match (specifier, module_type) {
+            ("./once", "text") if self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => Ok(j8::frame::ModuleLoad::Text { path: String::from("data (text)"), text: String::from("once") }),
             ("./data", "json" | "css") => Ok(j8::frame::ModuleLoad::Host { path: format!("data ({module_type})"), exports: vec![String::from("default")] }),
             (_, "json") => Err(scope.module_not_found(referrer, specifier)),
             _ => Err(scope.throw(j8::frame::ErrorKind::Type, &format!("no {module_type} modules"))),
@@ -424,7 +435,7 @@ impl j8::frame::Platform for TypedPlatform {
 
 #[test]
 fn import_attributes_choose_the_module_a_host_gives() {
-    let platform = Base::platform(TypedPlatform(DefaultPlatform::default()));
+    let platform = Base::platform(TypedPlatform(DefaultPlatform::default(), std::sync::atomic::AtomicUsize::new(0)));
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
         let text = r"
@@ -450,12 +461,18 @@ fn import_attributes_choose_the_module_a_host_gives() {
         }
         assert!(rt.eval_module("import x from './data' with { type: 'text' };", "text.mjs").is_err());
         assert!(rt.exception_text().starts_with("TypeError: no text modules"), "{}", rt.exception_text());
+
+        for _ in 0..2 {
+            rt.eval_module("import x from './once' with { type: 'text' }; globalThis.said = x;", "once.mjs").unwrap_or_else(|e| panic!("{e}: {}", rt.exception_text()));
+        }
+        let said = rt.eval("said", "check.js").expect("said");
+        assert_eq!(rt.text(&said), "once", "the second import takes the module the realm has");
     });
 }
 
 #[test]
 fn import_calls_read_the_attributes_of_their_options() {
-    let platform = Base::platform(TypedPlatform(DefaultPlatform::default()));
+    let platform = Base::platform(TypedPlatform(DefaultPlatform::default(), std::sync::atomic::AtomicUsize::new(0)));
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
         let rt = Base::runtime(set, Executor::default()).expect("runtime");
         let text = r"

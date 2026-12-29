@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoopSet, Executor};
-use j8framework::{Error, Isolate, ModuleLoad, Platform, Scope, ScriptKind, Source, Task, Value};
+use j8framework::{Error, Isolate, ModuleLoad, Platform, Scope, ScriptKind, Source, Task, TypedModuleLookup, Value};
 use j8lockfree::Chain;
 use serde::Deserialize;
 
@@ -212,7 +212,7 @@ impl Platform for Capture {
         read.map_err(|()| scope.module_not_found(referrer, specifier))
     }
 
-    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, Error> {
+    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str, _: &TypedModuleLookup<'_>) -> Result<ModuleLoad, Error> {
         let (path, text) = self.load_module(scope, referrer, specifier)?;
         match module_type {
             "json" => Ok(ModuleLoad::Json { path, text }),

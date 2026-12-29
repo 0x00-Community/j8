@@ -64,6 +64,9 @@ pub type ModuleFingerprint = [u8; 32];
 /// The current realm's lookup for a previously transformed module.
 pub type ModuleLookup<'a> = dyn Fn(&str, &ModuleFingerprint) -> Option<u32> + 'a;
 
+/// The current realm's lookup, by path, for a module that a typed load of the same type gave before.
+pub type TypedModuleLookup<'a> = dyn Fn(&str) -> Option<u32> + 'a;
+
 pub enum ModuleLoad {
     Source {
         path: alloc::string::String,
@@ -121,7 +124,9 @@ pub trait Platform: Sync + Pool {
     /// Load a module that is imported `with { type: … }`. `ModuleLoad::Json` and `ModuleLoad::Text` are beside the
     /// modules without a type, so their path is the plain one. `ModuleLoad::Host` is for the types of a host's own;
     /// its path has to differ from the one the same specifier has without a type, or with another one.
-    fn load_typed_module(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, crate::Error> {
+    /// `cached` tells whether the realm has the module of a path already, which `ModuleLoad::Cached` answers with, so
+    /// that nothing is read twice.
+    fn load_typed_module(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str, _cached: &TypedModuleLookup<'_>) -> Result<ModuleLoad, crate::Error> {
         let _ = referrer;
         Err(scope.module_type_unknown(specifier, module_type))
     }
