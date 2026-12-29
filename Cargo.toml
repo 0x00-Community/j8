@@ -129,6 +129,10 @@ name = "top_level_await"
 path = "tests/top_level_await.rs"
 
 [[test]]
+name = "rejection_tracking"
+path = "tests/rejection_tracking.rs"
+
+[[test]]
 name = "terminate"
 path = "tests/terminate.rs"
 
