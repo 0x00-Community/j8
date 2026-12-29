@@ -507,7 +507,7 @@ impl Objects {
             return Err(a.throw(ErrorKind::Type, "Function.prototype.toString requires that 'this' be a Function"));
         }
         let invoke = a.invoke;
-        if let Some(text) = this.as_object().and_then(|o| o.closure()).and_then(|c| invoke.source_text(&c)) {
+        if let Some(text) = this.as_object().and_then(|o| o.closure()).and_then(|c| invoke.source_text(a, &c)) {
             return Ok(a.string(&text).into());
         }
         let name = match this.kind() {

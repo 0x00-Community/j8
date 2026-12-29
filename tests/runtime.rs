@@ -239,6 +239,22 @@ fn an_entry_module_gets_the_registry_as_its_argument_only() {
 }
 
 #[test]
+fn functions_of_an_entry_module_show_as_native_ones() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let glue = "class Reader { static #n = 1; get size() { return 1 } read() {} static { Object.defineProperty(this, 'name', { value: 'Reader' }) } }
+            export default () => { globalThis.Reader = Reader; const fetch = async (url) => url; globalThis.fetch = fetch; globalThis.made = eval('(function inner() { return 1 })') }";
+        rt.boot_module(glue, "entry.mjs").expect("boots");
+        let text = "const { get } = Object.getOwnPropertyDescriptor(Reader.prototype, 'size'); [Reader, Reader.prototype.read, get, fetch, made, (a) => a].map(String).join('|')";
+        let shown = rt.eval(text, "read.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        let expected = "function Reader() { [native code] }|function read() { [native code] }|function get size() { [native code] }\
+                        |function fetch() { [native code] }|function inner() { return 1 }|(a) => a";
+        assert_eq!(rt.text(&shown), expected);
+    });
+}
+
+#[test]
 fn a_native_call_runs_the_microtasks_it_leaves() {
     let platform = Child::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {

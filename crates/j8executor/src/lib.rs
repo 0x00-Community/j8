@@ -3092,8 +3092,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
     }
 
-    fn source_text(&self, closure: &Closure<'scope>) -> Option<alloc::string::String> {
+    fn source_text(&self, a: &Scope<'scope, '_>, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
+        if self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == j8framework::ModuleKind::Entry) {
+            return None;
+        }
         let range = loaded.func.source.clone()?;
         loaded.script()?.text(range).map(Into::into)
     }

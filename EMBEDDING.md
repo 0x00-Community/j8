@@ -167,7 +167,8 @@ A host whose glue is an ES module (a bundle, say) boots it with `rt.boot_module(
 `ScriptKind::Entry`). The module is evaluated synchronously (no top-level `await`) and its default export is called
 with the registry; if that returns a promise, its rejection is the boot's error, as with a module's top-level `await`.
 An entry module is self-contained (no static imports) and its record is private: no specifier resolves to it, and a
-module script loaded at the same path first is neither used nor called. Module records have a kind
+module script loaded at the same path first is neither used nor called. To scripts its functions are the host's own:
+`Function.prototype.toString` shows them as `function name() { [native code] }`. Module records have a kind
 (`ModuleKind::Source`, `Host`, `Entry`), and a path loaded as source cannot later be loaded as a host module, nor the
 reverse.
 

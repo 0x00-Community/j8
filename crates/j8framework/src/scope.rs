@@ -72,7 +72,9 @@ pub trait Invoke<'scope> {
         crate::CallSite::default()
     }
 
-    fn source_text(&self, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
+    /// What `Function.prototype.toString` shows of a script's function; None for one of a host's entry module, which
+    /// scripts see as they see the engine's own functions.
+    fn source_text(&self, _agent: &Scope<'scope, '_>, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
         None
     }
 }

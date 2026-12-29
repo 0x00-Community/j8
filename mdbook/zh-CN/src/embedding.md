@@ -140,7 +140,7 @@ JS 名字是宏参数（`#[j8::object("env")]` ⇒ `env`），没给就是 Rust 
 （`Function.prototype.call`、`Array.prototype.map` ……）。全部装好后，`Glue::seal(a, Glue::natives(a))` 把注册表和其中的
 普通对象的原型设为 null 并冻结。胶水是 ES 模块的宿主用 `rt.boot_module(text, file)`（`ScriptKind::Entry`）启动它：同步求值，再用注册表调用缺省导出，
 返回的 promise 被拒绝就是启动失败。入口模块不能有静态导入，它的模块记录是私有的：没有说明符解析得到它，脚本事先在同一路径
-载入的模块也不会被拿来代替它。
+载入的模块也不会被拿来代替它。它的函数转成字符串是 `function 名字() { [native code] }`。
 
 长序言可以拆成几个文件，用 `concat!(include_str!("a.js"), include_str!("b.js"))` 拼起来（`dune/src/node/mod.rs` 就是这样）。
 
