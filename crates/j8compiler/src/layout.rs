@@ -1,6 +1,6 @@
 //! A module's variables: one slot each in the module context, imports as cells.
 
-use j8framework::{ImportEntry, ImportName, ModuleInfo};
+use j8framework::{Error, ImportEntry, ImportName, ModuleInfo, ModuleRequest, Source};
 use oxc_ast::ast::{Program, Statement, VariableDeclaration, VariableDeclarationKind};
 
 use crate::names::Names;
@@ -13,6 +13,9 @@ pub(crate) enum ModuleName {
     Slot { slot: u16, lexical: bool, constant: bool },
     Import(u16),
 }
+
+/// The names of a module's top level, and what it asks of and gives to others.
+pub(crate) type ModuleNames<'a> = (Names<'a, (&'a str, ModuleName)>, ModuleInfo);
 
 pub(crate) struct Layout<'a> {
     names: Names<'a, (&'a str, ModuleName)>,
@@ -32,14 +35,39 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn request(&mut self, spec: &str) -> usize {
-        match self.info.requests.iter().position(|r| **r == *spec) {
+    fn request(&mut self, src: &Source<'_>, source: &oxc_ast::ast::StringLiteral<'a>, with: Option<&oxc_ast::ast::WithClause<'a>>) -> Result<usize, Error> {
+        let request = ModuleRequest { specifier: source.value.as_str().unwrap_or_default().into(), module_type: Self::module_type(src, with)?.map(Box::from) };
+        Ok(match self.info.requests.iter().position(|r| *r == request) {
             Some(i) => i,
             None => {
-                self.info.requests.push(spec.into());
+                self.info.requests.push(request);
                 self.info.requests.len() - 1
             }
+        })
+    }
+
+    /// The `type` of import attributes. It is the only attribute there is, and `with` the only way to write them.
+    fn module_type(src: &Source<'_>, with: Option<&oxc_ast::ast::WithClause<'a>>) -> Result<Option<&'a str>, Error> {
+        use oxc_ast::ast::{ImportAttributeKey, WithClauseKeyword};
+        let Some(with) = with else { return Ok(None) };
+        let refuse = |what: &str| Error::Syntax(format!("{}: {what}", src.file));
+        if with.keyword != WithClauseKeyword::With {
+            return Err(refuse("import attributes are written with 'with', not 'assert'"));
         }
+        let mut found = None;
+        for attribute in &with.with_entries {
+            let key = match &attribute.key {
+                ImportAttributeKey::Identifier(name) => name.name.as_str(),
+                ImportAttributeKey::StringLiteral(text) => text.value.as_str().unwrap_or_default(),
+            };
+            if key != j8framework::MODULE_TYPE_ATTRIBUTE {
+                return Err(refuse(&format!("'{key}' is not an import attribute there is")));
+            }
+            if found.replace(attribute.value.value.as_str().unwrap_or_default()).is_some() {
+                return Err(refuse("the import attribute 'type' is given twice"));
+            }
+        }
+        Ok(found)
     }
 
     fn declare(&mut self, name: &'a str, lexical: bool, constant: bool) {
@@ -88,7 +116,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn finish(mut self) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
+    fn finish(mut self) -> ModuleNames<'a> {
         for (exported, local) in core::mem::take(&mut self.local_exports) {
             if let Some(&(_, idx)) = self.imports.get(local) {
                 let e = self.info.imports[idx].clone();
@@ -101,7 +129,7 @@ impl<'a> Layout<'a> {
         (self.names, self.info)
     }
 
-    pub(crate) fn of(program: &'a Program<'a>) -> (Names<'a, (&'a str, ModuleName)>, ModuleInfo) {
+    pub(crate) fn of(src: &Source<'_>, program: &'a Program<'a>) -> Result<ModuleNames<'a>, Error> {
         use oxc_ast::ast::{ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
         let mut l = Layout {
             names: Names::from([(THIS, ModuleName::Slot { slot: 0, lexical: false, constant: true })]),
@@ -113,7 +141,7 @@ impl<'a> Layout<'a> {
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {
-                    let req = l.request(i.source.value.as_str().unwrap_or_default());
+                    let req = l.request(src, &i.source, i.with_clause.as_deref())?;
                     for sp in i.specifiers.iter().flatten() {
                         let (local, name) = match sp {
                             ImportDeclarationSpecifier::ImportSpecifier(x) => (x.local.name.as_str(), ImportName::Named(Layout::export_name(&x.imported).into())),
@@ -132,7 +160,7 @@ impl<'a> Layout<'a> {
                     }
                 }
                 Statement::ExportFromDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default());
+                    let req = l.request(src, &e.source, e.with_clause.as_deref())?;
                     for sp in &e.specifiers {
                         l.info.indirect_exports.push((Layout::export_name(&sp.exported).into(), req, ImportName::Named(Layout::export_name(&sp.local).into())));
                     }
@@ -162,7 +190,7 @@ impl<'a> Layout<'a> {
                     l.local_exports.push(("default", local));
                 }
                 Statement::ExportAllDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default());
+                    let req = l.request(src, &e.source, e.with_clause.as_deref())?;
                     match &e.exported {
                         Some(n) => l.info.indirect_exports.push((Layout::export_name(n).into(), req, ImportName::Namespace)),
                         None => l.info.star_exports.push(req),
@@ -187,6 +215,6 @@ impl<'a> Layout<'a> {
         for d in &vars.0 {
             l.declare(d.name, false, false);
         }
-        l.finish()
+        Ok(l.finish())
     }
 }

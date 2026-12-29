@@ -23,7 +23,7 @@ pub use convert::Hint;
 pub use errors::ErrorKind;
 pub use evaluation::Evaluating;
 pub use iterate::IterRecord;
-pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, ModuleRecord, ModuleStatus, Resolution, ResolvedBinding};
+pub use module::{Evaluation, ImportEntry, ImportName, MODULE_TYPE_ATTRIBUTE, ModuleInfo, ModuleKind, ModuleRecord, ModuleRequest, ModuleStatus, Resolution, ResolvedBinding};
 pub use numbers::number_text;
 pub(crate) use numbers::{MAX_SAFE_INTEGER, index_of_str, parse_number};
 pub use operators::{BinaryOp, CompareOp, Numbers, UnaryOp};

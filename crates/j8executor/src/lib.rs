@@ -2407,7 +2407,7 @@ impl Executor<'_> {
             }
             Runtime::DynamicImportCall => {
                 let referrer = self.referrer(a, loaded);
-                Ok(self.dynamic_import(a, &referrer, arg(1))?.into())
+                Ok(self.dynamic_import(a, &referrer, arg(1), arg(3))?.into())
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
@@ -2699,8 +2699,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         self.collect_in_native(a, held)
     }
 
-    fn source_text(&self, closure: &Closure<'scope>) -> Option<alloc::string::String> {
+    fn source_text(&self, a: &Scope<'scope, '_>, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
+        if self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == j8framework::ModuleKind::Entry) {
+            return None;
+        }
         let range = loaded.func.source.clone()?;
         loaded.script()?.text(range).map(Into::into)
     }
@@ -2737,7 +2740,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
         let referrer = code.map_or_default(|code| self.referrer(a, code));
-        self.dynamic_import(a, &referrer, specifier)
+        self.dynamic_import(a, &referrer, specifier, Value::Undefined)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

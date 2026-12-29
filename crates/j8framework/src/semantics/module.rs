@@ -19,9 +19,20 @@ pub struct ImportEntry {
     pub local: Box<str>,
 }
 
+/// The one import attribute the engine knows (`with { type: "json" }`).
+pub const MODULE_TYPE_ATTRIBUTE: &str = "type";
+
+/// A module that source text names: its specifier and the `type` its import attributes give. The two together say
+/// which module it is, so one specifier with and without a type is two requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleRequest {
+    pub specifier: Box<str>,
+    pub module_type: Option<Box<str>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ModuleInfo {
-    pub requests: Vec<Box<str>>,
+    pub requests: Vec<ModuleRequest>,
     pub imports: Vec<ImportEntry>,
     pub local_exports: Vec<(Box<str>, u16)>,
     pub indirect_exports: Vec<(Box<str>, usize, ImportName)>,
@@ -39,6 +50,10 @@ pub enum ModuleKind {
     Source,
     /// A platform's `ModuleLoad::Host`. Only another host load of the same path gets this record.
     Host,
+    /// A platform's `ModuleLoad::Json`. Another JSON load of the same path gets this record, and so the same value.
+    Json,
+    /// A platform's `ModuleLoad::Text`. Another text load of the same path gets this record.
+    Text,
     /// A host's entry module (`ScriptKind::Entry`). No load finds it by path, so nothing script registers or
     /// imports can stand in for it or reach it.
     Entry,
@@ -51,6 +66,19 @@ pub enum ModuleStatus {
     Evaluating,
     EvaluatingAsync,
     Evaluated,
+}
+
+impl ModuleKind {
+    /// Whether loads of this kind and of `other` share one map of paths. A path is one module there, of the kind that
+    /// loaded it first; typed modules are beside the ones without a type.
+    #[must_use]
+    pub fn shares_paths_with(self, other: Self) -> bool {
+        match self {
+            Self::Source | Self::Host => matches!(other, Self::Source | Self::Host),
+            Self::Json | Self::Text => self == other,
+            Self::Entry => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Collect)]

@@ -55,6 +55,10 @@ impl<'scope> Scope<'scope, '_> {
         self.throw(ErrorKind::Type, &message)
     }
 
+    pub fn module_type_unknown(&self, specifier: &str, module_type: &str) -> Error {
+        self.throw(ErrorKind::Type, &alloc::format!("Cannot import '{specifier}': '{module_type}' is not a module type this host loads"))
+    }
+
     pub fn throw_value(&self, v: Value<'scope>) -> Error {
         self.mc.raise(v)
     }

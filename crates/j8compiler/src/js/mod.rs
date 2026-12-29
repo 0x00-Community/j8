@@ -465,7 +465,7 @@ impl Compiler<'_, '_> {
         Redeclarations::check(src.file, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
-        let (names, info) = Layout::of(program);
+        let (names, info) = Layout::of(src, program)?;
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
         let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
         r.written_once = Self::written_once(scoping);
