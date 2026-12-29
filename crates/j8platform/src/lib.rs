@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use j8framework::{Error, ModuleLoad, Platform, Scope, Task};
+use j8framework::{Error, ModuleLoad, Platform, Scope, Task, TypedModuleLookup};
 use moremath::{Executor, ThreadMulti};
 
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
@@ -78,7 +78,7 @@ impl Platform for DefaultPlatform {
         read.map_err(|_| scope.module_not_found(referrer, specifier))
     }
 
-    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, Error> {
+    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str, _: &TypedModuleLookup<'_>) -> Result<ModuleLoad, Error> {
         if !matches!(module_type, "json" | "text") {
             return Err(scope.module_type_unknown(specifier, module_type));
         }

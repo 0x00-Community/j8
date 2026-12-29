@@ -83,12 +83,12 @@ resolved in `dune/src/node/esm.rs`. See [dune](dune.md).
 
 `import data from "./a.json" with { type: "json" }` and `import("./a.json", { with: { type: "json" } })` ask the host
 for a module of a type. The engine reads the attributes and calls `Platform::load_typed_module(scope, referrer,
-specifier, module_type)`; which types there are is the host's decision, and by default there are none (a `TypeError`).
+specifier, module_type, cached)`; which types there are is the host's decision, and by default there are none (a `TypeError`).
 `DefaultPlatform` loads `json` and `text`.
 
 A host answers with `ModuleLoad::Json { path, text }` or `ModuleLoad::Text { path, text }`, and the engine makes the
 module: its one export, `default`, is the parsed value (a `SyntaxError` if it does not parse) or the text. One file can
-be a source, a JSON and a text module at once; each is made once. For a type of its own a host answers with
+be a source, a JSON and a text module at once; each is made once, and `cached(path)` tells whether the realm has it. For a type of its own a host answers with
 `ModuleLoad::Host` and a path that names the type.
 
 `type` is the only attribute; another one is a `SyntaxError` in an import declaration and a `TypeError` from `import()`.

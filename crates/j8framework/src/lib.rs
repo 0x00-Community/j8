@@ -68,7 +68,7 @@ pub use ops::{BinaryOp, CompareOp, ErrorKind, Hint, IterRecord, Numbers, UnaryOp
 pub use paragc;
 pub use parallel::Par;
 pub use platform::Pool;
-pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, Task, TimerRequest, Timers};
+pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, Task, TimerRequest, Timers, TypedModuleLookup};
 pub use profiler::{Counter, FuncId, Profiler};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
 pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Visiting};
