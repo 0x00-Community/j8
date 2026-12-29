@@ -444,9 +444,29 @@ impl j8::frame::Platform for TypedPlatform {
         }
     }
 
+    fn import_meta<'scope>(&self, scope: &mut j8::frame::Scope<'scope, '_>, path: &str, meta: j8::frame::JsObject<'scope>) -> Result<(), j8::frame::Error> {
+        if path == "refused.mjs" && self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Err(scope.throw(j8::frame::ErrorKind::Error, "not yet"));
+        }
+        let given = scope.string(&format!("of {path}"));
+        scope.set_named(meta.into(), "given", given.into())
+    }
+
     fn host_module<'scope>(&self, scope: &mut j8::frame::Scope<'scope, '_>, path: &str, _: &str) -> Result<j8::frame::Value<'scope>, j8::frame::Error> {
         Ok(scope.string(path).into())
     }
+}
+
+#[test]
+fn a_host_fills_import_meta_once() {
+    let platform = Base::platform(TypedPlatform(DefaultPlatform::default(), std::sync::atomic::AtomicUsize::new(0)));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        rt.eval_module("globalThis.a = [Object.keys(import.meta).join(), import.meta.given, import.meta === import.meta, Object.getPrototypeOf(import.meta)].join('|')", "a.mjs").expect("runs");
+        rt.eval_module("let first; try { import.meta } catch (e) { first = e.message } globalThis.b = [first, import.meta.given].join('|')", "refused.mjs").expect("runs");
+        let said = rt.eval("[a, b].join(' ')", "read.js").expect("read");
+        assert_eq!(rt.text(&said), "given|of a.mjs|true| not yet|of refused.mjs");
+    });
 }
 
 #[test]
