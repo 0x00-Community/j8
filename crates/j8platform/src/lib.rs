@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use functable::{Executor, MultiThreadExecutor};
-use j8framework::{Error, Platform, Scope, Task};
+use j8framework::{Error, ModuleLoad, Platform, Scope, Task};
 use j8lockfree::OnceBox;
 
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
@@ -79,6 +79,14 @@ impl Platform for DefaultPlatform {
         let base = std::path::Path::new(referrer).parent().unwrap_or_else(|| std::path::Path::new("."));
         let read = dunce::canonicalize(base.join(specifier)).and_then(|path| Ok((path.display().to_string(), std::fs::read_to_string(&path)?)));
         read.map_err(|_| scope.module_not_found(referrer, specifier))
+    }
+
+    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, Error> {
+        if !matches!(module_type, "json" | "text") {
+            return Err(scope.module_type_unknown(specifier, module_type));
+        }
+        let (path, text) = self.load_module(scope, referrer, specifier)?;
+        Ok(if module_type == "json" { ModuleLoad::Json { path, text } } else { ModuleLoad::Text { path, text } })
     }
 
     fn locale(&self) -> Option<String> {

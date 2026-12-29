@@ -2407,7 +2407,7 @@ impl Executor<'_> {
             }
             Runtime::DynamicImportCall => {
                 let referrer = self.referrer(a, loaded);
-                Ok(self.dynamic_import(a, &referrer, arg(1))?.into())
+                Ok(self.dynamic_import(a, &referrer, arg(1), arg(3))?.into())
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
@@ -2737,7 +2737,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
         let referrer = code.map_or_default(|code| self.referrer(a, code));
-        self.dynamic_import(a, &referrer, specifier)
+        self.dynamic_import(a, &referrer, specifier, Value::Undefined)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

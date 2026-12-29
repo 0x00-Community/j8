@@ -2,7 +2,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8compiler::Compile;
 
-use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
+use j8framework::{
+    Closure, Env, Error, ErrorKind, ImportName, JsObject, Key, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, PropertyKey, Resolution, ResolvedBinding, Scope, Value, ValueKind,
+};
 
 use crate::{Executor, Loaded};
 
@@ -35,10 +37,7 @@ impl Executor<'_> {
     /// The record a load of `path` as `kind` shares. Entry records are never shared, and a path loaded as one kind
     /// cannot be loaded as another: a host module cannot be replaced by source, nor source by a host module.
     fn loaded(a: &mut Scope<'_, '_>, path: &str, kind: ModuleKind) -> Result<Option<u32>, Error> {
-        if kind == ModuleKind::Entry {
-            return Ok(None);
-        }
-        let found = a.modules().iter().enumerate().find(|(_, m)| m.kind != ModuleKind::Entry && **m.path == *path).map(|(i, m)| (i, m.kind));
+        let found = a.modules().iter().enumerate().find(|(_, m)| kind.shares_paths_with(m.kind) && **m.path == *path).map(|(i, m)| (i, m.kind));
         match found {
             None => Ok(None),
             Some((i, existing)) if existing == kind => Ok(Some(u32::try_from(i).unwrap_or(u32::MAX))),
@@ -90,8 +89,8 @@ impl Executor<'_> {
         let index = a.push_module(record);
         self.module_of.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, index);
         let mut requested = Vec::with_capacity(info.requests.len());
-        for spec in &info.requests {
-            let loaded = self.request_module(a, path, spec).and_then(|load| self.load_request(a, load));
+        for request in &info.requests {
+            let loaded = self.request_module(a, path, &request.specifier, request.module_type.as_deref()).and_then(|load| self.load_request(a, load));
             match loaded {
                 Ok(dep) => requested.push(dep),
                 Err(e) => {
@@ -104,7 +103,7 @@ impl Executor<'_> {
         Ok(index)
     }
 
-    fn request_module(&self, a: &mut Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<ModuleLoad, Error> {
+    fn request_module(&self, a: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: Option<&str>) -> Result<ModuleLoad, Error> {
         let mc = a.mc;
         let request_context = mc.stash::<j8framework::ContextBrand>(a.context);
         let last_match: core::cell::Cell<Option<(u32, j8framework::FuncId)>> = core::cell::Cell::new(None);
@@ -112,17 +111,20 @@ impl Executor<'_> {
         let result = {
             let _guard = ResolvingGuard(&self.resolving);
             self.resolving.set(true);
-            platform.load_module_with_cache(a, referrer, specifier, &|path, fingerprint| {
-                let ctx = mc.fetch(&request_context);
-                let found = ctx
-                    .module_table()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, m)| m.kind == ModuleKind::Source && **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
-                    .and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
-                last_match.set(found);
-                found.map(|(id, _)| id)
-            })
+            match module_type {
+                Some(module_type) => platform.load_typed_module(a, referrer, specifier, module_type),
+                None => platform.load_module_with_cache(a, referrer, specifier, &|path, fingerprint| {
+                    let ctx = mc.fetch(&request_context);
+                    let found = ctx
+                        .module_table()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.kind == ModuleKind::Source && **m.path == *path && m.source_fingerprint.as_ref() == Some(fingerprint))
+                        .and_then(|(index, m)| u32::try_from(index).ok().map(|id| (id, m.main)));
+                    last_match.set(found);
+                    found.map(|(id, _)| id)
+                }),
+            }
         };
         let expected = mc.fetch(&request_context);
         drop(request_context);
@@ -148,7 +150,36 @@ impl Executor<'_> {
             ModuleLoad::Cached(index) => Ok(index),
             ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint, ModuleKind::Source),
             ModuleLoad::Host { path, exports } => self.load_host_module(a, &path, &exports),
+            ModuleLoad::Json { path, text } => self.load_value_module(a, &path, ModuleKind::Json, &text),
+            ModuleLoad::Text { path, text } => self.load_value_module(a, &path, ModuleKind::Text, &text),
         }
+    }
+
+    /// A module whose one export, `default`, is a value made of its text. Its record comes from a body that only declares
+    /// the binding and never runs.
+    fn load_value_module(&self, a: &mut Scope<'_, '_>, path: &str, kind: ModuleKind, text: &str) -> Result<u32, Error> {
+        if let Some(i) = Self::loaded(a, path, kind)? {
+            return Ok(i);
+        }
+        let text = a.string(text);
+        let value = if kind == ModuleKind::Json {
+            a.read_json(text.name()).map_err(|error| match error {
+                Error::Syntax(message) => Error::Syntax(alloc::format!("{path}: {message}")),
+                error => error,
+            })?
+        } else {
+            text.into()
+        };
+        let index = self.load_module_source(a, path, "let $0;export{$0 as default};", None, kind)?;
+        let (info, env) = {
+            let record = &a.modules()[index as usize];
+            (alloc::sync::Arc::clone(&record.info), record.env)
+        };
+        for (_, slot) in &info.local_exports {
+            Env::set(env, a.mc, usize::from(*slot), value);
+        }
+        a.update_module(index, |r| r.status = ModuleStatus::Evaluated);
+        Ok(index)
     }
 
     /// A module whose exports the host binds from Rust (`ModuleLoad::Host`). Its record comes from a body that only
@@ -224,8 +255,10 @@ impl Executor<'_> {
                 ImportName::Namespace => ResolvedBinding::Namespace(target),
                 ImportName::Named(n) => match a.resolve_export(target, n, &mut Vec::new()) {
                     Resolution::Found(b) => b,
-                    Resolution::NotFound => return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' does not provide an export named '{n}'", info.requests[e.request]))),
-                    Resolution::Ambiguous => return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' contains conflicting star exports for name '{n}'", info.requests[e.request]))),
+                    Resolution::NotFound => return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' does not provide an export named '{n}'", info.requests[e.request].specifier))),
+                    Resolution::Ambiguous => {
+                        return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' contains conflicting star exports for name '{n}'", info.requests[e.request].specifier)));
+                    }
                 },
             };
             imports.push(b);
@@ -309,13 +342,52 @@ impl Executor<'_> {
         a.evaluate_module_sync(module)
     }
 
-    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
+    /// The module type that the second argument of `import()` asks for in its `with`.
+    fn requested_type<'scope>(a: &mut Scope<'scope, '_>, options: Value<'scope>) -> Result<Option<String>, Error> {
+        if matches!(options.kind(), ValueKind::Undefined) {
+            return Ok(None);
+        }
+        let Some(options) = options.as_object() else {
+            return Err(a.throw(ErrorKind::Type, "The second argument of import() must be an object"));
+        };
+        let with = a.get_named(options.into(), "with")?;
+        if matches!(with.kind(), ValueKind::Undefined) {
+            return Ok(None);
+        }
+        let Some(with) = with.as_object() else {
+            return Err(a.throw(ErrorKind::Type, "The 'with' option of import() must be an object"));
+        };
+        let mut given = Vec::new();
+        for key in a.own_property_keys(with)? {
+            let PropertyKey::String(name) = key else { continue };
+            if a.get_own_property(with, Key::Str(name.name()))?.is_some_and(|p| p.enumerable) {
+                let value = a.get_named(with.into(), name.name())?;
+                given.push((name, value));
+            }
+        }
+        let mut module_type = None;
+        for (name, value) in &given {
+            let Some(text) = value.as_string() else {
+                return Err(a.throw(ErrorKind::Type, "The value of an import attribute must be a string"));
+            };
+            if name.name() == j8framework::MODULE_TYPE_ATTRIBUTE {
+                module_type = Some(String::from(&**text));
+            }
+        }
+        match given.iter().find(|(name, _)| name.name() != j8framework::MODULE_TYPE_ATTRIBUTE) {
+            Some((name, _)) => Err(a.throw(ErrorKind::Type, &alloc::format!("'{}' is not an import attribute there is", name.name()))),
+            None => Ok(module_type),
+        }
+    }
+
+    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>, options: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let r = (|| -> Result<JsObject<'scope>, Error> {
             if self.resolving.get() {
                 return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
             }
             let spec = String::from(&**a.to_string(specifier)?);
-            let load = self.request_module(a, referrer, &spec)?;
+            let module_type = Self::requested_type(a, options)?;
+            let load = self.request_module(a, referrer, &spec, module_type.as_deref())?;
             let module = self.load_request(a, load)?;
             Self::import_loaded(a, module)
         })();

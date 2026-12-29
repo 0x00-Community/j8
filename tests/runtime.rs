@@ -379,6 +379,147 @@ fn the_registry_survives_collections_between_install_and_use() {
     assert_eq!(got, "hello gc|42");
 }
 
+/// Gives the typed import of `./data` one module per type it knows, and the untyped one a source module.
+struct TypedPlatform(DefaultPlatform);
+
+impl j8::frame::Pool for TypedPlatform {
+    fn threads(&self) -> usize {
+        self.0.threads()
+    }
+
+    fn run(&self, jobs: Vec<j8::frame::Task<'_>>) {
+        self.0.run(jobs);
+    }
+}
+
+impl j8::frame::Platform for TypedPlatform {
+    fn now(&self) -> std::time::Duration {
+        self.0.now()
+    }
+
+    fn print(&self, line: &str) {
+        self.0.print(line);
+    }
+
+    fn load_module(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(String, String), j8::frame::Error> {
+        match specifier {
+            "./data" => Ok((String::from("data"), String::from("export default 'source';"))),
+            "./other" => Ok((String::from("other"), String::from("export { default } from './data' with { type: 'json' };"))),
+            _ => Err(scope.module_not_found(referrer, specifier)),
+        }
+    }
+
+    fn load_typed_module(&self, scope: &mut j8::frame::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<j8::frame::ModuleLoad, j8::frame::Error> {
+        match (specifier, module_type) {
+            ("./data", "json" | "css") => Ok(j8::frame::ModuleLoad::Host { path: format!("data ({module_type})"), exports: vec![String::from("default")] }),
+            (_, "json") => Err(scope.module_not_found(referrer, specifier)),
+            _ => Err(scope.throw(j8::frame::ErrorKind::Type, &format!("no {module_type} modules"))),
+        }
+    }
+
+    fn host_module<'scope>(&self, scope: &mut j8::frame::Scope<'scope, '_>, path: &str, _: &str) -> Result<j8::frame::Value<'scope>, j8::frame::Error> {
+        Ok(scope.string(path).into())
+    }
+}
+
+#[test]
+fn import_attributes_choose_the_module_a_host_gives() {
+    let platform = Base::platform(TypedPlatform(DefaultPlatform::default()));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let text = r"
+            import source from './data';
+            import json, { default as again } from './data' with { type: 'json' };
+            import css from './data' with { 'type': 'css', };
+            import other from './other';
+            import * as space from './data' with { type: 'json' };
+            import plain from './data' with {};
+            globalThis.said = [source, json, again, css, other, space.default, plain].join('|');
+        ";
+        rt.eval_module(text, "main.mjs").unwrap_or_else(|e| panic!("{e}: {}", rt.exception_text()));
+        let said = rt.eval("said", "check.js").expect("said");
+        assert_eq!(rt.text(&said), "source|data (json)|data (json)|data (css)|data (json)|data (json)|source");
+
+        for wrong in [
+            "import x from './data' with { kind: 'json' };",
+            "import x from './data' with { type: 'json', 'type': 'json' };",
+            "import x from './data' assert { type: 'json' };",
+            "export * from './data' with { type: 'json', lang: 'en' };",
+        ] {
+            assert!(matches!(rt.eval_module(wrong, "wrong.mjs"), Err(j8::frame::Error::Syntax(_))), "{wrong}");
+        }
+        assert!(rt.eval_module("import x from './data' with { type: 'text' };", "text.mjs").is_err());
+        assert!(rt.exception_text().starts_with("TypeError: no text modules"), "{}", rt.exception_text());
+    });
+}
+
+#[test]
+fn import_calls_read_the_attributes_of_their_options() {
+    let platform = Base::platform(TypedPlatform(DefaultPlatform::default()));
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let text = r"
+            const log = [];
+            const hidden = Object.defineProperty({ type: 'json', [Symbol('s')]: 1 }, 'lang', { value: 'en', enumerable: false });
+            const inherited = { __proto__: { type: 'json' } };
+            const seen = [];
+            const traced = { get with() { seen.push('with'); return { get type() { seen.push('type'); return 'css'; } }; } };
+            const given = [
+                undefined, {}, { with: undefined }, { with: {} }, { with: inherited }, { with: { type: 'json' } }, { with: hidden }, traced,
+                null, 1, { with: null }, { with: 'json' }, { with: { type: 1 } }, { with: { type: 'json', lang: 'en' } }, { with: { lang: 1, type: 'json' } }, { with: { type: 'text' } },
+                { get with() { throw new RangeError('mine'); } }, { assert: { type: 'json' } },
+            ];
+            globalThis.done = (async () => {
+                for (const options of given) log.push(await import('./data', options).then((m) => m.default, (e) => e.name));
+                log.push(seen.join());
+                log.push(await import({ toString() { throw new EvalError('first'); } }, { get with() { throw 1; } }).catch((e) => e.name));
+                globalThis.said = log.join('|');
+            })();
+        ";
+        rt.eval(text, "main.js").unwrap_or_else(|e| panic!("{e}: {}", rt.exception_text()));
+        rt.run_until_idle().expect("idle");
+        let said = rt.eval("said", "check.js").expect("said");
+        let expected = "source|source|source|source|source|data (json)|data (json)|data (css)\
+                        |TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|RangeError|source|with,type|EvalError";
+        assert_eq!(rt.text(&said), expected);
+    });
+}
+
+#[test]
+fn a_file_is_a_json_a_text_and_a_source_module_at_once() {
+    let dir = std::env::temp_dir().join(format!("j8-module-types-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    for (name, text) in [("a.json", r#"{"list":[1,{"deep":"\u4e2d"}]}"#), ("wrong.json", "{ no: 1 }"), ("three.mjs", "export default 3;")] {
+        std::fs::write(dir.join(name), text).expect("a file");
+    }
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).expect("runtime");
+        let main = dir.join("main.mjs").display().to_string();
+        let text = r"
+            import json, * as space from './a.json' with { type: 'json' };
+            import text from './a.json' with { type: 'text' };
+            import three from './three.mjs';
+            import threeText from './three.mjs' with { type: 'text' };
+            const name = (e) => e.name;
+            const again = await import('./a.json', { with: { type: 'json' } });
+            json.list.push(2);
+            globalThis.said = [
+                JSON.stringify(json), Object.getPrototypeOf(json) === Object.prototype, again === space, again.default === json, Object.keys(space).join(), text, three, threeText,
+                await import('./wrong.json', { with: { type: 'json' } }).catch(name), await import('./wrong.json', { with: { type: 'text' } }).then((m) => m.default),
+                await import('./a.json', { with: { type: 'css' } }).catch((e) => e.message), await import('./gone.json', { with: { type: 'json' } }).catch(name),
+            ].join('|');
+        ";
+        rt.eval_module(text, &main).unwrap_or_else(|e| panic!("{e}: {}", rt.exception_text()));
+        rt.run_until_idle().expect("idle");
+        let said = rt.eval("said", "check.js").expect("said");
+        let expected = "{\"list\":[1,{\"deep\":\"中\"},2]}|true|true|true|default|{\"list\":[1,{\"deep\":\"\\u4e2d\"}]}|3|export default 3;\
+                        |SyntaxError|{ no: 1 }|Cannot import './a.json': 'css' is not a module type this host loads|TypeError";
+        assert_eq!(rt.text(&said), expected);
+    });
+    std::fs::remove_dir_all(&dir).expect("removed");
+}
+
 struct FlakyPlatform {
     inner: DefaultPlatform,
     fails: std::sync::atomic::AtomicUsize,

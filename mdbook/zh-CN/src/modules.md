@@ -71,3 +71,16 @@ import 失败，报 `Error::Syntax("… Cannot find module '…'")`。
 
 j8 本身不知道 CommonJS。dune 的 `require`、`module`、`node_modules` 与 `package.json`（`main` / `exports` / `imports`）解析
 都是序言里的 JavaScript（`dune/src/node/loader.js`），ESM 侧的裸说明符解析在 `dune/src/node/esm.rs`。见 [dune](dune.md)。
+
+## 导入属性
+
+`import data from "./a.json" with { type: "json" }` 和 `import("./a.json", { with: { type: "json" } })` 向宿主要一个带类型的模块。
+引擎读出属性，调用 `Platform::load_typed_module(scope, referrer, specifier, module_type)`；有哪些类型由宿主决定，默认一个也没有
+（抛 `TypeError`）。`DefaultPlatform` 支持 `json` 和 `text`。
+
+宿主应答 `ModuleLoad::Json { path, text }` 或 `ModuleLoad::Text { path, text }`，模块由引擎建：唯一的导出 `default` 是解析出的值
+（解析不了就是 `SyntaxError`）或者文本本身。同一个文件可以同时是源码、JSON 和文本模块，各建一次。宿主自己的类型用
+`ModuleLoad::Host` 应答，路径里要写明类型。
+
+属性只有 `type` 一个；别的属性在 import 声明里是 `SyntaxError`，在 `import()` 里是 `TypeError`。
+`Scope::parse_json` 是给宿主用的 `JSON.parse`。

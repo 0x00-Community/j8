@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoopSet, Executor};
-use j8framework::{Error, Isolate, Platform, Scope, ScriptKind, Source, Task, Value};
+use j8framework::{Error, Isolate, ModuleLoad, Platform, Scope, ScriptKind, Source, Task, Value};
 use j8lockfree::Chain;
 use serde::Deserialize;
 
@@ -210,6 +210,15 @@ impl Platform for Capture {
         let read = base.parent().map(|dir| dir.join(specifier)).ok_or(()).and_then(|p| std::fs::canonicalize(p).map_err(drop));
         let read = read.and_then(|path| Ok((path.display().to_string(), std::fs::read_to_string(&path).map_err(drop)?)));
         read.map_err(|()| scope.module_not_found(referrer, specifier))
+    }
+
+    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, Error> {
+        let (path, text) = self.load_module(scope, referrer, specifier)?;
+        match module_type {
+            "json" => Ok(ModuleLoad::Json { path, text }),
+            "text" => Ok(ModuleLoad::Text { path, text }),
+            _ => Err(scope.module_type_unknown(specifier, module_type)),
+        }
     }
 
     fn now(&self) -> Duration {
