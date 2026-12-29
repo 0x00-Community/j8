@@ -2839,7 +2839,7 @@ impl Executor<'_> {
             }
             Runtime::DynamicImportCall => {
                 let referrer = self.referrer(a, loaded.base);
-                self.dynamic_import(a, &referrer, arg(1))
+                self.dynamic_import(a, &referrer, arg(1), arg(3))
             }
             Runtime::DeleteLookupSlot => {
                 let name = text(a, arg(0))?;

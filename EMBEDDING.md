@@ -632,6 +632,21 @@ let platform = Dune::platform(NodePlatform::from(DefaultPlatform::default()));
 Other `Platform` methods you may override: `print` (where `console.log` goes), `now` / `wall_clock` (a fake clock for
 tests), `locale` / `time_zone` (the default locale and time zone of `Intl` and `Date`, with the `intl` feature).
 
+### 6.4 Import attributes: `with { type: … }`
+
+`import data from "./a.json" with { type: "json" }` and `import("./a.json", { with: { type: "json" } })` ask the host
+for a module of a type. The engine reads the attributes and calls `Platform::load_typed_module(scope, referrer,
+specifier, module_type)`; which types there are is the host's decision, and by default there are none (a `TypeError`).
+`DefaultPlatform` loads `json` and `text`.
+
+A host answers with `ModuleLoad::Json { path, text }` or `ModuleLoad::Text { path, text }`, and the engine makes the
+module: its one export, `default`, is the parsed value (a `SyntaxError` if it does not parse) or the text. One file can
+be a source, a JSON and a text module at once; each is made once. For a type of its own a host answers with
+`ModuleLoad::Host` and a path that names the type.
+
+`type` is the only attribute; another one is a `SyntaxError` in an import declaration and a `TypeError` from `import()`.
+`Scope::parse_json` is `JSON.parse` for hosts.
+
 ## 7. Building on another runtime
 
 ```rust,ignore

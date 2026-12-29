@@ -76,6 +76,16 @@ pub enum ModuleLoad {
         path: alloc::string::String,
         exports: alloc::vec::Vec<alloc::string::String>,
     },
+    /// A JSON module (`with { type: "json" }`): its `default` is what `text` stands for.
+    Json {
+        path: alloc::string::String,
+        text: alloc::string::String,
+    },
+    /// A text module (`with { type: "text" }`): its `default` is `text`.
+    Text {
+        path: alloc::string::String,
+        text: alloc::string::String,
+    },
 }
 
 impl From<(alloc::string::String, alloc::string::String)> for ModuleLoad {
@@ -106,7 +116,15 @@ pub trait Platform: Sync + Pool {
         self.load_module(scope, referrer, specifier).map(ModuleLoad::from)
     }
 
-    /// The value of export `name` of the module that `load_module_with_cache` answered with `ModuleLoad::Host`.
+    /// Load a module that is imported `with { type: … }`. `ModuleLoad::Json` and `ModuleLoad::Text` are beside the
+    /// modules without a type, so their path is the plain one. `ModuleLoad::Host` is for the types of a host's own;
+    /// its path has to differ from the one the same specifier has without a type, or with another one.
+    fn load_typed_module(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, crate::Error> {
+        let _ = referrer;
+        Err(scope.module_type_unknown(specifier, module_type))
+    }
+
+    /// The value of export `name` of the module that a load answered with `ModuleLoad::Host`.
     fn host_module<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, path: &str, name: &str) -> Result<crate::Value<'scope>, crate::Error> {
         let _ = name;
         Err(scope.module_not_found("", path))

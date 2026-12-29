@@ -65,6 +65,10 @@ impl<H: Host, P: Platform> Platform for HostPlatform<H, P> {
         }
     }
 
+    fn load_typed_module(&self, scope: &mut Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str) -> Result<ModuleLoad, Error> {
+        self.inner.load_typed_module(scope, referrer, specifier, module_type)
+    }
+
     fn host_module<'scope>(&self, scope: &mut Scope<'scope, '_>, path: &str, name: &str) -> Result<Value<'scope>, Error> {
         match H::module_export(scope, path, name) {
             Some(value) => value,
