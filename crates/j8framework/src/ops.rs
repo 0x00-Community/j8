@@ -2,12 +2,14 @@ use crate::ValueKind;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::hash::BuildHasherDefault;
 
 use crate::ScopeLocal;
 
 use num_traits::Zero;
+use rustc_hash::FxHasher;
 
-use crate::{Descriptor, Error, HiddenSurrogates, IterKind, IteratorState, JsObject, JsString, JsSymbol, Key, Numeric, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Descriptor, Error, HiddenSurrogates, IterKind, IteratorState, JsObject, JsString, JsSymbol, Key, Numeric, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, SmallStr, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -1664,23 +1666,33 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn for_in_keys(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
-        let mut seen: Vec<JsString<'scope>> = Vec::new();
+        // An object has no name twice, so names are looked up only for the objects behind the first, and only when one could be missing
+        let mut names: Vec<JsString<'scope>> = Vec::new();
+        let mut seen: hashbrown::HashSet<SmallStr, BuildHasherDefault<FxHasher>> = hashbrown::HashSet::default();
         let mut out = Vec::new();
         if v.is_nullish() {
             return Ok(out);
         }
         let mut cur = Some(self.to_object(v)?);
         while let Some(o) = cur {
+            let first = names.is_empty() && seen.is_empty();
+            let proxy = matches!(o.borrow().kind, ObjectKind::Proxy(_));
+            let mut fresh = Vec::new();
             for k in self.own_property_keys(o)? {
                 let PropertyKey::String(s) = k else { continue };
-                if seen.iter().any(|x| **x == *s) {
+                let mut shadowed = || {
+                    seen.extend(names.drain(..).map(|n| SmallStr::from(n.name())));
+                    seen.contains(s.name())
+                };
+                if proxy && !first && shadowed() {
                     continue;
                 }
-                seen.push(s);
-                if self.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
+                fresh.push(s);
+                if self.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) && (first || proxy || !shadowed()) {
                     out.push(Value::String(s));
                 }
             }
+            names.append(&mut fresh);
             cur = self.get_prototype_of(o)?;
         }
         Ok(out)
