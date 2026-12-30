@@ -1886,7 +1886,7 @@ impl<'scope> Object<'scope> {
     }
 
     pub fn set_at(&self, mc: &Mutation<'scope>, at: usize, value: Value<'scope>) {
-        if at < self.props.len() {
+        if self.props.holds(at) {
             self.props.set_slot(mc, at, Slot::Data(value));
         }
     }

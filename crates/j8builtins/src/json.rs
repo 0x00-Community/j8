@@ -93,7 +93,7 @@ impl<'scope> Writer<'scope> {
         }
         let props = d.props();
         let direct = o.get().is_plain() && !props.is_dict();
-        keys.extend((0..props.len()).filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
+        keys.extend(props.places().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
         keys
     }
 

@@ -25,6 +25,8 @@ impl Attrs {
     const ENUMERABLE: u8 = 1;
     const WRITABLE: u8 = 1 << 1;
     const CONFIGURABLE: u8 = 1 << 2;
+    /// In a dictionary: the place of a property that was removed.
+    const HOLE: u8 = 1 << 3;
 
     pub fn enumerable(self) -> bool {
         self.0 & Self::ENUMERABLE != 0
@@ -311,10 +313,14 @@ mod tests {
     }
 }
 
+/// Properties in the order they were added. A dictionary with an index keeps the places of removed ones as holes, so that
+/// removing one does not move all behind it, until half of the places are holes.
 #[derive(Collect)]
 pub struct Dict<'scope> {
     #[collect(require_static)]
     keys: Vec<(SmallStr, Attrs)>,
+    #[collect(require_static)]
+    holes: usize,
     #[collect(require_static)]
     index: Option<hashbrown::HashMap<SmallStr, u32, BuildHasherDefault<FxHasher>>>,
     slots: Vec<Slot<'scope>>,
@@ -330,6 +336,41 @@ impl Dict<'_> {
             Some(m) => m.get(key).map(|&i| i as usize),
             None => self.keys.iter().position(|(k, _)| **k == *key),
         }
+    }
+
+    fn is_hole(&self, i: usize) -> bool {
+        self.keys[i].1.0 & Attrs::HOLE != 0
+    }
+
+    fn remove(&mut self, i: usize) {
+        let Some(index) = &mut self.index else {
+            self.keys.remove(i);
+            self.slots.remove(i);
+            return;
+        };
+        index.remove(&*self.keys[i].0);
+        self.keys[i] = (SmallStr::from(""), Attrs(Attrs::HOLE));
+        self.slots[i] = Slot::Data(Value::Undefined);
+        self.holes += 1;
+        while self.keys.last().is_some_and(|(_, a)| a.0 & Attrs::HOLE != 0) {
+            self.keys.pop();
+            self.slots.pop();
+            self.holes -= 1;
+        }
+        if 2 * self.holes >= self.keys.len() {
+            self.keep(|_| true);
+        }
+    }
+
+    /// Leaves out the holes, and the properties whose names are not to be kept.
+    fn keep(&mut self, keep: impl Fn(&str) -> bool) {
+        let kept: Vec<bool> = self.keys.iter().map(|(k, a)| a.0 & Attrs::HOLE == 0 && keep(k)).collect();
+        let mut at = kept.iter();
+        self.keys.retain(|_| *at.next().unwrap_or(&true));
+        let mut at = kept.iter();
+        self.slots.retain(|_| *at.next().unwrap_or(&true));
+        self.holes = 0;
+        self.reindex();
     }
 }
 
@@ -418,9 +459,29 @@ impl<'scope> Props<'scope> {
 
     pub fn len(&self) -> usize {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys.len(),
+            Some(d) => {
+                let d = d.borrow();
+                d.keys.len() - d.holes
+            }
             None => self.shape_ref().map_or(0, Shape::len),
         }
+    }
+
+    /// Whether a property is at this place.
+    pub fn holds(&self, i: usize) -> bool {
+        match self.dict_cell() {
+            Some(d) => {
+                let d = d.borrow();
+                i < d.keys.len() && !d.is_hole(i)
+            }
+            None => i < self.len(),
+        }
+    }
+
+    /// The places of the properties, in the order they were added.
+    pub fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        let n = self.dict_cell().map_or_else(|| self.len(), |d| d.borrow().keys.len());
+        (0..n).filter(|&i| self.dict_cell().is_none_or(|d| !d.borrow().is_hole(i)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -520,7 +581,7 @@ impl<'scope> Props<'scope> {
             Some(d) => {
                 let d = d.borrow();
                 let (k, a) = d.keys.get(i)?;
-                (**k == *key).then(|| Property::from((d.slots[i], *a)))
+                (**k == *key && !d.is_hole(i)).then(|| Property::from((d.slots[i], *a)))
             }
             None => {
                 let shape = self.shape_ref()?;
@@ -552,7 +613,7 @@ impl<'scope> Props<'scope> {
     }
 
     pub fn entries(&self) -> Vec<(SmallStr, Property<'scope>)> {
-        (0..self.len()).map(|i| (self.key(i), self.get(i))).collect()
+        self.places().map(|i| (self.key(i), self.get(i))).collect()
     }
 
     fn to_dict(&self) -> Dict<'scope> {
@@ -560,6 +621,7 @@ impl<'scope> Props<'scope> {
         let n = shape.map_or(0, Shape::len);
         let mut d = Dict {
             keys: (0..n).map(|i| (SmallStr::from(shape.expect("a fast shape").key(i)), shape.expect("a fast shape").attrs(i))).collect(),
+            holes: 0,
             index: None,
             slots: (0..n).map(|i| Slot::decode(self.cell(i).map_or(Value::Undefined, ValueCell::get))).collect(),
         };
@@ -669,24 +731,13 @@ impl<'scope> Props<'scope> {
     }
 
     pub fn remove(&self, mc: &Mutation<'scope>, i: usize) {
-        self.with_dict(mc, |d| {
-            d.keys.remove(i);
-            d.slots.remove(i);
-            d.reindex();
-        });
+        self.with_dict(mc, |d| d.remove(i));
     }
 
     pub fn retain(&self, mc: &Mutation<'scope>, keep: impl Fn(&str) -> bool) {
-        let gone: Vec<usize> = (0..self.len()).filter(|&i| !keep(&self.key(i))).collect();
-        if gone.is_empty() {
+        if self.places().all(|i| keep(&self.key(i))) {
             return;
         }
-        self.with_dict(mc, |d| {
-            for &i in gone.iter().rev() {
-                d.keys.remove(i);
-                d.slots.remove(i);
-            }
-            d.reindex();
-        });
+        self.with_dict(mc, |d| d.keep(keep));
     }
 }
