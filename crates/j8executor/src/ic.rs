@@ -13,6 +13,9 @@ const EMPTY: usize = 1;
 
 const DEPTH: usize = 4;
 
+/// In the depth of a cache: no object of the chain, which has this many prototypes, has the name.
+const ABSENT: u8 = 1 << 7;
+
 fn addr(d: &Object<'_>) -> usize {
     d.props().shape_id().unwrap_or(EMPTY)
 }
@@ -139,6 +142,7 @@ impl Ic {
         let slot = self.slot.get() as usize;
         let holder = match self.depth.get() {
             0 => return d.props().read_data(slot),
+            n if n & ABSENT != 0 => return self.chain_intact(d.proto(), usize::from(n & !ABSENT)).then_some(Value::Undefined),
             n => self.holder(d.proto(), usize::from(n))?,
         };
         holder.props().read_data(slot)
@@ -169,7 +173,7 @@ impl Ic {
         }
         let mut proto = d.proto();
         for (level, c) in self.chain.iter().enumerate() {
-            let Some(p) = proto else { return };
+            let Some(p) = proto else { return self.set_absent(recv, level) };
             let d = p.get();
             if !plain(d) {
                 return;
@@ -182,6 +186,16 @@ impl Ic {
                 return;
             }
             proto = d.proto();
+        }
+        if proto.is_none() {
+            self.set_absent(recv, DEPTH);
+        }
+    }
+
+    fn set_absent(&self, shape: usize, levels: usize) {
+        if let Ok(levels) = u8::try_from(levels) {
+            self.depth.set(ABSENT | levels);
+            self.shape.set(shape);
         }
     }
 
@@ -361,6 +375,9 @@ impl Ic {
             EMPTY => None,
             a => Some(self.kept(a)?),
         };
+        if self.depth.get() & ABSENT != 0 {
+            return None;
+        }
         let depth = usize::from(self.depth.get());
         let adds = self.adds.get();
         let levels = depth.min(DEPTH);
