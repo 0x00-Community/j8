@@ -399,6 +399,7 @@ impl<'p> ITask<'p> for ScriptTask<'p> {
         let mut add = add_to(poll);
         st.adopt(&self.js, |t| drop(add(t)));
         st.take_woken(&self.js, |t| drop(add(t)));
+        st.fire_due(&self.js, &mut add);
         match r {
             Ok(None) => Flow::Yield,
             Ok(Some(g)) => self.finish(st, Ok(g)),
@@ -459,6 +460,7 @@ impl<'p> ITask<'p> for SettleTask<'p> {
         let mut add = add_to(poll);
         st.adopt(&self.js, |t| drop(add(t)));
         st.take_woken(&self.js, |t| drop(add(t)));
+        st.fire_due(&self.js, &mut add);
         if flow == Flow::Done && self.keep_alive {
             st.bell.end();
         }
