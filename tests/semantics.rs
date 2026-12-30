@@ -539,13 +539,29 @@ fn values_that_share_what_they_are_made_of_stay_apart() {
     check(&DefaultPlatform::default(), &[(STRING_MODEL, "held"), (ARRAY_MODEL, "held"), (OBJECT_MODEL, "held")]);
 }
 
-/// What `iteration.js` prints in V8. Its functions run often enough for caches to hold what they saw first.
+/// `want` is what `script` gives in V8, by `(0, eval)(script)` in Node.
+#[track_caller]
+fn as_in_v8(script: &str, want: &str) {
+    let got = outcome(&DefaultPlatform::default(), script);
+    let bad: Vec<_> = got.lines().zip(want.lines()).filter(|(got, want)| got != want).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(got.lines().count(), want.lines().count());
+}
+
+/// Its functions run often enough for caches to hold what they saw first.
 #[test]
 fn iteration_and_names_that_are_missing() {
-    let got = outcome(&DefaultPlatform::default(), include_str!("iteration.js"));
-    let bad: Vec<_> = got.lines().zip(include_str!("iteration.expected").lines()).filter(|(got, want)| got != want).collect();
-    assert!(bad.is_empty(), "{bad:#?}");
-    assert_eq!(got.lines().count(), include_str!("iteration.expected").lines().count());
+    as_in_v8(include_str!("iteration.js"), include_str!("iteration.expected"));
+}
+
+#[test]
+fn switches_over_integers() {
+    as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
+}
+
+#[test]
+fn random_programs() {
+    as_in_v8(include_str!("programs.js"), include_str!("programs.expected"));
 }
 
 #[test]
