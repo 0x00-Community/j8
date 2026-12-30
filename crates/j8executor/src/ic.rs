@@ -16,8 +16,16 @@ const DEPTH: usize = 4;
 /// In the depth of a cache: no object of the chain, which has this many prototypes, has the name.
 const ABSENT: u8 = 1 << 7;
 
+/// The mark of an object whose properties are in a table: neither it nor one without properties has a shape, and what holds for
+/// the latter does not for it.
+const DICT: usize = 2;
+
 fn addr(d: &Object<'_>) -> usize {
-    d.props().shape_id().unwrap_or(EMPTY)
+    match d.props().shape_id() {
+        Some(id) => id,
+        None if d.props().is_dict() => DICT,
+        None => EMPTY,
+    }
 }
 
 fn plain(d: &Object<'_>) -> bool {
@@ -269,12 +277,6 @@ impl Ic {
     }
 }
 
-const DICT: usize = 2;
-
-fn fast(d: &Object<'_>) -> usize {
-    if d.props().is_dict() { DICT } else { addr(d) }
-}
-
 #[derive(Default)]
 pub struct GlobalIc {
     scope: Cell<usize>,
@@ -288,12 +290,12 @@ impl GlobalIc {
     #[inline]
     pub fn locate<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<(JsObject<'scope>, usize)> {
         let want = self.scope.get();
-        if want == 0 || fast(scope.get()) != want {
+        if want == 0 || addr(scope.get()) != want {
             return None;
         }
         let holder = match self.global.get() {
             0 => scope,
-            g if fast(global.get()) == g => global,
+            g if addr(global.get()) == g => global,
             _ => return None,
         };
         Some((holder, self.slot.get() as usize))
@@ -331,11 +333,11 @@ impl GlobalIc {
         keep.extend(sd.props().shape().map(|s| kept_from(mc, s)));
         self.global.set(holder.map_or(0, |g| {
             keep.extend(g.props().shape().map(|s| kept_from(mc, s)));
-            fast(g)
+            addr(g)
         }));
         self.slot.set(slot);
         self.writable.set(holder.unwrap_or(sd).props().attrs(at).writable());
-        self.scope.set(fast(sd));
+        self.scope.set(addr(sd));
     }
 }
 
