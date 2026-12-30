@@ -448,6 +448,7 @@ impl<'p> ITask<'p> for JsTask<'p> {
         let mut add = add_to(poll);
         st.adopt(&self.js, |t| drop(add(t)));
         st.take_woken(&self.js, |t| drop(add(t)));
+        st.fire_due(&self.js, &mut add);
         match r {
             Ok(None) => Flow::Yield,
             Ok(Some(g)) => self.finish(st, Ok(g)),

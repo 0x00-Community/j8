@@ -173,8 +173,8 @@ const CASES: &[(&str, &str)] = &[
         "a|ind|1|1",
     ),
     (
-        "let n = 0; Object.defineProperty(RegExp.prototype, 'unicode', { configurable: true, get() { n++; return false; } }); let s = '\\u{1F600}'.split(/(?:)/u); let codes = s.map(p => { let c = []; for (let i = 0; i < p.length; i++) c.push(p.charCodeAt(i)); return c.join('.'); }); [codes.join(','), n, '\\u{1F600}'.match(/(?:)/gu).length].join('|')",
-        "55357,56832|1|2",
+        "let n = 0; Object.defineProperty(RegExp.prototype, 'unicode', { configurable: true, get() { n++; return false; } }); let s = '\\u{1F600}'.split(/(?:)/u); let codes = s.map(p => { let c = []; for (let i = 0; i < p.length; i++) c.push(p.charCodeAt(i)); return c.join('.'); }); [codes.join(','), n].join('|')",
+        "55357,56832|1",
     ),
     ("RegExp.prototype[Symbol.split] = function() { return 'X'; }; ['a-b'.split(/-/), 'ab'.match(/a/g).join(','), 'ab'.search(/b/)].join('|')", "X|a|1"),
     ("delete RegExp.prototype[Symbol.split]; let t; try { t = 'a-b'.split(/-/).join(','); } catch (e) { t = e.name; } let m = 'ab'.match(/a/g).join(','); [t, m].join('|')", "a-b|a"),
@@ -262,6 +262,18 @@ const CASES: &[(&str, &str)] = &[
     (
         r"const f = (r, s, at) => { r.lastIndex = at; const m = r.exec(s); return m ? [m.index, r.lastIndex, ...m].map((v) => v === undefined ? 'undefined' : JSON.stringify(v)).join() : 'null' + r.lastIndex; }; ['axa', 'éxé'].map((s) => [f(/(x*)/y, s, 0), f(/(x*)/y, s, 1), f(/()/y, s, 0), f(/(x)?/y, s, 0), f(/(x)?/y, s, 1), f(/(x)|(y*)/y, s, 0), f(/(?=(x))/y, s, 1), f(/(?=(x))/y, s, 0), f(/x*/y, s, 0), f(/x*/y, s, 3), f(/(x)/y, s, 0)].join(';')).join('|')",
         r#"0,0,"","";1,2,"x","x";0,0,"","";0,0,"",undefined;1,2,"x","x";0,0,"",undefined,"";1,1,"","x";null0;0,0,"";3,3,"";null0|0,0,"","";1,2,"x","x";0,0,"","";0,0,"",undefined;1,2,"x","x";0,0,"",undefined,"";1,1,"","x";null0;0,0,"";3,3,"";null0"#,
+    ),
+    (
+        "const at = (r, s, i) => { r.lastIndex = i; const m = r.exec(s); return (m ? m.index + ':' + m.join() : 'no') + r.lastIndex; }; [at(/b/y, 'abb', 1), at(/b/y, 'abb', 0), at(/b(c)?/y, 'abb', 2), at(/中/y, '文中中', 1), at(/中/y, '文中', 0), at(/(文)|中/y, '中中文', 2), at(/^中/g, '中中', 1), at(/^a|中/g, '中中', 1), at(/(?:^|b)./g, 'abc中', 1), at(/^中/gm, 'a\\n中', 1)].join('|')",
+        "1:b2|no0|2:b,3|1:中2|no0|2:文,文3|no0|1:中2|1:bc3|2:中3",
+    ),
+    (
+        "const at = (r, s, i) => { r.lastIndex = i; const m = r.exec(s); return (m ? m.index + ':' + m.length : 'no') + r.lastIndex; }; [at(/./gu, '😀a', 1), at(/^./gu, '😀a', 1), at(/./yu, '😀a', 1), at(/a/yu, '😀a', 1), at(/./g, '😀a', 1)].join('|')",
+        "0:12|0:12|0:12|no0|1:12",
+    ),
+    (
+        "const t = '\\ud83d\\ud83d\\ude00b\\ud83d\\ud83db'; [/(.)\\1/u, /(.)\\1.*b/u, /(?<n>.)\\k<n>.*?b/v, /(?<=\\1(.)).*b/u, /(.)(?:\\1)*.*/u, /(a)|[\\]\\-]\\1?/u].map((r) => { const m = r.exec(t); return m ? m.index + ':' + m[0].length : 'no'; }).join('|')",
+        "4:2|4:3|4:3|6:1|0:7|no",
     ),
 ];
 

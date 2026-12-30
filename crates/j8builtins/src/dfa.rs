@@ -3,11 +3,12 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ops::Range;
 
-/// A sticky regex is `(?:source)|()` here too (see `Program` in regexp.rs), so that a search ends where it starts.
+/// A regex that can match at one place only is `(?:source)|()` here too (see `Program` in regexp.rs), so that a search ends where it starts.
 pub(crate) struct Dfa {
     re: regex::bytes::Regex,
     groups: usize,
-    sticky: bool,
+    here: bool,
+    anchored: bool,
 }
 
 enum ClassAtom {
@@ -65,7 +66,7 @@ const SPACE: &str = "\\t\\n\\x0B\\x0C\\r ";
 const MAX_REPEAT: u32 = 1000;
 
 impl Dfa {
-    pub(crate) fn new(source: &str, flags: &str) -> Option<Self> {
+    pub(crate) fn new(source: &str, flags: &str, anchored: bool) -> Option<Self> {
         if flags.contains('v') || !source.is_ascii() || (flags.contains('u') && source.contains("\\u{")) {
             return None;
         }
@@ -80,14 +81,14 @@ impl Dfa {
             dot_all: flags.contains('s'),
         };
         t.pattern()?;
-        let sticky = flags.contains('y');
-        let pattern = if sticky { alloc::format!("(?:{})|()", t.out) } else { t.out };
+        let here = anchored || flags.contains('y');
+        let pattern = if here { alloc::format!("(?:{})|()", t.out) } else { t.out };
         let re = regex::bytes::RegexBuilder::new(&pattern).unicode(false).case_insensitive(flags.contains('i')).build().ok()?;
-        (re.captures_len() == t.groups + 1 + usize::from(sticky)).then_some(Self { re, groups: t.groups, sticky })
+        (re.captures_len() == t.groups + 1 + usize::from(here)).then_some(Self { re, groups: t.groups, here, anchored })
     }
 
     pub(crate) fn is_match(&self, s: &str) -> bool {
-        self.re.is_match(s.as_bytes())
+        if self.here { self.find_at(s, 0).is_some() } else { self.re.is_match(s.as_bytes()) }
     }
 
     pub(crate) fn group_count(&self) -> usize {
@@ -95,9 +96,12 @@ impl Dfa {
     }
 
     pub(crate) fn find_at(&self, s: &str, start: usize) -> Option<Range<usize>> {
+        if self.anchored && start > 0 {
+            return None;
+        }
         let range = self.re.find_at(s.as_bytes(), start)?.range();
         // Only an empty match may be the added alternative's
-        if self.sticky && range.is_empty() && self.re.captures_at(s.as_bytes(), start)?.get(self.groups + 1).is_some() {
+        if self.here && range.is_empty() && self.re.captures_at(s.as_bytes(), start)?.get(self.groups + 1).is_some() {
             return None;
         }
         Some(range)
@@ -107,8 +111,11 @@ impl Dfa {
         if self.groups == 0 {
             return self.find_at(s, start).map(|range| (range, Vec::new()));
         }
+        if self.anchored && start > 0 {
+            return None;
+        }
         let c = self.re.captures_at(s.as_bytes(), start)?;
-        if self.sticky && c.get(self.groups + 1).is_some() {
+        if self.here && c.get(self.groups + 1).is_some() {
             return None;
         }
         let whole = c.get(0)?.range();
