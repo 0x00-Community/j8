@@ -235,7 +235,10 @@ const INTL_FORMATS: &[(&str, &str)] = &[
     ("new Intl.DateTimeFormat('en', { timeZone: '+05:30' }).resolvedOptions().timeZone", "+05:30"),
     ("Intl.getCanonicalLocales('EN-us')[0]", "en-US"),
     ("Intl.getCanonicalLocales('zh-u-co-pinyin-kn-true')[0]", "zh-u-co-pinyin-kn"),
-    ("Array.from(new Intl.Segmenter('en', { granularity: 'word' }).segment('v1.2.a:b _.é.c\u{301}.𐐨．x 1．2'), s => s.segment + (s.isWordLike ? '' : '~')).join('|')", "v1.2|.~|a|:~|b| ~|_~|.~|é|.~|c\u{301}|.~|𐐨|．~|x| ~|1．2"),
+    (
+        "Array.from(new Intl.Segmenter('en', { granularity: 'word' }).segment('v1.2.a:b _.é.c\u{301}.𐐨．x 1．2'), s => s.segment + (s.isWordLike ? '' : '~')).join('|')",
+        "v1.2|.~|a|:~|b| ~|_~|.~|é|.~|c\u{301}|.~|𐐨|．~|x| ~|1．2",
+    ),
     ("new Intl.PluralRules('en').select(1)", "one"),
     ("new Intl.PluralRules('en', { type: 'ordinal' }).select(22)", "two"),
     ("new Intl.PluralRules('ar').resolvedOptions().pluralCategories.join()", "zero,one,two,few,many,other"),
