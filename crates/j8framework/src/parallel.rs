@@ -58,9 +58,14 @@ impl Par<'_> {
         if !self.worth(n) {
             return f(0..n);
         }
-        let size = self.chunk(n);
-        let mut found: Vec<Option<usize>> = (0..n).step_by(size).map(|_| None).collect();
-        let jobs: Vec<Job<'_>> = found.iter_mut().zip((0..n).step_by(size)).map(|(o, s)| Box::new(move || *o = f(s..(s + size).min(n))) as Job<'_>).collect();
+        // What is found soon needs no other threads
+        if let Some(i) = f(0..PAR_MIN) {
+            return Some(i);
+        }
+        let size = self.chunk(n - PAR_MIN);
+        let starts = || (PAR_MIN..n).step_by(size);
+        let mut found: Vec<Option<usize>> = starts().map(|_| None).collect();
+        let jobs: Vec<Job<'_>> = found.iter_mut().zip(starts()).map(|(o, s)| Box::new(move || *o = f(s..(s + size).min(n))) as Job<'_>).collect();
         self.0.run(jobs);
         found.into_iter().flatten().min()
     }

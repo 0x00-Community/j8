@@ -308,7 +308,7 @@ impl Arrays {
         }
         let first = a.get_index(o.into(), 0.0)?;
         if Self::dense_object(a, o) && !o.elements().is_empty() {
-            o.elements().remove(a.mc, 0);
+            o.elements().splice(a.mc, 0, 1, &[]);
             return Ok(first);
         }
         Self::move_range(a, o, 1.0, 0.0, len - 1.0)?;
@@ -342,6 +342,10 @@ impl Arrays {
         if count > 0.0 {
             if len + count > MAX_LENGTH {
                 return Err(a.throw(ErrorKind::Type, "Unshifting elements past 2^53 - 1 length"));
+            }
+            if Self::dense_object(a, o) && len + count <= MAX_ARRAY_LENGTH {
+                o.elements().splice(a.mc, 0, 0, args);
+                return Ok((len + count).into());
             }
             Self::move_range(a, o, 0.0, count, len)?;
             for (j, &v) in (0..).zip(args) {
@@ -384,7 +388,17 @@ impl Arrays {
         if len + item_count - delete_count > MAX_LENGTH {
             return Err(a.throw(ErrorKind::Type, "Splice result exceeds 2^53 - 1 length"));
         }
-        let (removed, _) = Self::species_create(a, o, delete_count)?;
+        let (removed, plain) = Self::species_create(a, o, delete_count)?;
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        if plain && Self::dense_object(a, o) && o.elements().len() as f64 == len && len + item_count - delete_count <= MAX_ARRAY_LENGTH {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "both are in [0, len]")]
+            let (at, gone) = (start as usize, delete_count as usize);
+            let taken: Vec<Value<'scope>> = (at..at + gone).map(|i| o.elements().get(i).unwrap_or_default()).collect();
+            removed.borrow_mut(a.mc).set_array_length(0);
+            removed.elements().replace(a.mc, &taken);
+            o.elements().splice(a.mc, at, gone, items);
+            return Ok(removed.into());
+        }
         let mut k = 0.0;
         while k < delete_count {
             if a.has_index(o, start + k)? {

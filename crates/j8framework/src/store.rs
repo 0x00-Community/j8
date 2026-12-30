@@ -225,6 +225,32 @@ impl<'scope> Store<'scope> {
         unsafe { core::slice::from_raw_parts(first, left) }
     }
 
+    fn move_down(self, mc: &Mutation<'scope>, from: usize, to: usize, count: usize) {
+        let mut done = 0;
+        while done < count {
+            let (source, target) = (self.run_mut(mc, from + done), self.run_mut(mc, to + done));
+            let k = source.len().min(target.len()).min(count - done);
+            for (t, s) in target[..k].iter().zip(source) {
+                t.set(mc, s.get());
+            }
+            done += k;
+        }
+    }
+
+    fn move_up(self, mc: &Mutation<'scope>, from: usize, to: usize, count: usize) {
+        // How many cells of the leaf that ends at or behind `end` are before it
+        let room = |end: usize| if self.is_leaf() { end } else { ((end - 1) & (FAN - 1)) + 1 };
+        let mut left = count;
+        while left > 0 {
+            let k = left.min(room(from + left)).min(room(to + left));
+            left -= k;
+            let (source, target) = (self.run_mut(mc, from + left), self.run_mut(mc, to + left));
+            for (t, s) in target[..k].iter().zip(&source[..k]).rev() {
+                t.set(mc, s.get());
+            }
+        }
+    }
+
     fn grown(self, mc: &Mutation<'scope>, need: usize, len: usize) -> Self {
         if need <= self.capacity() {
             return self;
@@ -483,26 +509,28 @@ impl<'scope> ValueArray<'scope> {
         self.truncate(mc, 0);
     }
 
-    pub fn insert(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) {
+    /// Puts `items` in the place of the `gone` values from `at` on. What is behind them moves by whole leaves.
+    pub fn splice(&self, mc: &Mutation<'scope>, at: usize, gone: usize, items: &[Value<'scope>]) {
         let n = self.len();
-        let s = self.reserve(mc, n + 1);
-        for k in (i..n).rev() {
-            s.cell_mut(mc, k + 1).set(mc, s.cell(k).map_or(Value::Undefined, ValueCell::get));
+        let (from, to) = (at + gone, at + items.len());
+        let after = n - from;
+        if self.root.get().is_none() {
+            return self.replace(mc, items);
         }
-        s.cell_mut(mc, i).set(mc, v);
-        self.len.set(u32::try_from(n + 1).expect("array length fits u32"));
-    }
-
-    pub fn remove(&self, mc: &Mutation<'scope>, i: usize) -> Value<'scope> {
-        let n = self.len();
-        let v = self.get(i).unwrap_or_default();
-        if let Some(s) = self.store() {
-            for k in i + 1..n {
-                s.cell_mut(mc, k - 1).set(mc, s.cell(k).map_or(Value::Undefined, ValueCell::get));
-            }
+        let s = self.reserve(mc, to + after);
+        if to < from {
+            s.move_down(mc, from, to, after);
+        } else if to > from {
+            s.move_up(mc, from, to, after);
         }
-        self.truncate(mc, n - 1);
-        v
+        for (i, &v) in (at..).zip(items) {
+            s.cell_mut(mc, i).set(mc, v);
+        }
+        if to < from {
+            self.truncate(mc, to + after);
+        } else {
+            self.len.set(u32::try_from(to + after).expect("array length fits u32"));
+        }
     }
 
     pub fn replace(&self, mc: &Mutation<'scope>, values: &[Value<'scope>]) {
@@ -620,10 +648,34 @@ mod tests {
                 assert_eq!(number_at(a, 2), 3.0, "the element written after replace");
                 a.truncate(&mc, 0);
                 push_to(&mc, a, 4);
-                a.insert(&mc, 1, Value::Number(9.0));
+                a.splice(&mc, 1, 0, &[Value::Number(9.0)]);
                 assert_eq!(number_at(a, 1), 9.0, "insert shifts the tail");
-                assert_eq!(a.remove(&mc, 1).as_number(), Some(9.0), "remove returns the element");
+                a.splice(&mc, 1, 1, &[]);
                 expect_filled(a, 4);
+                for (len, at, gone, new) in [
+                    (400, 3, 0, 1),
+                    (400, 3, 1, 0),
+                    (400, 0, 0, 130),
+                    (400, 0, 130, 0),
+                    (400, 126, 5, 2),
+                    (400, 126, 2, 5),
+                    (400, 399, 1, 300),
+                    (256, 128, 128, 0),
+                    (256, 256, 0, 128),
+                    (257, 100, 128, 256),
+                    (900, 1, 257, 128),
+                ] {
+                    a.truncate(&mc, 0);
+                    push_to(&mc, a, len);
+                    let mut plain: alloc::vec::Vec<f64> = (0u32..).take(len).map(f64::from).collect();
+                    let items: alloc::vec::Vec<f64> = (0u32..).take(new).map(|i| -1.0 - f64::from(i)).collect();
+                    plain.splice(at..at + gone, items.iter().copied());
+                    a.splice(&mc, at, gone, &items.iter().map(|&n| Value::Number(n)).collect::<alloc::vec::Vec<_>>());
+                    let found: alloc::vec::Vec<f64> = a.iter().filter_map(Value::as_number).collect();
+                    assert_eq!(found, plain, "{new} elements in the place of {gone} at {at} of {len}");
+                }
+                a.truncate(&mc, 0);
+                push_to(&mc, a, 4);
                 a.fill(&mc, 0, 130, Value::Number(7.0));
                 assert_eq!(number_at(a, 129), 7.0, "fill grows into the next leaf");
                 a.truncate(&mc, 0);
