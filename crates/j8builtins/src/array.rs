@@ -293,6 +293,11 @@ impl Arrays {
             Self::set_length(a, o, 0.0)?;
             return Ok(Value::Undefined);
         }
+        if Self::dense_object(a, o)
+            && let Some(v) = o.elements().pop(a.mc)
+        {
+            return Ok(v);
+        }
         let new_len = len - 1.0;
         let v = a.get_index(o.into(), new_len)?;
         a.delete_index(o, new_len)?;

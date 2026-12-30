@@ -1861,7 +1861,11 @@ impl<'scope> Object<'scope> {
             && let Some(i) = crate::ops::index_of_str(k)
             && (i as usize) < self.elements.len()
         {
-            self.spill(mc, i as usize);
+            let n = self.elements.len();
+            self.spill(mc, i as usize + 1);
+            self.elements.truncate(mc, i as usize);
+            self.raise_sparse_length(u32::try_from(n).unwrap_or(u32::MAX));
+            return;
         }
         if let Some(i) = self.position(k) {
             self.props.remove(mc, i);
