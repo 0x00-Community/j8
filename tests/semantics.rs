@@ -6,6 +6,18 @@ use j8framework::{CreateParams, Error, Isolate, Platform, Pool, Source, Task};
 use j8platform::DefaultPlatform;
 
 const CASES: &[(&str, &str)] = &[
+    // 前面对象里不可枚举的同名键挡住原型上的；数字键在前；Proxy 的键照走
+    (
+        "var p = { a: 1, b: 2, 3: 0 }; var o = Object.create(p, { a: { value: 0 }, c: { value: 0, enumerable: true } }); o[1] = 0; var k = []; for (var x in o) k.push(x); for (var x in new Proxy(o, {})) k.push(x); k.join()",
+        "1,c,3,b,1,c,3,b",
+    ),
+    // 遍历时删掉的键不再出现
+    ("var o = { a: 1, b: 2, c: 3 }; var k = []; for (var x in o) { k.push(x); delete o.b; } k.join()", "a,c"),
+    // 删掉再加的键排到最后，变长变短多次之后也是
+    (
+        "var o = {}; for (var i = 0; i < 2000; i++) o['k' + i] = i; for (var i = 0; i < 1998; i++) delete o['k' + i]; o.k0 = 9; o.k1999 = 8; JSON.stringify(o) + Reflect.ownKeys(o)",
+        "{\"k1998\":1998,\"k1999\":8,\"k0\":9}k1998,k1999,k0",
+    ),
     // 默认比较函数按 ToString 的 UTF-16 码元序排序，不是数值序
     ("[10, 9, 1].sort().join()", "1,10,9"),
     // map 跳过空洞，结果里保留空洞
@@ -406,6 +418,88 @@ const INTL_HOST: &[(&str, &str)] = &[
     ("new Date(0).toLocaleTimeString('en-US')", "8:00:00 AM"),
 ];
 
+/// Strings made of each other against lists of their code units.
+const STRING_MODEL: &str = r"
+let seed = 7;
+const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+const pick = (a) => a[rnd(a.length)];
+const PARTS = ['a', 'b', 'abc', '中', '文字', '\u{1f600}', '\ud83d', '\ude00', 'é', ' ', '\n', '12', 'x'.repeat(40), '汉'.repeat(30), 'ab中'.repeat(20)];
+for (let r = 0; r < 60; r++) {
+  let pool = [''], units = [[]];
+  for (let k = 0; k < 40; k++) {
+    const i = rnd(pool.length), s = pool[i], u = units[i];
+    let t, v;
+    const p = pick(PARTS), a = rnd(u.length + 2), b = rnd(u.length + 2), pu = [...Array(p.length)].map((_, q) => p.charCodeAt(q));
+    switch (rnd(7)) {
+      case 0: case 1: t = s + p; v = u.concat(pu); break;
+      case 2: t = p + s; v = pu.concat(u); break;
+      case 3: t = s.slice(a, b); v = u.slice(a, b); break;
+      case 4: t = s.substring(a, b); v = u.slice(Math.min(a, b), Math.max(a, b)); break;
+      case 5: t = s.substr(a, b); v = u.slice(a, a + b); break;
+      case 6: { const j = rnd(pool.length); t = s + pool[j]; v = u.concat(units[j]); break; }
+    }
+    if (v.length > 3000) continue;
+    if (t.length !== v.length) throw 'length ' + r + ' ' + k;
+    for (let q = 0; q < v.length; q += 1 + rnd(3)) if (t.charCodeAt(q) !== v[q]) throw 'unit ' + r + ' ' + k + ' ' + q;
+    if (v.length) { const q = rnd(v.length); let c = v[q]; if (c >= 0xd800 && c < 0xdc00 && v[q + 1] >= 0xdc00 && v[q + 1] < 0xe000) c = (c - 0xd800) * 1024 + v[q + 1] - 0xdc00 + 0x10000; if (t.codePointAt(q) !== c) throw 'point ' + r; }
+    if (String.fromCharCode(...v) !== t || t !== String.fromCharCode.apply(null, v)) throw 'equal ' + r + ' ' + k;
+    if ({ [t]: 1 }[String.fromCharCode(...v)] !== 1) throw 'key ' + r + ' ' + k;
+    pool.push(t); units.push(v);
+  }
+}
+'held'
+";
+
+/// `shift`, `unshift`, `splice`, `push` and `pop` against `slice` and `concat`.
+const ARRAY_MODEL: &str = r"
+let seed = 7;
+const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+const pick = (a) => a[rnd(a.length)];
+for (let r = 0; r < 40; r++) {
+  let a = [], m = [];
+  const obj = r % 3 === 0;
+  for (let k = 0; k < 60; k++) {
+    const items = Array.from({ length: pick([0, 1, 2, 3, 130, 260]) }, (_, i) => obj ? { v: r * k + i } : r * k + i);
+    const at = rnd(a.length + 1), del = pick([0, 1, 2, 127, 128, 129, 300]);
+    let x, y;
+    switch (rnd(6)) {
+      case 0: x = a.shift(); y = m[0]; m = m.slice(1); break;
+      case 1: x = a.unshift(...items); m = items.concat(m); y = m.length; break;
+      case 2: case 3: x = a.splice(at, del, ...items); y = m.slice(at, at + del); m = m.slice(0, at).concat(items, m.slice(at + del)); break;
+      case 4: x = a.push(...items); m = m.concat(items); y = m.length; break;
+      case 5: x = a.pop(); y = m[m.length - 1]; m = m.slice(0, -1); break;
+    }
+    if (JSON.stringify(x) !== JSON.stringify(y) || a.length !== m.length) throw 'array result ' + r + ' ' + k;
+    for (let q = 0; q < m.length; q++) if (a[q] !== m[q]) throw 'array ' + r + ' ' + k + ' ' + q;
+  }
+}
+'held'
+";
+
+/// Objects whose keys come and go against a list of their keys.
+const OBJECT_MODEL: &str = r"
+let seed = 7;
+const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+const pick = (a) => a[rnd(a.length)];
+for (let r = 0; r < 24; r++) {
+  const o = r % 4 ? {} : Object.create({ k1: 1, k5: 5, z: 1 });
+  let order = [];
+  const n = pick([5, 40, 300, 900]);
+  for (let k = 0; k < 900; k++) {
+    const key = pick(['k', 'q']) + rnd(n);
+    switch (rnd(9)) {
+      case 0: case 1: case 2: o[key] = k; if (!order.includes(key)) order.push(key); break;
+      case 3: case 4: case 5: delete o[key]; order = order.filter(x => x !== key); break;
+      case 6: if (Object.hasOwn(o, key) !== order.includes(key)) throw 'own ' + r; break;
+      case 7: if (k % 5 === 0) { Object.defineProperty(o, key, { value: k, enumerable: !!rnd(2), configurable: true, writable: true }); if (!order.includes(key)) order.push(key); } break;
+      case 8: if (k % 50 === 0) { const shown = order.filter((x) => Object.getOwnPropertyDescriptor(o, x).enumerable); if (Object.keys(o).join() !== shown.join() || Object.keys({ ...o }).join() !== shown.join()) throw 'keys ' + r; const seen = []; for (const x in o) seen.push(x); if (seen.slice(0, shown.length).join() !== shown.join()) throw 'for-in ' + r; } break;
+    }
+  }
+  if (Reflect.ownKeys(o).join() !== order.join()) throw 'order ' + r;
+}
+'held'
+";
+
 fn outcome<P: Platform>(platform: &P, text: &str) -> String {
     let mut isolate = Isolate::new(platform, CreateParams::default());
     let executor = Executor::default();
@@ -438,6 +532,11 @@ fn check<P: Platform>(platform: &P, cases: &[(&str, &str)]) {
 #[test]
 fn javascript_semantics() {
     check(&DefaultPlatform::default(), CASES);
+}
+
+#[test]
+fn values_that_share_what_they_are_made_of_stay_apart() {
+    check(&DefaultPlatform::default(), &[(STRING_MODEL, "held"), (ARRAY_MODEL, "held"), (OBJECT_MODEL, "held")]);
 }
 
 #[test]
