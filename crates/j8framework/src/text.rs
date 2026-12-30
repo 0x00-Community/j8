@@ -148,6 +148,9 @@ impl Hash for SmallStr {
 
 const EXTEND_MIN: usize = 128;
 
+/// How much longer than a part the rest of a string that is not all ASCII may be for the part to be a view of it.
+const OUTSIDE_MAX: usize = 8;
+
 const VIEW_MIN: usize = 32;
 
 #[repr(C)]
@@ -161,6 +164,7 @@ pub struct JsStr<'scope> {
     start: u32,
     // Only private heaps reuse the capacity field as the byte offset of a view.
     cap_or_start: u32,
+    /// The bytes that appends have claimed; of a view, the code unit it starts at in what it is a view of.
     used: AtomicU32,
 }
 
@@ -285,9 +289,21 @@ impl<'scope> JsStr<'scope> {
         self.units().get(i)
     }
 
-    #[expect(clippy::cast_ptr_alignment)]
+    /// The code units kept behind the text of an owner that is not all ASCII. There is room for as many more of them as there
+    /// is for bytes of text, since no unit takes less than a byte of it.
+    fn wide_start(&self) -> *const u16 {
+        self.tail().wrapping_add(self.capacity().next_multiple_of(2)).cast()
+    }
+
     pub fn wide(&self) -> Option<&[u16]> {
-        (!self.unit_ascii()).then(|| unsafe { core::slice::from_raw_parts(self.tail().add(self.capacity().next_multiple_of(2)).cast::<u16>(), self.utf16_len()) })
+        if self.unit_ascii() {
+            return None;
+        }
+        let (own, start) = match &self.buf {
+            Some(b) => (ScopeLocal::get(*b), self.used.load(AtomicOrdering::Relaxed) as usize),
+            None => (self, 0),
+        };
+        Some(unsafe { core::slice::from_raw_parts(own.wide_start().add(start), self.utf16_len()) })
     }
 
     pub fn source_text(&self) -> String {
@@ -313,9 +329,9 @@ impl<'scope> JsStr<'scope> {
     }
 
     fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
-        let wide = if len == units { 0 } else { 2 * units };
+        let (wide, room) = if len == units { (0, 0) } else { (2 * units, 2 * (units + cap - len)) };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
-        Self::place(mc, Self::header(len, units, cap, 0), head + wide, |t| {
+        Self::place(mc, Self::header(len, units, cap, 0), head + room, |t| {
             let (bytes, rest) = t.split_at_mut(head);
             fill(&mut bytes[..len], &mut rest[..wide]);
         })
@@ -454,9 +470,34 @@ impl<'scope> JsStr<'scope> {
             return of;
         }
         match of.units() {
-            Units::Ascii(b) => Self::alloc_known(mc, core::str::from_utf8(&b[r]).unwrap_or_default(), true),
-            Units::Wide(w) => Self::alloc_units(mc, &w[r]),
+            Units::Ascii(_) => Self::piece(mc, of, &of.as_str()[r]),
+            Units::Wide(w) => Self::wide_view(mc, of, w, &r).unwrap_or_else(|| Self::alloc_units(mc, &w[r])),
         }
+    }
+
+    /// The bytes that text of these code units takes. Every surrogate is one of a pair.
+    fn text_len(units: &[u16]) -> usize {
+        units.iter().map(|&u| 1 + usize::from(u >= 0x80) + usize::from(u >= 0x800 && !(0xD800..0xE000).contains(&u))).sum()
+    }
+
+    /// A long part of a string that is not all ASCII, without a copy. Where it is in the text is counted from the ends of the
+    /// string: not worth it for a small part from the middle of a long one.
+    fn wide_view(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, w: &[u16], r: &core::ops::Range<usize>) -> Option<ScopeLocal<'scope, Self>> {
+        let part = w.get(r.clone())?;
+        let outside = w.len() - part.len();
+        let splits = |at: usize| at > 0 && (0xD800..0xDC00).contains(&w[at - 1]) && w.get(at).is_some_and(|u| (0xDC00..0xE000).contains(u));
+        if part.len() < VIEW_MIN || outside > part.len().saturating_mul(OUTSIDE_MAX) || of.named() || splits(r.start) || splits(r.end) {
+            return None;
+        }
+        let before = Self::text_len(&w[..r.start]);
+        let len = of.byte_len() - before - Self::text_len(&w[r.end..]);
+        let (own, start) = Self::backing(of);
+        Some(Self::view(mc, own, start + before, len, of.unit_start() + r.start, part.len()))
+    }
+
+    /// The code unit a string starts at in what it is a view of.
+    fn unit_start(&self) -> usize {
+        if self.buf.is_some() { self.used.load(AtomicOrdering::Relaxed) as usize } else { 0 }
     }
 
     pub fn concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> ScopeLocal<'scope, Self> {
@@ -471,19 +512,30 @@ impl<'scope> JsStr<'scope> {
         }
         let total = a.byte_len() + b.byte_len();
         let ascii = a.unit_ascii() && b.unit_ascii();
-        if ascii
-            && total >= EXTEND_MIN
-            && let Some(s) = Self::extend(mc, a, b)
+        if total >= EXTEND_MIN
+            && let Some(s) = Self::extend(mc, a, b.as_bytes(), b.units())
         {
             return s;
         }
-        let cap = if ascii && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::NAMED - 1) as usize) } else { total };
-        Self::own(mc, total, a.utf16_len() + b.utf16_len(), cap, |bytes, wide| {
+        Self::own(mc, total, a.utf16_len() + b.utf16_len(), Self::room(total, ascii), |bytes, wide| {
             let at = Self::write(bytes, a.as_bytes());
             Self::write(&mut bytes[at..], b.as_bytes());
-            let at = Self::write_units(wide, a.units().iter());
-            Self::write_units(&mut wide[at..], b.units().iter());
+            if !ascii {
+                let at = Self::copy_units(wide, a.units());
+                Self::copy_units(&mut wide[at..], b.units());
+            }
         })
+    }
+
+    /// The capacity of a string that another has been appended to, as more may be. One that is not all ASCII has its code units
+    /// to keep room for as well, and gets less.
+    fn room(total: usize, ascii: bool) -> usize {
+        let more = match (total >= EXTEND_MIN, ascii) {
+            (false, _) => 0,
+            (true, true) => total,
+            (true, false) => total / 2,
+        };
+        total.saturating_add(more).min((Self::NAMED - 1) as usize).max(total)
     }
 
     fn operand(&self) -> Operand<'_> {
@@ -519,11 +571,11 @@ impl<'scope> JsStr<'scope> {
         let total = s.byte_len() + extra.len();
         if !extra_first
             && total >= EXTEND_MIN
-            && let Some(v) = Self::extend_bytes(mc, s, extra)
+            && let Some(v) = Self::extend(mc, s, extra, Units::Ascii(extra))
         {
             return v;
         }
-        let cap = if !extra_first && total >= EXTEND_MIN { total.saturating_mul(2).min((Self::NAMED - 1) as usize) } else { total };
+        let cap = if extra_first { total } else { Self::room(total, true) };
         Self::own(mc, total, total, cap, |bytes, _| {
             let (first, second) = if extra_first { (extra, s.as_bytes()) } else { (s.as_bytes(), extra) };
             let at = Self::write(bytes, first);
@@ -539,51 +591,61 @@ impl<'scope> JsStr<'scope> {
             return if extra_first { Self::join_named(mc, &extra, &s.operand()) } else { Self::join_named(mc, &s.operand(), &extra) };
         }
         let total = s.byte_len() + extra.len();
+        if !extra_first
+            && total >= EXTEND_MIN
+            && let Some(v) = Self::extend(mc, s, extra, Units::Ascii(extra))
+        {
+            return v;
+        }
         let units = s.utf16_len() + extra.len();
-        Self::own(mc, total, units, total, |bytes, wide| {
+        let cap = if extra_first { total } else { Self::room(total, false) };
+        Self::own(mc, total, units, cap, |bytes, wide| {
             if extra_first {
                 let at = Self::write(bytes, extra);
                 Self::write(&mut bytes[at..], s.as_bytes());
-                let at = Self::write_units(wide, extra.iter().copied().map(u16::from));
-                Self::write_units(&mut wide[at..], s.units().iter());
+                let at = Self::copy_units(wide, Units::Ascii(extra));
+                Self::copy_units(&mut wide[at..], s.units());
             } else {
                 let at = Self::write(bytes, s.as_bytes());
                 Self::write(&mut bytes[at..], extra);
-                let at = Self::write_units(wide, s.units().iter());
-                Self::write_units(&mut wide[at..], extra.iter().copied().map(u16::from));
+                let at = Self::copy_units(wide, s.units());
+                Self::copy_units(&mut wide[at..], Units::Ascii(extra));
             }
         })
     }
 
-    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Option<ScopeLocal<'scope, Self>> {
-        Self::extend_bytes(mc, a, b.as_str().as_bytes())
-    }
-
-    fn extend_bytes(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8]) -> Option<ScopeLocal<'scope, Self>> {
+    /// Text and its code units after `a`, in the room behind it when `a` is the last string in there.
+    fn extend(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, bytes: &[u8], units: Units<'_>) -> Option<ScopeLocal<'scope, Self>> {
         let (own, start) = Self::backing(a);
         let end = start + a.byte_len();
-        if own.capacity().checked_sub(end)? < bytes.len() {
+        let wide = !own.unit_ascii();
+        if own.capacity().checked_sub(end)? < bytes.len() || !(wide || matches!(units, Units::Ascii(_))) {
             return None;
         }
         let (from, to) = (u32::try_from(end).ok()?, u32::try_from(end + bytes.len()).ok()?);
         own.used.compare_exchange(from, to, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed).ok()?;
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), own.as_ptr().cast_mut().add(1).cast::<u8>().add(end), bytes.len()) };
-        Some(Self::view(mc, own, start, a.byte_len() + bytes.len()))
+        let unit_start = a.unit_start();
+        if wide {
+            let at = own.wide_start().wrapping_add(unit_start + a.utf16_len()).cast_mut();
+            Self::copy_units(unsafe { core::slice::from_raw_parts_mut(at.cast(), 2 * units.len()) }, units);
+        }
+        Some(Self::view(mc, own, start, a.byte_len() + bytes.len(), unit_start, a.utf16_len() + units.len()))
     }
 
-    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize) -> ScopeLocal<'scope, Self> {
+    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize, unit_start: usize, units: usize) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let view = Self {
             buf: Some(own),
             len: n(len),
-            units: n(len),
+            units: n(units),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             start: n(start),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             cap_or_start: 0,
             #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
             cap_or_start: n(start),
-            used: AtomicU32::new(0),
+            used: AtomicU32::new(n(unit_start)),
         };
         Self::place(mc, view, 0, |_| {})
     }
@@ -593,9 +655,12 @@ impl<'scope> JsStr<'scope> {
         let at = piece.as_ptr().addr().checked_sub(text.as_ptr().addr()).filter(|&at| at + piece.len() <= text.len());
         match at {
             Some(_) if piece.len() == text.len() => of,
-            Some(at) if of.unit_ascii() && piece.len() >= VIEW_MIN => {
+            Some(at) if piece.len() >= VIEW_MIN && !of.named() && (of.unit_ascii() || text.len() - piece.len() <= piece.len()) => {
                 let (own, start) = Self::backing(of);
-                Self::view(mc, own, start + at, piece.len())
+                let count = |s: &str| if of.unit_ascii() { s.len() } else { s.encode_utf16().count() };
+                let before = count(&text[..at]);
+                let units = of.utf16_len() - before - count(&text[at + piece.len()..]);
+                Self::view(mc, own, start + at, piece.len(), of.unit_start() + before, units)
             }
             _ => Self::alloc_known(mc, piece, of.unit_ascii()),
         }
@@ -624,7 +689,7 @@ impl fmt::Debug for JsStr<'_> {
 
 impl PartialEq for JsStr<'_> {
     fn eq(&self, o: &Self) -> bool {
-        self.len == o.len && if self.named() || o.named() { self.wide() == o.wide() } else { self.as_str() == o.as_str() }
+        core::ptr::eq(self, o) || (self.len == o.len && if self.named() || o.named() { self.wide() == o.wide() } else { core::ptr::eq(self.as_str(), o.as_str()) || self.as_str() == o.as_str() })
     }
 }
 
