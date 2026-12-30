@@ -1489,6 +1489,12 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
         let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
+        if let (Some(m), Some(values)) = (method.as_object(), *self.context.array_values.get())
+            && ScopeLocal::ptr_eq(m, values)
+            && v.as_object().is_some()
+        {
+            return Ok(self.array_iterator(v, IterKind::Values).into());
+        }
         if !self.is_callable(method) {
             let what = match v.kind() {
                 ValueKind::Symbol(s) => self.symbol_descriptive(s),
@@ -1542,6 +1548,28 @@ impl<'scope> Scope<'scope, '_> {
         }))
     }
 
+    /// The next value of an iterator over a map or a set.
+    pub fn collection_iter_step(&mut self, it: JsObject<'scope>) -> Option<Value<'scope>> {
+        let ObjectKind::CollectionIterator { target, era, index, kind, .. } = it.borrow().kind else { return None };
+        let (target, (era, index)) = (target?, crate::Collection::catch_up(era?, index));
+        let found = match &target.borrow().kind {
+            ObjectKind::Map(c) | ObjectKind::Set(c) => c.entries().iter().enumerate().skip(index).find_map(|(j, e)| e.map(|(k, v)| (j, k, v))),
+            _ => None,
+        };
+        if let ObjectKind::CollectionIterator { target, era: held, index: at, .. } = &mut it.borrow_mut(self.mc).kind {
+            (*target, *held, *at) = match found {
+                Some((j, ..)) => (*target, Some(era), j + 1),
+                None => (None, None, *at),
+            };
+        }
+        let (_, k, v) = found?;
+        Some(match kind {
+            IterKind::Keys => k,
+            IterKind::Values => v,
+            IterKind::Entries => self.array(alloc::vec![k, v]).into(),
+        })
+    }
+
     pub fn string_iter_step(&mut self, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
         let ObjectKind::Iterator(IteratorState::String { s, pos }) = o.borrow().kind else {
             return Err(self.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
@@ -1562,24 +1590,30 @@ impl<'scope> Scope<'scope, '_> {
         Ok(Some(if c.is_ascii() { self.unit_string(u16::from(c as u8)) } else { self.string(c.encode_utf8(&mut [0; 4])) }.into()))
     }
 
+    /// A step of an iterator over an array, a string, a map or a set, unless its `next` is another function than ever: `None`
+    /// means that it has to be called.
+    pub fn builtin_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Option<Value<'scope>>>, Error> {
+        let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) else { return Ok(None) };
+        let own = match &o.borrow().kind {
+            ObjectKind::Iterator(IteratorState::Array { .. }) => 0,
+            ObjectKind::Iterator(IteratorState::String { .. }) => 1,
+            ObjectKind::CollectionIterator { set: false, .. } => 2,
+            ObjectKind::CollectionIterator { set: true, .. } => 3,
+            _ => return Ok(None),
+        };
+        if !self.context.builtin_nexts.get()[own].is_some_and(|k| ScopeLocal::ptr_eq(k, n)) {
+            return Ok(None);
+        }
+        Ok(Some(match own {
+            0 => self.array_iter_step(o)?,
+            1 => self.string_iter_step(o)?,
+            _ => self.collection_iter_step(o),
+        }))
+    }
+
     pub fn iterator_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Value<'scope>>, Error> {
-        if let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) {
-            let [array, string] = *self.context.builtin_nexts.get();
-            let (is_array, is_string) = match &o.borrow().kind {
-                ObjectKind::Iterator(IteratorState::Array { .. }) => (true, false),
-                ObjectKind::Iterator(IteratorState::String { .. }) => (false, true),
-                _ => (false, false),
-            };
-            let builtin = if is_array {
-                array
-            } else if is_string {
-                string
-            } else {
-                None
-            };
-            if builtin.is_some_and(|k| ScopeLocal::ptr_eq(k, n)) {
-                return if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) };
-            }
+        if let Some(step) = self.builtin_step(it)? {
+            return Ok(step);
         }
         let r = self.call(it.next, it.iterator, &[])?;
         if r.as_object().is_none() {

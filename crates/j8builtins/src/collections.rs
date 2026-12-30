@@ -330,43 +330,12 @@ impl Collections {
     }
 
     fn next<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let state = match this.kind() {
-            ValueKind::Object(it) => match it.borrow().kind {
-                ObjectKind::CollectionIterator { target, era, index, kind, set } if set == SET => Some((it, target, era, index, kind)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some((it, target, era, index, kind)) = state else {
+        let it = this.as_object().filter(|it| matches!(it.borrow().kind, ObjectKind::CollectionIterator { set, .. } if set == SET));
+        let Some(it) = it else {
             return Err(a.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
         };
-        let (era, index) = match era {
-            Some(era) => {
-                let (era, index) = Collection::catch_up(era, index);
-                (Some(era), index)
-            }
-            None => (None, index),
-        };
-        let found = target.and_then(|o| Self::entry_from(a, o, index));
-        if let ObjectKind::CollectionIterator { target, era: held, index: at, .. } = &mut it.borrow_mut(a.mc).kind {
-            match found {
-                Some((j, ..)) => {
-                    *at = j + 1;
-                    *held = era;
-                }
-                None => {
-                    *target = None;
-                    *held = None;
-                }
-            }
-        }
-        let Some((_, k, v)) = found else { return Ok(a.iter_result(Value::Undefined, true).into()) };
-        let out = match kind {
-            IterKind::Keys => k,
-            IterKind::Values => v,
-            IterKind::Entries => a.array(alloc::vec![k, v]).into(),
-        };
-        Ok(a.iter_result(out, false).into())
+        let v = a.collection_iter_step(it);
+        Ok(a.iter_result(v.unwrap_or_default(), v.is_none()).into())
     }
 
     fn group_by<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

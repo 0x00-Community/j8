@@ -539,6 +539,15 @@ fn values_that_share_what_they_are_made_of_stay_apart() {
     check(&DefaultPlatform::default(), &[(STRING_MODEL, "held"), (ARRAY_MODEL, "held"), (OBJECT_MODEL, "held")]);
 }
 
+/// What `iteration.js` prints in V8. Its functions run often enough for caches to hold what they saw first.
+#[test]
+fn iteration_and_names_that_are_missing() {
+    let got = outcome(&DefaultPlatform::default(), include_str!("iteration.js"));
+    let bad: Vec<_> = got.lines().zip(include_str!("iteration.expected").lines()).filter(|(got, want)| got != want).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(got.lines().count(), include_str!("iteration.expected").lines().count());
+}
+
 #[test]
 fn abrupt_completions_preserve_exception_precedence() {
     check(&DefaultPlatform::default(), ABRUPT_COMPLETIONS);

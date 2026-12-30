@@ -113,6 +113,12 @@ impl Iters {
 }
 
 impl Installer<'_, '_> {
+    pub(crate) fn iterator_nexts(&mut self) {
+        let r = self.context;
+        let protos = [r.array_iterator_proto, r.string_iterator_proto, r.collection_iterator_proto, r.set_iterator_proto];
+        r.builtin_nexts.set(self.mc, protos.map(|o| o.borrow().own(self.mc, "next").and_then(Value::as_object)));
+    }
+
     pub(crate) fn iterators(&mut self) {
         let r = self.context;
         let sym = r.symbols;
@@ -127,17 +133,13 @@ impl Installer<'_, '_> {
         r.symbol_method(self.mc, r.iterator_proto, sym.iterator, Iters::this_value, 0);
         let values = r.named_native(self.mc, Iters::values, "values", 0);
         self.set(r.array_proto, "values", values.into());
+        r.array_values.set(self.mc, Some(values));
         r.array_proto.borrow_mut(self.mc).define_symbol(sym.iterator, j8framework::Property::hidden(values.into()));
         self.method(r.array_proto, "keys", Iters::keys, 0);
         self.method(r.array_proto, "entries", Iters::entries, 0);
         self.method(r.array_iterator_proto, "next", Iters::array_next, 0);
         r.symbol_method(self.mc, r.string_proto, sym.iterator, Iters::string_iterator, 0);
         self.method(r.string_iterator_proto, "next", Iters::string_next, 0);
-        let nexts = [r.array_iterator_proto, r.string_iterator_proto].map(|o| match o.borrow().own(self.mc, "next").map(Value::kind) {
-            Some(ValueKind::Object(f)) => Some(f),
-            _ => None,
-        });
-        r.builtin_nexts.set(self.mc, nexts);
         self.method(r.generator_proto, "next", Iters::generator_next, 1);
         self.method(r.generator_proto, "return", Iters::generator_return, 1);
         self.method(r.generator_proto, "throw", Iters::generator_throw, 1);

@@ -885,6 +885,12 @@ impl Builder {
         self.out(Bytecode::GetIterator, &[i32::from(object).into(), load as OperandValue, call as OperandValue]);
     }
 
+    /// The next value of an iterator of the engine whose `next` is its own, or the hole: it is done then, or another iterator.
+    pub fn for_of_next(&mut self, iterator: Register, next: Register) {
+        let s = self.slot(FeedbackSlotKind::Call);
+        self.out(Bytecode::ForOfNext, &[i32::from(iterator).into(), i32::from(next).into(), s as OperandValue]);
+    }
+
     pub fn for_in_enumerate(&mut self, receiver: Register) {
         self.out(Bytecode::ForInEnumerate, &[i32::from(receiver).into()]);
     }

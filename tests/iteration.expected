@@ -1,0 +1,64 @@
+own [[0,1,2],"n0,n1,n2,n3"]
+break n0,n1,r
+throw bn0,r
+destr [0,2,[3,4],"n0,n1,n2,n3,n4,n5"]
+destr short [0,1,"d",[],"n0,n1,n2"]
+destr close [0,"n0,r"]
+empty r
+spread [0,1,2,"x","a","b","中","😀","\ud83d",1,2,[1,2]]
+bad undefined TypeError
+bad null TypeError
+bad 1 TypeError
+bad str TypeError
+bad Symbol(q) TypeError
+bad true TypeError
+bad 5 TypeError
+bad of undefined TypeError
+bad of null TypeError
+bad of 1 TypeError
+done getter ["d","v",0,"d","v",1,"d"]
+done throws TypeError
+after n0,n1,n2,n3
+value throws TypeError
+after2 
+done truthy [1,2,3]
+inherited result [7,7]
+no value ["undefined","undefined"]
+undefined values ["undefined","undefined","null"]
+next read once [1,10]
+array grows [1,2,10,20,100,200]
+array shrinks [1,2]
+map deletes [1,3,11,13]
+set clear [1,2,8]
+held set iterator [{"done":true},{"done":true},[]]
+iterator itself [2,3]
+subclass [["sub"],["sub"]]
+own iterator [9,9,9]
+generic ["a","b"]
+arguments [5]
+typed [1,2,[0,0],[1,0],[2,0]]
+nested ["x","1","2","y","undefined","undefined"]
+gen return [1,"f","f",1]
+gen spread [1,2,"a","b",3]
+args [[1,2,3,"x","y"],[1],1,3]
+long 500000
+weird array [1,"g",3]
+proto hole [1,"p",3]
+proxy [[1,2],["Symbol(Symbol.iterator)","length","0","length","1","length"]]
+deep 2001
+absent ["undefined","undefined","undefined","undefined","undefined","4","4","4","4","4","undefined","1","undefined"]
+absent class ["undefined","undefined","undefined","A","B","C","undefined","n"]
+absent proto swap ["undefined","undefined","1","px"]
+absent deep ["undefined","undefined","0","undefined","undefined","1","undefined","undefined","2","undefined","undefined","3","undefined","undefined","4","undefined","undefined","5","undefined","undefined","6","undefined","undefined","7"]
+absent lazy ["undefined","undefined","undefined","1","object","undefined","object","undefined"]
+absent dict ["undefined","undefined","1","undefined","undefined","3"]
+absent typeof ["undefined","true","d","undefined","1"]
+next replaced [101,[101,102],[103],[104]]
+map next replaced 0
+set next replaced 0
+wrong receiver TypeError
+set receiver TypeError
+return on array iterator ret,ret
+iterator replaced ["R",1]
+iterator deleted TypeError
+again [1,2]

@@ -74,6 +74,7 @@ impl Intrinsics for Builtins {
         b.bigint();
         b.regexp();
         b.collections();
+        b.iterator_nexts();
         b.async_generators();
         b.json();
         b.buffers();

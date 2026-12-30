@@ -1663,6 +1663,24 @@ impl<'a> Compiler<'a, '_> {
         self.b().bind(&mut ok);
     }
 
+    /// Takes a step, of which `value` gets the value, and goes to `finished` when there is none. An iterator of the engine gives
+    /// the value itself; one that gives none is asked as any other is, and has none again if it was done.
+    fn step(&mut self, rec: Register, value: Register, finished: &mut Label) {
+        let mut stepped = Label::default();
+        self.b().for_of_next(rec, Register(rec.0 + 1));
+        self.b().star(value);
+        self.b().load_the_hole();
+        self.b().test_reference_equal(value);
+        self.b().jump(Bytecode::JumpIfFalse, &mut stepped);
+        self.step_result(rec);
+        self.b().star(value);
+        self.b().get_named(value, "done");
+        self.b().jump(Bytecode::JumpIfToBooleanTrue, finished);
+        self.b().get_named(value, "value");
+        self.b().star(value);
+        self.b().bind(&mut stepped);
+    }
+
     pub fn iterator_next(&mut self, rec: Register) {
         let done = Register(rec.0 + 2);
         let mut finished = Label::default();
@@ -1671,13 +1689,8 @@ impl<'a> Compiler<'a, '_> {
         self.b().jump(Bytecode::JumpIfTrue, &mut finished);
         self.b().load_bool(true);
         self.b().star(done);
-        self.step_result(rec);
         let r = self.temp();
-        self.b().star(r);
-        self.b().get_named(r, "done");
-        self.b().jump(Bytecode::JumpIfToBooleanTrue, &mut finished);
-        self.b().get_named(r, "value");
-        self.b().star(r);
+        self.step(rec, r, &mut finished);
         self.b().load_bool(false);
         self.b().star(done);
         self.b().ldar(r);
@@ -1704,11 +1717,8 @@ impl<'a> Compiler<'a, '_> {
         self.b().star(done);
         let header = self.b().loop_header();
         self.frame().loop_depth += 1;
-        self.step_result(rec);
-        self.b().star(r);
-        self.b().get_named(r, "done");
-        self.b().jump(Bytecode::JumpIfToBooleanTrue, &mut end);
-        self.b().get_named(r, "value");
+        self.step(rec, r, &mut end);
+        self.b().ldar(r);
         self.b().store_in_array_literal(arr, index);
         self.b().ldar(index);
         self.b().unary(Bytecode::Inc);

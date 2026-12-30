@@ -2109,7 +2109,10 @@ impl Executor<'_> {
                     a.name_anonymous(fo, r!(1), None)?;
                 }
                 if let Some(ob) = r!(0).as_object() {
-                    a.define_keyed(ob, r!(1), Property::data(*acc))?;
+                    match r!(1).as_number() {
+                        Some(i) if ob.is_array() => a.create_index(ob, i, *acc)?,
+                        _ => a.define_keyed(ob, r!(1), Property::data(*acc))?,
+                    }
                 }
             }
             B::DeletePropertyStrict | B::DeletePropertySloppy => {
@@ -2392,6 +2395,10 @@ impl Executor<'_> {
                 *acc = self.arguments(a, regs, f, strict)?;
             }
             B::GetIterator => *acc = a.iterator_object(r!(0))?,
+            B::ForOfNext => {
+                let it = j8framework::IterRecord { iterator: r!(0), next: r!(1) };
+                *acc = a.builtin_step(it)?.flatten().unwrap_or(Value::Uninit);
+            }
             B::ForInEnumerate => {
                 let keys = a.for_in_keys(r!(0))?;
                 *acc = a.array(keys).into();
