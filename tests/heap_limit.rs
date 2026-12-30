@@ -608,3 +608,41 @@ fn held_wasm_arrays_stop_at_the_limit() {
         });
     }
 }
+
+/// About 1.5 times the limit of garbage made inside a `valueOf` that `Math.max` calls, which runs with no collection until it returns; the loop after it reaches a safe point.
+const GARBAGE_WHILE_COLLECTION_WAITS: &str =
+    "Math.max({ valueOf() { for (let i = 0; i < 2500; i++) globalThis.made = new Array(1000).fill(0).length; return 0 } }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
+
+/// The same with small objects, keeping one in 64: the little live data is spread over every block the garbage filled.
+const SPREAD_WHILE_COLLECTION_WAITS: &str = "globalThis.keep = []; Math.max({ valueOf() { for (let i = 0; i < 220000; i++) { const o = { a: i, b: i, c: i }; if (i % 64 === 0) keep.push(o) } return 0 } }); for (let i = 0; i < 1e5; i++) globalThis.n = i";
+
+#[test]
+fn garbage_made_while_collection_waits_does_not_stop_the_script() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, GARBAGE_WHILE_COLLECTION_WAITS, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn live_data_spread_over_garbage_made_while_collection_waits_does_not_stop_the_script() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let r = run(js, SPREAD_WHILE_COLLECTION_WAITS, ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(js.heap_used() < LIMIT, "jit {jit}: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
+    limited(false, None, |js| {
+        let r =
+            run(js, "globalThis.keep = []; Math.max({ valueOf() { for (let i = 0; i < 2500; i++) keep.push(new Array(1000).fill(0)); return 0 } }); for (;;) globalThis.n = 1", ScriptKind::Classic);
+        assert!(matches!(r, Err(Error::Terminated)), "{r:?}");
+    });
+}

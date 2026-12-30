@@ -3,6 +3,7 @@ use core::cell::{Cell, RefCell};
 use core::num::NonZeroUsize;
 
 use j8lockfree::Fifo;
+use paragc::{SuEdge, SuMeasure, SuTrigger};
 
 use crate::{AsyncJob, ExternalMemory, Heap, IsolateHandle, Mutation, Platform, Profiler, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -75,6 +76,9 @@ pub struct CreateParams {
 impl CreateParams {
     pub const DEFAULT_STACK_SIZE: usize = 984 << 10;
 }
+
+/// The number of the heap's hook that interrupts what runs once the heap is past its limit.
+pub(crate) const LIMIT_WATCH: u32 = 0;
 
 const COLLECT_FRACTION: usize = 2;
 
@@ -367,7 +371,7 @@ impl<'p> Isolate<'p> {
 
     /// What the heap uses, with what its objects keep outside it (WebAssembly arrays and tables).
     pub fn heap_used(&self) -> usize {
-        self.heap.used().saturating_add(self.external.held())
+        self.heap.effective().saturating_add(self.external.held())
     }
 
     pub fn external_memory(&self) -> usize {
@@ -399,7 +403,7 @@ impl<'p> Isolate<'p> {
             None => self.heap_rooms = rooms,
         }
         if let Some(current) = self.heap_limit.as_ref().map(HeapLimit::current) {
-            self.heap.set_limit(Some(self.own_limit(current)));
+            self.heap.set_su_level(LIMIT_WATCH, 0, Some(crate::limits::level(self.own_limit(current))));
         }
     }
 
@@ -428,8 +432,13 @@ impl<'p> Isolate<'p> {
         if let Some(limit) = &self.heap_limit {
             limit.collected_at.set(used);
         }
-        self.heap.on_limit(interrupt);
-        self.heap.set_limit(limit.map(|l| self.own_limit(l.get())));
+        match limit {
+            Some(l) => {
+                let trigger = SuTrigger { measure: SuMeasure::Effective, edge: SuEdge::Rising };
+                self.heap.watch_su(LIMIT_WATCH, trigger, &[crate::limits::level(self.own_limit(l.get()))], move |_| interrupt());
+            }
+            None => _ = self.heap.unwatch_su(LIMIT_WATCH),
+        }
     }
 
     fn rearm_heap_limit(&mut self) {
@@ -442,7 +451,7 @@ impl<'p> Isolate<'p> {
                 limit.collected_at.set(used);
             }
         }
-        self.heap.set_limit(Some(self.own_limit(current)));
+        self.heap.set_su_level(LIMIT_WATCH, 0, Some(crate::limits::level(self.own_limit(current))));
     }
 
     pub fn collect(&mut self) {

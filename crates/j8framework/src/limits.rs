@@ -1,13 +1,20 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::isolate::LIMIT_WATCH;
 use crate::{Error, ErrorKind, GcScope, Mutation, Scope, Termination};
 
 /// How much more memory objects may take outside the heap after a full collection before another one is due.
 const COLLECT_STEP: usize = 64 << 20;
 /// Smaller buffers are not counted: the object that owns one takes about as much of the heap.
 const SMALLEST_COUNTED: usize = 256;
+
+/// The first storage unit past `bound` bytes, where the heap's hook for its limit waits.
+pub(crate) fn level(bound: usize) -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(bound / paragc::BYTES_PER_SU)
+}
 
 #[derive(Debug)]
 pub struct ExternalMemory {
@@ -153,11 +160,11 @@ impl<'x> Limits<'x> {
     }
 
     fn used(&self, gc: &GcScope<'_>) -> usize {
-        gc.used().saturating_add(self.outside())
+        gc.effective().saturating_add(self.outside())
     }
 
     fn arm(&self, gc: &GcScope<'_>, limit: usize) {
-        gc.set_limit(Some(limit.saturating_sub(self.outside())));
+        gc.set_su_level(LIMIT_WATCH, 0, Some(level(limit.saturating_sub(self.outside()))));
     }
 
     /// The memory outside the heap that takes the heap's room.
