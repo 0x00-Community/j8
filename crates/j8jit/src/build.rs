@@ -2153,7 +2153,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per bytecode")]
-    fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, d: j8executor::JitInsn<'e>) -> R<Flow> {
+    fn insn(&mut self, act: &mut Act<'e>, st: &mut St, pc: usize, d: j8executor::JitInsn) -> R<Flow> {
         use Bytecode as Bc;
         let o = d.operands;
         let acc = st.r.acc;

@@ -8,9 +8,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
-use j8bytecode::{
-    Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, OperandValue, Operands, Register, Runtime, ScopeInfo, ScopeType, SharedFunction,
-};
+use j8bytecode::{Bytecode, Constant, Context, Decoded, FunctionKind, Intrinsic, LiteralValue, Module, NativeContextIndex, OperandValue, Register, Runtime, ScopeInfo, ScopeType, SharedFunction};
 use j8compiler::Compile;
 use j8framework::{
     BinaryOp, Closure, Code, Collect, CompareOp, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, Numbers, ObjectData, ObjectKind,
@@ -70,14 +68,46 @@ const CHECK_STEPS: usize = 1024;
 
 const TIER_CALLS: u32 = 64;
 
+/// An instruction as the loop reads it. It is small on purpose: the caches of the processor hold the more of a program.
 struct Insn {
+    #[cfg(tail_calls)]
     handler: Cell<threaded::Handler>,
+    operands: [i32; Self::OPERANDS],
+    /// Of a jump: where it goes. Of a jump table: where it starts in [`ExecutionData::tables`]. Of an access to a named property: its
+    /// cache.
+    link: u32,
+    start: u32,
     op: Cell<threaded::Op>,
     bytecode: Bytecode,
-    operands: [OperandValue; Operands::MAX],
-    start: u32,
-    target: u32,
-    property_cache: u32,
+}
+
+impl Insn {
+    /// The most operands that a bytecode has.
+    const OPERANDS: usize = 5;
+
+    fn new(bytecode: Bytecode, operands: [i32; Self::OPERANDS], link: u32, start: u32) -> Self {
+        Self {
+            #[cfg(tail_calls)]
+            handler: Cell::new(Self::handler(bytecode)),
+            operands,
+            link,
+            start,
+            op: Cell::new(Self::op(bytecode)),
+            bytecode,
+        }
+    }
+
+    #[inline]
+    fn operands(&self) -> [OperandValue; Self::OPERANDS] {
+        self.operands.map(OperandValue::from)
+    }
+
+    /// Whether the debugger stops here.
+    fn set_break(&self, on: bool) {
+        #[cfg(tail_calls)]
+        self.handler.set(if on { threaded::brk } else { Self::handler(self.bytecode) });
+        self.op.set(if on { threaded::Op::Break } else { Self::op(self.bytecode) });
+    }
 }
 
 enum FeedbackSlot {
@@ -96,6 +126,8 @@ struct CallIc {
 /// Interpreter instructions and feedback are needed only once a function runs or is inspected.
 struct ExecutionData {
     insns: Box<[Insn]>,
+    /// The jump tables of `SwitchOnSmiNoFeedback`, from the target of each such instruction on: the instruction of each case.
+    tables: Box<[u32]>,
     feedback_slots: Box<[FeedbackSlot]>,
     calls: Box<[CallIc]>,
     ics: Box<[ic::Ic]>,
@@ -124,11 +156,12 @@ impl ExecutionData {
                 _ => FeedbackSlot::Unused,
             })
             .collect();
-        let insns = Loaded::decode(bc, &feedback_slots);
+        let (insns, tables) = Loaded::decode(bc, &feedback_slots);
         let keeps_args =
             insns.iter().any(|d| matches!(d.bytecode, Bytecode::CreateRestParameter | Bytecode::CreateMappedArguments | Bytecode::CreateUnmappedArguments | Bytecode::ConstructForwardAllArgs));
         Self {
             insns,
+            tables,
             feedback_slots,
             calls: (0..calls).map(|_| CallIc::default()).collect(),
             ics: (0..properties).map(|_| ic::Ic::default()).collect(),
@@ -268,55 +301,58 @@ impl Loaded {
         self.prepared.get_or_init(|| ExecutionData::new(&self.func.bytecode))
     }
 
-    fn decode(bc: &j8bytecode::BytecodeArray, feedback_slots: &[FeedbackSlot]) -> Box<[Insn]> {
+    fn decode(bc: &j8bytecode::BytecodeArray, feedback_slots: &[FeedbackSlot]) -> (Box<[Insn]>, Box<[u32]>) {
         let decoded: Vec<Decoded> = j8bytecode::Decoder::from(&bc.code[..]).map(|d| d.expect("compiled bytecode decodes")).collect();
         let index = |byte: usize| u32::try_from(decoded.partition_point(|d| d.offset < byte)).unwrap_or(u32::MAX);
-        decoded
+        let mut tables = Vec::new();
+        let insns = decoded
             .iter()
             .map(|d| {
-                let target = match d.bytecode {
+                let link = match d.bytecode {
                     Bytecode::JumpLoop => index(d.start() - usize::try_from(d.operands[0]).unwrap_or(0)),
                     b if b.is_jump_constant() => match bc.constants.get(usize::try_from(d.operands[0]).unwrap_or(usize::MAX)) {
                         Some(Constant::Offset(o)) => index(d.start() + *o as usize),
                         _ => 0,
                     },
+                    Bytecode::SwitchOnSmiNoFeedback => {
+                        let at = u32::try_from(tables.len()).expect("fewer than 2^32 cases");
+                        let first = usize::try_from(d.operands[0]).unwrap_or(usize::MAX);
+                        let size = usize::try_from(d.operands[1]).unwrap_or(0);
+                        tables.extend(bc.constants.get(first..first.saturating_add(size)).unwrap_or_default().iter().map(|c| match c {
+                            Constant::Offset(o) => index(d.start() + *o as usize),
+                            _ => u32::MAX,
+                        }));
+                        at
+                    }
                     b if b.is_jump() => index(d.start() + usize::try_from(d.operands[0]).unwrap_or(0)),
                     _ => 0,
                 };
-                let mut operands = *d.operands.all();
-                for (v, t) in operands.iter_mut().zip(d.bytecode.operand_types()) {
-                    if t.is_register() {
-                        *v = Self::register(*v, bc.parameter_count);
-                    }
+                let mut operands = [0; Insn::OPERANDS];
+                for ((v, &o), t) in operands.iter_mut().zip(d.operands.all()).zip(d.bytecode.operand_types()) {
+                    let o = if t.is_register() { Self::register(o, bc.parameter_count) } else { o };
+                    *v = i32::try_from(o).expect("an operand of at most 32 bits");
                 }
                 let bytecode = if d.bytecode.is_short_star() {
-                    operands[0] = OperandValue::from(d.bytecode.short_star_register().0);
+                    operands[0] = d.bytecode.short_star_register().0;
                     Bytecode::Star
                 } else {
                     d.bytecode
                 };
-                let property_cache = if matches!(bytecode, Bytecode::GetNamedProperty | Bytecode::SetNamedProperty | Bytecode::DefineNamedOwnProperty) {
+                let link = if matches!(bytecode, Bytecode::GetNamedProperty | Bytecode::SetNamedProperty | Bytecode::DefineNamedOwnProperty) {
                     let slot = usize::try_from(operands[2]).expect("a property feedback slot");
                     let FeedbackSlot::Property(i) = feedback_slots[slot] else { unreachable!("a property feedback slot") };
                     i
                 } else {
-                    u32::MAX
+                    link
                 };
-                Insn { handler: Cell::new(Insn::handler(bytecode)), op: Cell::new(Insn::op(bytecode)), bytecode, operands, start: u32::try_from(d.start()).unwrap_or(u32::MAX), target, property_cache }
+                Insn::new(bytecode, operands, link, u32::try_from(d.start()).unwrap_or(u32::MAX))
             })
-            .chain(core::iter::once(Insn {
-                handler: Cell::new(Insn::handler(Bytecode::Illegal)),
-                op: Cell::new(threaded::Op::Indirect),
-                bytecode: Bytecode::Illegal,
-                operands: [0; Operands::MAX],
-                start: u32::try_from(bc.code.len()).unwrap_or(u32::MAX),
-                target: 0,
-                property_cache: u32::MAX,
-            }))
-            .collect()
+            .chain(core::iter::once(Insn::new(Bytecode::Illegal, [0; Insn::OPERANDS], 0, u32::try_from(bc.code.len()).unwrap_or(u32::MAX))))
+            .collect();
+        (insns, tables.into())
     }
 
-    const SPECIAL: OperandValue = OperandValue::MIN / 2;
+    const SPECIAL: OperandValue = i32::MIN as OperandValue / 2;
     const SPECIAL_LIMIT: OperandValue = Self::SPECIAL / 2;
 
     fn register(operand: OperandValue, parameter_count: u16) -> OperandValue {
@@ -1664,13 +1700,21 @@ impl Executor<'_> {
             }
             let loaded: &Loaded = unsafe { st.f().loaded.get() };
             let generation = a.mc.generation();
-            let mut cx = threaded::Cx { exe: self, a, st, loaded, prepared: loaded.prepared(), budget, generation };
+            let mut cx = threaded::Cx {
+                exe: self,
+                a,
+                st,
+                loaded,
+                prepared: loaded.prepared(),
+                budget,
+                generation,
+                #[cfg(not(tail_calls))]
+                exit: None,
+            };
             match Self::threaded(&mut cx) {
                 threaded::Exit::Frame => {}
                 threaded::Exit::Done(o) => return Ok(Some(o)),
                 threaded::Exit::Throw(e) => return Err(e),
-                #[cfg(not(tail_calls))]
-                threaded::Exit::Next(..) => unreachable!("the loop in `threaded` takes these"),
             }
         }
     }
@@ -1871,7 +1915,7 @@ impl Executor<'_> {
     #[expect(clippy::cast_precision_loss, reason = "small integer operands and lengths, below 2^53")]
     fn step<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, d: &Insn, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
         use Bytecode as B;
-        let o = &d.operands;
+        let o = d.operands();
         let State { regs, frames, acc, message, .. } = st;
         let f = frames.last_mut().expect("a running frame");
         macro_rules! r {
@@ -2037,7 +2081,11 @@ impl Executor<'_> {
                 let name = Self::name_at(loaded, o[1]);
                 let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
                 *acc = match obj.kind() {
-                    ValueKind::Object(ob) => match ic.get(ob) {
+                    ValueKind::Object(ob) if name == "length" && ob.is_array() => {
+                        ic.note_length();
+                        f64::from(ob.array_length().unwrap_or(0)).into()
+                    }
+                    ValueKind::Object(ob) => match ic.get(ob).or_else(|| ic.get_more(ob)) {
                         Some(v) => v,
                         None => {
                             let v = a.get_named_safe(obj, name)?;
@@ -2072,7 +2120,7 @@ impl Executor<'_> {
                 let ic = prepared.property_ic(slot).expect("a property feedback slot");
                 match obj.kind() {
                     ValueKind::Object(ob) => {
-                        if !ic.set(a.mc, ob, *acc, true) {
+                        if !ic.set(a.mc, ob, *acc, true) && !ic.set_more(a.mc, ob, *acc, true) {
                             let before = ic::Before::from(ob);
                             let generation = a.mc.generation();
                             a.put_named_safe(obj, name, *acc, s)?;
@@ -2088,7 +2136,7 @@ impl Executor<'_> {
                 let name = Self::name_at(loaded, o[1]);
                 if let Some(ob) = r!(0).as_object() {
                     let ic = prepared.property_ic(usize::try_from(o[2]).unwrap_or(0)).expect("a property feedback slot");
-                    if !ic.set(a.mc, ob, *acc, false) {
+                    if !ic.set(a.mc, ob, *acc, false) && !ic.set_more(a.mc, ob, *acc, false) {
                         let before = ic::Before::from(ob);
                         a.define(ob, name, Property::data(*acc))?;
                         ic.fill_set(a.mc, ob, name, before, false);
@@ -2185,7 +2233,7 @@ impl Executor<'_> {
                 let t = a.type_of(*acc);
                 *acc = Value::Bool(want.get(usize::try_from(o[0]).unwrap_or(99)).is_some_and(|w| *w == t));
             }
-            B::Jump | B::JumpConstant => f.pc = d.target as usize,
+            B::Jump | B::JumpConstant => f.pc = d.link as usize,
             B::JumpIfTrue
             | B::JumpIfTrueConstant
             | B::JumpIfFalse
@@ -2219,11 +2267,11 @@ impl Executor<'_> {
                     _ => acc.as_object().is_some(),
                 };
                 if take {
-                    f.pc = d.target as usize;
+                    f.pc = d.link as usize;
                 }
             }
             B::JumpLoop => {
-                f.pc = d.target as usize;
+                f.pc = d.link as usize;
                 if let Some(t) = &self.tier {
                     let at = f.insn;
                     let raw = self.raw_frame(a.stop);
@@ -2245,7 +2293,7 @@ impl Executor<'_> {
                 if let Some(x) = acc.as_number() {
                     let (table, size, base) = (o[0], o[1], o[2]);
                     #[expect(clippy::cast_possible_truncation, reason = "a case index")]
-                    let i = x as i64 - base;
+                    let i = (x as i64).saturating_sub(base);
                     if x.fract() == 0.0
                         && (0..size).contains(&i)
                         && let Some(Constant::Offset(off)) = loaded.func.bytecode.constants.get(usize::try_from(table + i).unwrap_or(usize::MAX))
@@ -2414,7 +2462,7 @@ impl Executor<'_> {
             B::JumpIfForInDone | B::JumpIfForInDoneConstant => {
                 let (i, n) = (r!(1).as_number().unwrap_or(0.0), r!(2).as_number().unwrap_or(0.0));
                 if i >= n {
-                    f.pc = d.target as usize;
+                    f.pc = d.link as usize;
                 }
             }
             B::ForInNext => {
@@ -3556,7 +3604,7 @@ mod tests {
             named_ops[i] = true;
             let slot = usize::try_from(insn.operands[2]).unwrap();
             let original = prepared.property_ic(slot).expect("a property feedback slot");
-            let decoded = &prepared.ics[insn.property_cache as usize];
+            let decoded = &prepared.ics[insn.link as usize];
             assert!(core::ptr::eq(original, decoded));
         }
         assert_eq!(named_ops, [true; 3]);

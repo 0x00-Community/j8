@@ -1094,6 +1094,15 @@ impl<'scope> Scope<'scope, '_> {
         self.get_keyed_in(target, key, false)
     }
 
+    /// What `target[i]` is when nothing but memory has to be read for it: an element of a typed array or a code unit of a string.
+    pub fn element_at(&self, target: Value<'scope>, i: f64) -> Option<Value<'scope>> {
+        match target.kind() {
+            ValueKind::Object(o) => Self::typed_array(o).map(|(k, view)| self.typed_load(k, &view, i + 0.0).unwrap_or_default()),
+            ValueKind::String(s) => index_of_number(i).and_then(|i| s.code_unit(i as usize)).map(|u| self.unit_string(u).into()),
+            _ => None,
+        }
+    }
+
     /// [`Self::get_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
     pub fn get_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.get_keyed_in(target, key, true)

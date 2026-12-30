@@ -131,7 +131,7 @@ impl Cfg {
         Cfg { params, regs, block_of, starts, loops, live, ok }
     }
 
-    fn use_def(f: Function<'_>, d: JitInsn<'_>, params: usize, acc: usize) -> UseDef {
+    fn use_def(f: Function<'_>, d: JitInsn, params: usize, acc: usize) -> UseDef {
         let mut u = UseDef { uses: Vec::new(), defs: Vec::new() };
         let reg = |k: i64| -> Option<usize> {
             match f.reg(k) {

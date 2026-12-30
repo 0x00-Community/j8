@@ -7,7 +7,7 @@ use j8bytecode::{CatchPrediction, Module, Register};
 use j8compiler::{Compile, DebugInfo};
 use j8framework::{CallSite, Closure, ContextKind, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, Value, ValueKind};
 
-use crate::{Executor, Frame, Loaded, State, threaded};
+use crate::{Executor, Frame, Loaded, State};
 
 pub trait Debugger {
     fn paused(&self, p: &mut Paused<'_, '_, '_, '_>) -> Action;
@@ -287,8 +287,7 @@ impl Executor<'_> {
 
     fn arm(&self, (f, i): Site) {
         if let Some(d) = self.live_function(f).and_then(|l| l.prepared().insns.get(i)) {
-            d.handler.set(threaded::brk);
-            d.op.set(threaded::Op::Indirect);
+            d.set_break(true);
         }
     }
 
@@ -297,8 +296,7 @@ impl Executor<'_> {
             return;
         }
         if let Some(insn) = self.live_function(site.0).and_then(|l| l.prepared().insns.get(site.1)) {
-            insn.handler.set(crate::Insn::handler(insn.bytecode));
-            insn.op.set(crate::Insn::op(insn.bytecode));
+            insn.set_break(false);
         }
     }
 

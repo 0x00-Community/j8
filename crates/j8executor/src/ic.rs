@@ -1,5 +1,7 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::array;
+use core::cell::{Cell, OnceCell, RefCell};
 
 use j8framework::{JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value};
 
@@ -47,63 +49,46 @@ impl From<JsObject<'_>> for Before {
     }
 }
 
+/// Where a name is for the objects of one shape.
 #[derive(Default)]
-pub struct Ic {
+struct Way {
     shape: Cell<usize>,
     slot: Cell<u32>,
     depth: Cell<u8>,
     chain: [Cell<usize>; DEPTH],
     to: RefCell<Option<Kept>>,
     adds: Cell<bool>,
-    string_kind: Cell<u8>,
     keep: RefCell<Vec<Kept>>,
 }
 
-const STRING_LENGTH: u8 = 1;
+/// The shapes that a place saw after its first one.
+struct More {
+    ways: [Way; Self::WAYS],
+    next: Cell<usize>,
+}
 
-const STRING_PROTO: u8 = 2;
+impl More {
+    const WAYS: usize = 3;
+}
 
-impl Ic {
+#[derive(Default)]
+pub struct Ic {
+    first: Way,
+    length: Cell<bool>,
+    string: Cell<bool>,
+    more: OnceCell<Box<More>>,
+}
+
+impl Way {
     fn name_ok(name: &str) -> bool {
         name != "length" && name != "NaN" && name != "Infinity" && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
     }
 
     fn reset(&self) {
         self.shape.set(0);
-        self.string_kind.set(0);
         self.keep.borrow_mut().clear();
         *self.to.borrow_mut() = None;
         self.adds.set(false);
-    }
-
-    #[inline]
-    pub fn names_length(&self) -> bool {
-        self.string_kind.get() == STRING_LENGTH
-    }
-
-    #[inline]
-    pub fn note_length(&self) {
-        if self.string_kind.get() == STRING_LENGTH {
-            return;
-        }
-        self.reset();
-        self.string_kind.set(STRING_LENGTH);
-    }
-
-    pub fn fill_primitive<'scope>(&self, mc: &Mutation<'scope>, proto: JsObject<'scope>, name: &str) {
-        self.fill_get(mc, proto, name);
-        if self.shape.get() != 0 {
-            self.string_kind.set(STRING_PROTO);
-        }
-    }
-
-    pub fn string_value<'scope>(&self, proto: JsObject<'scope>) -> Option<Value<'scope>> {
-        (self.string_kind.get() == STRING_PROTO).then(|| self.probe(proto)).flatten()
-    }
-
-    #[inline(never)]
-    fn probe<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
-        self.get(o)
     }
 
     fn keep<'scope>(&self, mc: &Mutation<'scope>, d: &Object<'scope>) -> usize {
@@ -141,7 +126,7 @@ impl Ic {
 
     #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline; with the string caller added the compiler stopped inlining it")]
     #[inline(always)]
-    pub fn get<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+    fn get<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
         let want = self.shape.get();
         let d = o.get();
         if addr(d) != want || !d.is_plain() {
@@ -163,7 +148,7 @@ impl Ic {
         }
     }
 
-    pub fn fill_get<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+    fn fill_get<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
         self.reset();
         if !Self::name_ok(name) {
             return;
@@ -216,7 +201,7 @@ impl Ic {
     }
 
     #[inline]
-    pub fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
+    fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
         let want = self.shape.get();
         let d = o.get();
         if addr(d) != want || !d.is_plain() {
@@ -234,7 +219,7 @@ impl Ic {
         true
     }
 
-    pub fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
+    fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
         self.reset();
         if !Self::name_ok(name) || !before.plain {
             return;
@@ -277,6 +262,78 @@ impl Ic {
     }
 }
 
+impl Ic {
+    /// Whether the place reads the length of a string or an array.
+    #[inline]
+    pub fn names_length(&self) -> bool {
+        self.length.get()
+    }
+
+    #[inline]
+    pub fn note_length(&self) {
+        self.length.set(true);
+    }
+
+    pub fn fill_primitive<'scope>(&self, mc: &Mutation<'scope>, proto: JsObject<'scope>, name: &str) {
+        self.string.set(true);
+        self.fill_get(mc, proto, name);
+    }
+
+    /// What the name is for a string, whose prototype is `proto`.
+    pub fn string_value<'scope>(&self, proto: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.string.get().then(|| self.probe(proto)).flatten()
+    }
+
+    #[inline(never)]
+    fn probe<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.first.get(o).or_else(|| self.get_more(o))
+    }
+
+    #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline")]
+    #[inline(always)]
+    pub fn get<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.first.get(o)
+    }
+
+    pub fn get_more<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.more.get()?.ways.iter().find_map(|w| w.get(o))
+    }
+
+    #[inline]
+    pub fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
+        self.first.set(mc, o, v, assign)
+    }
+
+    pub fn set_more<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
+        self.more.get().is_some_and(|m| m.ways.iter().any(|w| w.set(mc, o, v, assign)))
+    }
+
+    /// The way to fill: a free one, or the ones after the first in turn.
+    fn way(&self) -> &Way {
+        if self.first.shape.get() == 0 {
+            return &self.first;
+        }
+        let more = self.more.get_or_init(|| Box::new(More { ways: array::from_fn(|_| Way::default()), next: Cell::new(0) }));
+        more.ways.iter().find(|w| w.shape.get() == 0).unwrap_or_else(|| {
+            let i = more.next.get();
+            more.next.set((i + 1) % More::WAYS);
+            &more.ways[i]
+        })
+    }
+
+    pub fn fill_get<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+        if Way::name_ok(name) {
+            self.way().fill_get(mc, o, name);
+        }
+    }
+
+    pub fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
+        if Way::name_ok(name) {
+            self.way().fill_set(mc, o, name, before, assign);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct GlobalIc {
     scope: Cell<usize>,
@@ -304,7 +361,7 @@ impl GlobalIc {
     #[inline]
     pub fn get<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<Value<'scope>> {
         let (o, at) = self.locate(scope, global)?;
-        Ic::data(o.get().props().slot(at))
+        Way::data(o.get().props().slot(at))
     }
 
     #[inline]
@@ -351,24 +408,28 @@ pub struct PropertyFeedback {
 }
 
 impl Ic {
-    fn kept(&self, addr: usize) -> Option<ShapeKey> {
-        let to = self.to.borrow();
-        self.keep.borrow().iter().chain(to.as_ref()).copied().find(|k| k.id() == addr)
-    }
-
     pub fn feedback(&self) -> Option<PropertyFeedback> {
-        if self.string_kind.get() != 0 {
+        if self.length.get() || self.string.get() {
             return None;
         }
-        self.recorded()
+        self.first.recorded()
     }
 
     pub fn string_feedback(&self) -> Option<StringFeedback> {
-        match self.string_kind.get() {
-            STRING_LENGTH => Some(StringFeedback::Length),
-            STRING_PROTO => self.recorded().map(StringFeedback::Proto),
-            _ => None,
+        if self.length.get() {
+            return Some(StringFeedback::Length);
         }
+        if !self.string.get() || self.more.get().is_some() {
+            return None;
+        }
+        self.first.recorded().map(StringFeedback::Proto)
+    }
+}
+
+impl Way {
+    fn kept(&self, addr: usize) -> Option<ShapeKey> {
+        let to = self.to.borrow();
+        self.keep.borrow().iter().chain(to.as_ref()).copied().find(|k| k.id() == addr)
     }
 
     fn recorded(&self) -> Option<PropertyFeedback> {
@@ -426,6 +487,13 @@ impl GlobalIc {
 
 impl Ic {
     pub fn trace_keys(&self, t: &mut Tracer<'_>) {
+        self.first.trace_keys(t);
+        self.more.get().iter().for_each(|m| m.ways.iter().for_each(|w| w.trace_keys(t)));
+    }
+}
+
+impl Way {
+    fn trace_keys(&self, t: &mut Tracer<'_>) {
         self.keep.borrow().iter().chain(self.to.borrow().as_ref()).for_each(|k| k.trace(t));
     }
 }

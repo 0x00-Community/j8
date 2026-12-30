@@ -37,9 +37,9 @@ pub enum Tiered {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Insn<'e> {
+pub struct Insn {
     pub bytecode: Bytecode,
-    pub operands: &'e [OperandValue],
+    pub operands: [OperandValue; crate::Insn::OPERANDS],
     pub target: usize,
     pub start: u32,
 }
@@ -100,9 +100,9 @@ impl<'e> Function<'e> {
         self.0.prepared().insns.is_empty()
     }
 
-    pub fn insn(self, i: usize) -> Insn<'e> {
+    pub fn insn(self, i: usize) -> Insn {
         let d = &self.0.prepared().insns[i];
-        Insn { bytecode: d.bytecode, operands: &d.operands[..d.bytecode.operand_types().len()], target: d.target as usize, start: d.start }
+        Insn { bytecode: d.bytecode, operands: d.operands(), target: d.link as usize, start: d.start }
     }
 
     pub fn index_of(self, byte: usize) -> usize {
