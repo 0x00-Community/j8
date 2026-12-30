@@ -14,7 +14,7 @@ memchr.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 regress.workspace = true
-regex.workspace = true
+regex-automata.workspace = true
 ryu-js.workspace = true
 unicode-normalization = { version = "0.1", default-features = false }
 icu_locale = { workspace = true, optional = true }

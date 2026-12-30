@@ -3,8 +3,12 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ops::Range;
 
+use regex_automata::meta;
+use regex_automata::util::syntax;
+use regex_automata::{Anchored, Input, MatchKind};
+
 pub(crate) struct Dfa {
-    re: regex::bytes::Regex,
+    re: meta::Regex,
     groups: usize,
 }
 
@@ -78,29 +82,40 @@ impl Dfa {
             dot_all: flags.contains('s'),
         };
         t.pattern()?;
-        let re = regex::bytes::RegexBuilder::new(&t.out).unicode(false).case_insensitive(flags.contains('i')).build().ok()?;
+        let re = meta::Builder::new()
+            .configure(meta::Config::new().match_kind(MatchKind::LeftmostFirst).utf8_empty(false))
+            .syntax(syntax::Config::new().unicode(false).utf8(false).case_insensitive(flags.contains('i')))
+            .build(&t.out)
+            .ok()?;
         (re.captures_len() == t.groups + 1).then_some(Self { re, groups: t.groups })
     }
 
     pub(crate) fn is_match(&self, s: &str) -> bool {
-        self.re.is_match(s.as_bytes())
+        self.re.is_match(Input::new(s))
     }
 
     pub(crate) fn group_count(&self) -> usize {
         self.groups
     }
 
-    pub(crate) fn find_at(&self, s: &str, start: usize) -> Option<Range<usize>> {
-        self.re.find_at(s.as_bytes(), start).map(|m| m.range())
+    fn input(s: &str, start: usize, here: bool) -> Input<'_> {
+        Input::new(s).range(start..).anchored(if here { Anchored::Yes } else { Anchored::No })
     }
 
-    pub(crate) fn find(&self, s: &str, start: usize) -> Option<Match> {
+    /// The first match from `start` on, or with `here` only one that begins at `start`.
+    pub(crate) fn find_at(&self, s: &str, start: usize, here: bool) -> Option<Range<usize>> {
+        self.re.search(&Self::input(s, start, here)).map(|m| m.range())
+    }
+
+    /// As [`Dfa::find_at`], with the groups.
+    pub(crate) fn find(&self, s: &str, start: usize, here: bool) -> Option<Match> {
         if self.groups == 0 {
-            return self.re.find_at(s.as_bytes(), start).map(|m| (m.range(), Vec::new()));
+            return self.find_at(s, start, here).map(|r| (r, Vec::new()));
         }
-        let c = self.re.captures_at(s.as_bytes(), start)?;
-        let whole = c.get(0)?.range();
-        Some((whole, (1..=self.groups).map(|i| c.get(i).map(|m| m.range())).collect()))
+        let mut c = self.re.create_captures();
+        self.re.search_captures(&Self::input(s, start, here), &mut c);
+        let whole = c.get_match()?.range();
+        Some((whole, (1..=self.groups).map(|i| c.get_group(i).map(|m| m.range())).collect()))
     }
 }
 
