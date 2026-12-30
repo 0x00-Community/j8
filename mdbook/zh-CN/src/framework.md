@@ -116,8 +116,8 @@ JIT 机器码不在自己的帧里跑闭包：它在检查点去优化，由解�
 
 ## 堆上限
 
-`EventLoop::set_heap_limit(Some(bytes), callback)` 限制 GC 堆持有的字节（paragc 的 `Heap::used`：块加大对象）。isolate 在 paragc 里设上限，paragc
-只在取块或取大对象时检查；越过上限的第一次调钩子，事件循环的钩子排一个中断。中断在 JS 线程上由 `Scope::check_heap_limit` 向
+`EventLoop::set_heap_limit(Some(bytes), callback)` 限制 GC 堆持有的字节（paragc 的 `Heap::effective`：对象占的字节，还没回收的
+垃圾也算，对象之间的空隙不算）。isolate 让 paragc 按 128 KiB 一级盯着；第一次越过上限时调钩子，事件循环的钩子排一个中断。中断在 JS 线程上由 `Scope::check_heap_limit` 向
 `callback(current, initial)` 要新上限（形状照 V8 的接近上限回调，但在越过上限之后才调）：低于它就继续跑，否则中止 JS；V8 此时是内存耗尽崩溃。
 没有 JS 在跑时处理到的中断什么都不做。每个安全点上，堆从上次完整回收以来长了上限的一半，就先做一次完整回收，再重新设上限：之前任务留下的垃圾
 不算数，存活数据一直很大的页面也不会每轮都整堆回收。缓冲区和 WebAssembly 内存的字节也计入

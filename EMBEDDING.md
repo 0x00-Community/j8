@@ -496,11 +496,12 @@ one by `scope.stop.is_terminating()`. The same limits charge the store's memorie
 ### 5.8 A heap limit
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` (or `Runtime::set_heap_limit`) limits the bytes the GC heap holds
-(paragc's `Heap::used`: its blocks plus its large objects; `heap_used()` reports it). `callback` is
+(paragc's `Heap::effective`: what its objects take, garbage not yet collected included, free space between them not;
+`heap_used()` reports it). It is watched in steps of 128 KiB. `callback` is
 `Box<dyn FnMut(current, initial) -> new_limit>`, the shape of V8's near-heap-limit callback, but it runs once the heap has
 gone past the limit, not before:
 
-- The block or large object taken past the limit interrupts the running JS (5.7). On the JS thread the callback returns
+- The first step past the limit interrupts the running JS (5.7). On the JS thread the callback returns
   the new limit: JS goes on under it, and is terminated with `Error::Terminated` over it (also without a callback). V8
   instead crashes with out of memory when the callback does not raise the limit; j8 stops the JS and keeps the process.
   This reaches an allocating loop in a module body or a promise callback, which never reach a safe point.

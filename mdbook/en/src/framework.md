@@ -126,9 +126,9 @@ set byte already takes.
 
 ## Heap limit
 
-`EventLoop::set_heap_limit(Some(bytes), callback)` limits the bytes the GC heap holds (paragc's `Heap::used`: blocks plus
-large objects). The isolate arms the limit in paragc, which checks it only when it takes a block or makes a large object;
-the first one past the limit calls the hook, and the event loop's hook queues an interrupt. On the JS thread
+`EventLoop::set_heap_limit(Some(bytes), callback)` limits the bytes the GC heap holds (paragc's `Heap::effective`: what
+its objects take, garbage not yet collected included, free space between them not). The isolate has paragc watch it in
+steps of 128 KiB; the first one past the limit calls the hook, and the event loop's hook queues an interrupt. On the JS thread
 `Scope::check_heap_limit` asks `callback(current, initial)` for the new limit (the shape of V8's near-heap-limit callback,
 but called after the limit is passed): JS goes on under it and is terminated over it, where V8 would crash out of
 memory. An interrupt served while no JS runs does nothing. At each safe point the isolate runs a full collection once the
