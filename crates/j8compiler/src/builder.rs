@@ -157,7 +157,13 @@ pub struct JumpTable {
     constant: usize,
     pub size: u32,
     pub case_base: i32,
-    switch_at: usize,
+    switch_at: Option<usize>,
+}
+
+impl JumpTable {
+    pub fn ends_before(&self, case: i32) -> bool {
+        case >= self.case_base && case.abs_diff(self.case_base) >= self.size
+    }
 }
 
 pub struct Builder {
@@ -762,7 +768,7 @@ impl Builder {
 
     pub fn jump_table(&mut self, size: u32, case_base: i32) -> JumpTable {
         let constant = self.constants.allocate(Constant::Reserved, size as usize);
-        JumpTable { constant, size, case_base, switch_at: 0 }
+        JumpTable { constant, size, case_base, switch_at: None }
     }
 
     pub fn switch_on_smi(&mut self, table: &mut JumpTable) {
@@ -770,7 +776,7 @@ impl Builder {
             return;
         }
         let at = self.out(Bytecode::SwitchOnSmiNoFeedback, &[table.constant as OperandValue, table.size.into(), table.case_base.into()]);
-        table.switch_at = at + usize::from(self.enc.code[at] != Bytecode::SwitchOnSmiNoFeedback as u8);
+        table.switch_at = Some(at + usize::from(self.enc.code[at] != Bytecode::SwitchOnSmiNoFeedback as u8));
     }
 
     pub fn switch_on_generator_state(&mut self, generator: Register, table: &mut JumpTable) {
@@ -778,15 +784,17 @@ impl Builder {
             return;
         }
         let at = self.out(Bytecode::SwitchOnGeneratorState, &[i32::from(generator).into(), table.constant as OperandValue, table.size.into()]);
-        table.switch_at = at + usize::from(self.enc.code[at] != Bytecode::SwitchOnGeneratorState as u8);
+        table.switch_at = Some(at + usize::from(self.enc.code[at] != Bytecode::SwitchOnGeneratorState as u8));
     }
 
+    /// Where the switch goes for `case`. A switch in code that nothing reaches was not written: it goes nowhere.
     pub fn bind_case(&mut self, table: &JumpTable, case: i32) {
+        let Some(switch_at) = table.switch_at else { return };
         self.dead = false;
         self.boolean = false;
         self.stored = None;
         let i = usize::try_from(case - table.case_base).expect("case in range");
-        self.constants.set(table.constant + i, Constant::Offset(u32::try_from(self.offset() - table.switch_at).unwrap_or(u32::MAX)));
+        self.constants.set(table.constant + i, Constant::Offset(u32::try_from(self.offset() - switch_at).unwrap_or(u32::MAX)));
     }
 
     pub fn call_property(&mut self, callable: Register, args: RegisterList) {

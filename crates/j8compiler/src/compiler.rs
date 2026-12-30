@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use j8framework::{CodeKind, CompareOp, Error, HiddenSurrogates, ImportEntry, ImportName, ModuleInfo, ModuleRequest, Source};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingIdentifier, BindingPattern, BlockStatement, CatchClause, Class, ClassElement, Directive, Expression, ForInStatement, ForOfStatement, ForStatementInit, ForStatementLeft, FormalParameters,
-    Function as AstFunction, MethodDefinition, MethodDefinitionKind, Program, PropertyKey, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind,
+    Function as AstFunction, MethodDefinition, MethodDefinitionKind, Program, PropertyKey, Statement, SwitchStatement, TryStatement, UnaryOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
@@ -3610,6 +3610,15 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
+    /// Compares the discriminant in `d` with `test`.
+    fn case_test(&mut self, test: &'a Expression<'a>, d: Register) -> Result<Label, Error> {
+        self.expr(test)?;
+        self.b().compare(CompareOp::StrictEq, d);
+        let mut l = Label::default();
+        self.b().jump(Bytecode::JumpIfTrue, &mut l);
+        Ok(l)
+    }
+
     fn switch(&mut self, sw: &'a SwitchStatement<'a>) -> Result<(), Error> {
         let label = self.take_label();
         self.expr(&sw.discriminant)?;
@@ -3617,16 +3626,43 @@ impl<'a> Compiler<'a, '_> {
         self.b().star(d);
         self.scoped(&Decls::block(sw.cases.iter().map(|c| c.consequent.as_slice())), |c| {
             c.levels.last_mut().expect("the switch scope").switch = true;
-            let mut entries: Vec<Option<Label>> = Vec::with_capacity(sw.cases.len());
-            for case in &sw.cases {
-                if let Some(t) = &case.test {
-                    c.expr(t)?;
-                    c.b().compare(CompareOp::StrictEq, d);
-                    let mut l = Label::default();
-                    c.b().jump(Bytecode::JumpIfTrue, &mut l);
-                    entries.push(Some(l));
-                } else {
-                    entries.push(None);
+            let mut entries: Vec<CaseEntry> = Vec::with_capacity(sw.cases.len());
+            let mut tables: Vec<JumpTable> = Vec::new();
+            let mut rest = sw.cases.iter().peekable();
+            while let Some(case) = rest.peek() {
+                let Some(test) = &case.test else {
+                    entries.push(CaseEntry::Default);
+                    rest.next();
+                    continue;
+                };
+                if smi_case(test).is_none() {
+                    entries.push(CaseEntry::Label(c.case_test(test, d)?));
+                    rest.next();
+                    continue;
+                }
+                let start = entries.len();
+                let mut values = BTreeSet::new();
+                while let Some(case) = rest.next_if(|case| case.test.as_ref().is_none_or(|t| smi_case(t).is_some())) {
+                    match case.test.as_ref().and_then(smi_case) {
+                        Some(v) if values.insert(v) => entries.push(CaseEntry::Table(0, v)),
+                        Some(_) => entries.push(CaseEntry::Label(Label::default())),
+                        None => entries.push(CaseEntry::Default),
+                    }
+                }
+                let first = tables.len();
+                for group in dense(&values.into_iter().collect::<Vec<_>>()) {
+                    c.b().ldar(d);
+                    let mut table = c.b().jump_table(group.end().abs_diff(*group.start()) + 1, *group.start());
+                    c.b().switch_on_smi(&mut table);
+                    tables.push(table);
+                }
+                for (entry, case) in entries.iter_mut().zip(&sw.cases).skip(start) {
+                    let (CaseEntry::Table(at, v), Some(test)) = (&mut *entry, &case.test) else { continue };
+                    let i = first + tables[first..].partition_point(|t| t.ends_before(*v));
+                    match tables.get(i) {
+                        Some(t) if t.case_base <= *v => *at = i,
+                        _ => *entry = CaseEntry::Label(c.case_test(test, d)?),
+                    }
                 }
             }
             let mut fallback = Label::default();
@@ -3635,8 +3671,9 @@ impl<'a> Compiler<'a, '_> {
             let mut has_default = false;
             for (case, entry) in sw.cases.iter().zip(entries) {
                 match entry {
-                    Some(mut l) => c.b().bind(&mut l),
-                    None => {
+                    CaseEntry::Label(mut l) => c.b().bind(&mut l),
+                    CaseEntry::Table(at, v) => c.b().bind_case(&tables[at], v),
+                    CaseEntry::Default => {
                         has_default = true;
                         c.b().bind(&mut fallback);
                     }
@@ -3652,4 +3689,46 @@ impl<'a> Compiler<'a, '_> {
         self.release(d);
         Ok(())
     }
+}
+
+/// How the switch gets to a case.
+enum CaseEntry {
+    Label(Label),
+    /// The number of the jump table, and the value of the case in it.
+    Table(usize, i32),
+    Default,
+}
+
+/// The value of a case that is written as an integer.
+fn smi_case(test: &Expression<'_>) -> Option<i32> {
+    let x = match test {
+        Expression::NumericLiteral(n) => n.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => match &u.argument {
+            Expression::NumericLiteral(n) => -n.value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "checked by converting back")]
+    let i = x as i32;
+    (f64::from(i) == x).then_some(i)
+}
+
+/// The groups of the sorted `values` that a jump table is worth it for: enough of them, and at most twice as many gaps.
+fn dense(values: &[i32]) -> Vec<core::ops::RangeInclusive<i32>> {
+    const FEWEST: usize = 4;
+    const SPREAD: usize = 3;
+    let mut groups = Vec::new();
+    let mut from = 0;
+    while from < values.len() {
+        let mut to = from + 1;
+        while to < values.len() && values[to].abs_diff(values[from]) as usize / SPREAD < to - from + 1 {
+            to += 1;
+        }
+        if to - from >= FEWEST {
+            groups.push(values[from]..=values[to - 1]);
+        }
+        from = to;
+    }
+    groups
 }
