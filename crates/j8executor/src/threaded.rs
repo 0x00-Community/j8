@@ -508,10 +508,27 @@ fn set_named_more<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, 
 #[allow(clippy::cast_possible_truncation, reason = "a register index fits in isize")]
 fn get_keyed_number<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Step<'scope> {
     let o = unsafe { &*pc }.operands();
+    if let (Some(ob), Some(i)) = (reg!(cx, regs, o[0]).as_object(), Executor::index(acc))
+        && let Some(x) = Scope::typed_number(ob, i)
+    {
+        next!(cx, step!(pc), regs, Value::Number(x))
+    }
     if let Some(i) = acc.as_number()
         && let Some(v) = cx.a.element_at(reg!(cx, regs, o[0]), i)
     {
         next!(cx, step!(pc), regs, v)
+    }
+    fall!(cx, pc, regs, acc)
+}
+
+#[inline(never)]
+#[allow(clippy::cast_possible_truncation, reason = "a register index fits in isize")]
+fn set_keyed_number<'scope>(cx: &mut Cx<'_, 'scope, '_, '_, '_>, pc: *const Insn, regs: *mut Value<'scope>, acc: Value<'scope>) -> Step<'scope> {
+    let o = unsafe { &*pc }.operands();
+    if let (Some(ob), Some(i), Some(x)) = (reg!(cx, regs, o[0]).as_object(), Executor::index(reg!(cx, regs, o[1])), acc.as_number())
+        && cx.a.set_typed_number(ob, i, x)
+    {
+        next!(cx, step!(pc), regs, acc)
     }
     fall!(cx, pc, regs, acc)
 }
@@ -802,7 +819,7 @@ handlers! {
         {
             next!(cx, step!(pc), regs, acc)
         }
-        fall!(cx, pc, regs, acc)
+        pass!(set_keyed_number, cx, pc, regs, acc)
     }
     mod_(cx, pc, regs, acc, o) {
         let (Some(x), Some(y)) = (reg!(cx, regs, o[0]).as_number(), acc.as_number()) else { fall!(cx, pc, regs, acc) };

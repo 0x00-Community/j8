@@ -20,6 +20,12 @@ pub enum Element {
 }
 
 fn modulo(x: f64, bits: u32) -> u64 {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if x.abs() < EXACT {
+        #[expect(clippy::cast_possible_truncation, reason = "checked to be in range; toward zero, as the specification has it")]
+        let n = x as i64;
+        return n.cast_unsigned() & ((1 << bits) - 1);
+    }
     if !x.is_finite() {
         return 0;
     }
@@ -142,6 +148,51 @@ impl ElementKind {
         n
     }
 
+    /// The number at `i` in elements of this kind
+    #[inline]
+    fn number_in(self, bytes: &[u8], i: usize) -> Option<f64> {
+        #[inline]
+        fn at<const N: usize>(bytes: &[u8], i: usize) -> Option<[u8; N]> {
+            bytes.get(i.checked_mul(N)?..)?.first_chunk().copied()
+        }
+        Some(match self {
+            Self::Int8 => f64::from(i8::from_le_bytes(at(bytes, i)?)),
+            Self::Uint8 | Self::Uint8Clamped => f64::from(*bytes.get(i)?),
+            Self::Int16 => f64::from(i16::from_le_bytes(at(bytes, i)?)),
+            Self::Uint16 => f64::from(u16::from_le_bytes(at(bytes, i)?)),
+            Self::Int32 => f64::from(i32::from_le_bytes(at(bytes, i)?)),
+            Self::Uint32 => f64::from(u32::from_le_bytes(at(bytes, i)?)),
+            Self::Float16 => f16_to_f64(u16::from_le_bytes(at(bytes, i)?)),
+            Self::Float32 => f64::from(f32::from_le_bytes(at(bytes, i)?)),
+            Self::Float64 => f64::from_le_bytes(at(bytes, i)?),
+            Self::BigInt64 | Self::BigUint64 => return None,
+        })
+    }
+
+    /// Writes the number `x` at `i` in elements of this kind; whether it did
+    #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "already reduced modulo, and Float32 is meant to round")]
+    fn put_number(self, bytes: &mut [u8], i: usize, x: f64) -> bool {
+        #[inline]
+        fn put<const N: usize>(bytes: &mut [u8], i: usize, e: [u8; N]) -> bool {
+            let to = i.checked_mul(N).and_then(|at| bytes.get_mut(at..)).and_then(<[u8]>::first_chunk_mut);
+            to.is_some_and(|to| {
+                *to = e;
+                true
+            })
+        }
+        match self {
+            Self::Int8 | Self::Uint8 => put(bytes, i, [modulo(x, 8) as u8]),
+            Self::Uint8Clamped => put(bytes, i, [clamp_u8(x)]),
+            Self::Int16 | Self::Uint16 => put(bytes, i, (modulo(x, 16) as u16).to_le_bytes()),
+            Self::Int32 | Self::Uint32 => put(bytes, i, (modulo(x, 32) as u32).to_le_bytes()),
+            Self::Float16 => put(bytes, i, f64_to_f16(x).to_le_bytes()),
+            Self::Float32 => put(bytes, i, (x as f32).to_le_bytes()),
+            Self::Float64 => put(bytes, i, x.to_le_bytes()),
+            Self::BigInt64 | Self::BigUint64 => false,
+        }
+    }
+
     pub fn decode(self, b: &[u8]) -> Element {
         let arr = |n: usize| {
             let mut x = [0u8; 8];
@@ -236,6 +287,35 @@ impl<'scope> Scope<'scope, '_> {
             Element::Number(x) => x.into(),
             Element::BigInt(b) => self.bigint(b),
         }
+    }
+
+    /// The number at `i` of a typed array of numbers; `None` where the general way has to say what there is
+    #[inline]
+    pub fn typed_number(o: JsObject<'scope>, i: usize) -> Option<f64> {
+        let state = o.state()?;
+        let ObjectKind::TypedArray(k, view) = &state.kind else { return None };
+        let buffer = view.buffer.state()?;
+        let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
+        let bytes: &[u8] = b.bytes()?;
+        if i >= Self::length_in(view, k.size(), bytes.len())? {
+            return None;
+        }
+        k.number_in(bytes.get(view.offset..)?, i)
+    }
+
+    /// Writes the number `x` at `i` of a typed array of numbers; whether it did
+    #[inline]
+    pub fn set_typed_number(&self, o: JsObject<'scope>, i: usize, x: f64) -> bool {
+        let Some(state) = o.state() else { return false };
+        let ObjectKind::TypedArray(k, view) = state.kind else { return false };
+        let mut buffer = view.buffer.borrow_mut(self.mc);
+        let ObjectKind::ArrayBuffer(b) = &mut buffer.kind else { return false };
+        let Some(bytes) = b.bytes_mut() else { return false };
+        let bytes: &mut [u8] = bytes;
+        if Self::length_in(&view, k.size(), bytes.len()).is_none_or(|len| i >= len) {
+            return false;
+        }
+        bytes.get_mut(view.offset..).is_some_and(|bytes| k.put_number(bytes, i, x))
     }
 
     pub fn typed_get(&self, o: JsObject<'scope>, i: f64) -> Option<Value<'scope>> {

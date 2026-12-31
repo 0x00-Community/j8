@@ -564,6 +564,11 @@ fn switches_over_integers() {
 }
 
 #[test]
+fn elements_of_typed_arrays_and_rounding() {
+    as_in_v8(include_str!("elements.js"), include_str!("elements.expected"));
+}
+
+#[test]
 fn random_programs() {
     as_in_v8(include_str!("programs.js"), include_str!("programs.expected"));
 }

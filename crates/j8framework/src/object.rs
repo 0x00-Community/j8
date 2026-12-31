@@ -1563,6 +1563,12 @@ impl<'scope> Object<'scope> {
         Some(r)
     }
 
+    /// Its state, where it has one of its own
+    #[inline]
+    pub(crate) fn state(&self) -> Option<crate::CellRef<'_, ObjectState<'scope>>> {
+        self.data.has_value().then(|| self.data.borrow())
+    }
+
     fn state_ref(&self) -> StateRef<'_, 'scope> {
         if self.data.has_value() { StateRef::Cell(self.data.borrow()) } else { StateRef::Unit(core::mem::ManuallyDrop::new(Class::unit_state(self.class(), self.fast()))) }
     }
