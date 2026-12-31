@@ -533,6 +533,12 @@ fn intl_host_locale_and_time_zone() {
     check(&Host { inner: DefaultPlatform::default(), locale: "de-DE", time_zone: "Asia/Shanghai" }, INTL_HOST);
 }
 
+/// What people and programs write, `toLocaleString` among them, not only ISO dates.
+#[test]
+fn dates_are_read_from_many_texts() {
+    as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
+}
+
 /// Evaluates `J8_EVAL` and prints the completion: `J8_EVAL='1+1' cargo test --test semantics eval -- --ignored --nocapture`
 /// (with `J8_JIT=64`, through the JIT).
 #[test]
