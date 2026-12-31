@@ -462,6 +462,10 @@ impl Jit {
     }
 
     pub(crate) fn native_hot(&self, exe: &j8executor::Executor, a: &mut Scope<'_, '_>, f: FuncId) {
+        // Its first call makes its bytecode
+        if exe.jit_function(f).is_empty() {
+            return;
+        }
         {
             let mut st = self.st.borrow_mut();
             if st.entries.get(f).is_some() || st.is_full(a) {

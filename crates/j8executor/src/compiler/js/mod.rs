@@ -18,7 +18,8 @@ mod names;
 mod pattern;
 mod stmt;
 
-use std::collections::{HashMap, HashSet};
+use alloc::sync::Arc;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Unit, VariableMode, VariableRole};
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
@@ -34,6 +35,7 @@ use crate::compiler::emit::{Emitter, JumpTable, Label, Overflow, Reg};
 use crate::compiler::eval::EvalCaller;
 use crate::compiler::flavor::Flavor;
 use crate::compiler::layout::{Layout, ModuleName};
+use crate::compiler::lazy::{Deferred, Outside, Program};
 use crate::compiler::names::{Named, Names};
 use crate::compiler::nesting::Nesting;
 use crate::compiler::redeclare::Redeclarations;
@@ -72,19 +74,19 @@ const RESUME_THROW: i32 = 2;
 
 /// Where a declared name lives.
 #[derive(Clone, Copy)]
-enum Binding {
+pub(super) enum Binding {
     Reg(Reg),
     Context(u32),
     Import(i32),
 }
 
-struct Bound<'a> {
-    name: &'a str,
-    binding: Binding,
-    constant: bool,
+pub(super) struct Bound<'a> {
+    pub name: &'a str,
+    pub binding: Binding,
+    pub constant: bool,
     /// The source position from which the binding is initialized: reads before it check for the hole.
-    ready: Option<u32>,
-    self_name: bool,
+    pub ready: Option<u32>,
+    pub self_name: bool,
 }
 
 impl<'a> Named<'a> for Bound<'a> {
@@ -94,28 +96,30 @@ impl<'a> Named<'a> for Bound<'a> {
 }
 
 /// One scope.
-struct Level<'a> {
+pub(super) struct Level<'a> {
     /// The frame it belongs to; `usize::MAX` for the module scope, which is the module function's own context.
     func: usize,
-    names: Names<'a, Bound<'a>>,
+    pub names: Names<'a, Bound<'a>>,
     /// The register holding the scope's context, when it has one.
-    context: Option<Reg>,
+    pub context: Option<Reg>,
     /// The pool index of its `ScopeInfo`, when it has a context.
     scope: Option<u16>,
     /// Names not found here are looked up dynamically (`with`, sloppy direct eval).
-    dynamic: bool,
+    pub dynamic: bool,
     mark: u32,
     /// A `switch` scope: every read checks the hole, the cases may run in any order.
     switch: bool,
     locals: usize,
+    /// It and the scopes around it, for the functions put off, once there is one.
+    pub saved: Option<Arc<Outside>>,
 }
 
 #[derive(Clone, Copy)]
-struct Resolved<'a> {
-    place: Place<'a>,
-    constant: bool,
+pub(super) struct Resolved<'a> {
+    pub place: Place<'a>,
+    pub constant: bool,
     /// `(ready, always)`: reads before `ready`, or every read when `always`, check for the hole.
-    tdz: Option<(u32, bool)>,
+    pub tdz: Option<(u32, bool)>,
 }
 
 impl Resolved<'_> {
@@ -128,7 +132,7 @@ impl Resolved<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum Place<'a> {
+pub(super) enum Place<'a> {
     Reg(Reg),
     /// Slot `slot` of the context `depth` hops out from the innermost one.
     Context {
@@ -255,48 +259,61 @@ impl Frame<'_> {
         }
     }
 
-    fn finish(self, source: Option<Span>) -> Result<Function, Overflow> {
+    fn finish(self, source: Option<Span>, origin: u32) -> Result<Function, Overflow> {
+        let mut code = self.e.finish()?;
+        code.positions.iter_mut().for_each(|p| p.source = p.source.wrapping_add(origin));
         Ok(Function {
             name: self.name,
             kind: self.flavor.v8_kind(self.default_constructor),
             strict: self.strict,
             length: self.length,
             scope: self.scope,
-            source: source.map(|s| s.start..s.end),
-            code: self.e.finish()?,
+            source: source.map(|s| origin.wrapping_add(s.start)..origin.wrapping_add(s.end)),
+            code,
         })
     }
 }
 
 pub(crate) struct Compiler<'a, 's> {
-    src: &'s Source<'s>,
+    pub(super) src: &'s Source<'s>,
     alloc: &'a Allocator,
     used: HashSet<Key>,
     class_depth: u32,
     captured: HashSet<Key>,
-    unit: Vec<Function>,
+    pub(super) unit: Vec<Function>,
     frames: Vec<Frame<'a>>,
-    levels: Vec<Level<'a>>,
+    pub(super) levels: Vec<Level<'a>>,
     /// The nullish exits of the optional chains being compiled.
     chains: Vec<Label>,
     eval_fns: HashSet<u32>,
     split: HashSet<u32>,
-    eval_this: HashSet<Key>,
+    pub(super) eval_this: HashSet<Key>,
     suspends: HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
     completion_reset: HashSet<u32>,
     /// The symbols assigned in exactly one place.
     written_once: HashSet<oxc_syntax::symbol::SymbolId>,
     for_init_text: Option<&'a str>,
-    classes: Vec<ClassInfo<'a>>,
+    pub(super) classes: Vec<ClassInfo<'a>>,
     next_home: Option<&'static str>,
     next_source: Option<Span>,
-    hidden: bool,
+    pub(super) hidden: bool,
     debug: DebugInfo,
     /// Every branch goes through `jl`: set when a function's branches outgrew 16 bits.
     long: bool,
     /// A function's branches outgrew 16 bits: compile the unit again in long mode.
-    overflow: bool,
+    pub(super) overflow: bool,
+    /// Functions may be put off (`Compiler::defer`), those that are go to `later`.
+    pub(super) lazy: bool,
+    pub(super) later: Vec<Arc<Deferred>>,
+    /// Where the text begins in that of the script.
+    pub(super) origin: u32,
+    pub(super) module: bool,
+    /// The scopes around the function that was put off, and whether they are strict.
+    pub(super) around: Option<Arc<Outside>>,
+    pub(super) around_strict: bool,
+    /// Where the function begins that is called where it is written.
+    pub(super) called_here: Option<u32>,
 }
 
 /// Placeholder for a function whose code is still being compiled.
@@ -305,7 +322,7 @@ fn pending() -> Function {
 }
 
 impl<'a, 's> Compiler<'a, 's> {
-    fn new(src: &'s Source<'s>, alloc: &'a Allocator, r: Resolver<'a>, hidden: bool, debug: DebugInfo, long: bool) -> Self {
+    pub(super) fn new(src: &'s Source<'s>, alloc: &'a Allocator, r: Resolver<'a>, hidden: bool, debug: DebugInfo, long: bool) -> Self {
         let Resolver { captured, used, eval_fns, eval_this, split, suspends, written_once, .. } = r;
         Self {
             src,
@@ -321,8 +338,8 @@ impl<'a, 's> Compiler<'a, 's> {
             eval_this,
             split,
             suspends,
-            completion_assign: HashSet::new(),
-            completion_reset: HashSet::new(),
+            completion_assign: HashSet::default(),
+            completion_reset: HashSet::default(),
             written_once,
             for_init_text: None,
             classes: Vec::new(),
@@ -332,13 +349,20 @@ impl<'a, 's> Compiler<'a, 's> {
             debug,
             long,
             overflow: false,
+            lazy: false,
+            later: Vec::new(),
+            origin: 0,
+            module: false,
+            around: None,
+            around_strict: false,
+            called_here: None,
         }
     }
 }
 
 impl Compile for Unit {
     fn compile(src: &Source<'_>, kind: CodeKind, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_script(src, kind, None, false, debug, EvalCaller::default())
+        Compiler::compile_script(src, kind, None, false, debug, EvalCaller::default(), false).map(|c| c.unit)
     }
 
     fn compile_direct(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
@@ -346,17 +370,17 @@ impl Compile for Unit {
     }
 
     fn compile_eval(src: &Source<'_>, kind: CodeKind, hidden: bool, debug: DebugInfo) -> Result<Self, Error> {
-        Compiler::compile_script(src, kind, None, hidden, debug, EvalCaller::default())
+        Compiler::compile_script(src, kind, None, hidden, debug, EvalCaller::default(), false).map(|c| c.unit)
     }
 
     fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Self, ModuleInfo), Error> {
-        Compiler::compile_module(src, debug)
+        Compiler::compile_module(src, debug, false).map(|(c, info)| (c.unit, info))
     }
 }
 
 /// A direct eval: `parameters` are the caller's parameter bindings a sloppy eval shares, `caller` what it may refer to.
 pub fn compile_direct_unit(src: &Source<'_>, strict: bool, hidden: bool, debug: DebugInfo, parameters: &[ContextVariable], caller: EvalCaller) -> Result<Unit, Error> {
-    Compiler::compile_script(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller)
+    Compiler::compile_script(src, if strict { CodeKind::StrictEval } else { CodeKind::Eval }, Some(parameters), hidden, debug, caller, false).map(|c| c.unit)
 }
 
 /// Code that nests no deeper is compiled on the stack of the caller.
@@ -375,21 +399,28 @@ const STACK_BASE: usize = 1 << 20;
 
 impl Compiler<'_, '_> {
     /// A script, or the code of an indirect / direct eval.
-    pub(crate) fn compile_script(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller) -> Result<Unit, Error> {
-        Self::with_stack_for(src, || {
-            let mut long = false;
-            loop {
-                match Self::script_once(src, kind, direct_parameters, hidden, debug, caller, long)? {
-                    Some(unit) => return Ok(unit),
-                    None if !long => long = true,
-                    None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
-                }
-            }
-        })
+    pub(crate) fn compile_script(
+        src: &Source<'_>,
+        kind: CodeKind,
+        direct_parameters: Option<&[ContextVariable]>,
+        hidden: bool,
+        debug: DebugInfo,
+        caller: EvalCaller,
+        lazy: bool,
+    ) -> Result<Program, Error> {
+        Self::with_stack_for(src, || Self::short_or_long(src, |long| Self::script_once(src, kind, direct_parameters, hidden, debug, caller, lazy, long)))
+    }
+
+    /// What `compile` makes with short branches, or with long ones when a function outgrew the short.
+    pub(super) fn short_or_long<R>(src: &Source<'_>, compile: impl Fn(bool) -> Result<Option<R>, Error>) -> Result<R, Error> {
+        match compile(false)? {
+            Some(done) => Ok(done),
+            None => compile(true)?.ok_or_else(|| src.unsupported(0, "a function whose branches outgrow 32 bits")),
+        }
     }
 
     /// Runs `compile` with the native stack the nesting of `src` may take: here when it is little, else on a thread of its own.
-    fn with_stack_for<R: Send>(src: &Source<'_>, compile: impl FnOnce() -> Result<R, Error> + Send) -> Result<R, Error> {
+    pub(super) fn with_stack_for<R: Send>(src: &Source<'_>, compile: impl FnOnce() -> Result<R, Error> + Send) -> Result<R, Error> {
         let levels = match Nesting::of(src.text) {
             Nesting::Known(n) | Nesting::Loose(n) if n <= LEVELS_HERE => return compile(),
             Nesting::Known(n) if n <= MAX_LEVELS => n,
@@ -403,7 +434,16 @@ impl Compiler<'_, '_> {
         })
     }
 
-    fn script_once(src: &Source<'_>, kind: CodeKind, direct_parameters: Option<&[ContextVariable]>, hidden: bool, debug: DebugInfo, caller: EvalCaller, long: bool) -> Result<Option<Unit>, Error> {
+    fn script_once(
+        src: &Source<'_>,
+        kind: CodeKind,
+        direct_parameters: Option<&[ContextVariable]>,
+        hidden: bool,
+        debug: DebugInfo,
+        caller: EvalCaller,
+        lazy: bool,
+        long: bool,
+    ) -> Result<Option<Program>, Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::script()).with_options(options).parse();
@@ -422,32 +462,24 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
-        let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
+        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, local.as_ref(), strict, eval_scopes, None);
         r.written_once = Self::written_once(scoping);
         let mut c = Compiler::new(src, &allocator, r, hidden, debug, long);
+        c.lazy = lazy && debug == DebugInfo::Omit;
         c.script(program, local.as_ref(), strict, direct_parameters, caller)?;
-        Ok((!c.overflow).then_some(Unit { functions: c.unit }))
+        Ok((!c.overflow).then(|| c.compiled()))
     }
 
     /// The symbols with exactly one write reference.
-    fn written_once(scoping: &oxc_semantic::Scoping) -> HashSet<oxc_syntax::symbol::SymbolId> {
+    pub(super) fn written_once(scoping: &oxc_semantic::Scoping) -> HashSet<oxc_syntax::symbol::SymbolId> {
         scoping.symbol_ids().filter(|&id| scoping.get_resolved_references(id).filter(|r| r.is_write()).count() == 1).collect()
     }
 
-    pub(crate) fn compile_module(src: &Source<'_>, debug: DebugInfo) -> Result<(Unit, ModuleInfo), Error> {
-        Self::with_stack_for(src, || {
-            let mut long = false;
-            loop {
-                match Self::module_once(src, debug, long)? {
-                    Some(done) => return Ok(done),
-                    None if !long => long = true,
-                    None => return Err(src.unsupported(0, "a function whose branches outgrow 32 bits")),
-                }
-            }
-        })
+    pub(crate) fn compile_module(src: &Source<'_>, debug: DebugInfo, lazy: bool) -> Result<(Program, ModuleInfo), Error> {
+        Self::with_stack_for(src, || Self::short_or_long(src, |long| Self::module_once(src, debug, lazy, long)))
     }
 
-    fn module_once(src: &Source<'_>, debug: DebugInfo, long: bool) -> Result<Option<(Unit, ModuleInfo)>, Error> {
+    fn module_once(src: &Source<'_>, debug: DebugInfo, lazy: bool, long: bool) -> Result<Option<(Program, ModuleInfo)>, Error> {
         let allocator = Allocator::default();
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let ret = Parser::new(&allocator, src.text, SourceType::mjs()).with_options(options).parse();
@@ -464,10 +496,11 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Layout::of(program);
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let mut r = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
+        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, None, true, eval_scopes, Some(&[order]));
         r.written_once = Self::written_once(scoping);
         let suspend_count = r.suspend_count;
         let mut c = Compiler::new(src, &allocator, r, false, debug, long);
+        (c.lazy, c.module) = (lazy && debug == DebugInfo::Omit, true);
         let bound = names
             .iter()
             .map(|&(name, n)| match n {
@@ -477,7 +510,7 @@ impl Compiler<'_, '_> {
                 ModuleName::Import(i) => Bound { name, binding: Binding::Import(-1 - i32::from(i)), constant: true, ready: None, self_name: false },
             })
             .collect();
-        c.levels.push(Level { func: usize::MAX, names: bound, context: None, scope: None, dynamic: false, mark: 0, switch: false, locals: usize::MAX });
+        c.levels.push(Level { func: usize::MAX, names: bound, context: None, scope: None, dynamic: false, mark: 0, switch: false, locals: usize::MAX, saved: None });
         // Keep names in slot order so direct eval can resolve the same bindings as module code.
         let variables = names
             .iter()
@@ -497,7 +530,7 @@ impl Compiler<'_, '_> {
             .collect();
         let scope = ScopeInfo { scope_type: Some(ScopeType::ModuleScope), variables, has_extension: false };
         c.module_body(program, suspend_count, scope)?;
-        Ok((!c.overflow).then_some((Unit { functions: c.unit }, ModuleInfo { top_level_await: suspend_count > 0, ..info })))
+        Ok((!c.overflow).then(|| (c.compiled(), ModuleInfo { top_level_await: suspend_count > 0, ..info })))
     }
 }
 
@@ -524,7 +557,7 @@ impl<'a> Compiler<'a, '_> {
     fn close_function(&mut self, source: Option<Span>) -> Result<u32, Error> {
         let f = self.frames.pop().expect("the function's frame");
         let index = f.index;
-        match f.finish(source) {
+        match f.finish(source, self.origin) {
             Ok(function) => self.unit[index] = function,
             Err(Overflow::Branches) => self.overflow = true,
             Err(Overflow::Limits) => return Err(self.unsupported(source.unwrap_or_default(), "a function with more than 65536 registers or constants")),
@@ -532,12 +565,16 @@ impl<'a> Compiler<'a, '_> {
         Ok(u32::try_from(index).expect("fewer than 2^32 functions"))
     }
 
-    fn strict_here(&self) -> bool {
+    pub(super) fn compiled(self) -> Program {
+        Program { unit: Unit { functions: self.unit }, later: self.later }
+    }
+
+    pub(super) fn strict_here(&self) -> bool {
         self.strict() || self.class_depth > 0
     }
 
     fn strict(&self) -> bool {
-        self.frames.last().is_some_and(|f| f.strict)
+        self.frames.last().map_or(self.around_strict, |f| f.strict)
     }
 
     fn eval_caller(&self) -> EvalCaller {
@@ -783,7 +820,7 @@ mod tests {
 
     fn compile(text: &str) -> Unit {
         let src = Source { text, file: "test.js" };
-        Compiler::compile_script(&src, CodeKind::Script, None, false, DebugInfo::Omit, EvalCaller::default()).expect("compiles")
+        Compiler::compile_script(&src, CodeKind::Script, None, false, DebugInfo::Omit, EvalCaller::default(), false).expect("compiles").unit
     }
 
     fn listing(unit: &Unit, f: usize) -> String {
@@ -861,10 +898,10 @@ mod tests {
                 continue;
             }
             let src = Source { text: &text, file: "t.js" };
-            let new = std::panic::catch_unwind(|| Compiler::compile_script(&src, CodeKind::Script, None, false, DebugInfo::Omit, EvalCaller::default()));
+            let new = std::panic::catch_unwind(|| Compiler::compile_script(&src, CodeKind::Script, None, false, DebugInfo::Omit, EvalCaller::default(), false));
             match new {
                 Err(_) => panics.push(p.clone()),
-                Ok(Ok(unit)) => bad += unit.functions.iter().flat_map(|f| f.code.insns.iter()).filter(|w| w.check().is_err()).count(),
+                Ok(Ok(unit)) => bad += unit.unit.functions.iter().flat_map(|f| f.code.insns.iter()).filter(|w| w.check().is_err()).count(),
                 Ok(Err(_)) => {}
             }
         }

@@ -1,6 +1,6 @@
 //! Statements, control flow and the top level of scripts and modules.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use j8bytecode::{CatchPrediction, Constant, Context, ContextVariable, EvalDeclaration, GlobalDeclaration, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
@@ -41,9 +41,9 @@ impl<'a> Compiler<'a, '_> {
         self.completion_reset = rw.reset;
         if !(eval && direct) {
             if !eval {
-                self.captured.remove(&Decls::this_key(program.span));
+                self.captured.remove(&Decls::TOP_THIS);
             }
-            self.enter(&Decls(Names::from([Decl { name: THIS, key: Decls::this_key(program.span), kind: DeclKind::This, ready: None }])), ScopeType::ScriptScope)?;
+            self.enter(&Decls(Names::from([Decl { name: THIS, key: Decls::TOP_THIS, kind: DeclKind::This, ready: None }])), ScopeType::ScriptScope)?;
         }
         let mut globals = Decls::default();
         if !(eval && strict) {
@@ -103,8 +103,8 @@ impl<'a> Compiler<'a, '_> {
             let mut variables = Vec::new();
             let mut lexical = Names::default();
             // A name is declared once: by the last function called that, else by the first `var`
-            let mut functions = HashMap::new();
-            let mut vars = HashSet::new();
+            let mut functions = HashMap::default();
+            let mut vars = HashSet::default();
             for (i, d) in globals.0.iter().enumerate().filter(|(_, d)| matches!(d.kind, DeclKind::Function(..))) {
                 functions.insert(d.name, i);
             }
@@ -131,7 +131,7 @@ impl<'a> Compiler<'a, '_> {
                 self.frame().scope = Some(ScopeInfo { scope_type: Some(ScopeType::ScriptScope), variables, has_extension: false });
             }
             let mark = self.mark();
-            self.levels.push(Level { func: 0, names: lexical, context: None, scope: None, dynamic: false, mark, switch: false, locals: usize::MAX });
+            self.levels.push(Level { func: 0, names: lexical, context: None, scope: None, dynamic: false, mark, switch: false, locals: usize::MAX, saved: None });
             if !declarations.is_empty() {
                 let k = self.constant(Constant::Declarations(declarations));
                 let args = self.temps(2);
@@ -413,7 +413,7 @@ impl<'a> Compiler<'a, '_> {
                 self.mov(ctx, parent);
                 self.op_n(Op::NewWithContext, ctx, object, k);
                 let func = self.frames.len() - 1;
-                self.levels.push(Level { func, names: Names::default(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX });
+                self.levels.push(Level { func, names: Names::default(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX, saved: None });
                 self.statement(&w.body)?;
                 self.leave();
                 self.release(object);
@@ -805,7 +805,7 @@ impl<'a> Compiler<'a, '_> {
         self.op_n(Op::NewCatchContext, ctx, ex, k);
         self.clear_pending_message();
         let names = Names::from([Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }]);
-        self.levels.push(Level { func, names, context: Some(ctx), scope: Some(k), dynamic: false, mark, switch: false, locals: usize::MAX });
+        self.levels.push(Level { func, names, context: Some(ctx), scope: Some(k), dynamic: false, mark, switch: false, locals: usize::MAX, saved: None });
         if matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
             self.block(&c.body)?;
         } else {

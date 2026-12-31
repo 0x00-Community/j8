@@ -254,7 +254,7 @@ impl Executor<'_> {
                 {
                     #[expect(clippy::cast_possible_truncation, reason = "a case index")]
                     let case = n as i64 - i64::from(w.d().cast_signed());
-                    let Some(Constant::JumpTable(cases)) = loaded.func.code.constants.get(k) else { unreachable!("a jump table") };
+                    let Some(Constant::JumpTable(cases)) = loaded.body().code.constants.get(k) else { unreachable!("a jump table") };
                     if let Some(&o) = usize::try_from(case).ok().and_then(|i| cases.get(i))
                         && o != u32::MAX
                     {
@@ -320,7 +320,7 @@ impl Executor<'_> {
             }
             Op::NewUnmappedArguments => st.regs[d] = self.arguments(a, st, None, true)?,
             Op::NewRestParameter => {
-                let formals = usize::from(loaded.func.code.params);
+                let formals = usize::from(loaded.body().code.params);
                 let rest = f.args(&st.side).get(formals..).unwrap_or(&[]).to_vec();
                 st.regs[d] = a.array(rest).into();
             }
@@ -439,7 +439,7 @@ impl Executor<'_> {
             }
             Op::NewFunctionContext => {
                 let (shape, n) = loaded.scope_shape(k).map_or((None, 0), |(s, n)| (Some(s), n as usize));
-                let extension = loaded.extension.then(|| ObjectData::default().alloc(a.mc));
+                let extension = loaded.body().extension.then(|| ObjectData::default().alloc(a.mc));
                 st.regs[d] = Value::context(Env::context(n, Value::Undefined, st.regs[x].as_context(), shape, extension).alloc(a.mc));
             }
             Op::NewBlockContext => st.regs[d] = loaded.block_context(a, k, st.regs[x].as_context()),
@@ -753,7 +753,7 @@ impl Executor<'_> {
     /// The value of pool constant `k`; a constant that is not a JS value (a class, declarations…) is its own index.
     pub(crate) fn pool_value<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Value<'scope> {
         let slot = u32::try_from(k).unwrap_or(u32::MAX);
-        match loaded.func.code.constants.get(k) {
+        match loaded.body().code.constants.get(k) {
             Some(Constant::String(s)) => a.constant_string(loaded.id.0, slot, s).into(),
             Some(Constant::Utf16(u)) => a.constant_units(loaded.id.0, slot, u).into(),
             Some(c @ (Constant::Number(_) | Constant::BigInt(_) | Constant::AsyncIteratorSymbol)) => Self::constant(a, c),
@@ -818,7 +818,7 @@ impl Executor<'_> {
     }
 
     pub(crate) fn array_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Result<Value<'scope>, Error> {
-        let Some(Constant::Array(b)) = loaded.func.code.constants.get(k) else { unreachable!("an array boilerplate") };
+        let Some(Constant::Array(b)) = loaded.body().code.constants.get(k) else { unreachable!("an array boilerplate") };
         if !b.elements.iter().any(|e| matches!(e, Some(LiteralValue::Hole))) {
             let items = b.elements.iter().map(|e| e.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v))).collect();
             return Ok(a.array(items).into());
@@ -839,7 +839,7 @@ impl Executor<'_> {
         if let Some(t) = a.context.templates.get().get(&key).copied() {
             return t;
         }
-        let Some(Constant::Template(t)) = loaded.func.code.constants.get(k) else { unreachable!("a template description") };
+        let Some(Constant::Template(t)) = loaded.body().code.constants.get(k) else { unreachable!("a template description") };
         let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.string(s).into())).collect();
         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
         let cooked = a.array(cooked);

@@ -17,7 +17,7 @@ JS source ─ oxc parse ─ j8executor: compile ─▶ j8 bytecode ─ interpret
 | | |
 |---|---|
 | 🦀 **All Rust** | oxc parses; everything else is j8's own code. |
-| 🧱 **Bytecode first** | No AST interpreter: all JS (`eval` and `Function` included) is compiled to bytecode before it runs. |
+| 🧱 **Bytecode first** | No AST interpreter: all JS (`eval` and `Function` included) is compiled to bytecode before it runs, most functions when they are first called. |
 | 🔣 **One instruction set** | Fixed 64-bit three-address instructions shared by JS and WebAssembly, in generic, guarded and raw tiers; the interpreter and the JIT read the same words. |
 | 🧬 **Speculative JIT** | Feedback from the inline caches turns bytecode into a speculative SSA graph: inlining, escape analysis, loop-invariant code motion, OSR, deoptimization. |
 | ♻️ **paragc heap** | Immix-style blocks and lines, young collection plus reference counting of old objects, parallel marking and sweeping; the `'scope` brand lifetime keeps handles from escaping at compile time. |

@@ -1084,7 +1084,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
 
     fn known_target(&self, pc: u32) -> Option<JitFunction<'e>> {
         let CallSeen::Function(t) = self.f.call(pc as usize) else { return None };
-        self.u.exe.jit_live_function(t)
+        self.u.exe.jit_live_function(t).filter(|t| !t.is_empty())
     }
 
     /// The address of the callee, checked to be the function `t`.

@@ -1,6 +1,6 @@
 //! The completion value of a script or eval: which expression statements assign it and which statements reset it.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use oxc_ast::ast::Statement;
 use oxc_span::GetSpan;

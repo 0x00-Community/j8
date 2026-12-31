@@ -1,6 +1,6 @@
 # 编译器：JS ⇒ 字节码
 
-`j8executor` 的编译器（`src/compiler`） 把 JavaScript 编成 [j8 字节码](bytecode.md)（`j8bytecode::Unit`），用 [oxc](https://oxc.rs) 解析。
+`j8executor` 的编译器（`src/compiler`）把 JavaScript 编成 [j8 字节码](bytecode.md)（`j8bytecode::Unit`），用 [oxc](https://oxc.rs) 解析。
 **所有 JS 运行前都先过这里**——脚本、ES 模块、动态代码（`eval`、`Function`）。j8 不设 AST 解释层。
 
 ```text
@@ -14,12 +14,24 @@
 | `scope.rs` | 每层作用域声明了哪些名字（`Decls`），哪些绑定被内层函数捕获（`Resolver`） |
 | `js/mod.rs` | 编译器状态、函数与作用域层；`Unit` 的 `Compile` 实现 |
 | `js/stmt.rs`、`expr.rs`、`call.rs`、`class.rs`、`func.rs`、`iter.rs`、`pattern.rs`、`names.rs` | 语句、表达式、调用、类、函数体与生成器、迭代、解构、名字解析 |
+| `lazy.rs` | 延后到调用时才编译的函数 |
 | `emit.rs` | 编码一个函数：寄存器、标签、常量池、处理表、位置 |
 | `completion.rs`、`layout.rs`、`flavor.rs`、`eval.rs` | 完成值、模块变量布局、函数种类、直接 eval 调用点 |
 | `wasm.rs`、`wasm/` | WebAssembly ⇒ 同一套指令 |
 
 代码生成是**目标驱动**的：`expr(e, dst)` 把 `e` 的值留在 `dst`，`value(e)` 留在它自己选的寄存器，`effect(e)`
 不留值。
+
+## 函数在被调用时才编译
+
+脚本整个解析、检查一遍，只编译顶层代码。里面的 `function` 先**延后**：单元里有它的名字、`length`、种类和在源码里的位置，
+但没有代码；`lazy.rs` 记下它周围的名字各绑在哪里（`Outside`）。第一次调用时重新解析这一段并编译，它里面的函数再照样延后。
+`FuncId` 不变，所以之前建的闭包察觉不到。共用一个 `CodeCache` 的 isolate 共用编好的代码。
+
+延后不划算的直接编译：不到 80 字节的、写完当场就调用的、占了大半源码的（打包产物的外壳）。目前箭头函数和方法、类里的代码、
+含直接 `eval` 的脚本、eval 代码，以及接着调试器时的全部代码，也直接编译。
+
+早期错误仍在加载脚本时报；只有字节码本身的上限（65536 个寄存器或常量）要到调用时才报，是 `SyntaxError`。
 
 ## 解析与早期错误
 

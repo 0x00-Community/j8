@@ -1,4 +1,4 @@
-use crate::compiler::Compile;
+use crate::compiler::Program;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -56,13 +56,13 @@ impl Executor<'_> {
         let src = j8framework::Source { text, file: path };
         let (module, info) = match &self.cache {
             Some(cache) => cache.module(&src, self.debug_info())?,
-            None => <j8bytecode::Unit as Compile>::compile_module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
+            None => Program::module(&src, self.debug_info()).map(|(m, info)| (m, alloc::sync::Arc::new(info)))?,
         };
         if kind == ModuleKind::Entry && !info.requests.is_empty() {
             return Err(a.throw(ErrorKind::Syntax, &alloc::format!("{path}: an entry module is self-contained; its static imports would be modules script can load first")));
         }
-        let main = self.load(a, module, alloc::sync::Arc::from(text));
-        let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).scope, None).alloc(a.mc);
+        let main = self.load_program(a, module, alloc::sync::Arc::from(text));
+        let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).body().scope, None).alloc(a.mc);
         for &s in &info.lexical {
             Env::set(env, a.mc, usize::from(s), Value::Uninit);
         }
@@ -239,8 +239,8 @@ impl Executor<'_> {
         Ok(())
     }
 
-    pub fn load_script(&self, a: &Scope<'_, '_>, module: j8bytecode::Unit, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
-        let main = self.load(a, module, text);
+    pub(crate) fn load_script(&self, a: &Scope<'_, '_>, module: Program, file: &str, text: alloc::sync::Arc<str>) -> j8framework::FuncId {
+        let main = self.load_program(a, module, text);
         self.script_files.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, file.into());
         main
     }

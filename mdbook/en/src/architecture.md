@@ -54,7 +54,8 @@ Take `dune -p 'let s = 0; for (let i = 0; i < 1e6; i++) s += i; s'`:
    `SyntaxError`s here), scope analysis decides whether each variable lives in a register, a context slot or on the
    global object, and the code generator emits three-address instructions. The result is a
    `j8bytecode::Unit` (a list of `Function`s, each with its `Code`). When many runtimes run the same
-   preludes, a `CodeCache` compiles each source once ([Executor](executor.md)).
+   preludes, a `CodeCache` compiles each source once ([Executor](executor.md)). Most functions are only compiled when
+   they are first called ([Compiler](compiler.md)).
 3. **Interpret.** The executor runs the instructions one 64-bit word at a time, reading registers from the frame's
    window. Property accesses hit inline caches keyed by shape. Every thousand or
    so instructions it checks the event queue, every ten thousand it yields (slicing), giving the heap a chance to

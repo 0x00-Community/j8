@@ -165,7 +165,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         while let Some(e) = env {
             let shape = e.shape.map(|s| self.exe.context_shape(s));
             let variables: Vec<(Box<str>, Value<'scope>)> = shape.map_or_default(|s| s.names.iter().enumerate().map(|(i, n)| (Box::from(&*n.name), e.load(i))).collect());
-            if e.shape.is_some() && e.shape == loaded.scope && shape.is_some_and(|s| s.kind == ContextKind::Function) {
+            if e.shape.is_some() && e.shape == loaded.body().scope && shape.is_some_and(|s| s.kind == ContextKind::Function) {
                 views[0].variables.extend(variables);
             } else if !variables.is_empty() || e.extension.is_some() {
                 views.push(ScopeView { kind: shape.map_or(ScopeKind::Block, |s| s.kind.into()), variables, object: e.extension.map(Value::Object) });
@@ -257,9 +257,8 @@ impl Executor<'_> {
             }
         };
         let functions = (from..to).filter_map(|f| Some((FuncId(f), self.live_function(FuncId(f))?))).filter_map(|(f, l)| Some((f, l, target(l)?)));
-        let (source, f, i) = functions
-            .flat_map(|(f, l, at)| l.func.code.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, p.offset as usize)))
-            .min_by_key(|&(source, f, i)| (source, f.0, i))?;
+        let (source, f, i) =
+            functions.flat_map(|(f, l, at)| l.statements().iter().filter(move |p| p.source >= at).map(move |p| (p.source, f, p.offset as usize))).min_by_key(|&(source, f, i)| (source, f.0, i))?;
         r.site = Some((f, i));
         self.arm((f, i));
         let loaded = self.live_function(f)?;
@@ -305,7 +304,7 @@ impl Executor<'_> {
     fn arm_entries(&self, d: &Debug<'_>, functions: core::ops::Range<u32>) {
         for f in functions.map(FuncId) {
             let Some(l) = self.live_function(f) else { continue };
-            if let Some(p) = l.func.code.statements().first() {
+            if let Some(p) = l.statements().first() {
                 self.arm_for_step(d, (f, p.offset as usize));
             }
         }
@@ -319,7 +318,7 @@ impl Executor<'_> {
                 continue;
             }
             let loaded = unsafe { frame.loaded.get() };
-            for p in loaded.func.code.statements() {
+            for p in loaded.body().code.statements() {
                 self.arm_for_step(d, (frame.func, p.offset as usize));
             }
         }
@@ -340,7 +339,7 @@ impl Executor<'_> {
     fn locals<'scope>(st: &State<'scope>, f: &Frame, loaded: &Loaded) -> Vec<(Box<str>, Value<'scope>)> {
         let at = u32::try_from(f.insn).unwrap_or(u32::MAX);
         loaded
-            .func
+            .body()
             .code
             .locals_at(at)
             .filter_map(|l| {
@@ -397,7 +396,7 @@ impl Executor<'_> {
         for (st, f) in self.frames() {
             let loaded = unsafe { f.loaded.get() };
             let at = u32::try_from(f.insn).unwrap_or(u32::MAX);
-            let mut handlers: Vec<_> = loaded.func.code.handlers.iter().filter(|h| h.start <= at && at < h.end).collect();
+            let mut handlers: Vec<_> = loaded.body().code.handlers.iter().filter(|h| h.start <= at && at < h.end).collect();
             handlers.sort_by_key(|h| h.end - h.start);
             for h in handlers {
                 match h.prediction {

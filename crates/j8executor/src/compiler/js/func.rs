@@ -1,6 +1,6 @@
 //! Functions: the prologue, the body, returning, and suspending generators and async functions.
 
-use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
+use j8bytecode::{CatchPrediction, Code, Constant, ContextVariable, Function, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
 use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction, Statement};
 use oxc_span::{GetSpan, Span};
@@ -25,8 +25,8 @@ impl<'a> Compiler<'a, '_> {
         let count = params.map_or(0, |p| p.items.len());
         let n = u16::try_from(count).map_err(|_| self.unsupported(params.map_or(Span::default(), |p| p.span), "more than 65535 parameters"))?;
         let index = self.open_function();
-        let length = u16::try_from(params.map_or(0, |p| p.items.iter().take_while(|i| i.initializer.is_none()).count())).unwrap_or(u16::MAX);
-        let strict = flavor.strict || self.class_depth > 0 || self.frames.last().is_some_and(|f| f.strict);
+        let length = params.map_or(0, |p| Self::length(p));
+        let strict = flavor.strict || self.class_depth > 0 || self.strict();
         let simple_params = params.is_some_and(Decls::simple);
         let next_home = self.next_home.take();
         let source = self.next_source.take();
@@ -202,6 +202,10 @@ impl<'a> Compiler<'a, '_> {
         }
         self.levels.truncate(depth);
         self.close_function(source)
+    }
+
+    fn length(p: &FormalParameters<'_>) -> u16 {
+        u16::try_from(p.items.iter().take_while(|i| i.initializer.is_none()).count()).unwrap_or(u16::MAX)
     }
 
     fn add_eval_binding(&mut self, decls: &mut Decls<'a>, this: Key, name: &'static str, index: usize) {
@@ -595,6 +599,23 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn plain_function(&mut self, f: &'a AstFunction<'a>, self_name: bool, inferred: &str) -> Result<u32, Error> {
+        let Some(d) = self.defer(f, self_name) else { return self.now(f, self_name, inferred) };
+        let flavor = Flavor::from((f, Kind::Normal));
+        let span = self.origin.wrapping_add(f.span.start)..self.origin.wrapping_add(f.span.end);
+        self.unit.push(Function {
+            name: f.id.as_ref().map_or(inferred, |id| id.name.as_str()).into(),
+            kind: flavor.v8_kind(false),
+            strict: flavor.strict || self.strict_here(),
+            length: Self::length(&f.params),
+            scope: None,
+            source: Some(span),
+            code: Code::default(),
+        });
+        Ok(d.index)
+    }
+
+    /// [`Self::plain_function`] that is not put off.
+    pub(in crate::compiler) fn now(&mut self, f: &'a AstFunction<'a>, self_name: bool, inferred: &str) -> Result<u32, Error> {
         let flavor = Flavor::from((f, Kind::Normal));
         let body = f.body.as_ref().ok_or_else(|| self.unsupported(f.span, "a function without a body"))?;
         let name = f.id.as_ref().map_or(inferred, |id| id.name.as_str());

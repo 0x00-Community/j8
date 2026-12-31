@@ -15,12 +15,27 @@ source ─ oxc parse + semantic checks ─▶ AST ─ scope resolution ─▶ js
 | `scope.rs` | which names each scope level declares (`Decls`), which bindings inner functions capture (`Resolver`) |
 | `js/mod.rs` | the compiler state, functions and scope levels; `Compile` for `Unit` |
 | `js/stmt.rs`, `expr.rs`, `call.rs`, `class.rs`, `func.rs`, `iter.rs`, `pattern.rs`, `names.rs` | statements, expressions, calls, classes, function bodies and generators, iteration, destructuring, name resolution |
+| `lazy.rs` | functions put off until they are called |
 | `emit.rs` | encoding one function: registers, labels, the constant pool, handlers, positions |
 | `completion.rs`, `layout.rs`, `flavor.rs`, `eval.rs` | the completion value, module variable layout, function flavors, direct eval call sites |
 | `wasm.rs`, `wasm/` | WebAssembly ⇒ the same instruction set |
 
 Code generation is **destination-driven**: `expr(e, dst)` leaves the value of `e` in `dst`, `value(e)` in a register of
 its choice, `effect(e)` nowhere.
+
+## Functions are compiled when they are called
+
+A script is parsed and checked as a whole, and its top level compiled. A `function` in it is **put off**: the unit has its
+name, `length`, kind and place in the text, but no code, and `lazy.rs` keeps what the names around it are bound to
+(`Outside`). Its first call parses that piece of text again and compiles it, with the functions in it put off in turn. It
+keeps its `FuncId`, so closures made before do not notice. Isolates that share a `CodeCache` share what is made.
+
+Compiled at once are functions that would not gain: those of less than 80 bytes, those called where they are written, and
+those that take up most of the text (the wrapper of a bundle). So are, for now, arrow functions and methods, what is in a
+class, scripts with a direct `eval`, eval code, and everything while a debugger is attached.
+
+Early errors are still reported when the script is loaded; only the limits of the bytecode (65536 registers or constants)
+show when the function is called, as a `SyntaxError`.
 
 ## Parsing and early errors
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -82,6 +82,9 @@ impl<'a> Decls<'a> {
     pub fn key(span: Span) -> Key {
         Key::from(span.start)
     }
+
+    /// Of the `this` of a script or module: where one begins, a function may begin too.
+    pub const TOP_THIS: Key = THIS_KEY | POSITION_MASK;
 
     pub fn this_key(span: Span) -> Key {
         THIS_KEY | Key::from(span.start)
@@ -607,17 +610,17 @@ impl<'a> Resolver<'a> {
             funcs: 0,
             func: 0,
             alloc,
-            captured: HashSet::new(),
-            used: HashSet::new(),
+            captured: HashSet::default(),
+            used: HashSet::default(),
             strict,
             eval_scopes,
-            eval_fns: HashSet::new(),
-            eval_this: HashSet::new(),
-            split: HashSet::new(),
-            suspends: HashMap::new(),
+            eval_fns: HashSet::default(),
+            eval_this: HashSet::default(),
+            split: HashSet::default(),
+            suspends: HashMap::default(),
             suspend_count: 0,
             async_generator: false,
-            written_once: HashSet::new(),
+            written_once: HashSet::default(),
         };
         let mut n = 0;
         for level in outer.unwrap_or(&[]).iter().rev() {
@@ -759,7 +762,7 @@ impl<'a> Resolver<'a> {
         self.func = outer;
     }
 
-    fn function(&mut self, f: &'a Function<'a>, self_name: bool) {
+    pub fn function(&mut self, f: &'a Function<'a>, self_name: bool) {
         let Some(body) = &f.body else { return };
         let saved = self.strict;
         self.strict = saved || body.directives.iter().any(|d| d.directive.as_str() == "use strict");
