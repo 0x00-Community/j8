@@ -20,6 +20,11 @@ on:
         type: choice
         options: [mac, github]
         default: mac
+      x86:
+        description: Who runs the Linux jobs, for when .248 is offline
+        type: choice
+        options: ['248', github]
+        default: '248'
 
 permissions:
   contents: read
@@ -47,6 +52,7 @@ env:
   BUN_DIR: ''
   BUN_VERSION: ''
   # the same everywhere
+  X86_FALLBACK: '"ubuntu-24.04"'
   ARM_FALLBACK: '"macos-15"'
   NEXTEST_VERSION: '0.9.152'
   CARGO_TERM_COLOR: always
@@ -66,9 +72,15 @@ jobs:
           # cannot see self-hosted runners
           GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
           ARM: ${{ inputs.arm }}
+          X86: ${{ inputs.x86 }}
         run: |
           # .248 runs the x86 jobs. The Mac runs the ARM job unless it is known to be offline or the dispatch says so;
           # then GitHub's does
+          x86=$X86_RUNNER
+          if [[ $X86 == github ]]; then
+            echo "::notice::GitHub's Linux runner runs the x86 jobs, as this dispatch asks"
+            x86=$X86_FALLBACK
+          fi
           arm=$ARM_RUNNER
           if [[ $ARM == github ]]; then
             echo "::notice::GitHub's macOS runner runs the ARM job, as this dispatch asks"
@@ -82,7 +94,7 @@ jobs:
             echo "::notice::$ARM_RUNNER_NAME is offline; GitHub's macOS runner runs the ARM job"
             arm=$ARM_FALLBACK
           fi
-          printf 'x86=%s\narm=%s\n' "$X86_RUNNER" "$arm" | tee -a "$GITHUB_OUTPUT"
+          printf 'x86=%s\narm=%s\n' "$x86" "$arm" | tee -a "$GITHUB_OUTPUT"
 
   fmt:
     name: Formatting
