@@ -502,7 +502,6 @@ fn as_in_v8(script: &str, want: &str) {
     assert_eq!(got.lines().count(), want.lines().count());
 }
 
-/// Half a surrogate pair is kept by whatever puts strings together: `[...text].join('')` with the halves of an emoji is the emoji.
 #[test]
 fn lone_surrogates_as_in_v8() {
     as_in_v8(include_str!("surrogate_text.js"), include_str!("surrogate_text.expected"));
@@ -523,6 +522,13 @@ fn typed_arrays_observe_failures_and_resize_at_the_right_time() {
     check(&DefaultPlatform::default(), TYPED_ARRAY_ABRUPT_COMPLETIONS);
 }
 
+/// `Iterator.concat`, `zip`, `zipKeyed`, `join` and `includes`; expected as Chrome 159 gives it.
+#[test]
+fn iterators_over_several_as_in_v8() {
+    as_in_v8(include_str!("iterators.js"), include_str!("iterators.expected"));
+}
+
+/// Half a surrogate pair is kept by whatever puts strings together: `[...text].join('')` with the halves of an emoji is the emoji.
 #[test]
 fn intl_formats() {
     check(&Host { inner: DefaultPlatform::default(), locale: "en-US", time_zone: "UTC" }, INTL_FORMATS);
