@@ -564,6 +564,12 @@ fn what_the_last_match_was() {
     as_in_v8(include_str!("regexp_last.js"), include_str!("regexp_last.expected"));
 }
 
+/// What people and programs write, `toLocaleString` among them, not only ISO dates.
+#[test]
+fn dates_are_read_from_many_texts() {
+    as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
+}
+
 #[test]
 fn switches_over_integers() {
     as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
