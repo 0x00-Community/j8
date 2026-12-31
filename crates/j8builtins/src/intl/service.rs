@@ -240,7 +240,7 @@ impl Pieces {
             let o = a.object();
             let kind_value = a.string(kind).into();
             Tags::put(a, o, "type", kind_value)?;
-            let text = a.string(text).into();
+            let text = a.name_string(text).into();
             Tags::put(a, o, "value", text)?;
             if let Some((k, v)) = extra(kind) {
                 let v = a.string(v).into();
@@ -260,7 +260,7 @@ impl Pieces {
         let mut at = 0;
         for (start, end) in marks {
             out.push(LITERAL, &c.text[at..start]);
-            out.0.push((kind, String::from(&c.text[start..end])));
+            out.push(kind, &c.text[start..end]);
             at = end;
         }
         out.push(LITERAL, &c.text[at..]);
