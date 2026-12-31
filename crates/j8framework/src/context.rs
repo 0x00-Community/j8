@@ -403,11 +403,11 @@ impl<'scope> Context<'scope> {
         Err(a.throw(ErrorKind::Syntax, "regular expressions are not available in this realm"))
     }
 
-    /// A function that is not strict tells nobody who called it, as V8 does for a caller it does not show; for all else
-    /// this throws.
+    /// A function that is not strict has neither a `caller` nor `arguments`, as in an engine without this extension; for
+    /// all else this throws.
     fn restricted<'g>(a: &mut crate::Scope<'g, '_>, this: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
         if a.is_sloppy_function(this) {
-            return Ok(Value::Null);
+            return Ok(Value::Undefined);
         }
         Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
