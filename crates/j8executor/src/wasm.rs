@@ -761,7 +761,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         while let Some(f) = frames.last_mut() {
             let at = f.pc.checked_sub(1).and_then(|i| f.code.ops.get(i)).map_or(u32::MAX, |d| u32::try_from(d.offset).unwrap_or(u32::MAX));
             let inst = f.instance;
-            let found = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).flat_map(|h| h.catches.iter()).find(|c| match c.kind {
+            let mut deepest = u32::MAX;
+            let around = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
+                let asked = h.depth <= deepest;
+                if asked && let Some(to) = h.delegate {
+                    deepest = to;
+                }
+                asked
+            });
+            let found = around.flat_map(|h| h.catches.iter()).find(|c| match c.kind {
                 WasmCatchKind::Catch | WasmCatchKind::CatchRef => inst.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
                 WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
             });

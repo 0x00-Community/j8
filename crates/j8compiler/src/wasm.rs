@@ -178,8 +178,6 @@ struct Control {
     otherwise: Option<usize>,
     catches: Option<Vec<WasmCatch>>,
     legacy: Option<LegacyTry>,
-    /// Parts of the body whose exceptions a `delegate` hands to a frame further out
-    delegated: Vec<(usize, usize)>,
 }
 
 /// A `try` of the exception handling proposal's first version
@@ -196,19 +194,12 @@ impl Control {
         if self.frame == Frame::Loop { self.params } else { self.results }
     }
 
-    /// The handlers of its body, which ends at `end`
-    fn handlers(&self, end: usize) -> Vec<WasmHandler> {
-        let Some(catches) = self.catches.as_ref().filter(|c| !c.is_empty()) else { return Vec::new() };
+    /// The handler of its body, which ends at `end`
+    fn handler(&mut self, end: usize, depth: usize, delegate: Option<usize>) -> Option<WasmHandler> {
+        let catches = self.catches.take().filter(|c| !c.is_empty() || delegate.is_some())?;
         let end = self.legacy.as_ref().and_then(|l| l.end).unwrap_or(end);
-        let mut parts = Vec::new();
-        let mut from = self.start;
-        for &(start, stop) in self.delegated.iter().filter(|(start, _)| *start < end) {
-            parts.push((from, start));
-            from = stop;
-        }
-        parts.push((from, end));
-        let at = |offset| u32::try_from(offset).unwrap_or(0);
-        parts.into_iter().filter(|(a, b)| a < b).map(|(a, b)| WasmHandler { start: at(a), end: at(b), catches: catches.as_slice().into() }).collect()
+        let short = |n| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(WasmHandler { start: short(self.start), end: short(end), depth: short(depth), catches: catches.into(), delegate: delegate.map(short) })
     }
 }
 
@@ -743,13 +734,11 @@ impl Body<'_, '_> {
                 self.emitter.catch(tag, n, live)?;
             }
             Operator::Delegate { relative_depth } => {
-                let c = e.controls.pop().ok_or_else(|| WasmError::unsupported(at, "delegate"))?;
+                let mut c = e.controls.pop().ok_or_else(|| WasmError::unsupported(at, "delegate"))?;
                 let here = e.here();
-                let to = e.controls.len().saturating_sub(1 + relative_depth as usize);
-                for between in e.controls.iter_mut().skip(to + 1) {
-                    between.delegated.retain(|inner| inner.0 < c.start);
-                    between.delegated.push((c.start, here));
-                }
+                let depth = e.controls.len();
+                let to = depth.saturating_sub(1 + relative_depth as usize);
+                e.handlers.extend(c.handler(here, depth, Some(to)));
                 for x in c.exits {
                     e.patch(x, here);
                 }
@@ -768,9 +757,9 @@ impl Body<'_, '_> {
                 }
             }
             Operator::End => {
-                let c = e.controls.pop().ok_or_else(|| WasmError::unsupported(at, "end"))?;
+                let mut c = e.controls.pop().ok_or_else(|| WasmError::unsupported(at, "end"))?;
                 let here = e.here();
-                e.handlers.extend(c.handlers(here));
+                e.handlers.extend(c.handler(here, e.controls.len(), None));
                 for x in c.exits {
                     e.patch(x, here);
                 }
