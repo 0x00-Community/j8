@@ -453,7 +453,7 @@ impl Moment {
         let date = Date::from_rata_die(RataDie::new(EPOCH_DAY + c.day), icu_calendar::Iso);
         let time = Time::try_new(c.hour, c.minute, c.second, u32::from(c.millisecond) * NS_PER_MS).ok()?;
         #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
-        let seconds = libm::floor(t / MS_PER_SECOND) as i64;
+        let seconds = j8framework::rounding::floor(t / MS_PER_SECOND) as i64;
         let info = zone.id().with_offset(UtcOffset::try_from_seconds(offset).ok()).with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(seconds));
         Some(Self { at: ZonedDateTime { date, time, zone: info }, is_steady: zone.is_steady(t) })
     }
@@ -585,7 +585,7 @@ impl DateTimeFormats {
         if !t.is_finite() || t.abs() > MAX_TIME {
             return Err(a.throw(ErrorKind::Range, "Invalid time value"));
         }
-        Ok(libm::trunc(t) + 0.0)
+        Ok(j8framework::rounding::trunc(t) + 0.0)
     }
 
     fn format_bound<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

@@ -247,7 +247,7 @@ impl Durations {
             }
             any = true;
             let n = a.to_number(x)?;
-            if !n.is_finite() || libm::trunc(n) != n {
+            if !n.is_finite() || j8framework::rounding::trunc(n) != n {
                 return Err(a.throw(ErrorKind::Range, &format!("{} must be an integer", unit.plural())));
             }
             fields[unit.index()] = n + 0.0;

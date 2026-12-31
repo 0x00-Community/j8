@@ -12,9 +12,9 @@ type Unary = fn(f64) -> f64;
 
 const UNARY: [(&str, Unary); 19] = [
     ("abs", libm::fabs),
-    ("floor", libm::floor),
-    ("ceil", libm::ceil),
-    ("trunc", libm::trunc),
+    ("floor", j8framework::rounding::floor),
+    ("ceil", j8framework::rounding::ceil),
+    ("trunc", j8framework::rounding::trunc),
     ("sqrt", libm::sqrt),
     ("cbrt", libm::cbrt),
     ("exp", Math::exp),
@@ -71,8 +71,9 @@ impl Math {
 
     fn round<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let x = a.to_number(args.at(0))?;
-        let f = libm::floor(x);
-        Ok((if x - f >= 0.5 { f + 1.0 } else { f }).into())
+        let f = j8framework::rounding::floor(x);
+        // (what comes to zero from below is -0)
+        Ok((if x - f >= 0.5 { f + 1.0 } else { f }).copysign(x).into())
     }
 
     fn pow<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

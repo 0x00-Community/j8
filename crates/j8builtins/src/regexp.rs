@@ -1000,7 +1000,7 @@ impl Regexps {
                 (n as i64) as f64
             }
         } else {
-            libm::trunc(n) + 0.0
+            j8framework::rounding::trunc(n) + 0.0
         };
         n.clamp(0.0, MAX_SAFE_INTEGER)
     }

@@ -54,7 +54,7 @@ impl Strings {
         if v == Value::Undefined {
             return Ok(default);
         }
-        let x = libm::trunc(a.to_number(v)?);
+        let x = j8framework::rounding::trunc(a.to_number(v)?);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
         let r = if x.is_nan() || x <= 0.0 { 0 } else { (x.min(f64::from(u32::try_from(len).unwrap_or(u32::MAX)))) as usize };
         Ok(r)
@@ -209,7 +209,7 @@ impl Strings {
         let start = if num_pos.is_nan() {
             len
         } else {
-            let x = libm::trunc(num_pos);
+            let x = j8framework::rounding::trunc(num_pos);
             let len_f = f64::from(u32::try_from(len).unwrap_or(u32::MAX));
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, len]")]
             let r = if x <= 0.0 { 0 } else { x.min(len_f) as usize };
@@ -382,7 +382,7 @@ impl Strings {
         if n < 0.0 || n.is_infinite() {
             return Err(a.throw(ErrorKind::Range, "Invalid count value"));
         }
-        let n = if n.is_nan() { 0.0 } else { libm::trunc(n) };
+        let n = if n.is_nan() { 0.0 } else { j8framework::rounding::trunc(n) };
         if s.is_empty() || n == 0.0 {
             return Ok(a.string("").into());
         }
@@ -397,7 +397,7 @@ impl Strings {
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
         let u = Self::units(a, this)?;
-        let target = libm::trunc(a.to_number(args.at(0))?);
+        let target = j8framework::rounding::trunc(a.to_number(args.at(0))?);
         let fill: Vec<u16> = match args.at(1).kind() {
             ValueKind::Undefined => alloc::vec![u16::from(b' ')],
             v => a.to_string(Value::from(v))?.encode_utf16().collect(),
@@ -446,11 +446,11 @@ impl Strings {
     }
 
     fn is_integer<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Ok(matches!(args.at(0).kind(), ValueKind::Number(x) if x.is_finite() && libm::trunc(x) == x).into())
+        Ok(matches!(args.at(0).kind(), ValueKind::Number(x) if x.is_finite() && j8framework::rounding::trunc(x) == x).into())
     }
 
     fn is_safe_integer<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Ok(matches!(args.at(0).kind(), ValueKind::Number(x) if x.is_finite() && libm::trunc(x) == x && libm::fabs(x) <= MAX_SAFE_INTEGER).into())
+        Ok(matches!(args.at(0).kind(), ValueKind::Number(x) if x.is_finite() && j8framework::rounding::trunc(x) == x && libm::fabs(x) <= MAX_SAFE_INTEGER).into())
     }
 
     fn number_is_nan<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -463,14 +463,14 @@ impl Strings {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "every digit is in [0, radix)")]
         let digit = |d: f64| char::from(DIGITS[d as usize]);
         let value = x.abs();
-        let mut int = libm::trunc(value);
+        let mut int = j8framework::rounding::trunc(value);
         let mut frac = value - int;
         let mut delta = (0.5 * (value.next_up() - value)).max(f64::from_bits(1));
         let mut fraction: Vec<f64> = Vec::new();
         while frac >= delta {
             frac *= radix;
             delta *= radix;
-            let d = libm::trunc(frac);
+            let d = j8framework::rounding::trunc(frac);
             fraction.push(d);
             frac -= d;
             let up = frac > 0.5 || (frac == 0.5 && libm::fmod(d, 2.0) == 1.0);
@@ -494,7 +494,7 @@ impl Strings {
         loop {
             let d = libm::fmod(int, radix);
             whole.push(digit(d));
-            int = libm::trunc((int - d) / radix);
+            int = j8framework::rounding::trunc((int - d) / radix);
             if int <= 0.0 {
                 break;
             }

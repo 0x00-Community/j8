@@ -580,7 +580,7 @@ impl Arrays {
 
     fn reverse<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
-        let middle = libm::floor(len / 2.0);
+        let middle = j8framework::rounding::floor(len / 2.0);
         let mut lower = 0.0;
         while lower != middle {
             let upper = len - lower - 1.0;

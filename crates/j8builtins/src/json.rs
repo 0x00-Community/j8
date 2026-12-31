@@ -732,7 +732,7 @@ impl Json {
         let gap = match args.at(2).kind() {
             ValueKind::Number(n) => {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, MAX_GAP]")]
-                let n = libm::trunc(n.clamp(0.0, 10.0)) as usize;
+                let n = j8framework::rounding::trunc(n.clamp(0.0, 10.0)) as usize;
                 " ".repeat(n.min(MAX_GAP))
             }
             ValueKind::String(s) => s.chars().take(MAX_GAP).collect(),

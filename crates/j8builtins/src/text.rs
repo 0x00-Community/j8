@@ -75,7 +75,7 @@ impl Texts {
         let mut out: Vec<u16> = Vec::with_capacity(args.len());
         for &v in args {
             let n = a.to_number(v)?;
-            if n != libm::trunc(n) || !(0.0..=MAX_CODE_POINT).contains(&n) {
+            if n != j8framework::rounding::trunc(n) || !(0.0..=MAX_CODE_POINT).contains(&n) {
                 let t = a.describe(v);
                 return Err(a.throw(ErrorKind::Range, &alloc::format!("Invalid code point {t}")));
             }
@@ -248,7 +248,7 @@ impl Texts {
     fn significant(x: f64, digits: i64) -> (String, i64) {
         #[expect(clippy::cast_possible_truncation, reason = "exponent is within ±400")]
         // Never too large: rounded with too few digits, 9.99 would be taken for a 10
-        let mut ei = libm::floor(libm::log10(x)) as i64 - 1;
+        let mut ei = j8framework::rounding::floor(libm::log10(x)) as i64 - 1;
         loop {
             let n = Self::scaled(x, digits - 1 - ei);
             let s = n.to_str_radix(10);

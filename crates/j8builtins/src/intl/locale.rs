@@ -105,7 +105,7 @@ impl<'scope> Options<'scope> {
             return Err(a.throw(ErrorKind::Range, &format!("{name} value is out of range.")));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be within [min, max]")]
-        let n = libm::floor(x) as u32;
+        let n = j8framework::rounding::floor(x) as u32;
         Ok(Some(n))
     }
 

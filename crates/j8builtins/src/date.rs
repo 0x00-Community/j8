@@ -95,7 +95,7 @@ fn modulo(a: f64, b: f64) -> f64 {
 
 impl Dates {
     fn day(t: f64) -> f64 {
-        libm::floor(t / MS_PER_DAY)
+        j8framework::rounding::floor(t / MS_PER_DAY)
     }
 
     fn days_in_year(y: f64) -> f64 {
@@ -111,11 +111,11 @@ impl Dates {
     }
 
     fn day_from_year(y: f64) -> f64 {
-        365.0 * (y - 1970.0) + libm::floor((y - 1969.0) / 4.0) - libm::floor((y - 1901.0) / 100.0) + libm::floor((y - 1601.0) / 400.0)
+        365.0 * (y - 1970.0) + j8framework::rounding::floor((y - 1969.0) / 4.0) - j8framework::rounding::floor((y - 1901.0) / 100.0) + j8framework::rounding::floor((y - 1601.0) / 400.0)
     }
 
     fn year_from_time(t: f64) -> f64 {
-        let mut y = libm::floor(t / (MS_PER_DAY * DAYS_PER_YEAR)) + 1970.0;
+        let mut y = j8framework::rounding::floor(t / (MS_PER_DAY * DAYS_PER_YEAR)) + 1970.0;
         while Self::day_from_year(y) * MS_PER_DAY > t {
             y -= 1.0;
         }
@@ -148,9 +148,9 @@ impl Dates {
             Field::Month => Self::month_and_date(t).0,
             Field::Date => Self::month_and_date(t).1,
             Field::Day => modulo(Self::day(t) + 4.0, 7.0),
-            Field::Hours => modulo(libm::floor(t / MS_PER_HOUR), 24.0),
-            Field::Minutes => modulo(libm::floor(t / MS_PER_MINUTE), 60.0),
-            Field::Seconds => modulo(libm::floor(t / MS_PER_SECOND), 60.0),
+            Field::Hours => modulo(j8framework::rounding::floor(t / MS_PER_HOUR), 24.0),
+            Field::Minutes => modulo(j8framework::rounding::floor(t / MS_PER_MINUTE), 60.0),
+            Field::Seconds => modulo(j8framework::rounding::floor(t / MS_PER_SECOND), 60.0),
             Field::Milliseconds => modulo(t, MS_PER_SECOND),
         }
     }
@@ -159,15 +159,15 @@ impl Dates {
         if !(h.is_finite() && m.is_finite() && s.is_finite() && ms.is_finite()) {
             return f64::NAN;
         }
-        libm::trunc(h) * MS_PER_HOUR + libm::trunc(m) * MS_PER_MINUTE + libm::trunc(s) * MS_PER_SECOND + libm::trunc(ms)
+        j8framework::rounding::trunc(h) * MS_PER_HOUR + j8framework::rounding::trunc(m) * MS_PER_MINUTE + j8framework::rounding::trunc(s) * MS_PER_SECOND + j8framework::rounding::trunc(ms)
     }
 
     fn make_day(year: f64, month: f64, date: f64) -> f64 {
         if !(year.is_finite() && month.is_finite() && date.is_finite()) {
             return f64::NAN;
         }
-        let (y, m, dt) = (libm::trunc(year), libm::trunc(month), libm::trunc(date));
-        let ym = y + libm::floor(m / 12.0);
+        let (y, m, dt) = (j8framework::rounding::trunc(year), j8framework::rounding::trunc(month), j8framework::rounding::trunc(date));
+        let ym = y + j8framework::rounding::floor(m / 12.0);
         if ym.abs() > MAX_YEAR {
             return f64::NAN;
         }
@@ -185,14 +185,14 @@ impl Dates {
     }
 
     fn time_clip(t: f64) -> f64 {
-        if !t.is_finite() || t.abs() > MAX_TIME { f64::NAN } else { libm::trunc(t) + 0.0 }
+        if !t.is_finite() || t.abs() > MAX_TIME { f64::NAN } else { j8framework::rounding::trunc(t) + 0.0 }
     }
 
     fn full_year(y: f64) -> f64 {
         if y.is_nan() {
             return y;
         }
-        let t = libm::trunc(y);
+        let t = j8framework::rounding::trunc(y);
         if (0.0..=99.0).contains(&t) { 1900.0 + t } else { t }
     }
 
@@ -458,7 +458,7 @@ impl Dates {
                         _ => return None,
                     };
                     let v: f64 = digits.parse().ok()?;
-                    let mins = libm::floor(v / 100.0) * 60.0 + v % 100.0;
+                    let mins = j8framework::rounding::floor(v / 100.0) * 60.0 + v % 100.0;
                     offset = mins * MS_PER_MINUTE * if neg { -1.0 } else { 1.0 };
                 }
             } else {

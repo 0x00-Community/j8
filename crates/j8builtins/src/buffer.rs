@@ -635,7 +635,7 @@ impl Buffers {
     fn pause<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         match args.at(0).kind() {
             ValueKind::Undefined => Ok(Value::Undefined),
-            ValueKind::Number(x) if x.is_finite() && libm::trunc(x) == x => Ok(Value::Undefined),
+            ValueKind::Number(x) if x.is_finite() && j8framework::rounding::trunc(x) == x => Ok(Value::Undefined),
             _ => Err(a.throw(ErrorKind::Type, "Atomics.pause requires an integral number")),
         }
     }

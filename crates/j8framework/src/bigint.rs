@@ -110,7 +110,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn number_to_bigint(x: f64) -> Option<BigInt> {
-        (x.is_finite() && libm::trunc(x) == x).then(|| BigInt::from_f64(x)).flatten()
+        (x.is_finite() && crate::rounding::trunc(x) == x).then(|| BigInt::from_f64(x)).flatten()
     }
 
     pub fn cmp_bigint_number(a: &BigInt, x: f64) -> Option<Ordering> {
@@ -120,7 +120,7 @@ impl<'scope> Scope<'scope, '_> {
         if x.is_infinite() {
             return Some(if x > 0.0 { Ordering::Less } else { Ordering::Greater });
         }
-        let t = libm::trunc(x);
+        let t = crate::rounding::trunc(x);
         let b = BigInt::from_f64(t)?;
         Some(match a.cmp(&b) {
             Ordering::Equal if x > t => Ordering::Less,

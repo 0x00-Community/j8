@@ -27,6 +27,7 @@ mod profiler;
 mod promise;
 mod property;
 mod proxy;
+pub mod rounding;
 mod scope;
 mod shape;
 mod stack;

@@ -192,7 +192,7 @@ fn modulo_u32_slow(x: f64) -> u32 {
     if !x.is_finite() {
         return 0;
     }
-    let m = libm::trunc(x) % TWO_POW_32;
+    let m = crate::rounding::trunc(x) % TWO_POW_32;
     let m = if m < 0.0 { m + TWO_POW_32 } else { m };
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "m is already reduced to [0, 2^32)")]
     let u = m as u32;
@@ -276,7 +276,7 @@ fn whole_power(a: f64, b: f64) -> Option<f64> {
         let sum = p + lacks;
         (sum, lacks - (sum - p))
     };
-    if libm::trunc(b) != b || b.abs() > 1024.0 || a == 0.0 || !a.is_finite() {
+    if crate::rounding::trunc(b) != b || b.abs() > 1024.0 || a == 0.0 || !a.is_finite() {
         return None;
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a whole number up to 1024")]
@@ -1376,7 +1376,7 @@ impl<'scope> Scope<'scope, '_> {
         } else if x.abs() < I64_SAFE {
             (x as i64) as f64
         } else {
-            libm::trunc(x) + 0.0
+            crate::rounding::trunc(x) + 0.0
         })
     }
 

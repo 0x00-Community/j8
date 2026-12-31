@@ -23,9 +23,9 @@ fn modulo(x: f64, bits: u32) -> u64 {
     if !x.is_finite() {
         return 0;
     }
-    let t = libm::trunc(x);
+    let t = crate::rounding::trunc(x);
     let m = if bits == 32 { TWO_32 } else { f64::from(1u32 << bits) };
-    let r = t - libm::floor(t / m) * m;
+    let r = t - crate::rounding::floor(t / m) * m;
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "already reduced modulo to [0, 2^bits)")]
     let r = r as u64;
     r
@@ -38,7 +38,7 @@ fn clamp_u8(x: f64) -> u8 {
     if x >= 255.0 {
         return 255;
     }
-    let f = libm::floor(x);
+    let f = crate::rounding::floor(x);
     let up = f + 0.5 < x || (f + 0.5 == x && f % 2.0 != 0.0);
     let r = if up { f + 1.0 } else { f };
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "already clamped to [0, 255]")]
@@ -59,7 +59,7 @@ pub fn f64_to_f16(x: f64) -> u16 {
     if a >= 65520.0 {
         return sign | (F16_EXP_MAX << F16_MANTISSA);
     }
-    let e = libm::floor(libm::log2(a));
+    let e = crate::rounding::floor(libm::log2(a));
     #[expect(clippy::cast_possible_truncation, reason = "the exponent is in [-1075, 16]")]
     let mut e = e as i32;
     if libm::ldexp(1.0, e) > a {
@@ -69,7 +69,7 @@ pub fn f64_to_f16(x: f64) -> u16 {
     }
     let (unit_exp, normal) = if e < 1 - F16_BIAS { (-24, false) } else { (e - F16_MANTISSA.cast_signed(), true) };
     let scaled = libm::ldexp(a, -unit_exp);
-    let mut m = libm::floor(scaled);
+    let mut m = crate::rounding::floor(scaled);
     let frac = scaled - m;
     if frac > 0.5 || (frac == 0.5 && m % 2.0 != 0.0) {
         m += 1.0;
@@ -210,7 +210,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn index_in(view: &ViewData<'scope>, size: usize, len: usize, i: f64) -> Option<usize> {
-        if i != libm::trunc(i) || (i == 0.0 && i.is_sign_negative()) || i < 0.0 {
+        if i != crate::rounding::trunc(i) || (i == 0.0 && i.is_sign_negative()) || i < 0.0 {
             return None;
         }
         let len = Self::length_in(view, size, len)?;
