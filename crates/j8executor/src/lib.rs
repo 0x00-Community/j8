@@ -1584,9 +1584,10 @@ impl Executor<'_> {
                 _ => {}
             }
         }
+        let global = a.context.global;
+        let mut new = Vec::new();
         for d in decls {
             let name = &*d.name;
-            let global = a.context.global;
             let existing = global.get_own(a.mc, name);
             let value = d.function.map(|n| {
                 let closure = Closure::new(FuncId(base + n), env);
@@ -1594,13 +1595,17 @@ impl Executor<'_> {
             });
             let fresh = Property { slot: Slot::Data(value.unwrap_or_default()), enumerable: true, writable: true, configurable: false };
             let prop = match (existing, value) {
-                (None, _) => fresh,
+                (None, _) => {
+                    new.push((j8framework::SmallStr::from(name), fresh));
+                    continue;
+                }
                 (Some(_), None) => continue,
                 (Some(p), Some(_)) if p.configurable => fresh,
                 (Some(p), Some(v)) => Property { slot: Slot::Data(v), ..p },
             };
             global.define(a.mc, name, prop);
         }
+        global.extend(a.mc, &new);
         Ok(())
     }
 

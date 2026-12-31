@@ -765,7 +765,6 @@ dependencies = [
  "j8macros",
  "j8napi",
  "j8platform",
- "j8taskqueue",
  "paragc",
  "serde",
  "serde_yaml",
@@ -851,7 +850,6 @@ dependencies = [
  "j8framework",
  "j8lockfree",
  "j8platform",
- "j8taskqueue",
  "num-bigint 0.4.8",
  "num-traits",
  "ryu-js",
@@ -864,7 +862,6 @@ dependencies = [
  "hashbrown",
  "j8lockfree",
  "j8macros",
- "j8taskqueue",
  "libm",
  "memchr",
  "num-bigint 0.4.8",
@@ -924,15 +921,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "j8taskqueue"
-version = "0.7.3"
-dependencies = [
- "j8lockfree",
-]
-
-[[package]]
 name = "jellygas"
-version = "0.1.0"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b8d5d334993efd070c4ed655b1b26dd798179c3695ccce97e0636627d4cc363"
 dependencies = [
  "functable 0.4.0",
  "mliruno",

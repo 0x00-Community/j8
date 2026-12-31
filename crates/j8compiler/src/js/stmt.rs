@@ -1,5 +1,7 @@
 //! Statements, control flow and the top level of scripts and modules.
 
+use std::collections::{HashMap, HashSet};
+
 use j8bytecode::{CatchPrediction, Constant, Context, ContextVariable, EvalDeclaration, GlobalDeclaration, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
 use oxc_ast::ast::{BindingPattern, BlockStatement, CatchClause, ForStatementInit, Program, Statement, SwitchStatement, TryStatement, VariableDeclaration, VariableDeclarationKind};
@@ -100,14 +102,21 @@ impl<'a> Compiler<'a, '_> {
             let mut declarations = Vec::new();
             let mut variables = Vec::new();
             let mut lexical = Names::default();
-            for d in &globals.0 {
+            // A name is declared once: by the last function called that, else by the first `var`
+            let mut functions = HashMap::new();
+            let mut vars = HashSet::new();
+            for (i, d) in globals.0.iter().enumerate().filter(|(_, d)| matches!(d.kind, DeclKind::Function(..))) {
+                functions.insert(d.name, i);
+            }
+            for (i, d) in globals.0.iter().enumerate() {
                 match d.kind {
-                    DeclKind::Var if d.hoisted() => {}
+                    DeclKind::Var if d.hoisted() || functions.contains_key(d.name) || !vars.insert(d.name) => {}
                     DeclKind::Var => declarations.push(GlobalDeclaration { name: d.name.into(), function: None }),
                     DeclKind::Function(f, _) => {
                         let n = self.function_declaration(f)?;
-                        declarations.retain(|g: &GlobalDeclaration| *g.name != *d.name);
-                        declarations.push(GlobalDeclaration { name: d.name.into(), function: Some(n) });
+                        if functions.get(d.name) == Some(&i) {
+                            declarations.push(GlobalDeclaration { name: d.name.into(), function: Some(n) });
+                        }
                     }
                     DeclKind::Let | DeclKind::Const => {
                         let slot = Context::MIN_SLOTS + u32::try_from(variables.len()).unwrap_or(u32::MAX);

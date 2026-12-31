@@ -1108,6 +1108,16 @@ impl<'scope> Object<'scope> {
         self.props().push(mc, key, prop, || proto.map(|p| p.get().root_shape(mc)));
     }
 
+    /// Defines properties it does not have, whose names differ.
+    pub fn extend(&self, mc: &Mutation<'scope>, new: &[(crate::SmallStr, Property<'scope>)]) {
+        debug_assert!(new.iter().all(|(k, _)| self.position(k).is_none()));
+        if new.iter().any(|(k, _)| k.as_bytes().first().is_some_and(u8::is_ascii_digit)) {
+            self.note_digit();
+        }
+        let proto = self.proto();
+        self.props().extend(mc, new, || proto.map(|p| p.get().root_shape(mc)));
+    }
+
     pub(crate) fn is_wide(&self) -> bool {
         self.class() & Class::WIDE != 0
     }

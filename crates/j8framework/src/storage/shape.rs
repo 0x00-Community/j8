@@ -612,9 +612,27 @@ impl<'a, 'scope> Props<'a, 'scope> {
         }
     }
 
+    /// Adds properties it does not have. A wide object gets one shape for all of them, not one for each.
+    pub(crate) fn extend(self, mc: &Mutation<'scope>, new: &[(SmallStr, Property<'scope>)], root: impl Fn() -> Option<ShapeRef<'scope>>) {
+        if new.len() < 2 || !self.0.is_wide() || self.is_dict() {
+            return new.iter().for_each(|(k, p)| self.push(mc, k, *p, &root));
+        }
+        let added = new.iter().map(|(k, p)| (&**k, Attrs::from(p)));
+        let to = match self.shape_ref() {
+            Some(from) => Shape::build(mc, from.keys().chain(added)),
+            None => Shape::build(mc, added),
+        };
+        self.fill_from(mc, self.len(), to, new.iter().map(|(_, p)| p.slot));
+    }
+
     pub fn fill(self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
         debug_assert!(self.shape_ref().is_none() && !self.is_dict());
-        for (i, slot) in slots.into_iter().enumerate().take(to.len()) {
+        self.fill_from(mc, 0, to, slots);
+    }
+
+    /// Writes the properties from the `start`-th on, and then goes over to `to`.
+    fn fill_from(self, mc: &Mutation<'scope>, start: usize, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
+        for (i, slot) in (start..to.len()).zip(slots) {
             let v = slot.encode(mc);
             match i.checked_sub(INLINE) {
                 None => self.0.cells().inline[i].set(mc, v),
