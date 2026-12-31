@@ -198,6 +198,7 @@ impl<'scope> Installer<'_, 'scope> {
 struct LocaleJoin;
 
 impl LocaleJoin {
+    /// The name of what is joined, see [`j8framework::JsStr::name`].
     fn join<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, len: f64, args: &[Value<'scope>]) -> Result<alloc::string::String, Error> {
         let passed: alloc::vec::Vec<Value<'scope>> = (0..LOCALE_ARGS).map(|i| args.at(i)).collect();
         let mut out = j8framework::TextBuilder::new();
@@ -215,7 +216,7 @@ impl LocaleJoin {
             }
             k += 1.0;
         }
-        Ok(out.into_string())
+        Ok(out.into_name())
     }
 }
 

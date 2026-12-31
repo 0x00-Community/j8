@@ -378,6 +378,8 @@ impl Strings {
                             put(a, Self::from_units(a, &[c]))?;
                         }
                     }
+                } else if s.lone_surrogates() || sep.lone_surrogates() {
+                    Self::split_units(a, s, sep, limit, &mut put)?;
                 } else {
                     Self::split_by(a, s, &sep, limit, &mut put)?;
                 }
@@ -385,6 +387,34 @@ impl Strings {
         }
         let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
+    }
+
+    /// As [`Strings::split_by`] where a half of a surrogate pair may be cut from its other half.
+    fn split_units<'scope>(
+        a: &Scope<'scope, '_>,
+        s: JsString<'scope>,
+        sep: JsString<'scope>,
+        limit: usize,
+        put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (text, sep): (Vec<u16>, Vec<u16>) = (s.encode_utf16().collect(), sep.encode_utf16().collect());
+        let mut n = 0;
+        let mut from = 0;
+        let mut at = 0;
+        while at + sep.len() <= text.len() && n < limit {
+            if text[at..].starts_with(&sep) {
+                put(a, a.slice_units(s, from..at).into())?;
+                n += 1;
+                at += sep.len();
+                from = at;
+            } else {
+                at += 1;
+            }
+        }
+        if n < limit {
+            put(a, a.slice_units(s, from..text.len()).into())?;
+        }
+        Ok(())
     }
 
     // UTF-8 on both sides: every byte match starts and ends on a char boundary, as str::split finds them
@@ -425,7 +455,7 @@ impl Strings {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked non-negative and the product within the string limit")]
-        Ok(a.try_string(&s.repeat(n as usize))?.into())
+        Ok(a.try_name_string(&s.name().repeat(n as usize))?.into())
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {

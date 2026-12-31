@@ -495,6 +495,19 @@ fn check<P: Platform>(platform: &P, cases: &[(&str, &str)]) {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+fn as_in_v8(script: &str, want: &str) {
+    let got = outcome(&DefaultPlatform::default(), script);
+    let bad: Vec<_> = got.lines().zip(want.lines()).filter(|(got, want)| got != want).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(got.lines().count(), want.lines().count());
+}
+
+/// Half a surrogate pair is kept by whatever puts strings together: `[...text].join('')` with the halves of an emoji is the emoji.
+#[test]
+fn lone_surrogates_as_in_v8() {
+    as_in_v8(include_str!("surrogate_text.js"), include_str!("surrogate_text.expected"));
+}
+
 #[test]
 fn javascript_semantics() {
     check(&DefaultPlatform::default(), CASES);

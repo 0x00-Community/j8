@@ -308,7 +308,7 @@ impl<'a> Compiler<'a, '_> {
         let mut cooked = Vec::new();
         let mut raw = Vec::new();
         for q in &t.quasi.quasis {
-            cooked.push(q.value.cooked.and_then(|c| c.as_str().map(Into::into)));
+            cooked.push(q.value.cooked.map(|c| self.literal_name(c).into()));
             raw.push((&*q.value.raw).into());
         }
         let k = self.constant(Constant::Template(TemplateObject { cooked, raw }));

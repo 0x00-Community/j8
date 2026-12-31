@@ -121,14 +121,14 @@ impl ListFormats {
     pub(crate) fn format<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::with(a, this, "Intl.ListFormat.prototype.format", |_| ())?;
         let items = Self::strings(a, args.at(0))?;
-        let text = Self::with(a, this, "format", |l| l.formatter.format_to_string(items.iter().map(|s| -> &str { s })))?;
-        Ok(a.try_string(&text)?.into())
+        let text = Self::with(a, this, "format", |l| l.formatter.format_to_string(items.iter().map(|s| s.name())))?;
+        Ok(a.try_name_string(&text)?.into())
     }
 
     pub(crate) fn format_to_parts<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::with(a, this, "Intl.ListFormat.prototype.formatToParts", |_| ())?;
         let items = Self::strings(a, args.at(0))?;
-        let items: Vec<&str> = items.iter().map(|s| -> &str { s }).collect();
+        let items: Vec<&str> = items.iter().map(|s| s.name()).collect();
         let pieces = Self::with(a, this, "formatToParts", |l| l.pieces(&items))?;
         pieces.array(a)
     }
