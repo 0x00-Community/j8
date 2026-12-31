@@ -110,6 +110,60 @@ impl<'s> WasmHost<'s> for SpecHost {
     }
 }
 
+/// A script whose folded `(try (do …) (catch …))`, which `wast` does not read, are written as plain instructions on the same lines
+struct Unfolded(String);
+
+impl From<&str> for Unfolded {
+    fn from(text: &str) -> Self {
+        let mut out = String::with_capacity(text.len());
+        let mut open: Vec<&str> = Vec::new();
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let len = match c {
+                ';' if rest.starts_with(";;") => rest.find('\n').unwrap_or(rest.len()),
+                '"' => rest.match_indices('"').skip(1).find(|(i, _)| !rest[..*i].ends_with('\\')).map_or(rest.len(), |(i, _)| i + 1),
+                '(' => {
+                    let name = rest[1..].split(|c: char| c.is_whitespace() || matches!(c, '(' | ')')).next().unwrap_or("");
+                    let part = open.last() == Some(&"try") && matches!(name, "do" | "catch" | "catch_all" | "delegate");
+                    open.push(if name == "delegate" && part {
+                        "last"
+                    } else if part || name == "try" {
+                        name
+                    } else {
+                        ""
+                    });
+                    if name == "do" && part {
+                        rest = &rest[3..];
+                        continue;
+                    }
+                    if part || name == "try" {
+                        rest = &rest[1..];
+                        continue;
+                    }
+                    1
+                }
+                ')' => {
+                    let closed = open.pop().unwrap_or("");
+                    if closed == "last" {
+                        open.pop();
+                        open.push("delegated");
+                    }
+                    if !closed.is_empty() {
+                        out.push_str(if closed == "try" { " end " } else { " " });
+                        rest = &rest[1..];
+                        continue;
+                    }
+                    1
+                }
+                _ => c.len_utf8(),
+            };
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+        }
+        Self(out)
+    }
+}
+
 struct Spec<'p> {
     isolate: Isolate<'p>,
     jit: Option<j8jit::WasmJit>,
@@ -461,7 +515,10 @@ impl<'p> Spec<'p> {
 
     fn file(&mut self, path: &Path, rel: &str) -> Result<Vec<Case>, String> {
         self.reset();
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
+        let mut text = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
+        if rel.starts_with("legacy") {
+            text = Unfolded::from(text.as_str()).0;
+        }
         let mut lexer = Lexer::new(&text);
         lexer.allow_confusing_unicode(true);
         let buf = ParseBuffer::new_with_lexer(lexer).map_err(|e| format!("{rel}: {e}"))?;
@@ -482,14 +539,15 @@ impl<'p> Spec<'p> {
     }
 
     fn files(filters: &[String]) -> Vec<(PathBuf, String)> {
-        let mut out: Vec<(PathBuf, String)> = std::fs::read_dir(ROOT)
-            .into_iter()
+        let mut out: Vec<(PathBuf, String)> = ["", "legacy"]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(Path::new(ROOT).join(dir)))
             .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "wast"))
             .filter_map(|p| {
-                let rel = p.file_name()?.to_string_lossy().into_owned();
+                let rel = p.strip_prefix(ROOT).ok()?.to_string_lossy().into_owned();
                 (filters.is_empty() || filters.iter().any(|f| rel.starts_with(f.as_str()))).then_some((p, rel))
             })
             .collect();
