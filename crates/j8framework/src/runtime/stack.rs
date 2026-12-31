@@ -108,7 +108,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok(match (name.is_empty(), msg.is_empty()) {
             (_, true) => name,
             (true, false) => msg,
-            (false, false) => self.string(&alloc::format!("{}: {}", &**name, &**msg)),
+            (false, false) => self.try_name_string(&alloc::format!("{}: {}", name.name(), msg.name()))?,
         })
     }
 }

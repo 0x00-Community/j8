@@ -574,13 +574,13 @@ impl Typed {
                 out.push_js(&s).map_err(|_| a.string_too_long())?;
             }
         }
-        Ok(a.try_string(out.as_str())?.into())
+        Ok(a.try_name_string(out.name())?.into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, _, _, len) = Self::validate(a, this)?;
         let joined = crate::LocaleJoin::join(a, o, Self::f(len), args)?;
-        Ok(a.try_string(&joined)?.into())
+        Ok(a.try_name_string(&joined)?.into())
     }
 
     fn elements<'scope>(a: &Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize) -> Vec<Value<'scope>> {

@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Callback, Error, ErrorKind, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, StringTooLong, TextBuilder, Value, ValueBits};
+use j8framework::{Callback, Error, ErrorKind, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, StringTooLong, TextBuilder, Units, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -480,7 +480,7 @@ impl Arrays {
         };
         Self::pay(a, o)?;
         match Self::join_plain(a, o, len, sep) {
-            Some(Ok(s)) => return Ok(a.try_string(&s)?.into()),
+            Some(Ok(s)) => return Ok(a.try_name_string(&s)?.into()),
             Some(Err(StringTooLong)) => return Err(a.string_too_long()),
             None => {}
         }
@@ -500,7 +500,7 @@ impl Arrays {
                 }
                 k += 1.0;
             }
-            Ok(out.into_string())
+            Ok(out.into_name())
         })
     }
 
@@ -510,10 +510,10 @@ impl Arrays {
         }
         let joined = join(a);
         a.joining().leave();
-        Ok(a.try_string(&joined?)?.into())
+        Ok(a.try_name_string(&joined?)?.into())
     }
 
-    /// Joins an array of primitives, with or without holes at its end (None for any other array). The result's length is bounded before any text is built: every number adds
+    /// The name ([`j8framework::JsStr::name`]) of the elements joined. Joins an array of primitives, with or without holes at its end (None for any other array). The result's length is bounded before any text is built: every number adds
     /// at least one code unit, so text, separators and numbers past [`j8framework::MAX_STRING_LENGTH`] are refused up front.
     fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: JsString<'scope>) -> Option<Result<String, StringTooLong>> {
         /// The separators written at once for holes.
@@ -550,12 +550,12 @@ impl Arrays {
         if least > j8framework::MAX_STRING_LENGTH {
             return Some(Err(StringTooLong));
         }
-        let sep: &str = &sep;
+        let sep: &str = sep.name();
         let parts: Vec<Part<'_>> = items
             .iter()
             .map(|v| match v.kind() {
                 ValueKind::Number(x) => Part::Number(x),
-                ValueKind::String(s) => Part::Text(j8framework::ScopeLocal::get(s)),
+                ValueKind::String(s) => Part::Text(j8framework::ScopeLocal::get(s).name()),
                 ValueKind::Bool(true) => Part::Text("true"),
                 ValueKind::Bool(false) => Part::Text("false"),
                 _ => Part::Text(""),
@@ -1416,25 +1416,20 @@ impl Arrays {
         let texts: Vec<String> = a.par().map(&numbers, &|&x| String::from(&*j8framework::number_text(x)));
         a.check_stop()?;
         let mut next = texts.iter();
-        let keys: Vec<&str> = rest
+        let keys: Vec<Units<'_>> = rest
             .iter()
             .map(|v| match v.kind() {
-                ValueKind::Number(_) => next.next().map_or("", String::as_str),
-                ValueKind::String(s) => &**j8framework::ScopeLocal::get(s),
-                ValueKind::Bool(true) => "true",
-                ValueKind::Bool(false) => "false",
-                _ => "null",
+                ValueKind::Number(_) => Units::Ascii(next.next().map_or(&[], |t| t.as_bytes())),
+                ValueKind::String(s) => j8framework::ScopeLocal::get(s).units(),
+                ValueKind::Bool(true) => Units::Ascii(b"true"),
+                ValueKind::Bool(false) => Units::Ascii(b"false"),
+                _ => Units::Ascii(b"null"),
             })
             .collect();
         a.check_stop()?;
-        let bytewise = keys.iter().all(|k| !k.chars().any(|c| c >= '\u{E000}'));
-        a.check_stop()?;
         let Ok(count) = u32::try_from(keys.len()) else { return Ok(None) };
         let mut order: Vec<u32> = (0..count).collect();
-        let cmp = |&i: &u32, &j: &u32| {
-            let (x, y) = (keys[i as usize], keys[j as usize]);
-            if bytewise { x.cmp(y) } else { x.encode_utf16().cmp(y.encode_utf16()) }
-        };
+        let cmp = |&i: &u32, &j: &u32| keys[i as usize].compare(keys[j as usize]);
         a.par().sort_by(&mut order, &cmp, &|| a.stop.is_terminating());
         a.check_stop()?;
         Ok(Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect()))

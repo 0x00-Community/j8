@@ -9,6 +9,8 @@ use j8framework::{CreateParams, Error, Isolate, ScriptKind, Source};
 use j8platform::DefaultPlatform;
 
 const SPIN: Duration = Duration::from_millis(50);
+/// How soon a termination is to be seen; a debug build runs many times slower
+const SEEN: Duration = Duration::from_millis(if cfg!(debug_assertions) { 2000 } else { 500 });
 
 #[test]
 fn terminate_from_another_thread() {
@@ -126,7 +128,7 @@ fn stops_when_terminated(cases: &[(&'static str, &'static str)], jit: bool) {
             continue;
         };
         eprintln!("{} {what}: stopped {late:?} after termination was asked", if jit { "compiled" } else { "interpreted" });
-        if error != "Some(Terminated)" || late >= Duration::from_millis(500) || after != "Ok(\"undefined 2\")" {
+        if error != "Some(Terminated)" || late >= SEEN || after != "Ok(\"undefined 2\")" {
             failed.push(format!("{what}: {error}, stopped {late:?} after termination was asked, then {after}"));
         }
     }

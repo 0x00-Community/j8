@@ -4,6 +4,7 @@ use j8framework::ValueKind;
 
 use j8framework::{Error, ErrorKind, Hint, JsObject, ObjectKind, Property, Scope, Slot, Value};
 
+use crate::date_text::DateText;
 #[cfg(feature = "intl")]
 use crate::intl::Zone;
 use crate::{Args, Installer};
@@ -299,237 +300,20 @@ impl Dates {
     }
 
     fn parse(a: &Scope<'_, '_>, s: &str) -> f64 {
-        match Self::parse_iso(s).or_else(|| Self::parse_text(s)) {
+        match Self::parse_text(s) {
             Some((t, true)) => Self::time_clip(t),
             Some((t, false)) => Self::time_clip(Self::utc(a, t)),
             None => f64::NAN,
         }
     }
 
-    fn digits(b: &[u8], at: &mut usize, n: usize) -> Option<f64> {
-        let part = b.get(*at..*at + n)?;
-        if !part.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        *at += n;
-        Some(part.iter().fold(0.0, |acc, &c| acc * 10.0 + f64::from(c - b'0')))
-    }
-
-    fn parse_iso(s: &str) -> Option<(f64, bool)> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        let year = match b.first()? {
-            sign @ (b'+' | b'-') => {
-                i = 1;
-                let y = Self::digits(b, &mut i, 6)?;
-                if *sign == b'-' {
-                    if y == 0.0 {
-                        return None;
-                    }
-                    -y
-                } else {
-                    y
-                }
-            }
-            _ => Self::digits(b, &mut i, 4)?,
-        };
-        let (mut month, mut day) = (1.0, 1.0);
-        if b.get(i) == Some(&b'-') {
-            i += 1;
-            month = Self::digits(b, &mut i, 2)?;
-            if b.get(i) == Some(&b'-') {
-                i += 1;
-                day = Self::digits(b, &mut i, 2)?;
-            }
-        }
-        if !(1.0..=12.0).contains(&month) {
-            return None;
-        }
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in [1, 12]")]
-        let mi = month as usize - 1;
-        let days = Self::month_start(mi + 1, year) - Self::month_start(mi, year);
-        if !(1.0..=days).contains(&day) {
-            return None;
-        }
-        let (mut h, mut mi_, mut sec, mut ms, mut offset) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let mut absolute = true;
-        if i < b.len() {
-            absolute = false;
-            if b[i] != b'T' {
-                return None;
-            }
-            i += 1;
-            h = Self::digits(b, &mut i, 2)?;
-            if b.get(i) != Some(&b':') {
-                return None;
-            }
-            i += 1;
-            mi_ = Self::digits(b, &mut i, 2)?;
-            if b.get(i) == Some(&b':') {
-                i += 1;
-                sec = Self::digits(b, &mut i, 2)?;
-                if b.get(i) == Some(&b'.') {
-                    i += 1;
-                    let start = i;
-                    while b.get(i).is_some_and(u8::is_ascii_digit) {
-                        i += 1;
-                    }
-                    if i == start {
-                        return None;
-                    }
-                    let mut j = start;
-                    ms = Self::digits(b, &mut j, (i - start).min(3))?;
-                    ms *= [100.0, 10.0, 1.0][(i - start).min(3) - 1];
-                }
-            }
-            match b.get(i) {
-                Some(b'Z') => {
-                    i += 1;
-                    absolute = true;
-                }
-                Some(sign @ (b'+' | b'-')) => {
-                    absolute = true;
-                    let neg = *sign == b'-';
-                    i += 1;
-                    let oh = Self::digits(b, &mut i, 2)?;
-                    if b.get(i) != Some(&b':') {
-                        return None;
-                    }
-                    i += 1;
-                    let om = Self::digits(b, &mut i, 2)?;
-                    if oh > 23.0 || om > 59.0 {
-                        return None;
-                    }
-                    offset = (oh * 60.0 + om) * MS_PER_MINUTE * if neg { -1.0 } else { 1.0 };
-                }
-                _ => {}
-            }
-            if i != b.len() {
-                return None;
-            }
-            if h > 24.0 || mi_ > 59.0 || sec > 59.0 || (h == 24.0 && (mi_ > 0.0 || sec > 0.0 || ms > 0.0)) {
-                return None;
-            }
-        }
-        let t = Self::make_date(Self::make_day(year, month - 1.0, day), Self::make_time(h, mi_, sec, ms));
-        Some((t - offset, absolute))
-    }
-
-    /// Text that is all digits, as a number.
-    fn whole(s: &str) -> Option<f64> {
-        let mut at = 0;
-        Self::digits(s.as_bytes(), &mut at, s.len()).filter(|_| !s.is_empty())
-    }
-
-    /// A year as written: one or two digits stand for 1950 to 2049.
-    fn written_year(s: &str) -> Option<f64> {
-        let year = Self::whole(s.trim_start_matches(['+', '-']))?;
-        Some(match s.len() {
-            1 | 2 if year < 50.0 => year + 2000.0,
-            1 | 2 => year + 1900.0,
-            _ if s.starts_with('-') => -year,
-            _ => year,
-        })
-    }
-
-    /// `+07`, `+0730` or `+07:30`, in milliseconds.
-    fn offset(s: &str) -> Option<f64> {
-        let sign = match s.as_bytes().first()? {
-            b'+' => 1.0,
-            b'-' => -1.0,
-            _ => return None,
-        };
-        let (hours, minutes) = match s[1..].split_once(':') {
-            Some(parts) => parts,
-            None if s.len() <= 3 => (&s[1..], "0"),
-            None => s[1..].split_at_checked(s.len() - 3)?,
-        };
-        let (h, m) = (Self::whole(hours)?, Self::whole(minutes)?);
-        (h <= 23.0 && m <= 59.0).then_some((h * 60.0 + m) * MS_PER_MINUTE * sign)
-    }
-
-    /// `11:19`, `1:1:1` or `11:19:20.5`, in milliseconds.
-    fn clock(s: &str) -> Option<f64> {
-        let mut parts = s.split(':');
-        let (h, m) = (Self::whole(parts.next()?)?, Self::whole(parts.next()?)?);
-        let (sec, fraction) = parts.next().map_or(("0", None), |p| p.split_once('.').map_or((p, None), |(sec, f)| (sec, Some(f))));
-        let sec = Self::whole(sec)?;
-        let ms = match fraction {
-            Some(f) => {
-                Self::whole(f)?;
-                f.bytes().chain(*b"00").take(3).fold(0.0, |ms, d| ms * 10.0 + f64::from(d - b'0'))
-            }
-            None => 0.0,
-        };
-        let midnight = h == 24.0 && m == 0.0 && sec == 0.0 && ms == 0.0;
-        (parts.next().is_none() && (h < 24.0 || midnight) && m <= 59.0 && sec <= 59.0).then(|| Self::make_time(h, m, sec, ms))
-    }
-
-    /// `1997-3-8`, `3/8/1997` or `97/3/8`: the year, the month from 0 and the day.
-    fn numeric_date(w: &str) -> Option<(f64, f64, f64)> {
-        let sign = usize::from(w.starts_with(['+', '-']));
-        let slashes = w.contains('/');
-        let mut parts = w[sign..].split(if slashes { '/' } else { '-' });
-        let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() || (sign == 1 && a.len() != 6) {
-            return None;
-        }
-        let (year, month, day) = match Self::whole(a)? {
-            _ if !slashes => match a.len() {
-                4 | 6 => (&w[..sign + a.len()], b, c),
-                _ => return None,
-            },
-            first if first > 31.0 => (a, b, c),
-            _ => (c, a, b),
-        };
-        let month = Self::whole(month).filter(|m| (1.0..=12.0).contains(m))?;
-        Some((Self::written_year(year)?, month - 1.0, Self::whole(day)?))
-    }
-
-    /// The dates other than ISO ones that engines read: what `toString` and `toUTCString` write, and numeric dates with the time after a space.
+    /// The time a text says, and whether it is in UTC rather than local time.
     fn parse_text(s: &str) -> Option<(f64, bool)> {
-        let s = s.split('(').next()?.trim();
-        let mut date = None;
-        let mut month = None;
-        let mut numbers = Vec::new();
-        let mut time = None;
-        let mut offset = None;
-        for w in s.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
-            let named = |names: &[&str]| w.get(..3).and_then(|w| names.iter().position(|n| n.eq_ignore_ascii_case(w)));
-            if let Some(m) = named(&MONTHS) {
-                #[expect(clippy::cast_precision_loss, reason = "month is less than 12")]
-                let m = m as f64;
-                month = Some(m);
-            } else if named(&WEEKDAYS).is_some() {
-            } else if let Some(rest) = w.strip_prefix("GMT").or_else(|| w.strip_prefix("UTC")).or_else(|| w.strip_prefix('Z')) {
-                offset = Some(if rest.is_empty() { 0.0 } else { Self::offset(rest)? });
-            } else if time.is_some() && w.starts_with(['+', '-']) {
-                offset = Some(Self::offset(w)?);
-            } else if w.contains(':') {
-                let (clock, zone) = w.split_at(w.find(['+', '-', 'Z']).unwrap_or(w.len()));
-                time = Some(Self::clock(clock)?);
-                if !zone.is_empty() {
-                    offset = Some(if zone == "Z" { 0.0 } else { Self::offset(zone)? });
-                }
-            } else if w.trim_start_matches(['+', '-']).contains(['-', '/']) {
-                date = Some(Self::numeric_date(w)?);
-            } else {
-                numbers.push(w);
-            }
-        }
-        let (year, month, day) = match (date, month, &numbers[..]) {
-            (Some(date), None, []) => date,
-            (None, Some(month), &[a, b]) => {
-                let (day, year) = if Self::whole(a).is_none_or(|a| a > 31.0) { (b, a) } else { (a, b) };
-                (Self::written_year(year)?, month, Self::whole(day)?)
-            }
-            _ => return None,
-        };
-        if !(1.0..=31.0).contains(&day) {
-            return None;
-        }
-        let t = Self::make_date(Self::make_day(year, month, day), time.unwrap_or(0.0));
-        Some((t - offset.unwrap_or(0.0), offset.is_some()))
+        let d = DateText::read(s)?;
+        #[expect(clippy::cast_precision_loss, reason = "no part has more than nine digits")]
+        let [year, month, day, h, m, sec, ms, offset] = [d.year, d.month, d.day, d.time[0], d.time[1], d.time[2], d.time[3], d.offset.unwrap_or(0)].map(|n| n as f64);
+        let t = Self::make_date(Self::make_day(year, month - 1.0, day), Self::make_time(h, m, sec, ms));
+        Some((t - offset * MS_PER_MINUTE, d.offset.is_some()))
     }
 
     fn date<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

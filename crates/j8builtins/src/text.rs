@@ -111,7 +111,7 @@ impl Texts {
             }
             i += 1.0;
         }
-        Ok(a.try_string(out.as_str())?.into())
+        Ok(a.try_name_string(out.name())?.into())
     }
 
     fn this_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsString<'scope>, Error> {
@@ -190,13 +190,12 @@ impl Texts {
                 return Err(a.string_too_long());
             }
         }
-        let out: String = match form {
-            Form::Nfc => s.nfc().collect(),
-            Form::Nfd => s.nfd().collect(),
-            Form::Nfkc => s.nfkc().collect(),
-            Form::Nfkd => s.nfkd().collect(),
-        };
-        Ok(a.try_string(&out)?.into())
+        crate::string::Strings::map_text(a, s, |run| match form {
+            Form::Nfc => run.nfc().collect(),
+            Form::Nfd => run.nfd().collect(),
+            Form::Nfkc => run.nfkc().collect(),
+            Form::Nfkd => run.nfkd().collect(),
+        })
     }
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -226,9 +225,9 @@ impl Texts {
         let mut open = alloc::format!("<{tag}");
         if let Some(attr) = attr {
             let v = a.to_string(args.at(0))?;
-            let _ = write!(open, " {attr}=\"{}\"", v.replace('"', "&quot;"));
+            let _ = write!(open, " {attr}=\"{}\"", v.name().replace('"', "&quot;"));
         }
-        Ok(a.try_string(&alloc::format!("{open}>{}</{tag}>", &**s))?.into())
+        Ok(a.try_name_string(&alloc::format!("{open}>{}</{tag}>", s.name()))?.into())
     }
 
     fn this_number<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<f64, Error> {

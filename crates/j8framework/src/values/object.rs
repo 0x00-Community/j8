@@ -5,7 +5,7 @@ use super::collection::{Collection, Shift};
 use super::coroutine::{Coroutine, Reaction, Settled};
 use super::function::{Bound, Closure, Native, NativeClosure};
 use super::host::HostData;
-use super::iterator::{IterKind, IteratorHelper, IteratorState};
+use super::iterator::{IterKind, IteratorHelper, IteratorState, JointIterator};
 use super::primitive::{JsString, JsSymbol, RegExpData};
 use super::property::{Property, Slot};
 use crate::ValueKind;
@@ -70,6 +70,7 @@ pub enum ObjectKind<'scope> {
     NativeClosure(NativeClosure<'scope>),
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
+    JointIterator(Box<JointIterator<'scope>>),
     WrappedIterator(crate::IterRecord<'scope>),
     AccessorPair {
         get: Option<JsObject<'scope>>,
@@ -253,7 +254,12 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::RegExpStringIterator { .. } => "RegExp String Iterator",
             ObjectKind::TypedArray(..) => "TypedArray",
             ObjectKind::DataView(_) => "DataView",
-            ObjectKind::Iterator(_) | ObjectKind::CollectionIterator { .. } | ObjectKind::IteratorHelper(_) | ObjectKind::WrappedIterator(_) | ObjectKind::AsyncFromSyncIterator(_) => "Iterator",
+            ObjectKind::Iterator(_)
+            | ObjectKind::CollectionIterator { .. }
+            | ObjectKind::IteratorHelper(_)
+            | ObjectKind::JointIterator(_)
+            | ObjectKind::WrappedIterator(_)
+            | ObjectKind::AsyncFromSyncIterator(_) => "Iterator",
             ObjectKind::Coroutine(_) => "Generator",
             ObjectKind::Promise { .. } => "Promise",
             ObjectKind::RegExp(_) => "RegExp",
