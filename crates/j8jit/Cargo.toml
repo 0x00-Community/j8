@@ -16,6 +16,7 @@ j8framework.workspace = true
 j8graph.workspace = true
 j8ir.workspace = true
 j8lockfree.workspace = true
+jellygas.workspace = true
 
 [dev-dependencies]
 j8builtins.workspace = true

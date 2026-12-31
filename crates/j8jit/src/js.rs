@@ -11,7 +11,7 @@ use j8codegen::sysv;
 use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 
-use crate::background::{Answer, Background, Worker, guarded};
+use crate::background::{Answer, Background, Compilers, Worker, guarded};
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Target};
 use crate::runtime::{self, Ctx};
@@ -193,6 +193,7 @@ struct State {
     pending: BTreeMap<(u32, Kind), Pending>,
     /// The WebAssembly functions that are, by address.
     pending_wasm: BTreeMap<u64, wasm::Pending>,
+    wasm: wasm::Installed,
     shapes: Vec<Option<ShapeKey>>,
     code: Arena,
     tramps: Vec<Trampolines>,
@@ -208,7 +209,7 @@ impl State {
 
     /// What grows with the functions that are compiled, and stays when they are dropped.
     fn bytes(&self) -> usize {
-        self.code.bytes() + self.entries.bytes() + self.funcs.len() * size_of::<(u32, Func)>()
+        self.code.bytes() + self.wasm.bytes() + self.entries.bytes() + self.funcs.len() * size_of::<(u32, Func)>()
     }
 
     /// Whether what is not compiled yet stays interpreted: a script that makes functions without end goes on, slower.
@@ -543,7 +544,7 @@ impl Jit {
             return Compiled::Later;
         }
         let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
-        match self.work(move |backend| job.compile(backend)) {
+        match self.work(move |c| job.compile(c.js())) {
             Work::Done(made) => self.installed(a, f, kind, &draft, made),
             Work::Later(answer) => {
                 self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
@@ -553,7 +554,7 @@ impl Jit {
     }
 
     /// Has the compiler do `job`: now, or in the background.
-    pub(crate) fn work<T: Send + 'static>(&self, job: impl FnOnce(&NativeBackend) -> T + Send + 'static) -> Work<T> {
+    pub(crate) fn work<T: Send + 'static>(&self, job: impl FnOnce(&Compilers) -> T + Send + 'static) -> Work<T> {
         match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
             Some(b) => b.submit(job).map_or(Work::Done(None), Work::Later),
             None => Work::Done(self.here.borrow_mut().run(job)),
@@ -564,9 +565,9 @@ impl Jit {
         self.debug.log
     }
 
-    /// Puts machine code where it can run.
-    pub(crate) fn place(&self, code: &[u8]) -> Option<u64> {
-        self.st.borrow_mut().code.place(code).and_then(|at| u64::try_from(at).ok())
+    /// Puts the machine code of a WebAssembly function where it can run.
+    pub(crate) fn place(&self, code: jellygas::Compiled) -> Result<u64, alloc::string::String> {
+        self.st.borrow_mut().wasm.place(code)
     }
 
     pub(crate) fn take_wasm(&self, function: u64) -> Option<wasm::Pending> {

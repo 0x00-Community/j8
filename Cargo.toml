@@ -354,6 +354,7 @@ j8jit = { version = "=0.7.3", path = "crates/j8jit" }
 j8ir = { version = "=0.7.3", path = "crates/j8ir" }
 j8graph = { version = "=0.7.3", path = "crates/j8graph" }
 j8codegen = { version = "=0.7.3", path = "crates/j8codegen" }
+jellygas = { version = "0.1.0", path = "../jellygas" }
 mliruno = { version = "=0.3.26", default-features = false }
 libc = "0.2"
 region = "3"
