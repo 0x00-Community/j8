@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use j8bytecode::{Arg, Constant, Fmt, Insn, Op};
 
-use crate::unit::Unit;
+use j8executor::JitFunction;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bits(Vec<u64>);
@@ -174,7 +174,7 @@ impl UseDef {
 }
 
 impl Cfg {
-    pub fn new(f: Unit<'_>) -> Self {
+    pub fn new(f: JitFunction<'_>) -> Self {
         let n = f.len();
         let regs = f.registers();
         let mut start = vec![false; n + 1];
@@ -211,7 +211,7 @@ impl Cfg {
             }
             block_of[pc] = u32::try_from(starts.len() - 1).unwrap_or(0);
         }
-        let ud: Vec<UseDef> = (0..n).map(|pc| f.use_def(pc)).collect();
+        let ud: Vec<UseDef> = (0..n).map(|pc| UseDef::js(f.insn(pc), regs)).collect();
         let mut live = vec![Bits::new(regs); n + 1];
         let mut changed = ok;
         if !ok {
@@ -274,7 +274,7 @@ impl Cfg {
     }
 
     /// The branch targets of the instruction at `pc`, besides falling through.
-    pub fn targets(f: Unit<'_>, pc: usize) -> Vec<usize> {
+    pub fn targets(f: JitFunction<'_>, pc: usize) -> Vec<usize> {
         let w = f.insn(pc);
         let Some(op) = w.op() else { return Vec::new() };
         match op {
