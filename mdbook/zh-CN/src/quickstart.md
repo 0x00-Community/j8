@@ -37,7 +37,7 @@ let result = executor.eval(&mut isolate, &cx, &Source { text: "1 + 2 * 3", file:
 | `jit` | `j8::jit`：JIT（x86-64 Unix 和 Windows，含 `executor`） |
 | `json` | `j8::Json<T>`：经 serde 以 JSON 形状过界的 Rust 值 |
 | `napi` | `j8::napi`：Node-API |
-| `taskqueue` / `lockfree` | 任务队列 / 无锁基础件 |
+| `lockfree` | 无锁基础件 |
 | `full` | 以上全部 |
 
 ## 用 dune 跑 JS

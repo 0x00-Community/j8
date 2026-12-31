@@ -39,5 +39,3 @@ pub use j8lockfree as lockfree;
 pub use j8napi as napi;
 #[cfg(feature = "platform")]
 pub use j8platform as platform;
-#[cfg(feature = "taskqueue")]
-pub use j8taskqueue as taskqueue;

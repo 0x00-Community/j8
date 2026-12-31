@@ -1,5 +1,5 @@
-#![no_std]
-extern crate alloc;
+//! The task queue: dataflow scheduling without locks. A task runs, on any thread of the host's pool, as soon as what
+//! it depends on is done.
 
 mod node;
 mod queue;
@@ -11,15 +11,17 @@ use core::fmt;
 pub use node::TaskId;
 pub use queue::{Queue, TaskQueue};
 
-pub type Job<'t> = Box<dyn FnOnce() + Send + 't>;
+/// What a [`Pool`] runs.
+pub type Task<'t> = Box<dyn FnOnce() + Send + 't>;
 
 pub trait Pool: Sync {
     fn threads(&self) -> usize;
 
-    fn run(&self, jobs: Vec<Job<'_>>);
+    fn run(&self, tasks: Vec<Task<'_>>);
 }
 
-pub type Task<'a> = Box<dyn ITask<'a> + 'a>;
+/// What a [`Queue`] holds.
+pub type Queued<'a> = Box<dyn ITask<'a> + 'a>;
 
 pub trait ITask<'a>: Send {
     fn recursable(&self) -> bool;
@@ -79,12 +81,12 @@ impl From<usize> for Quota {
 }
 
 pub trait ITaskPoll<'a> {
-    fn add(&mut self, task: Task<'a>) -> Result<TaskId<'a>, Refused<'a>>;
+    fn add(&mut self, task: Queued<'a>) -> Result<TaskId<'a>, Refused<'a>>;
 
     fn run(&mut self) -> Result<Ran, Fault>;
 }
 
-pub struct Refused<'a>(pub Task<'a>);
+pub struct Refused<'a>(pub Queued<'a>);
 
 impl fmt::Debug for Refused<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

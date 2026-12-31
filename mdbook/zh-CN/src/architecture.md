@@ -14,12 +14,12 @@
    │                               │            │             │
    └───────────────────────── j8framework ──────┴─────────────┘
                                    │
-                    paragc · j8taskqueue · j8lockfree · j8macros
+                    paragc · j8lockfree · j8macros
 ```
 
 | crate | 职责 |
 |---|---|
-| `j8framework` | 核心框架层：定义各层要实现的 trait（`Platform`、`Invoke`、`Intrinsics`）和共用的结构体（`Isolate`、`Scope`、`Scope`、`Context`、`Value`、对象模型、宿主对象）。JS 运算语义挂在 `Scope` 上。不依赖任何其他层 |
+| `j8framework` | 核心框架层：定义各层要实现的 trait（`Platform`、`Invoke`、`Intrinsics`）和共用的结构体（`Isolate`、`Scope`、`Scope`、`Context`、`Value`、对象模型、宿主对象、任务队列）。JS 运算语义挂在 `Scope` 上。不依赖任何其他层 |
 | `j8bytecode` | JS 与 WebAssembly 共用的指令集；依赖根，不依赖其他 j8 crate |
 | `j8compiler` | JS ⇒ 字节码（oxc 解析，代码生成照 V8 的 `BytecodeGenerator`） |
 | `j8executor` | 字节码执行器 `Executor<'p>`（`eval`，可续跑的 `start` / `resume`），带内联缓存、分片执行、JIT 钩子，以及驱动它的事件循环 |
@@ -28,12 +28,11 @@
 | `j8platform` | `Platform` 的标准库实现：线程池、时钟、模块加载 |
 | `j8binding` | Rust ⇄ JS 绑定的运行时（`FromJs` / `IntoJs`、宿主对象） |
 | `j8napi` | Node-API：原生插件链接的 C 接口 |
-| `j8taskqueue` | 无锁数据流任务队列（`no_std`），每个事件循环就是一个队列 |
 | `j8lockfree` | 手写的无锁基础件（`no_std`） |
 | `j8macros` | 过程宏：字节码表生成、堆类型、绑定宏 |
 
 依赖方向的规矩：**各层只依赖 `j8framework`**（执行器另外依赖编译器与字节码，JIT 依赖执行器），`j8framework`
-不依赖任何层，只依赖 paragc 与两个基础件。所以内建对象不知道执行器，平台不知道内建对象——它们都只对着
+不依赖任何层，只依赖 paragc 与无锁基础件。所以内建对象不知道执行器，平台不知道内建对象——它们都只对着
 `j8framework` 里的 trait 写。
 
 ## trait 是接缝

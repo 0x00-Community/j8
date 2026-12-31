@@ -1,9 +1,7 @@
 use alloc::boxed::Box;
 use core::time::Duration;
 
-pub use j8taskqueue::{Job, Pool};
-
-pub type Task<'t> = Job<'t>;
+use crate::Pool;
 
 pub type Settle = Box<dyn for<'scope, 'x> FnOnce(&mut crate::Scope<'scope, 'x>) -> Result<crate::Value<'scope>, crate::Error> + Send>;
 

@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use j8lockfree::Fifo;
 
-use crate::node::{Node, TaskId};
-use crate::{Fault, Flow, ITaskPoll, Job, Pool, Quota, Ran, Refused, Stop, Task};
+use super::node::{Node, TaskId};
+use super::{Fault, Flow, ITaskPoll, Pool, Queued, Quota, Ran, Refused, Stop, Task};
 
 const NO_FAULT: u8 = 0;
 
@@ -23,7 +23,7 @@ struct Shared<'a> {
 }
 
 impl<'a> Shared<'a> {
-    fn register(&self, task: Task<'a>, spawner: Option<&TaskId<'a>>) -> TaskId<'a> {
+    fn register(&self, task: Queued<'a>, spawner: Option<&TaskId<'a>>) -> TaskId<'a> {
         let id = TaskId(Arc::new(Node::new(task, self.seq.fetch_add(1, Ordering::Relaxed))));
         if let Some(p) = spawner {
             Node::union(&id.0, &p.0);
@@ -138,7 +138,7 @@ struct Spawn<'s, 'n, 'a> {
 }
 
 impl<'a> ITaskPoll<'a> for Spawn<'_, '_, 'a> {
-    fn add(&mut self, task: Task<'a>) -> Result<TaskId<'a>, Refused<'a>> {
+    fn add(&mut self, task: Queued<'a>) -> Result<TaskId<'a>, Refused<'a>> {
         if !self.recursable {
             return Err(Refused(task));
         }
@@ -179,7 +179,7 @@ impl<'a> Queue<'a> {
         self.shared.budget = budget.get();
     }
 
-    pub fn add(&mut self, task: Task<'a>) -> TaskId<'a> {
+    pub fn add(&mut self, task: Queued<'a>) -> TaskId<'a> {
         self.shared.register(task, None)
     }
 
@@ -196,8 +196,8 @@ impl<'a> Queue<'a> {
     pub fn run_on(&mut self, pool: &dyn Pool) -> Result<Ran, Fault> {
         self.begin();
         let shared = &self.shared;
-        let jobs: Vec<Job<'_>> = (0..pool.threads().max(1)).map(|_| Box::new(move || Worker { shared, execs: 0 }.work()) as Job<'_>).collect();
-        pool.run(jobs);
+        let tasks: Vec<Task<'_>> = (0..pool.threads().max(1)).map(|_| Box::new(move || Worker { shared, execs: 0 }.work()) as Task<'_>).collect();
+        pool.run(tasks);
         self.end()
     }
 
@@ -258,7 +258,7 @@ impl TaskQueue<'_, '_> {
 }
 
 impl<'a> ITaskPoll<'a> for TaskQueue<'_, 'a> {
-    fn add(&mut self, task: Task<'a>) -> Result<TaskId<'a>, Refused<'a>> {
+    fn add(&mut self, task: Queued<'a>) -> Result<TaskId<'a>, Refused<'a>> {
         Ok(self.queue.add(task))
     }
 

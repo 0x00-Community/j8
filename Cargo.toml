@@ -23,7 +23,6 @@ j8executor = { workspace = true, optional = true }
 j8jit = { workspace = true, optional = true }
 j8builtins = { workspace = true, optional = true }
 j8platform = { workspace = true, optional = true }
-j8taskqueue = { workspace = true, optional = true }
 # Always used (the runtime's async queue); the `lockfree` feature only re-exports it
 j8lockfree.workspace = true
 j8compiler = { workspace = true, optional = true }
@@ -46,8 +45,6 @@ builtins = ["dep:j8builtins"]
 intl = ["builtins", "j8builtins/intl"]
 # j8::platform: the standard-library Platform
 platform = ["dep:j8platform"]
-# j8::taskqueue: lock-free dataflow task queue
-taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
 # j8::jit: the speculative JIT, bytecode ⇒ machine code of the architecture this is built for, unless some are named below
@@ -62,7 +59,7 @@ arch-riscv = ["j8jit?/arch-riscv"]
 json = ["j8binding/json"]
 # j8::napi: Node-API (the C interface native addons link against)
 napi = ["dep:j8napi"]
-full = ["runtime", "taskqueue", "lockfree", "jit", "json", "napi", "intl"]
+full = ["runtime", "lockfree", "jit", "json", "napi", "intl"]
 # Cross-process JS objects (Linux only): a paragc cross-heap as the old generation, objects shared by signature
 crossheap = ["j8framework/crossheap"]
 
@@ -350,7 +347,7 @@ j8bytecode = { version = "=0.7.3", path = "crates/j8bytecode" }
 j8executor = { version = "=0.7.3", path = "crates/j8executor" }
 j8compiler = { version = "=0.7.3", path = "crates/j8compiler" }
 j8jit = { version = "=0.7.3", path = "crates/j8jit" }
-jellygas = { version = "0.1.0", path = "../jellygas" }
+jellygas = "0.2.0"
 dunce = "1"
 j8macros = { version = "=0.7.3", path = "crates/j8macros" }
 j8binding = { version = "=0.7.3", path = "crates/j8binding" }
@@ -360,7 +357,6 @@ memchr = { version = "2", default-features = false }
 paragc = "0.8.5"
 functable = { version = "=0.3.2", default-features = false }
 j8lockfree = { version = "=0.7.3", path = "crates/j8lockfree" }
-j8taskqueue = { version = "=0.7.3", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
 rustc-hash = { version = "2", default-features = false }
 ryu-js = { version = "1", default-features = false }

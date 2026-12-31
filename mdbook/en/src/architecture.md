@@ -14,12 +14,12 @@
    │                               │            │             │
    └───────────────────────── j8framework ──────┴─────────────┘
                                    │
-                    paragc · j8taskqueue · j8lockfree · j8macros
+                    paragc · j8lockfree · j8macros
 ```
 
 | crate | Role |
 |---|---|
-| `j8framework` | the core: the traits each layer implements (`Platform`, `Invoke`, `Intrinsics`) and the shared structs (`Isolate`, `Scope`, `Scope`, `Context`, `Value`, the object model, host objects). JS operation semantics hang off `Scope`. Depends on no other layer |
+| `j8framework` | the core: the traits each layer implements (`Platform`, `Invoke`, `Intrinsics`) and the shared structs (`Isolate`, `Scope`, `Scope`, `Context`, `Value`, the object model, host objects, the task queue). JS operation semantics hang off `Scope`. Depends on no other layer |
 | `j8bytecode` | the instruction set shared by JS and WebAssembly; the dependency root, depends on no other j8 crate |
 | `j8compiler` | JS / WebAssembly ⇒ bytecode (oxc parses JS; destination-driven code generation) |
 | `j8executor` | the bytecode executor `Executor<'p>` (`eval`, resumable `start` / `resume`), with inline caches, sliced execution, the JIT hook and the event loops that drive it |
@@ -28,12 +28,11 @@
 | `j8platform` | the standard-library `Platform`: thread pool, clocks, module loading |
 | `j8binding` | the runtime side of Rust ⇄ JS bindings (`FromJs` / `IntoJs`, host objects) |
 | `j8napi` | Node-API: the C interface native addons link against |
-| `j8taskqueue` | a lock-free dataflow task queue (`no_std`); every event loop is one |
 | `j8lockfree` | hand-written lock-free building blocks (`no_std`) |
 | `j8macros` | procedural macros: bytecode tables, heap types, binding macros |
 
 The rule for dependencies: **each layer depends only on `j8framework`** (the executor also on the compiler and the
-bytecode, the JIT on the executor), and `j8framework` depends on no layer, only on paragc and two building blocks. So
+bytecode, the JIT on the executor), and `j8framework` depends on no layer, only on paragc and the lock-free building blocks. So
 the built-ins don't know the executor and the platform doesn't know the built-ins: they are all written against the
 traits in `j8framework`.
 

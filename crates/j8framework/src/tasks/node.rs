@@ -6,10 +6,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use j8lockfree::{Fifo, PushList};
 
-use crate::Task;
+use super::Queued;
 
 #[derive(Clone)]
-pub struct TaskId<'a>(pub(crate) Arc<Node<'a>>);
+pub struct TaskId<'a>(pub(super) Arc<Node<'a>>);
 
 impl<'a> TaskId<'a> {
     #[must_use]
@@ -43,9 +43,9 @@ impl fmt::Debug for TaskId<'_> {
     }
 }
 
-pub(crate) struct Node<'a> {
+pub(super) struct Node<'a> {
     seq: usize,
-    task: UnsafeCell<Option<Task<'a>>>,
+    task: UnsafeCell<Option<Queued<'a>>>,
     wait: AtomicUsize,
     succ: PushList<TaskId<'a>>,
     parent: AtomicPtr<Node<'a>>,
@@ -57,7 +57,7 @@ pub(crate) struct Node<'a> {
 unsafe impl Sync for Node<'_> {}
 
 impl<'a> Node<'a> {
-    pub(crate) fn new(task: Task<'a>, seq: usize) -> Self {
+    pub(super) fn new(task: Queued<'a>, seq: usize) -> Self {
         Self {
             seq,
             task: UnsafeCell::new(Some(task)),
@@ -69,39 +69,39 @@ impl<'a> Node<'a> {
         }
     }
 
-    pub(crate) unsafe fn depend(&self) -> &[TaskId<'a>] {
+    pub(super) unsafe fn depend(&self) -> &[TaskId<'a>] {
         unsafe { (*self.task.get()).as_ref().map_or(&[], |t| t.depend()) }
     }
 
-    pub(crate) unsafe fn take(&self) -> Option<Task<'a>> {
+    pub(super) unsafe fn take(&self) -> Option<Queued<'a>> {
         unsafe { (*self.task.get()).take() }
     }
 
-    pub(crate) unsafe fn put(&self, task: Task<'a>) {
+    pub(super) unsafe fn put(&self, task: Queued<'a>) {
         unsafe { *self.task.get() = Some(task) };
     }
 
-    pub(crate) fn hold(&self) {
+    pub(super) fn hold(&self) {
         self.wait.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn release(&self) -> bool {
+    pub(super) fn release(&self) -> bool {
         self.wait.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
-    pub(crate) fn push_succ(&self, node: TaskId<'a>) -> Result<(), TaskId<'a>> {
+    pub(super) fn push_succ(&self, node: TaskId<'a>) -> Result<(), TaskId<'a>> {
         self.succ.push(node)
     }
 
-    pub(crate) fn fail(&self) {
+    pub(super) fn fail(&self) {
         self.failed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn failed(&self) -> bool {
+    pub(super) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
 
-    pub(crate) unsafe fn complete(&self, ready: &Fifo<TaskId<'a>>) {
+    pub(super) unsafe fn complete(&self, ready: &Fifo<TaskId<'a>>) {
         drop(unsafe { (*self.task.get()).take() });
         for node in self.succ.seal() {
             if self.failed() {
@@ -113,7 +113,7 @@ impl<'a> Node<'a> {
         }
     }
 
-    pub(crate) fn root(this: *const Self) -> *const Self {
+    pub(super) fn root(this: *const Self) -> *const Self {
         let mut cur = this;
         loop {
             let p = unsafe { &*cur }.parent.load(Ordering::Acquire);
@@ -124,7 +124,7 @@ impl<'a> Node<'a> {
         }
     }
 
-    pub(crate) fn union(a: &Arc<Self>, b: &Arc<Self>) {
+    pub(super) fn union(a: &Arc<Self>, b: &Arc<Self>) {
         loop {
             let (ra, rb) = (Self::root(Arc::as_ptr(a)), Self::root(Arc::as_ptr(b)));
             if ptr::eq(ra, rb) {
@@ -139,7 +139,7 @@ impl<'a> Node<'a> {
         }
     }
 
-    pub(crate) fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         let mut cur = self;
         loop {
             if cur.cancelled.load(Ordering::Acquire) {

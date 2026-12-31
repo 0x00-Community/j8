@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use j8framework::{Fault, Flow, ITask, ITaskPoll, Pool, Queued, Quota, Stop, TaskId, TaskQueue};
 use j8lockfree::OnceBox;
-use j8taskqueue::{Fault, Flow, ITask, ITaskPoll, Pool, Quota, Stop, Task, TaskId, TaskQueue};
 
 struct Threads(usize);
 
@@ -13,7 +13,7 @@ impl Pool for Threads {
         self.0
     }
 
-    fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+    fn run(&self, jobs: Vec<j8framework::Task<'_>>) {
         std::thread::scope(|s| {
             for job in jobs {
                 s.spawn(job);
@@ -35,11 +35,11 @@ struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
-    fn leaf(after: Vec<TaskId<'a>>, body: impl FnMut(&mut dyn ITaskPoll<'a>, &mut Quota) -> Flow + Send + 'a) -> Task<'a> {
+    fn leaf(after: Vec<TaskId<'a>>, body: impl FnMut(&mut dyn ITaskPoll<'a>, &mut Quota) -> Flow + Send + 'a) -> Queued<'a> {
         Box::new(Self { after, recursable: false, body: Box::new(body) })
     }
 
-    fn recursable(after: Vec<TaskId<'a>>, body: impl FnMut(&mut dyn ITaskPoll<'a>, &mut Quota) -> Flow + Send + 'a) -> Task<'a> {
+    fn recursable(after: Vec<TaskId<'a>>, body: impl FnMut(&mut dyn ITaskPoll<'a>, &mut Quota) -> Flow + Send + 'a) -> Queued<'a> {
         Box::new(Self { after, recursable: true, body: Box::new(body) })
     }
 }
@@ -285,7 +285,7 @@ fn completed_work_is_counted_when_the_pool_catches_a_panic() {
             1
         }
 
-        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+        fn run(&self, jobs: Vec<j8framework::Task<'_>>) {
             for job in jobs {
                 assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err());
             }
@@ -315,7 +315,7 @@ fn the_remaining_worker_runs_new_tasks_after_the_helpers_retire() {
             THREADS.get()
         }
 
-        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+        fn run(&self, jobs: Vec<j8framework::Task<'_>>) {
             let mut jobs = jobs.into_iter();
             std::thread::scope(|scope| {
                 scope.spawn(jobs.next().unwrap());
@@ -394,7 +394,7 @@ fn what_waits_for_a_task_that_panics_does_not_run_on_another_worker() {
             2
         }
 
-        fn run(&self, jobs: Vec<j8taskqueue::Job<'_>>) {
+        fn run(&self, jobs: Vec<j8framework::Task<'_>>) {
             std::thread::scope(|s| {
                 for job in jobs {
                     let tell = self.0.clone();

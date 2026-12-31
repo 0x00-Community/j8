@@ -14,11 +14,10 @@ use core::time::Duration;
 use std::thread::Thread;
 
 use j8lockfree::{Fifo, OnceBox, OnceVec, Oneshot, Receiver, SegVec, Sender};
-use j8taskqueue::{Flow, ITask, ITaskPoll, Queue, Task, TaskId};
 
 use j8framework::{
-    AsyncJob, ContextBrand, CreateParams, Error, HeapLimitCallback, HeapRoomCallback, Intrinsics, Isolate, IsolateHandle, Platform, Quota, Scope, ScopeGlobal, ScriptKind, Settle, Source,
-    TimerRequest, Value, ValueBrand,
+    AsyncJob, ContextBrand, CreateParams, Error, Flow, HeapLimitCallback, HeapRoomCallback, ITask, ITaskPoll, Intrinsics, Isolate, IsolateHandle, Platform, Queue, Queued, Quota, Scope, ScopeGlobal,
+    ScriptKind, Settle, Source, TaskId, TimerRequest, Value, ValueBrand,
 };
 
 use crate::interrupt::Interrupts;
@@ -316,7 +315,7 @@ impl<'p> Js<'p> {
 
 impl<'p> JsState<'p> {
     /// Has `start` run after all JavaScript that already waits.
-    fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Task<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
+    fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Queued<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
         let after = self.last.take().into_iter().collect();
         self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, reply, keep_alive })));
     }
@@ -347,7 +346,7 @@ impl<'p> JsState<'p> {
         self.due.first().map(|(at, _)| *at)
     }
 
-    fn fire_due(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>) -> TaskId<'p>) {
+    fn fire_due(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Queued<'p>) -> TaskId<'p>) {
         let now = self.platform.now();
         while let Some(&(at, id)) = self.due.first()
             && at <= now
@@ -359,7 +358,7 @@ impl<'p> JsState<'p> {
         }
     }
 
-    fn adopt(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>)) {
+    fn adopt(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Queued<'p>)) {
         self.take_timers();
         for AsyncJob { resolve, reject, future, keep_alive, realm } in self.isolate.take_spawned() {
             let job = self.holes.pop().unwrap_or(self.pending.len());
@@ -376,7 +375,7 @@ impl<'p> JsState<'p> {
         }
     }
 
-    fn take_woken(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Task<'p>)) {
+    fn take_woken(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Queued<'p>)) {
         let mut woken: Vec<usize> = core::iter::from_fn(|| self.bell.woken.pop()).collect();
         woken.sort_unstable();
         woken.dedup();
@@ -390,7 +389,7 @@ impl<'p> JsState<'p> {
     }
 }
 
-fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Task<'p>) -> TaskId<'p> {
+fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Queued<'p>) -> TaskId<'p> {
     move |t| match poll.add(t) {
         Ok(id) => id,
         Err(_) => unreachable!("event loop tasks that add are recursable"),

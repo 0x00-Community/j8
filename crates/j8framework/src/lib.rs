@@ -6,14 +6,15 @@ mod backing;
 mod runtime;
 mod semantics;
 mod storage;
+mod tasks;
 mod values;
 
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use j8macros::heap;
-pub use j8taskqueue::Quota;
 pub use paragc;
 pub use paragc::ExternalCharge;
 pub use runtime::*;
 pub use semantics::*;
 pub use storage::*;
+pub use tasks::{Fault, Flow, ITask, ITaskPoll, Pool, Queue, Queued, Quota, Ran, Refused, Stop, Task, TaskId, TaskQueue};
 pub use values::*;

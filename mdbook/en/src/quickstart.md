@@ -38,7 +38,7 @@ Real hosts rarely handle isolates directly; they declare a runtime with `j8::run
 | `jit` | `j8::jit`: the JIT (x86-64 Unix and Windows, includes `executor`) |
 | `json` | `j8::Json<T>`: Rust values crossing as JSON-shaped data through serde |
 | `napi` | `j8::napi`: Node-API |
-| `taskqueue` / `lockfree` | the task queue / lock-free building blocks |
+| `lockfree` | lock-free building blocks |
 | `full` | all of the above |
 
 ## Running JS with dune

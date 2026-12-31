@@ -9,6 +9,7 @@
 | 名字 | 作用 |
 | --- | --- |
 | `Platform` / `Pool` | 宿主借给引擎的线程与时钟（`j8platform` 实现） |
+| `Queue` / `TaskQueue` | 无锁的数据流任务队列，每个事件循环就是一个：`ITask` 写明要等谁（`depend`），带字节码配额 `Quota` 执行；`TaskId::family` / `cancel` 作用于整个家族 |
 | `Isolate` | 独立的 JS 世界：一个 GC 堆（[paragc](https://crates.io/crates/paragc)）加一个 profiler |
 | `Scope` | 带着一个 `Context` 和执行器进入 isolate 的一次；里面的值带 `'scope` 品牌，出不了这次进入；全部 JS 运算语义挂在它上面，回调 JS 经 `Invoke` |
 | `ScopeGlobal<'p, B>` | 跨多次 `enter` 存活的根；`B` 标明类型（`ValueBrand`、`ContextBrand`） |

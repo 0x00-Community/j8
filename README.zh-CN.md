@@ -97,7 +97,7 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 | `j8platform` | `DefaultPlatform`: 线程池、时钟 |
 | `j8binding` / `j8macros` | Rust ⇄ JS 绑定 |
 | `j8napi` | Node-API |
-| `j8taskqueue` / `j8lockfree` | 无锁任务队列与数据结构 |
+| `j8lockfree` | 无锁数据结构 |
 
 `samples/*` 是独立的包, 依赖已发布的 `j8`. dune（基于 j8 的 Node 兼容运行时）在独立仓库: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 

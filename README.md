@@ -97,7 +97,7 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 | `j8platform` | `DefaultPlatform`: thread pool, clock |
 | `j8binding` / `j8macros` | Rust ⇄ JS bindings |
 | `j8napi` | Node-API |
-| `j8taskqueue` / `j8lockfree` | Lock-free task queue and data structures |
+| `j8lockfree` | Lock-free data structures |
 
 `samples/*` are separate packages that depend on the published `j8`. dune, the Node-compatible runtime built on j8, lives in its own repository: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 

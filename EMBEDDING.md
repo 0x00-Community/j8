@@ -299,7 +299,7 @@ Debugger chapter for how it works.
 ## 5. Async work and the event loop
 
 j8 does not include an async runtime (no tokio). A `j8executor::EventLoop` is one JS event loop: an isolate, its
-engine and one context, and a j8taskqueue queue; `j8::Runtime` is one event loop (`eval` and `run_until_idle` drive
+engine and one context, and a task queue; `j8::Runtime` is one event loop (`eval` and `run_until_idle` drive
 it). The queue holds three kinds of tasks:
 
 1. **scripts**, which run a check interval of steps at a time (1000 by default; V8's interrupt check, at frame
