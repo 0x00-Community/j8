@@ -4,3 +4,8 @@
 default-filter = "not (binary_id(j8::test262) | binary_id(j8::wasmspec) | binary_id(j8::wasmjsapi))"
 # a hung test fails after 5 min instead of stalling the job; the slowest debug test takes ~21s on CI
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# 84 scripts, each in a process of its own: 150 s in a debug build on our own runner, twice that on GitHub's
+[[profile.default.overrides]]
+filter = "binary_id(j8::extreme) & test(=nesting_throws_instead_of_crashing)"
+slow-timeout = { period = "60s", terminate-after = 15 }
