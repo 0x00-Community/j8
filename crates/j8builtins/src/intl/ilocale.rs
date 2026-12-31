@@ -11,7 +11,7 @@ use icu_time::zone::iana::IanaParserExtended;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
 use super::collator::Collation;
-use super::datetime::DateTimeFormat;
+use super::datetime::Cycle;
 use super::locale::{Options, Tags};
 use super::number::NumberFormat;
 use super::service::{Hosted, PROTO_SLOT, Service};
@@ -293,7 +293,7 @@ impl Locales {
 
     pub(crate) fn get_hour_cycles<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getHourCycles")?;
-        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map_or_default(|c| alloc::vec![String::from(c)]));
+        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| alloc::vec![String::from(Cycle::of(&Self::regional(&l).id).name())]);
         Ok(Self::list(a, &items))
     }
 

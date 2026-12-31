@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoop, EventLoopSet, Executor};
-use j8framework::{IsolateHandle, ScopeGlobal, ScriptKind, Source, ValueBrand};
+use j8framework::{Error, IsolateHandle, Scope, ScopeGlobal, ScriptKind, Source, Value, ValueBrand};
 use j8platform::DefaultPlatform;
 
 const LONG: u32 = 1_000_000;
@@ -20,6 +20,14 @@ impl Later {
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl, reason = "an async binding that is ready at once is part of what is tested")]
     async fn double(x: f64) -> f64 {
         x * 2.0
+    }
+
+    fn wait<'scope>(a: &mut Scope<'scope, '_>, ms: f64) -> Result<Value<'scope>, Error> {
+        a.after(Duration::from_secs_f64(ms / 1000.0), true).map(|(promise, _)| promise.into())
+    }
+
+    fn work(ms: f64) {
+        std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
     }
 
     #[allow(clippy::panic, reason = "a host that panics is what is tested")]
@@ -248,6 +256,29 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         lp.run().expect("settles");
         let log = lp.eval(&Source { text: "log.join(' | ')", file: "b.js" }, ScriptKind::Classic).expect("runs");
         assert_eq!(text(&lp, &log), "long done | settled 7 after long done");
+    });
+}
+
+#[test]
+fn a_timer_fires_between_tasks_that_never_let_the_loop_rest() {
+    let platform = Host::platform(DefaultPlatform::default());
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let rt = Host::runtime(set, Executor::default()).expect("runtime");
+        let script = "
+            globalThis.log = [];
+            let tasks = 0;
+            for (const ms of [20, 10]) later.wait(ms).then(() => log.push(ms));
+            (async () => {
+                while (log.length < 2 && tasks < 400) {
+                    tasks = await later.double(++tasks) / 2;
+                    later.work(2);
+                }
+                log.push(tasks < 100);
+            })();";
+        rt.eval(script, "t.js").expect("runs");
+        rt.run_until_idle().expect("settles");
+        let log = rt.eval("log.join()", "check.js").expect("runs");
+        assert_eq!(rt.text(&log), "10,20,true");
     });
 }
 

@@ -3,6 +3,7 @@ extern crate alloc;
 extern crate self as j8framework;
 
 mod backing;
+pub mod json;
 mod runtime;
 mod semantics;
 mod storage;

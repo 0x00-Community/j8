@@ -301,6 +301,29 @@ fn statements_in_a_row_do_not_nest() {
     }
 }
 
+/// Names that are keywords elsewhere, and names with escapes, do not hide what a `/` behind them is.
+#[test]
+fn names_that_could_be_keywords_are_names() {
+    let texts = [
+        "x = as / b;",
+        "x = { a: as / b, of: of / b, from: from / b };",
+        "f(of / b, as, from / b);",
+        "of / b;",
+        "x\nas / b;",
+        "for (of of of) of / b;",
+        "x = { \\u0142: 'PLN', \\u{142}a: 1, A\\u0041: 2 };",
+        "x = \\u{e9}t\\u{e9} / b;",
+        "#!a\nimport { as as from } from 'a'; from / b;",
+    ];
+    for s in texts {
+        assert!(matches!(Nesting::of(s), Nesting::Known(_)), "{s:?} is not known");
+        assert_eq!(wrong(s, SourceType::unambiguous()), None, "{s:?}");
+    }
+    for s in ["cl\\u0061ss A {}", "\\u{69}f (a) b;", "x = a\\u{110000}b;", "\\u00", "\\u{", "\\x41"] {
+        assert!(matches!(Nesting::of(s), Nesting::Loose(_)), "{s:?} is known");
+    }
+}
+
 /// Each of these does nest, however much of it could be taken for statements in a row.
 #[test]
 fn statements_inside_others_nest() {

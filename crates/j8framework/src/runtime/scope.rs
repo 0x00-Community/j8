@@ -87,7 +87,9 @@ pub trait Invoke<'scope> {
         crate::CallSite::default()
     }
 
-    fn source_text(&self, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
+    /// What `Function.prototype.toString` shows of a script's function; None for one of a host's entry module, which
+    /// scripts see as they see the engine's own functions.
+    fn source_text(&self, _agent: &Scope<'scope, '_>, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
         None
     }
 
@@ -204,6 +206,11 @@ impl<'scope> Visiting<'scope> {
 
     pub fn leave(&mut self) {
         self.0.pop();
+    }
+
+    /// The objects being visited, which a collection moves.
+    pub fn entries(&mut self) -> &mut [JsObject<'scope>] {
+        &mut self.0
     }
 }
 
@@ -374,6 +381,8 @@ impl<'scope> Scope<'scope, '_> {
 
     const SPARE_REGS: usize = 8;
 
+    /// Settle a promise after `delay`, and the id to give up on it with ([`Self::cancel_after`]). With `keep_alive` the
+    /// event loop is not idle before it fires or is cancelled.
     pub fn after(&self, delay: core::time::Duration, keep_alive: bool) -> Result<(crate::JsObject<'scope>, u64), Error> {
         let Some(timers) = self.timers else { return Err(self.throw(crate::ErrorKind::Type, "timers need a runtime with an event loop (j8::Runtime::run_until_idle)")) };
         let promise = self.new_promise();
@@ -381,7 +390,9 @@ impl<'scope> Scope<'scope, '_> {
         Ok((promise, timers.arm(self.platform.now().saturating_add(delay), keep_alive, self.global(resolve.into()))))
     }
 
-    pub(crate) fn cancel_after(&self, id: u64) {
+    /// Drop a timer [`Self::after`] set that has not fired: its promise stays pending and the event loop no longer waits
+    /// for it. An id that has fired, or was cancelled, is nothing.
+    pub fn cancel_after(&self, id: u64) {
         if let Some(timers) = self.timers {
             timers.cancel(id);
         }
@@ -471,19 +482,38 @@ impl<'scope> Scope<'scope, '_> {
         invoke.require_module(self, path, text)
     }
 
-    pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
-        let mark = self.handles.len();
+    /// Lets the code `f` calls be collected in, and whether it was: the caller has everything it goes on with among the
+    /// handles, and reads it there again when it was. A loop puts its values there once instead of holding them for each call.
+    #[inline]
+    pub fn safely<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
         let before = self.mc.generation();
-        self.handles.extend_from_slice(held);
         self.gc_safe.set(true);
         let r = f(self);
         self.gc_safe.set(false);
-        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
-        self.handles.truncate(mark);
         (r, self.mc.generation() != before)
     }
 
-    pub(crate) fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
+        let mark = self.handles.len();
+        self.handles.extend_from_slice(held);
+        let r = self.safely(f);
+        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
+        self.handles.truncate(mark);
+        r
+    }
+
+    /// Keeps `held` right over `f`, for what itself says where it can be collected in: the `_safe` operations.
+    pub fn keeping<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.handles.len();
+        self.handles.extend_from_slice(held);
+        let r = f(self);
+        held.copy_from_slice(&self.handles[mark..mark + held.len()]);
+        self.handles.truncate(mark);
+        r
+    }
+
+    /// [`Self::call`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn call_safe(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         self.gc_safe.set(true);
         let invoke = self.invoke;
         invoke.call(self, callee, this, args)
@@ -564,5 +594,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn construct(&mut self, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.construct(self, callee, args, new_target)
+    }
+
+    /// [`Self::construct`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn construct_safe(&mut self, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.gc_safe.set(true);
+        self.construct(callee, args, new_target)
     }
 }

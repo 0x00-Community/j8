@@ -84,7 +84,7 @@ fn js_objects_keep_working_after_promotion() {
     assert_eq!(two_turns("function F() {} F.prototype.g = function () { return 6; }; var o = new F();", "o.g()"), "6");
     assert_eq!(two_turns("var o = {};", "o.toString()"), "[object Object]");
     assert_eq!(two_turns("var a = [3, 1, 2];", "a.sort().join()"), "1,2,3");
-    assert_eq!(two_turns("var z = 1;", "Object.getOwnPropertyNames(JSON).join() + JSON.stringify({a: [1, 'x']})"), "parse,stringify{\"a\":[1,\"x\"]}");
+    assert_eq!(two_turns("var z = 1;", "Object.getOwnPropertyNames(JSON).join() + JSON.stringify({a: [1, 'x']})"), "parse,rawJSON,isRawJSON,stringify{\"a\":[1,\"x\"]}");
     assert_eq!(two_turns("var o = {a: 1}; o.b = 2; delete o.a;", "o.c = 3; Object.keys(o).join()"), "b,c");
 }
 

@@ -58,25 +58,31 @@ impl Found {
     }
 }
 
-/// The program of a regex. The engine only searches forward, so a sticky regex is made as `(?:source)|()`: the last alternative matches the empty text,
-/// which ends the search where it starts, and its group having taken part tells that the source does not match there.
+/// The program of a regex. The engine only searches forward, so a regex that can match at one place only, a sticky one or one that begins with `^`, is made
+/// as `(?:source)|()`: the last alternative matches the empty text, which ends the search where it starts, and its group having taken part tells that the
+/// source does not match there.
 struct Program {
     regex: regress::Regex,
     /// A match is to start where the search does
-    sticky: bool,
+    here: bool,
+    /// A match is to start where the text does
+    anchored: bool,
     /// The alternative is there
     ends: bool,
 }
 
 impl Program {
-    /// A match as the source would give it: without the group added to it, and none when only that group matched or a sticky regex matched further on.
+    /// A match as the source would give it: without the group added to it, and none when only that group matched or one that is to match here matched further on.
     fn settle(&self, m: Option<regress::Match>, start: usize) -> Option<regress::Match> {
         let mut m = m?;
         let ended = self.ends && m.captures.pop().flatten().is_some();
-        (!ended && (!self.sticky || m.range().start == start)).then_some(m)
+        (!ended && (!self.here || m.range().start == start)).then_some(m)
     }
 
     fn find_ascii(&self, s: &str, start: usize) -> Option<regress::Match> {
+        if self.anchored && start > 0 {
+            return None;
+        }
         self.settle(self.regex.find_from(s, start).next(), start)
     }
 }
@@ -103,12 +109,47 @@ impl Compiled {
     fn new(program: Program, source: &str, flags: &str) -> Self {
         let bits = Self::bits(flags);
         let atom = (!source.is_empty() && !Self::on(bits, Self::IGNORE_CASE) && !source.contains(|c| Self::SYNTAX.contains(c))).then(|| source.into());
-        let dfa = if atom.is_none() { crate::dfa::Dfa::new(source, flags) } else { None };
+        let dfa = if atom.is_none() { crate::dfa::Dfa::new(source, flags, program.anchored) } else { None };
         Self { program, atom, dfa, flags: bits, named: source.contains("(?<") }
     }
 
     fn plain(program: Program, source: &str, flags: &str) -> Self {
         Self { program, atom: None, dfa: None, flags: Self::bits(flags), named: source.contains("(?<") }
+    }
+
+    /// The bytes of a pattern outside of its classes, where one that is escaped is left out, each with whether it is in a group.
+    fn syntax(source: &str) -> impl Iterator<Item = (usize, u8, bool)> + '_ {
+        let (mut escaped, mut class, mut depth) = (false, false, 0usize);
+        source.bytes().enumerate().filter_map(move |(i, b)| {
+            if core::mem::take(&mut escaped) {
+                return None;
+            }
+            match b {
+                b'\\' => escaped = true,
+                b']' => class = false,
+                _ if class => return None,
+                b'[' => class = true,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            let inside = depth > 0;
+            depth += usize::from(b == b'(');
+            Some((i, b, inside))
+        })
+    }
+
+    fn starts_anchored(source: &str) -> bool {
+        source.starts_with('^') && Self::syntax(source).all(|(_, b, inside)| b != b'|' || inside)
+    }
+
+    /// Whether a number behind a backslash is of a group that the pattern does not have, and so not a reference.
+    fn numbers_past_groups(source: &str) -> bool {
+        let opens = |i: usize| !source[i + 1..].starts_with('?') || (source[i + 1..].starts_with("?<") && !source[i + 3..].starts_with(['=', '!']));
+        let groups = Self::syntax(source).filter(|&(i, b, _)| b == b'(' && opens(i)).count();
+        Self::syntax(source).filter(|&(_, b, _)| b == b'\\').any(|(i, ..)| {
+            let digits = source[i + 1..].bytes().take_while(u8::is_ascii_digit).count();
+            source[i + 1..i + 1 + digits].parse::<usize>().map_or(digits > 0, |n| n > groups)
+        })
     }
 
     fn bit(flag: char) -> u16 {
@@ -355,21 +396,26 @@ impl Regexps {
 
     fn compile_units(a: &Scope<'_, '_>, units: impl Iterator<Item = u16>, source: &str, flags: &str) -> Result<Program, Error> {
         Self::check_flags(a, flags)?;
-        let engine: String = flags.chars().filter(|&c| ENGINE_FLAGS.contains(c)).collect();
-        let points = Self::shared_names(Self::pattern_points(units, flags.contains('u') || flags.contains('v')));
+        let unicode = flags.contains('u') || flags.contains('v');
+        // To the engine `v` is only the syntax of the classes
+        let engine: String = flags.chars().filter(|&c| c != 'u' && ENGINE_FLAGS.contains(c)).chain(unicode.then_some('u')).collect();
+        let points = Self::shared_names(Self::pattern_points(units, unicode));
         if points.iter().filter(|&&c| c == u32::from(b'(')).count() > Self::MAX_GROUPS {
             return Err(a.throw(ErrorKind::Syntax, "Invalid regular expression: too many groups"));
         }
+        let points = if unicode { Self::whole_references(&points, flags.contains('v')) } else { points };
+        let anchored = !flags.contains('m') && Compiled::starts_anchored(source);
         let regex =
             regress::Regex::from_unicode(points.iter().copied(), engine.as_str()).map_err(|e| a.throw(ErrorKind::Syntax, &alloc::format!("Invalid regular expression: /{source}/{flags}: {e}")))?;
-        if !flags.contains('y') {
-            return Ok(Program { regex, sticky: false, ends: false });
+        let here = anchored || flags.contains('y');
+        if !here || Compiled::numbers_past_groups(source) {
+            return Ok(Program { regex, here, anchored, ends: false });
         }
         // The source is a pattern by itself, so in a group it still is one, and its groups keep their numbers
         let points = "(?:".chars().map(u32::from).chain(points).chain(")|()".chars().map(u32::from));
         Ok(match regress::Regex::from_unicode(points, engine.as_str()) {
-            Ok(regex) => Program { regex, sticky: true, ends: true },
-            Err(_) => Program { regex, sticky: true, ends: false },
+            Ok(regex) => Program { regex, here, anchored, ends: true },
+            Err(_) => Program { regex, here, anchored, ends: false },
         })
     }
 
@@ -429,6 +475,37 @@ impl Regexps {
             return points;
         }
         out.extend_from_slice(&points[copied..]);
+        out
+    }
+
+    /// The pattern whose references to groups match whole characters only. A group can hold a lone surrogate, which is
+    /// also a half of a pair, and the engine goes on inside of that pair.
+    fn whole_references(points: &[u32], nested: bool) -> Vec<u32> {
+        const HALF: &str = r"(?!(?<=[\ud800-\udbff])[\udc00-\udfff])";
+        let is = |i: usize, b: u8| points.get(i) == Some(&u32::from(b));
+        let mut out = Vec::with_capacity(points.len());
+        let (mut i, mut depth) = (0, 0usize);
+        while i < points.len() {
+            let from = i;
+            i += if is(i, b'\\') { 2 } else { 1 };
+            if is(from, b'[') && (depth == 0 || nested) {
+                depth += 1;
+            } else if is(from, b']') {
+                depth = depth.saturating_sub(1);
+            }
+            let number = is(from, b'\\') && points.get(from + 1).is_some_and(|c| (u32::from(b'1')..=u32::from(b'9')).contains(c));
+            let name = is(from, b'\\') && is(from + 1, b'k') && is(from + 2, b'<');
+            if depth > 0 || !(number || name) {
+                out.extend_from_slice(&points[from..i.min(points.len())]);
+                continue;
+            }
+            while if name { i < points.len() && !is(i - 1, b'>') } else { points.get(i).is_some_and(|c| (u32::from(b'0')..=u32::from(b'9')).contains(c)) } {
+                i += 1;
+            }
+            out.extend("(?:".chars().chain(HALF.chars()).map(u32::from));
+            out.extend_from_slice(&points[from..i]);
+            out.extend(HALF.chars().chain(")".chars()).map(u32::from));
+        }
         out
     }
 
@@ -751,24 +828,21 @@ impl Regexps {
     }
 
     fn first_match(c: &Compiled, units: &[u16], start: usize, stop: &Termination) -> Result<Option<regress::Match>, Error> {
-        if !c.unicode() {
-            Self::awake(stop)?;
-            return Ok(c.program.settle(c.program.regex.find_from_ucs2(units, start).next(), start));
+        Self::awake(stop)?;
+        let start = if c.unicode() { Self::whole(units, start) } else { start };
+        if c.program.anchored && start > 0 {
+            return Ok(None);
         }
-        let mut from = start;
-        loop {
-            Self::awake(stop)?;
-            let Some(m) = c.program.settle(c.program.regex.find_from_utf16(units, from).next(), from) else { return Ok(None) };
-            let end = m.range().end;
-            let splits = end > 0 && units.get(end - 1).is_some_and(|&u| Surrogate::lead(u.into())) && units.get(end).is_some_and(|&u| Surrogate::trail(u.into()));
-            if !splits {
-                return Ok(Some(m));
-            }
-            if c.sticky() {
-                return Ok(None);
-            }
-            from = m.range().start + 1;
-        }
+        let regex = &c.program.regex;
+        let found = if c.unicode() { regex.find_from_utf16(units, start).next() } else { regex.find_from_ucs2(units, start).next() };
+        Ok(c.program.settle(found, start))
+    }
+
+    /// The start of the pair of surrogates that `start` is inside of, or `start`: with `u` a text is made of whole characters,
+    /// and the engine expects to begin between two of them.
+    fn whole(units: &[u16], start: usize) -> usize {
+        let inside = start > 0 && units.get(start - 1).is_some_and(|&u| Surrogate::lead(u.into())) && units.get(start).is_some_and(|&u| Surrogate::trail(u.into()));
+        start - usize::from(inside)
     }
 
     /// Where the text the regex is made of alone is found.
@@ -1734,9 +1808,22 @@ impl Regexps {
         }
         let template: Vec<u16> = if functional { Vec::new() } else { a.to_string(with)?.encode_utf16().collect() };
         let (results, _charge) = results.into_parts();
+        // The callback can be collected in: what the loop goes on with stays among the handles
+        let (at, count) = (a.handles.len(), results.len());
+        a.handles.extend(results);
+        a.handles.extend([with, s.into()]);
+        let out = Self::replaced(a, at, count, &units, (!functional).then_some(&*template));
+        a.handles.truncate(at);
+        Ok(a.try_string_units(&out?.0)?.into())
+    }
+
+    /// `units` with the matches replaced, by what `template` makes or else by what the callback returns. The `count` handles from `at` on are the
+    /// matches, and the callback and the text itself are after them.
+    fn replaced<'scope>(a: &mut Scope<'scope, '_>, at: usize, count: usize, units: &[u16], template: Option<&[u16]>) -> Result<Spliced, Error> {
         let mut out = Spliced::with_capacity(units.len());
         let mut next = 0;
-        for result in results {
+        for i in 0..count {
+            let (result, with, s) = (a.handles[at + i], a.handles[at + count], a.handles[at + count + 1]);
             let len = a.length_of_array_like(result)?;
             let n_captures = (len - 1.0).max(0.0);
             let matched = a.get_index(result, 0.0)?;
@@ -1755,21 +1842,22 @@ impl Regexps {
                 k += 1.0;
             }
             let named = a.get_named(result, "groups")?;
-            let replacement = if functional {
+            let width = matched.utf16_len();
+            let replacement = if let Some(template) = template {
+                let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
+                let t = Template::read(template, captures.len(), named != Value::Undefined);
+                let names = Self::names(a, &t, named)?;
+                Err((t, names))
+            } else {
                 let mut call_args = alloc::vec![matched.into()];
                 call_args.extend(captures.iter().map(|c| c.map_or(Value::Undefined, Value::from)));
                 call_args.push(pos.into());
-                call_args.push(s.into());
+                call_args.push(s);
                 if named != Value::Undefined {
                     call_args.push(named);
                 }
-                let v = a.call(with, Value::Undefined, &call_args)?;
+                let v = a.safely(|a| a.call(with, Value::Undefined, &call_args)).0?;
                 Ok(a.to_string(v)?)
-            } else {
-                let named = if named == Value::Undefined { named } else { a.to_object(named)?.into() };
-                let t = Template::read(&template, captures.len(), named != Value::Undefined);
-                let names = Self::names(a, &t, named)?;
-                Err((t, names))
             };
             if position >= next {
                 out.put_units(&units[next..position]).map_err(|StringTooLong| a.string_too_long())?;
@@ -1777,16 +1865,16 @@ impl Regexps {
                     Ok(r) => out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?,
                     Err((t, names)) => {
                         let captures: Vec<Option<Taken<'_, 'scope>>> = captures.iter().map(|c| c.map(Taken::Text)).collect();
-                        Self::fill(a, &mut out, &t, &Filling { units: &units, position, matched: Taken::Text(matched), captures: &captures, names: &names })?;
+                        Self::fill(a, &mut out, &t, &Filling { units, position, matched: Taken::Text(matched), captures: &captures, names: &names })?;
                     }
                 }
-                next = (position + matched.utf16_len()).min(units.len());
+                next = (position + width).min(units.len());
             }
         }
         if next < units.len() {
             out.put_units(&units[next..]).map_err(|StringTooLong| a.string_too_long())?;
         }
-        Ok(a.try_string_units(&out.0)?.into())
+        Ok(out)
     }
 
     fn replace_symbol<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -2065,7 +2153,7 @@ impl Regexps {
                 return Ok(v);
             }
             if let Some(f) = Self::method_of(a, search, a.context.symbols.replace)? {
-                return a.call(f, search, &[o, with]);
+                return a.call_safe(f, search, &[o, with]);
             }
         }
         let s = a.to_string(o)?;
@@ -2138,10 +2226,12 @@ impl Regexps {
         }
         let mut out = Spliced::with_capacity(total);
         let mut end = 0;
+        let mut held = [with, needle.into(), s.into()];
         for &p in positions.iter() {
             out.put_units(&units[end..p]).map_err(|StringTooLong| a.string_too_long())?;
             if functional {
-                let v = a.call(with, Value::Undefined, &[needle.into(), Self::index(p), s.into()])?;
+                let [with, needle, s] = held;
+                let v = a.holding(&mut held, |a| a.call(with, Value::Undefined, &[needle, Self::index(p), s])).0?;
                 let r = a.to_string(v)?;
                 out.put(r.units()).map_err(|StringTooLong| a.string_too_long())?;
             } else if let Some(text) = t.plain() {

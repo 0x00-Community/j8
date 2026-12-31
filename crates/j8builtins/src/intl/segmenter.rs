@@ -65,15 +65,11 @@ impl Segmenter {
             Granularity::Sentence => (SentenceSegmenter::new(SentenceBreakInvariantOptions::default()).segment_utf16(&units).collect(), None),
             Granularity::Word => {
                 let mut it = WordSegmenter::new_auto(WordBreakInvariantOptions::default()).segment_utf16(&units);
-                let mut bounds = Vec::new();
-                let mut flags = Vec::new();
+                let mut words = Words { units: &units, bounds: Vec::new(), like: Vec::new() };
                 while let Some(b) = it.next() {
-                    if !bounds.is_empty() {
-                        flags.push(it.is_word_like());
-                    }
-                    bounds.push(b);
+                    words.push(b, it.is_word_like());
                 }
-                (bounds, Some(flags))
+                (words.bounds, Some(words.like))
             }
         };
         if bounds.first() != Some(&0) {
@@ -83,6 +79,71 @@ impl Segmenter {
             bounds.push(units.len());
         }
         Segmented { units, bounds, word_like }
+    }
+}
+
+/// The words of a text as CLDR has them: `.` and `:` do not join letters, as they do in UAX #29
+struct Words<'a> {
+    units: &'a [u16],
+    bounds: Vec<usize>,
+    like: Vec<bool>,
+}
+
+impl Words<'_> {
+    fn push(&mut self, end: usize, like: bool) {
+        let Some(&start) = self.bounds.last() else {
+            self.bounds.push(end);
+            return;
+        };
+        let units = self.units;
+        let mut from = start;
+        for at in start + 1..end {
+            if at <= from || !matches!(units[at], 0x2e | 0x3a | 0xfe55 | 0xff0e | 0xff1a) {
+                continue;
+            }
+            let after = Self::next_letter(&units[at + 1..end]);
+            let before = Self::last_letter(&units[from..at]);
+            if before.is_some_and(char::is_numeric) && after.is_some_and(|(_, c)| c.is_numeric()) {
+                continue;
+            }
+            self.close(from, at, like);
+            from = after.map_or(end, |(skipped, _)| at + 1 + skipped);
+            self.close(at, from, false);
+        }
+        if from < end {
+            self.close(from, end, like);
+        }
+    }
+
+    fn close(&mut self, start: usize, end: usize, like: bool) {
+        self.bounds.push(end);
+        self.like.push(like && Self::next_letter(&self.units[start..end]).is_some());
+    }
+
+    fn next_letter(units: &[u16]) -> Option<(usize, char)> {
+        let mut at = 0;
+        for c in char::decode_utf16(units.iter().copied()) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if c.is_alphanumeric() {
+                return Some((at, c));
+            }
+            at += c.len_utf16();
+        }
+        None
+    }
+
+    fn last_letter(units: &[u16]) -> Option<char> {
+        let mut start = units.len();
+        while start > 0 {
+            start -= 1;
+            if start > 0 && (0xdc00..0xe000).contains(&units[start]) && (0xd800..0xdc00).contains(&units[start - 1]) {
+                start -= 1;
+            }
+            if let Some((0, c)) = Self::next_letter(&units[start..]) {
+                return Some(c);
+            }
+        }
+        None
     }
 }
 

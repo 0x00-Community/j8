@@ -41,7 +41,7 @@ pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFu
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmModuleHandle, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -1187,8 +1187,9 @@ impl Executor<'_> {
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let proto = a.proto_from_ctor(new_target, |c| c.closure_proto(f))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
-        let outer = core::mem::replace(&mut a.new_target, new_target);
-        let r = f(a, o, this, args);
+        let mut held = [this, core::mem::replace(&mut a.new_target, new_target)];
+        let r = a.keeping(&mut held, |a| f(a, o, this, args));
+        let [this, outer] = held;
         a.new_target = outer;
         let v = r?;
         Ok(if v.as_object().is_some() { v } else { this })
@@ -1968,6 +1969,7 @@ impl Executor<'_> {
         values.extend_from_slice(&a.handles);
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
+        values.extend(a.joining().entries().iter().map(|&o| Value::from(o)));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
         codes.extend(states.iter().flat_map(|st| unsafe { st.as_ref() }.frames.iter().map(|f| f.loaded.0)));
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes.into())));
@@ -1994,6 +1996,9 @@ impl Executor<'_> {
         }
         a.new_target = back.next().unwrap_or_default();
         let thrown = back.next().unwrap_or_default();
+        for (o, v) in a.joining().entries().iter_mut().zip(&mut back) {
+            *o = v.as_object().expect("an object stays one");
+        }
         for c in &cells.0[..used] {
             c.set(a.mc, Value::Undefined);
         }
@@ -2324,8 +2329,7 @@ impl Executor<'_> {
             Intrinsic::CreateAsyncFromSyncIterator => {
                 let iterator = arg(0);
                 let next = a.get_named(iterator, "next")?;
-                let rec = j8framework::IterRecord { iterator, next };
-                Ok(ObjectData { kind: ObjectKind::AsyncFromSyncIterator(rec), proto: Some(a.context.async_from_sync_iterator_proto), ..ObjectData::default() }.alloc(a.mc).into())
+                Ok(a.async_from_sync_iterator(j8framework::IterRecord { iterator, next })?.iterator)
             }
             Intrinsic::GeneratorGetResumeMode => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
@@ -2453,6 +2457,19 @@ impl Executor<'_> {
             }
             Runtime::ThrowSymbolAsyncIteratorInvalid => Err(a.throw(ErrorKind::Type, "Result of the Symbol.asyncIterator method is not an object")),
             Runtime::ThrowThrowMethodMissing => Err(a.throw(ErrorKind::Type, "The iterator does not provide a 'throw' method")),
+            Runtime::DisposeStack => Ok(a.dispose_stack(false).into()),
+            Runtime::DisposeAdd | Runtime::DisposeFailed | Runtime::DisposeNext => {
+                let Some(stack) = arg(0).as_object() else { unreachable!("the stack of a scope with `using`") };
+                match rt {
+                    Runtime::DisposeAdd => {
+                        let asynchronous = a.to_boolean(arg(2));
+                        a.add_disposable(stack, arg(1), asynchronous)?;
+                    }
+                    Runtime::DisposeFailed => a.dispose_failed(stack, arg(1)),
+                    _ => return Ok(a.dispose_next(stack)?.map_or(Value::Undefined, Value::from)),
+                }
+                Ok(Value::Undefined)
+            }
             Runtime::ThrowIteratorResultNotAnObject => {
                 let what = a.describe(arg(0));
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Iterator result {what} is not an object")))
@@ -2488,14 +2505,16 @@ impl Executor<'_> {
             }
             Runtime::DynamicImportCall => {
                 let referrer = self.referrer(a, loaded);
-                Ok(self.dynamic_import(a, &referrer, arg(1))?.into())
+                Ok(self.dynamic_import(a, &referrer, arg(1), arg(3))?.into())
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
                     if let Some(g) = arg(2).as_object() {
+                        a.name_anonymous(g, arg(1), Some("get"))?;
                         a.define_accessor_keyed(o, arg(1), g, false, true)?;
                     }
                     if let Some(s) = arg(3).as_object() {
+                        a.name_anonymous(s, arg(1), Some("set"))?;
                         a.define_accessor_keyed(o, arg(1), s, true, true)?;
                     }
                 }
@@ -2782,8 +2801,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         self.collect_in_native(a, held)
     }
 
-    fn source_text(&self, closure: &Closure<'scope>) -> Option<alloc::string::String> {
+    fn source_text(&self, a: &Scope<'scope, '_>, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
+        if self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == j8framework::ModuleKind::Entry) {
+            return None;
+        }
         let range = loaded.func.source.clone()?;
         loaded.script()?.text(range).map(Into::into)
     }
@@ -2820,7 +2842,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
         let referrer = code.map_or_default(|code| self.referrer(a, code));
-        self.dynamic_import(a, &referrer, specifier)
+        self.dynamic_import(a, &referrer, specifier, Value::Undefined)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
@@ -2840,16 +2862,18 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut st = self.state(a);
         // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
-        let raw = self.raw_frame(a.stop);
+        let raw = (!safe).then(|| self.raw_frame(a.stop));
         let prepared = self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, false);
         drop(raw);
         match prepared {
             Ok(Prepared::Frame(f)) => {
                 st.frames.push(f);
+                self.safe_next.set(safe);
                 self.run_frame(a, &mut st, level)
             }
             r => {

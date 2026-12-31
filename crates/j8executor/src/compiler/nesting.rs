@@ -234,9 +234,8 @@ impl Scan<'_> {
             // The comments of the web, in scripts only; in a module these are operators
             b'<' if self.text[self.at..].starts_with(b"<!--") => return None,
             b'-' if self.line && self.text[self.at..].starts_with(b"-->") => return None,
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'#' | 0x80.. => self.word()?,
-            // An escape may spell a keyword, which the parser reports and reads on
-            b'\\' | b'@' => return None,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'#' | b'\\' | 0x80.. => self.word()?,
+            b'@' => return None,
             _ => self.operator(b),
         }
         Some(())
@@ -488,12 +487,35 @@ impl Scan<'_> {
         }
     }
 
+    /// An escaped letter of a name. One of a keyword is an error that the parser reports and reads on
+    /// from, and what it reads then is not known. All letters of keywords are small ones of ASCII.
+    fn escape(&mut self) -> Option<()> {
+        let rest = self.text[self.at..].strip_prefix(b"\\u")?;
+        let (digits, len) = match rest.strip_prefix(b"{") {
+            Some(r) => {
+                let n = r.iter().take(7).position(|&b| b == b'}')?;
+                (&r[..n], n + 4)
+            }
+            None => (rest.get(..4)?, 6),
+        };
+        let mut code = 0;
+        for &d in digits {
+            code = code * 16 + char::from(d).to_digit(16)?;
+        }
+        let c = char::from_u32(code)?;
+        if c.is_ascii_lowercase() || !(c.is_alphanumeric() || matches!(c, '_' | '$')) {
+            return None;
+        }
+        self.at += len;
+        Some(())
+    }
+
     fn word(&mut self) -> Option<()> {
         let start = self.at;
         while let Some(&b) = self.text.get(self.at) {
             match b {
                 b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'#' => self.at += 1,
-                b'\\' => return None,
+                b'\\' => self.escape()?,
                 0x80.. => match self.blank() {
                     Some(n) if self.at == start => {
                         self.at += n;
@@ -537,7 +559,8 @@ impl Scan<'_> {
                 self.deeper(1);
                 self.prefix();
             }
-            b"of" | b"from" | b"as" => self.found(Next::Unknown, Last::Operand),
+            // A name where an expression or a statement begins
+            b"of" if matches!(self.next, Next::Operator | Next::Unknown) => self.found(Next::Unknown, Last::Operand),
             b"extends" => {
                 self.deeper(1);
                 self.found(Next::Expression, Last::Extends);

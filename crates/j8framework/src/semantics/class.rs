@@ -64,6 +64,14 @@ impl<'scope> Scope<'scope, '_> {
         Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot assign to read only property {what} of object")))
     }
 
+    /// Gives a function that was written without a name the name of the key it is stored under. A class that has a static
+    /// member `name` keeps that. `prefix` is that of an accessor.
+    pub fn name_anonymous(&mut self, f: JsObject<'scope>, key: Value<'scope>, prefix: Option<&str>) -> Result<(), Error> {
+        let own = f.get_own(self.mc, "name");
+        let unnamed = own.is_none_or(|p| !p.enumerable && !p.writable && matches!(p.slot, crate::Slot::Data(v) if v.as_string().is_some_and(|s| s.is_empty())));
+        if unnamed { self.set_function_name(f, key, prefix) } else { Ok(()) }
+    }
+
     pub fn set_function_name(&mut self, f: JsObject<'scope>, key: Value<'scope>, prefix: Option<&str>) -> Result<(), Error> {
         let name = match self.to_property_key(key)? {
             PropertyKey::String(s) => alloc::string::String::from(s.name()),

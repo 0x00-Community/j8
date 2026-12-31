@@ -7,7 +7,7 @@ use core::ptr::NonNull;
 pub use j8macros::Collect;
 pub use paragc::{Brand, Heap, Tlab, Trace, Tracer};
 
-use crate::Value;
+use crate::{Value, ValueKind};
 
 pub type ScopeLocal<'scope, T> = paragc::ScopeLocal<'scope, 'scope, T>;
 
@@ -125,6 +125,17 @@ impl<'scope> Mutation<'scope> {
     pub fn weak<'i, B: Brand>(&self, v: ScopeLocal<'scope, B::Of<'scope, 'scope>>) -> Weak<'i, B> {
         let w: paragc::Weak<'scope, B> = self.gc_scope().weak(v);
         unsafe { rebrand(w) }
+    }
+
+    /// Leave `v` to tracing, as what a [`crate::WeakTable`] holds must be: its reference count alone no longer frees it.
+    pub fn stick(&self, v: Value<'scope>) {
+        match v.kind() {
+            ValueKind::String(s) => self.gc_scope().stick(s),
+            ValueKind::Symbol(s) => self.gc_scope().stick(s),
+            ValueKind::BigInt(b) => self.gc_scope().stick(b),
+            ValueKind::Object(o) => self.gc_scope().stick(o),
+            ValueKind::Undefined | ValueKind::Null | ValueKind::Uninit | ValueKind::Bool(_) | ValueKind::Number(_) => {}
+        }
     }
 
     pub fn upgrade<B: Brand>(&self, w: &Weak<'_, B>) -> Option<ScopeLocal<'scope, B::Of<'scope, 'scope>>> {

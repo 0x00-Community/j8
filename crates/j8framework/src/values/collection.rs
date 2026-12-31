@@ -110,7 +110,11 @@ impl<'scope> Collection<'scope> {
         Self { entries: Vec::new(), index: crate::Static(hashbrown::HashMap::default()), size: 0, weak, table: weak.then(Box::default), era: None }
     }
 
-    pub fn weak_table(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
+    pub fn weak_table(&self) -> Option<&crate::WeakTable<'scope>> {
+        self.table.as_deref()
+    }
+
+    pub fn weak_table_mut(&mut self) -> Option<&mut crate::WeakTable<'scope>> {
         self.table.as_deref_mut()
     }
 

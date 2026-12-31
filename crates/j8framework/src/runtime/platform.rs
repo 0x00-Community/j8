@@ -62,6 +62,9 @@ pub type ModuleFingerprint = [u8; 32];
 /// The current realm's lookup for a previously transformed module.
 pub type ModuleLookup<'a> = dyn Fn(&str, &ModuleFingerprint) -> Option<u32> + 'a;
 
+/// The current realm's lookup, by path, for a module that a typed load of the same type gave before.
+pub type TypedModuleLookup<'a> = dyn Fn(&str) -> Option<u32> + 'a;
+
 pub enum ModuleLoad {
     Source {
         path: alloc::string::String,
@@ -75,6 +78,16 @@ pub enum ModuleLoad {
     Host {
         path: alloc::string::String,
         exports: alloc::vec::Vec<alloc::string::String>,
+    },
+    /// A JSON module (`with { type: "json" }`): its `default` is what `text` stands for.
+    Json {
+        path: alloc::string::String,
+        text: alloc::string::String,
+    },
+    /// A text module (`with { type: "text" }`): its `default` is `text`.
+    Text {
+        path: alloc::string::String,
+        text: alloc::string::String,
     },
 }
 
@@ -106,10 +119,26 @@ pub trait Platform: Sync + Pool {
         self.load_module(scope, referrer, specifier).map(ModuleLoad::from)
     }
 
-    /// The value of export `name` of the module that `load_module_with_cache` answered with `ModuleLoad::Host`.
+    /// Load a module that is imported `with { type: … }`. `ModuleLoad::Json` and `ModuleLoad::Text` are beside the
+    /// modules without a type, so their path is the plain one. `ModuleLoad::Host` is for the types of a host's own;
+    /// its path has to differ from the one the same specifier has without a type, or with another one.
+    /// `cached` tells whether the realm has the module of a path already, which `ModuleLoad::Cached` answers with, so
+    /// that nothing is read twice.
+    fn load_typed_module(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str, module_type: &str, _cached: &TypedModuleLookup<'_>) -> Result<ModuleLoad, crate::Error> {
+        let _ = referrer;
+        Err(scope.module_type_unknown(specifier, module_type))
+    }
+
+    /// The value of export `name` of the module that a load answered with `ModuleLoad::Host`.
     fn host_module<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, path: &str, name: &str) -> Result<crate::Value<'scope>, crate::Error> {
         let _ = name;
         Err(scope.module_not_found("", path))
+    }
+
+    /// Fill `import.meta` of the module of `path`, when it first asks for it. `meta` is an object without a prototype.
+    fn import_meta<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, path: &str, meta: crate::JsObject<'scope>) -> Result<(), crate::Error> {
+        let url = scope.string(path);
+        scope.set_named(meta.into(), "url", url.into())
     }
 
     fn locale(&self) -> Option<alloc::string::String> {

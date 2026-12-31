@@ -202,7 +202,7 @@ impl<'p> Spec<'p> {
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Global(g)));
             }
             for (name, table64) in [("table", false), ("table64", true)] {
-                let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0);
+                let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0).expect("room for a table");
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Table(t)));
             }
             let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 }).expect("a page of memory");

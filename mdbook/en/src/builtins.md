@@ -61,18 +61,27 @@ The `intl` feature (`j8builtins/intl`, re-exported as `j8/intl`) adds ECMA-402 o
 - `Intl.Collator` and `String.prototype.localeCompare`; `toLocaleUpperCase` / `toLocaleLowerCase` (Turkish, Azeri,
   Lithuanian rules);
 - `Intl.NumberFormat`: digit options and all rounding modes, scientific / engineering / compact notation, sign display,
-  grouping, numbering systems, `formatToParts`; `Number` / `BigInt` `toLocaleString`. Currency and unit styles print the
-  ISO code or the unit identifier, percent a plain `%` (the CLDR patterns for these are not in ICU4X's stable data);
+  grouping, numbering systems, currency, unit and percent styles in the locale's own patterns, `formatToParts`,
+  `formatRange` / `formatRangeToParts`; `Number` / `BigInt` `toLocaleString`;
 - `Intl.DateTimeFormat`: the component options, `dateStyle` / `timeStyle`, hour cycles, calendars, IANA time zones and
-  UTC offsets (time zone rules from the tzdb bundled by [jiff](https://crates.io/crates/jiff)), `formatToParts`;
+  UTC offsets (time zone rules from the tzdb bundled by [jiff](https://crates.io/crates/jiff)), `formatToParts`,
+  `formatRange` / `formatRangeToParts`;
   `Date` `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString`;
 - `Intl.PluralRules`: cardinal and ordinal rules, `select` rounding as NumberFormat does, `selectRange`;
+- `Intl.RelativeTimeFormat`, `Intl.DurationFormat`, `Intl.ListFormat`, `Intl.DisplayNames`, `Intl.Segmenter`,
+  `Intl.Locale`;
 - the default locale and time zone come from `Platform::locale` / `Platform::time_zone`, falling back to `en-US` and
   `UTC`; with a time zone, `Date`'s local-time methods and `toString` use it too.
 
 Option objects are read in the order the spec gives, so the getters a test262 case installs fire in the same order.
-Each `Intl` instance is a host object holding the ICU4X formatter built at construction. Data costs about 7 MB in a
-stripped binary.
+Each `Intl` instance is a host object holding the ICU4X formatter built at construction. ICU4X's code and data
+cost about 17 MB in a stripped binary.
+
+Currencies come from `icu_experimental`. What ICU4X has no data for, or only one type per unit and width, is in
+`intl/cldr.bin` (465 KB): unit patterns, percent signs, range and approximation patterns, `NaN`, the exponent mark, and
+how a locale writes a language with its region. `scripts/intl/cldr.py` writes it from the CLDR JSON packages and says
+how the file is laid out; `intl/cldr.rs` reads it, falling back from locale to locale as ICU4X does. After an ICU4X
+upgrade, run the script on the CLDR release that ICU4X is built from.
 
 ## Regexps: two engines
 

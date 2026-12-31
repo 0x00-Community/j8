@@ -20,7 +20,7 @@ pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Pa
 #[cfg(all(target_os = "linux", feature = "crossheap"))]
 pub use isolate::{ErasedBrand, Shares};
 pub use parallel::Par;
-pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, TimerRequest, Timers};
+pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, TimerRequest, Timers, TypedModuleLookup};
 pub use profiler::{Counter, FuncId, Profiler};
 pub use realm::NO_REALM;
 pub(crate) use realm::Realms;

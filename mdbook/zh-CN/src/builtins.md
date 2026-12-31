@@ -56,18 +56,23 @@ ECMA-402，运行时不需要数据文件：
   数据认得其语言的就算可用；
 - `Intl.Collator` 与 `String.prototype.localeCompare`；`toLocaleUpperCase` / `toLocaleLowerCase`（土耳其语、阿塞拜疆语、
   立陶宛语规则）；
-- `Intl.NumberFormat`：位数选项与全部舍入模式、科学 / 工程 / 紧凑记数法、符号显示、分组、数字系统、`formatToParts`；
-  `Number` / `BigInt` 的 `toLocaleString`。货币和单位样式输出 ISO 代码或单位标识符，百分比用普通的 `%`（这几种的 CLDR
-  格式不在 ICU4X 的稳定数据里）；
+- `Intl.NumberFormat`：位数选项与全部舍入模式、科学 / 工程 / 紧凑记数法、符号显示、分组、数字系统，货币、单位、百分比用
+  各语言自己的格式，`formatToParts`、`formatRange` / `formatRangeToParts`；`Number` / `BigInt` 的 `toLocaleString`；
 - `Intl.DateTimeFormat`：各字段选项、`dateStyle` / `timeStyle`、小时制、历法、IANA 时区与 UTC 偏移（时区规则用
-  [jiff](https://crates.io/crates/jiff) 内置的 tzdb）、`formatToParts`；`Date` 的 `toLocaleString` / `toLocaleDateString`
+  [jiff](https://crates.io/crates/jiff) 内置的 tzdb）、`formatToParts`、`formatRange` / `formatRangeToParts`；`Date` 的 `toLocaleString` / `toLocaleDateString`
   / `toLocaleTimeString`；
 - `Intl.PluralRules`：基数与序数规则，`select` 先按 NumberFormat 的方式舍入，`selectRange`；
+- `Intl.RelativeTimeFormat`、`Intl.DurationFormat`、`Intl.ListFormat`、`Intl.DisplayNames`、`Intl.Segmenter`、
+  `Intl.Locale`；
 - 默认语言区域与时区取 `Platform::locale` / `Platform::time_zone`，取不到时用 `en-US` 与 `UTC`；有时区时，`Date` 的
   本地时间方法和 `toString` 也用它。
 
 选项对象按规范给的顺序读，test262 用例装的 getter 触发顺序一致。每个 `Intl` 实例是宿主对象，持有构造时建好的 ICU4X
-格式化器。数据在去掉符号的二进制里约占 7 MB。
+格式化器。ICU4X 的代码与数据在去掉符号的二进制里约占 17 MB。
+
+货币取自 `icu_experimental`。ICU4X 没有数据的，或每个单位每种宽度各要一个类型的，放在 `intl/cldr.bin`（465 KB）：单位格式、
+百分号、区间与约数的格式、`NaN`、指数记号，以及语言名带地区时的写法。`scripts/intl/cldr.py` 从 CLDR 的 JSON 包生成它，文件
+布局写在脚本开头；`intl/cldr.rs` 读它，语言区域的回退次序同 ICU4X。升级 ICU4X 后，用 ICU4X 所依据的那版 CLDR 重跑脚本。
 
 ## 正则：两个引擎
 

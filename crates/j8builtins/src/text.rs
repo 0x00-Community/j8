@@ -261,7 +261,8 @@ impl Texts {
 
     fn significant(x: f64, digits: i64) -> (String, i64) {
         #[expect(clippy::cast_possible_truncation, reason = "exponent is within ±400")]
-        let mut ei = libm::floor(libm::log10(x)) as i64;
+        // Never too large: rounded with too few digits, 9.99 would be taken for a 10
+        let mut ei = libm::floor(libm::log10(x)) as i64 - 1;
         loop {
             let n = Self::scaled(x, digits - 1 - ei);
             let s = n.to_str_radix(10);
@@ -543,6 +544,9 @@ impl Texts {
 
     fn encode<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, keep: &str) -> Result<Value<'scope>, Error> {
         let s = a.to_string(v)?;
+        if s.lone_surrogates() {
+            return Err(Self::uri_error(a));
+        }
         let mut out = String::new();
         for c in s.chars() {
             if c.is_ascii_alphanumeric() || URI_MARK.contains(c) || keep.contains(c) {

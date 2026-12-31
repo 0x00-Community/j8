@@ -314,7 +314,44 @@ pub struct WasmModule {
     pub customs: Vec<WasmCustom>,
 }
 
+// What owns memory is taken apart field by field, so that a new field is not forgotten.
+
+impl WasmSubType {
+    /// About how many bytes it takes in memory, itself included.
+    pub fn size(&self) -> usize {
+        let Self { is_final: _, supertype: _, composite } = self;
+        let owned = match composite {
+            WasmCompositeType::Func(WasmFuncType { params, results }) => size_of_val(&**params) + size_of_val(&**results),
+            WasmCompositeType::Struct(fields) => size_of_val(&**fields),
+            WasmCompositeType::Array(_) => 0,
+        };
+        size_of::<Self>() + owned
+    }
+}
+
+impl WasmFunction {
+    fn size(&self) -> usize {
+        let Self { ty: _, params: _, results: _, code, handlers } = self;
+        let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, catches }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
+        size_of::<Self>() + code.bytes() + handlers
+    }
+}
+
 impl WasmModule {
+    /// About how many bytes it takes in memory.
+    pub fn size(&self) -> usize {
+        let Self { types, groups, imports, functions, tables, memories, globals, tags, exports, start: _, elements, data, inits, customs } = self;
+        let types: usize = types.iter().map(WasmSubType::size).sum();
+        let imports: usize = imports.iter().map(|WasmImport { module, name, kind: _ }| size_of::<WasmImport>() + module.len() + name.len()).sum();
+        let code: usize = functions.iter().chain(inits).map(WasmFunction::size).sum();
+        let exports: usize = exports.iter().map(|WasmExport { name, kind: _, index: _ }| size_of::<WasmExport>() + name.len()).sum();
+        let elements: usize = elements.iter().map(|WasmElement { mode: _, element: _, items }| size_of::<WasmElement>() + size_of_val(&**items)).sum();
+        let data: usize = data.iter().map(|WasmData { mode: _, bytes }| size_of::<WasmData>() + bytes.len()).sum();
+        let customs: usize = customs.iter().map(|WasmCustom { name, bytes }| size_of::<WasmCustom>() + name.len() + bytes.len()).sum();
+        let plain = size_of_val(&**groups) + size_of_val(&**tables) + size_of_val(&**memories) + size_of_val(&**globals) + size_of_val(&**tags);
+        types + imports + code + exports + elements + data + customs + plain
+    }
+
     pub fn imported(&self, kind: WasmExternKind) -> impl Iterator<Item = &WasmImport> {
         self.imports.iter().filter(move |i| WasmExternKind::from(&i.kind) == kind)
     }

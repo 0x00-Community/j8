@@ -167,7 +167,8 @@ A host whose glue is an ES module (a bundle, say) boots it with `rt.boot_module(
 `ScriptKind::Entry`). The module is evaluated synchronously (no top-level `await`) and its default export is called
 with the registry; if that returns a promise, its rejection is the boot's error, as with a module's top-level `await`.
 An entry module is self-contained (no static imports) and its record is private: no specifier resolves to it, and a
-module script loaded at the same path first is neither used nor called. Module records have a kind
+module script loaded at the same path first is neither used nor called. To scripts its functions are the host's own:
+`Function.prototype.toString` shows them as `function name() { [native code] }`. Module records have a kind
 (`ModuleKind::Source`, `Host`, `Entry`), and a path loaded as source cannot later be loaded as a host module, nor the
 reverse.
 
@@ -519,7 +520,8 @@ gone past the limit, not before:
   or a reactor of your own.
 - **Settlements follow the polling order.** Futures that become ready in the same turn settle in the order they
   were polled, not the order they finished. JS that cares about order (timers) has to sort it out itself.
-- **No timers in the loop.** A timer is host work like any other (a thread that sleeps, then wakes its future).
+- **No timers for JS.** `setTimeout` is the host's to define: on `Scope::after`, whose promise the loop settles when it is
+  due and `Scope::cancel_after` gives up on, or as host work like any other (a thread that sleeps, then wakes its future).
 - **No cancellation from JS.** A future cannot be dropped from the JS side. Watch a flag of your own (dune's
   `Timer::cancel`).
 - **`async fn` cannot take `&self`.** Use `Glue::spawn` (5.3).
@@ -609,6 +611,27 @@ let platform = Dune::platform(NodePlatform::from(DefaultPlatform::default()));
 Other `Platform` methods you may override: `print` (where `console.log` goes), `now` / `wall_clock` (a fake clock for
 tests), `locale` / `time_zone` (the default locale and time zone of `Intl` and `Date`, with the `intl` feature).
 
+### 6.4 Import attributes: `with { type: … }`
+
+`import data from "./a.json" with { type: "json" }` and `import("./a.json", { with: { type: "json" } })` ask the host
+for a module of a type. The engine reads the attributes and calls `Platform::load_typed_module(scope, referrer,
+specifier, module_type, cached)`; which types there are is the host's decision, and by default there are none (a `TypeError`).
+`DefaultPlatform` loads `json` and `text`.
+
+A host answers with `ModuleLoad::Json { path, text }` or `ModuleLoad::Text { path, text }`, and the engine makes the
+module: its one export, `default`, is the parsed value (a `SyntaxError` if it does not parse) or the text. One file can
+be a source, a JSON and a text module at once; each is made once, and `cached(path)` tells whether the realm has it. For a type of its own a host answers with
+`ModuleLoad::Host` and a path that names the type.
+
+`type` is the only attribute; another one is a `SyntaxError` in an import declaration and a `TypeError` from `import()`.
+`Scope::parse_json` is `JSON.parse` for hosts.
+
+### 6.5 `import.meta`
+
+`import.meta` is made when a module first asks for it. The engine calls `Platform::import_meta(scope, path, meta)` with an
+object that has no prototype; by default it gets `url`, the path of the module. A host that has more to say (a browser's
+`resolve`) writes the properties itself. An error is what `import.meta` throws, and the host is asked again the next time.
+
 ## 7. Building on another runtime
 
 ```rust,ignore
@@ -655,6 +678,14 @@ a.set_named(a.context.global.into(), "frame", frame.global.into())?;
   the function runs in its caller's realm: its errors and results are of that one. Hold a function of the realm's code
   as long as that would matter.
 - **Speed**: machine code is of one realm, so the JIT stops for the executor once a second realm made this way runs code.
+
+**Passing a compiled `WebAssembly.Module`** to another realm, of this isolate or of one on another thread (what
+structured cloning does in a browser):
+
+```rust,ignore
+let handle = j8::executor::WasmModuleHandle::of(value);        // None unless it is a module itself. Send + Sync
+let module = handle.module(a)?;                                // there: a module of the running realm, nothing compiled again
+```
 
 ## 10. Sharing objects across processes (Linux, feature `crossheap`)
 

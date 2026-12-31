@@ -20,6 +20,15 @@ pub enum Numeric<'scope> {
     BigInt(JsBigInt<'scope>),
 }
 
+impl<'scope> From<Numeric<'scope>> for Value<'scope> {
+    fn from(n: Numeric<'scope>) -> Self {
+        match n {
+            Numeric::Number(x) => x.into(),
+            Numeric::BigInt(b) => Self::BigInt(b),
+        }
+    }
+}
+
 impl<'scope> Scope<'scope, '_> {
     /// A BigInt known to be small: a machine word, or one the program's text spells out.
     pub fn bigint(&self, b: BigInt) -> Value<'scope> {
@@ -71,6 +80,12 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// See [`Self::to_primitive_safe`].
+    pub fn to_numeric_safe(&mut self, v: Value<'scope>) -> Result<Numeric<'scope>, Error> {
+        let p = self.to_primitive_safe(v, Hint::Number)?;
+        self.to_numeric(p)
+    }
+
     pub fn to_bigint(&mut self, v: Value<'scope>) -> Result<BigInt, Error> {
         match (self.to_primitive(v, Hint::Number)?).kind() {
             ValueKind::BigInt(b) => Ok(b.0.clone()),
@@ -115,6 +130,12 @@ impl<'scope> Scope<'scope, '_> {
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in [0, 2^53 − 1]")]
         Ok(n as usize)
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn increment_safe(&mut self, v: Value<'scope>, delta: i8) -> Result<Value<'scope>, Error> {
+        let p = self.to_primitive_safe(v, Hint::Number)?;
+        self.increment(p, delta)
     }
 
     pub fn increment(&mut self, v: Value<'scope>, delta: i8) -> Result<Value<'scope>, Error> {

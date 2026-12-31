@@ -700,12 +700,6 @@ impl Dates {
         Self::text(a, this, |a, t| Self::date_part(Self::local(a, t)))
     }
 
-    locale_method!(to_locale_string, crate::intl::DateTimeFormats::to_locale_string, Self::to_string);
-
-    locale_method!(to_locale_date_string, crate::intl::DateTimeFormats::to_locale_date_string, Self::to_date_string);
-
-    locale_method!(to_locale_time_string, crate::intl::DateTimeFormats::to_locale_time_string, Self::to_time_string);
-
     fn to_time_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::text(a, this, Self::zoned_time_part)
     }
@@ -750,10 +744,12 @@ impl Dates {
             ValueKind::String(s) if &**s == "number" => ["valueOf", "toString"],
             _ => return Err(a.throw(ErrorKind::Type, "Invalid hint")),
         };
+        let mut held = [this];
         for name in order {
-            let f = a.get_named(this, name)?;
+            let f = a.get_named(held[0], name)?;
             if a.is_callable(f) {
-                let r = a.call(f, this, &[])?;
+                let this = held[0];
+                let r = a.keeping(&mut held, |a| a.call_safe(f, this, &[]))?;
                 if r.as_object().is_none() {
                     return Ok(r);
                 }
@@ -765,9 +761,8 @@ impl Dates {
 
 #[cfg(feature = "intl")]
 pub(crate) struct Civil {
-    pub(crate) year: i32,
-    pub(crate) month: u8,
-    pub(crate) day: u8,
+    /// Days since 1970-01-01
+    pub(crate) day: i64,
     pub(crate) hour: u8,
     pub(crate) minute: u8,
     pub(crate) second: u8,
@@ -778,11 +773,8 @@ pub(crate) struct Civil {
 impl From<f64> for Civil {
     fn from(t: f64) -> Self {
         let small = |f: Field| u8::try_from(Dates::int(Dates::field(t, f))).unwrap_or(0);
-        let (m, d) = Dates::month_and_date(t);
         Self {
-            year: i32::try_from(Dates::int(Dates::year_from_time(t))).unwrap_or(0),
-            month: u8::try_from(Dates::int(m) + 1).unwrap_or(1),
-            day: u8::try_from(Dates::int(d)).unwrap_or(1),
+            day: Dates::int(Dates::day(t)),
             hour: small(Field::Hours),
             minute: small(Field::Minutes),
             second: small(Field::Seconds),
@@ -862,9 +854,10 @@ impl Installer<'_, '_> {
             ("toISOString", Dates::to_iso_string, 0),
             ("toUTCString", Dates::to_utc_string, 0),
             ("toJSON", Dates::to_json, 1),
-            ("toLocaleString", Dates::to_locale_string, 0),
-            ("toLocaleDateString", Dates::to_locale_date_string, 0),
-            ("toLocaleTimeString", Dates::to_locale_time_string, 0),
+            // Of a locale's own once `Intl` is there
+            ("toLocaleString", Dates::to_string, 0),
+            ("toLocaleDateString", Dates::to_date_string, 0),
+            ("toLocaleTimeString", Dates::to_time_string, 0),
             ("valueOf", Dates::value_of, 0),
         ];
         for (name, f, n) in methods {

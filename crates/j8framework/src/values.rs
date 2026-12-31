@@ -3,6 +3,7 @@
 mod buffer;
 mod collection;
 mod coroutine;
+mod dispose;
 mod env;
 mod function;
 mod host;
@@ -16,6 +17,7 @@ mod value;
 pub use buffer::{ArgumentsMap, BufferData, ElementKind, ViewData};
 pub use collection::{Collection, MapKey, Shift};
 pub use coroutine::{Capability, Coroutine, CoroutineState, HostHook, HostReaction, Job, Reaction, Request, Settled, Settlement, Suspended, Waiting};
+pub use dispose::{Disposal, DisposeStack, Resource};
 pub use env::{ContextKind, ContextName, ContextShape, Env, JsEnv, ShapeId};
 pub use function::{Bound, BoundName, Closure, ClosureFn, Code, Forward, FunctionInfo, Native, NativeClosure, NativeFn};
 pub use host::{Host, HostData, HostObject};

@@ -16,10 +16,12 @@ pub enum ErrorKind {
     Eval,
     Uri,
     Aggregate,
+    Suppressed,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 8] = [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate];
+    pub const ALL: [ErrorKind; 9] =
+        [ErrorKind::Error, ErrorKind::Type, ErrorKind::Reference, ErrorKind::Range, ErrorKind::Syntax, ErrorKind::Eval, ErrorKind::Uri, ErrorKind::Aggregate, ErrorKind::Suppressed];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl ErrorKind {
             ErrorKind::Eval => "EvalError",
             ErrorKind::Uri => "URIError",
             ErrorKind::Aggregate => "AggregateError",
+            ErrorKind::Suppressed => "SuppressedError",
         }
     }
 }
@@ -50,6 +53,10 @@ impl<'scope> Scope<'scope, '_> {
     pub fn module_not_found(&self, referrer: &str, specifier: &str) -> Error {
         let message = if referrer.is_empty() { alloc::format!("Cannot find module '{specifier}'") } else { alloc::format!("Cannot find module '{specifier}' imported from '{referrer}'") };
         self.throw(ErrorKind::Type, &message)
+    }
+
+    pub fn module_type_unknown(&self, specifier: &str, module_type: &str) -> Error {
+        self.throw(ErrorKind::Type, &alloc::format!("Cannot import '{specifier}': '{module_type}' is not a module type this host loads"))
     }
 
     pub fn throw_value(&self, v: Value<'scope>) -> Error {

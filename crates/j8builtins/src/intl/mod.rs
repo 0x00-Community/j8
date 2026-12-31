@@ -1,11 +1,18 @@
+mod affix;
+mod calendar;
+mod cldr;
 mod collator;
 mod datetime;
 mod displaynames;
 mod durationformat;
 mod ilocale;
+mod interval;
 mod listformat;
 mod locale;
 mod number;
+mod numerals;
+mod pattern;
+mod periods;
 mod plural;
 mod relativetime;
 mod segmenter;
@@ -22,7 +29,8 @@ use collator::Collation;
 pub(crate) use collator::{Cases, Collators};
 use datetime::DateTimeFormat;
 pub(crate) use datetime::DateTimeFormats;
-use displaynames::DisplayNamesBuiltins;
+pub use datetime::DateWriter;
+use displaynames::{DisplayNames, DisplayNamesBuiltins};
 use durationformat::DurationFormats;
 use ilocale::Locales;
 use listformat::ListFormats;
@@ -50,7 +58,7 @@ impl Intl {
             "numberingSystem" => NumberFormat::numbering_systems().iter().map(|s| String::from(*s)).collect(),
             "unit" => NumberFormat::units().iter().map(|s| String::from(*s)).collect(),
             "timeZone" => Zone::names(),
-            "currency" => Vec::new(),
+            "currency" => DisplayNames::currencies(),
             _ => return Err(a.throw(ErrorKind::Range, &alloc::format!("Invalid key : {}", key.as_str()))),
         };
         sorted.sort();
@@ -94,12 +102,24 @@ impl<'scope> Installer<'_, 'scope> {
         let number = self.service(intl, "NumberFormat", NumberFormats::construct, Some(Tags::supported_locales_of), "Intl.NumberFormat", 0);
         self.getter(number, "format", NumberFormats::format);
         self.method(number, "formatToParts", NumberFormats::format_to_parts, 1);
+        self.method(number, "formatRange", NumberFormats::format_range, 2);
+        self.method(number, "formatRangeToParts", NumberFormats::format_range_to_parts, 2);
         self.method(number, "resolvedOptions", NumberFormats::resolved_options, 0);
 
         let date = self.service(intl, "DateTimeFormat", DateTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.DateTimeFormat", 0);
         self.getter(date, "format", DateTimeFormats::format);
         self.method(date, "formatToParts", DateTimeFormats::format_to_parts, 1);
+        self.method(date, "formatRange", DateTimeFormats::format_range, 2);
+        self.method(date, "formatRangeToParts", DateTimeFormats::format_range_to_parts, 2);
         self.method(date, "resolvedOptions", DateTimeFormats::resolved_options, 0);
+
+        let methods: [(&str, j8framework::ClosureFn); 3] =
+            [("toLocaleString", DateTimeFormats::to_locale_string), ("toLocaleDateString", DateTimeFormats::to_locale_date_string), ("toLocaleTimeString", DateTimeFormats::to_locale_time_string)];
+        for (name, f) in methods {
+            let method = r.native_closure(self.mc, f, alloc::vec![Value::Undefined], false);
+            r.name_function(self.mc, method, name, Some(0));
+            self.set(r.date_proto, name, method.into());
+        }
 
         let plural = self.service(intl, "PluralRules", PluralRulesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.PluralRules", 0);
         self.method(plural, "select", PluralRulesBuiltins::select, 1);

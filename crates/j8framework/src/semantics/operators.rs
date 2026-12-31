@@ -125,6 +125,57 @@ impl<'scope> Scope<'scope, '_> {
         Ok(op.numbers(a, b).into())
     }
 
+    /// Both operands made primitive, the left one first.
+    fn primitives_safe(&mut self, lhs: Value<'scope>, rhs: Value<'scope>, hint: Hint) -> Result<(Value<'scope>, Value<'scope>), Error> {
+        let mut held = [rhs];
+        let l = self.keeping(&mut held, |a| a.to_primitive_safe(lhs, hint))?;
+        let [rhs] = held;
+        let mut held = [l];
+        let r = self.keeping(&mut held, |a| a.to_primitive_safe(rhs, hint))?;
+        Ok((held[0], r))
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn binary_safe(&mut self, op: BinaryOp, lhs: Value<'scope>, rhs: Value<'scope>) -> Result<Value<'scope>, Error> {
+        if lhs.as_object().is_none() && rhs.as_object().is_none() {
+            return self.binary(op, lhs, rhs);
+        }
+        if op == BinaryOp::Add {
+            let (l, r) = self.primitives_safe(lhs, rhs, Hint::Default)?;
+            return self.binary(op, l, r);
+        }
+        // The left operand is a number, or none, before the right one is looked at
+        let mut held = [rhs];
+        let l = self.keeping(&mut held, |a| a.to_numeric_safe(lhs))?;
+        let [rhs] = held;
+        let mut held = [l.into()];
+        let r = self.keeping(&mut held, |a| a.to_primitive_safe(rhs, Hint::Number))?;
+        self.binary(op, held[0], r)
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn compare_safe(&mut self, op: CompareOp, lhs: Value<'scope>, rhs: Value<'scope>) -> Result<bool, Error> {
+        let objects = (lhs.as_object().is_some(), rhs.as_object().is_some());
+        let (l, r) = match op {
+            CompareOp::StrictEq | CompareOp::StrictNe => (lhs, rhs),
+            // Two objects are compared as they are, and none is equal to null
+            CompareOp::Eq | CompareOp::Ne if objects.0 == objects.1 || lhs.is_nullish() || rhs.is_nullish() => (lhs, rhs),
+            CompareOp::Eq | CompareOp::Ne => self.primitives_safe(lhs, rhs, Hint::Default)?,
+            _ if objects == (false, false) => (lhs, rhs),
+            _ => self.primitives_safe(lhs, rhs, Hint::Number)?,
+        };
+        self.compare(op, l, r)
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn unary_safe(&mut self, op: UnaryOp, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let v = match op {
+            UnaryOp::Neg | UnaryOp::Plus | UnaryOp::BitNot => self.to_primitive_safe(v, Hint::Number)?,
+            UnaryOp::Not | UnaryOp::Typeof | UnaryOp::Void => v,
+        };
+        self.unary(op, v)
+    }
+
     pub fn loose_equals(&mut self, a: Value<'scope>, b: Value<'scope>) -> Result<bool, Error> {
         Ok(match (a.kind(), b.kind()) {
             _ if a.is_nullish() && b.is_nullish() => true,
@@ -202,13 +253,22 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn instance_of(&mut self, v: Value<'scope>, f: Value<'scope>) -> Result<bool, Error> {
+        self.instance_of_in(v, f, false)
+    }
+
+    /// [`Self::instance_of`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn instance_of_safe(&mut self, v: Value<'scope>, f: Value<'scope>) -> Result<bool, Error> {
+        self.instance_of_in(v, f, true)
+    }
+
+    fn instance_of_in(&mut self, v: Value<'scope>, f: Value<'scope>, safe: bool) -> Result<bool, Error> {
         if f.as_object().is_none() {
             let what = self.describe(f);
             return Err(self.throw(ErrorKind::Type, &format!("Right-hand side of 'instanceof' is not an object: {what}")));
         }
         let h = self.get_symbol(f, self.context.symbols.has_instance, f)?;
         if !h.is_nullish() {
-            let r = self.call(h, f, &[v])?;
+            let r = self.call_in(h, f, &[v], safe)?;
             return Ok(self.to_boolean(r));
         }
         if !self.is_callable(f) {

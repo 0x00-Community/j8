@@ -28,6 +28,14 @@ const CASES: &[(&str, &str)] = &[
     // join 中途抛错后不留下正在 join 的记录
     ("var bad = [{ toString() { throw 0; } }]; try { String(bad); } catch (e) {} bad[0] = 1; String([bad, bad])", "1,1"),
     ("var o = {}; o.o = o; try { JSON.stringify(o); } catch (e) { e.name; }", "TypeError"),
+    // 对象字面量里键是算出来的时，没有名字的函数、类和访问器取键的名字；类自己有静态成员 name 时不动它
+    (
+        "var q = 'Ab', y = Symbol('s'), at = (o, k, p) => Object.getOwnPropertyDescriptor(o, k)[p]; \
+         [({ [q]: class {} }).Ab, ({ [q]: () => 1 }).Ab, ({ [q]() {} }).Ab, ({ [y]: function () {} })[y], at({ get [q]() { return 1 } }, q, 'get'), at({ set [y](v) {} }, y, 'set'), \
+         at({ get ''() { return 1 } }, '', 'get'), ({ [q]: class { static name = 5 } }).Ab, ({ [q]: class { static ['na' + 'me'] = 'k' } }).Ab, ({ [q]: class Own {} }).Ab, \
+         (class { static [q] = class { static name = 7 } }).Ab].map((f) => f.name).join('|') + typeof ({ [q]: class { static name() {} } }).Ab.name",
+        "Ab|Ab|Ab|[s]|get Ab|set [s]|get |5|k|Own|7function",
+    ),
     // 用户函数的 toString 是它的源码；内建函数和绑定函数仍是 [native code]
     ("(function f(a) { return a }).toString()", "function f(a) { return a }"),
     ("((a, b) => a + b).toString()", "(a, b) => a + b"),
@@ -168,7 +176,7 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          const fails = (f) => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }; \
          const kept = names.every((k) => fails(() => { Symbol[k] = 1; }) && fails(() => delete Symbol[k]) && fails(() => Object.defineProperty(Symbol, k, { value: 1 })) && !Object.getOwnPropertyDescriptor(Symbol, k).enumerable); \
          const d = Object.getOwnPropertyDescriptor(Symbol, 'for'); return [names.length, kept, names.every((k, i) => Symbol[k] === before[i]), d.writable, d.configurable, d.enumerable].join(); })()",
-        "13,true,true,true,true,false",
+        "15,true,true,true,true,false",
     ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
@@ -261,15 +269,185 @@ const INTL_FORMATS: &[(&str, &str)] = &[
     ("'i'.toLocaleUpperCase('tr')", "İ"),
     ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(Date.UTC(2020, 0, 2))", "1/2/2020"),
     ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dateStyle: 'long' }).format(Date.UTC(2020, 0, 2))", "January 2, 2020"),
-    ("new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }).format(Date.UTC(2020, 6, 1, 16, 5))", "12:05\u{202f}PM"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }).format(Date.UTC(2020, 6, 1, 16, 5))", "12:05 PM"),
     ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', hour12: false }).resolvedOptions().hourCycle", "h23"),
     ("new Intl.DateTimeFormat('en', { timeZone: 'asia/kolkata' }).resolvedOptions().timeZone", "Asia/Kolkata"),
     ("new Intl.DateTimeFormat('en', { timeZone: '+05:30' }).resolvedOptions().timeZone", "+05:30"),
     ("Intl.getCanonicalLocales('EN-us')[0]", "en-US"),
     ("Intl.getCanonicalLocales('zh-u-co-pinyin-kn-true')[0]", "zh-u-co-pinyin-kn"),
+    (
+        "Array.from(new Intl.Segmenter('en', { granularity: 'word' }).segment('v1.2.a:b _.é.c\u{301}.𐐨．x 1．2'), s => s.segment + (s.isWordLike ? '' : '~')).join('|')",
+        "v1.2|.~|a|:~|b| ~|_~|.~|é|.~|c\u{301}|.~|𐐨|．~|x| ~|1．2",
+    ),
     ("new Intl.PluralRules('en').select(1)", "one"),
     ("new Intl.PluralRules('en', { type: 'ordinal' }).select(22)", "two"),
     ("new Intl.PluralRules('ar').resolvedOptions().pluralCategories.join()", "zero,one,two,few,many,other"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(-1234.5)", "-$1,234.50"),
+    ("new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(1234.5)", "1.234,50\u{a0}€"),
+    ("new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' }).format(1234.5)", "¥1,234.50"),
+    ("new Intl.NumberFormat('ja-JP', { style: 'currency', currency: 'JPY' }).format(1234)", "￥1,234"),
+    ("new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'CNY' }).format(1)", "1,00\u{a0}CNY"),
+    ("new Intl.NumberFormat('de-CH', { style: 'currency', currency: 'EUR' }).format(-1)", "EUR-1.00"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'XYZ' }).format(5)", "XYZ\u{a0}5.00"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencySign: 'accounting' }).format(-5)", "($5.00)"),
+    ("new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' }).format(5)", "$5.00"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'code' }).format(5)", "USD\u{a0}5.00"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'name' }).format(1)", "1.00 US dollars"),
+    ("new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'USD', currencyDisplay: 'name', maximumFractionDigits: 0 }).format(3)", "3 доллара США"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact' }).format(1234567)", "$1.2M"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(-Infinity)", "-$∞"),
+    (
+        "new Intl.NumberFormat('he-IL', { style: 'currency', currency: 'EUR' }).formatToParts(-1.5).map(p => `${p.type}:${p.value}`).join()",
+        "literal:\u{200f}\u{200e},minusSign:-,integer:1,decimal:.,fraction:50,literal:\u{a0}\u{200f},currency:€",
+    ),
+    ("new Intl.NumberFormat('de-DE', { style: 'percent' }).format(-0.5)", "-50\u{a0}%"),
+    ("new Intl.NumberFormat('tr-TR', { style: 'percent' }).format(-0.5)", "-%50"),
+    ("new Intl.NumberFormat('ar-EG', { style: 'percent' }).format(0.5)", "٥٠٪\u{61c}"),
+    ("new Intl.NumberFormat('ar-EG', { notation: 'scientific' }).format(0.0001)", "١أس\u{61c}-٤"),
+    ("new Intl.NumberFormat('ru-RU', {}).format(NaN)", "не\u{a0}число"),
+    ("new Intl.NumberFormat('en-US', { style: 'unit', unit: 'megabyte' }).format(16)", "16 MB"),
+    ("new Intl.NumberFormat('en-US', { style: 'unit', unit: 'celsius' }).formatToParts(16).map(p => `${p.type}:${p.value}`).join()", "integer:16,unit:°C"),
+    ("new Intl.NumberFormat('zh-CN', { style: 'unit', unit: 'kilometer-per-hour' }).format(16)", "16 km/h"),
+    ("new Intl.NumberFormat('de-DE', { style: 'unit', unit: 'kilobyte-per-second' }).format(16)", "16 kB/s"),
+    ("new Intl.NumberFormat('en-US', { style: 'unit', unit: 'acre-per-mile', unitDisplay: 'long' }).format(2)", "2 acres per mile"),
+    ("new Intl.NumberFormat('sr-Latn', { style: 'unit', unit: 'hour', unitDisplay: 'long' }).format(1)", "1 sat"),
+    ("new Intl.NumberFormat('ar-EG', { style: 'unit', unit: 'hour', unitDisplay: 'long' }).format(1)", "ساعة"),
+    ("new Intl.NumberFormat('fr-FR', { style: 'unit', unit: 'percent' }).formatToParts(4).map(p => `${p.type}:${p.value}`).join()", "integer:4,literal:\u{a0},unit:%"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).formatRange(3, 5)", "$3.00 – $5.00"),
+    ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).formatRange(3, 3)", "~$3.00"),
+    ("new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).formatRangeToParts(3, 5).map(p => `${p.source[0]}:${p.value}`).join()", "s:3,s:,,s:00,s:–,e:5,e:,,e:00,s:\u{a0},s:€"),
+    ("new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).formatRange(-3, 5)", "-3,00\u{a0}€ – 5,00\u{a0}€"),
+    ("new Intl.NumberFormat('en-US', { notation: 'compact' }).formatRange(1e3, 2e3)", "1K – 2K"),
+    ("new Intl.NumberFormat('ru-RU', { style: 'unit', unit: 'kilometer', unitDisplay: 'long' }).formatRange(1, 2)", "1–2 километра"),
+    ("new Intl.NumberFormat('zh-TW', {}).formatRange(1, 5)", "1-5"),
+    ("new Intl.PluralRules('sr-Latn').select(1)", "one"),
+    ("new Intl.DateTimeFormat('en-US', { minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 }).format(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)))", "04:05.007"),
+    ("new Intl.DateTimeFormat('de-DE', { minute: '2-digit' }).format(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)))", "4"),
+    ("new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).format(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)))", "3:04 PM"),
+    (
+        "new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2026, 11, 27, 15, 4, 5, 7)))",
+        "Dec 24\u{2009}–\u{2009}27, 2026",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' }).formatRangeToParts(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2026, 11, 27, 15, 4, 5, 7))).map(p => `${p.source[0]}:${p.value}`).join()",
+        "s:Dec,s: ,s:24,s:\u{2009}–\u{2009},e:27,s:, ,s:2026",
+    ),
+    ("new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2026, 11, 24, 16, 4)))", "Dec 24, 2026"),
+    ("new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2026, 11, 24, 16, 4)))", "3:04\u{2009}–\u{2009}4:04 PM"),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2026, 11, 27, 15, 4, 5, 7)))",
+        "12/24/2026, 3:04 PM\u{2009}–\u{2009}12/27/2026, 3:04 PM",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2027, 1, 2, 15, 4)))",
+        "Dec 24, 2026\u{2009}–\u{2009}Feb 2, 2027",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { dateStyle: 'long' }).formatRange(new Date(Date.UTC(2026, 11, 24, 15, 4, 5, 7)), new Date(Date.UTC(2027, 1, 2, 15, 4)))",
+        "December 24, 2026\u{2009}–\u{2009}February 2, 2027",
+    ),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: '2-digit', month: '2-digit', day: '2-digit' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "01/05/26"),
+    ("new Intl.DateTimeFormat('de', { timeZone: 'UTC', year: '2-digit', month: '2-digit', day: '2-digit' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "05.01.26"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'narrow', month: 'narrow', day: 'numeric' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "M, J 5"),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "Jan 5, 03:07 PM",
+    ),
+    ("new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', weekday: 'long', month: 'numeric', day: 'numeric' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "1/5星期一"),
+    ("new Intl.DateTimeFormat('ko', { timeZone: 'UTC', dateStyle: 'medium' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "2026. 1. 5."),
+    ("new Intl.DateTimeFormat('ko', { timeZone: 'UTC', year: '2-digit', month: 'numeric', day: 'numeric' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "26/1/5"),
+    ("new Intl.DateTimeFormat('zh-TW', { timeZone: 'UTC', dateStyle: 'full', timeStyle: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "2026年1月5日 星期一 下午3:07"),
+    ("new Intl.DateTimeFormat('zh-TW', { timeZone: 'UTC', timeStyle: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 19, 7)))", "晚上7:07"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dateStyle: 'long', timeStyle: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "January 5, 2026 at 3:07 PM"),
+    ("new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', timeStyle: 'medium', hour12: true }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "03:07:09 pm"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', timeStyle: 'short', hour12: false }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "15:07"),
+    ("new Intl.DateTimeFormat('ja', { timeZone: 'UTC', weekday: 'short', hour: 'numeric' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "月 15時"),
+    (
+        "new Intl.DateTimeFormat('es', { timeZone: 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "lunes, 5 de enero de 2026",
+    ),
+    (
+        "new Intl.DateTimeFormat('fa', { timeZone: 'UTC', dateStyle: 'long', timeStyle: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "\u{6f1}\u{6f5} \u{62f}\u{6cc} \u{6f1}\u{6f4}\u{6f0}\u{6f4} \u{633}\u{627}\u{639}\u{62a} \u{6f1}\u{6f5}:\u{6f0}\u{6f7}",
+    ),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', dayPeriod: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "3 in the afternoon"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dayPeriod: 'long' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "in the afternoon"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', dayPeriod: 'narrow' }).format(Date.UTC(2026, 0, 5, 12))", "12 n"),
+    ("new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', calendar: 'chinese', dateStyle: 'long' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "2025乙巳年十一月十七"),
+    (
+        "new Intl.DateTimeFormat('he', { timeZone: 'UTC', calendar: 'hebrew', dateStyle: 'long' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "\u{5d8}\u{5f4}\u{5d6} \u{5d1}\u{5d8}\u{5d1}\u{5ea} \u{5ea}\u{5e9}\u{5e4}\u{5f4}\u{5d5}",
+    ),
+    ("new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { timeZone: 'UTC', dateStyle: 'long' }).format(Date.UTC(2019, 5, 9))", "令和元年6月9日"),
+    ("new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', era: 'short', year: 'numeric', month: 'short' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))", "Jan 2026 AD"),
+    (
+        "new Intl.DateTimeFormat('fr', { timeZone: 'UTC', hour: 'numeric', timeZoneName: 'shortOffset', timeZone: 'America/New_York' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "10 UTC\u{2212}5",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', timeZoneName: 'longGeneric', timeZone: 'Asia/Shanghai' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "11 PM China Standard Time",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', timeZoneName: 'longGeneric', timeZone: 'America/New_York' }).format(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)))",
+        "10 AM Eastern Time",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dateStyle: 'long', timeStyle: 'short' }).formatRange(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)), new Date(Date.UTC(2026, 0, 5, 16, 30)))",
+        "January 5, 2026, 3:07\u{2009}–\u{2009}4:30 PM",
+    ),
+    (
+        "new Intl.DateTimeFormat('de', { timeZone: 'UTC', dateStyle: 'short', timeStyle: 'medium' }).formatRange(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)), new Date(Date.UTC(2026, 0, 5, 16, 30)))",
+        "5.1.26, 15:07:09\u{2009}–\u{2009}16:30:00",
+    ),
+    (
+        "new Intl.DateTimeFormat('de', { timeZone: 'UTC', hour: 'numeric' }).formatRangeToParts(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)), new Date(Date.UTC(2026, 1, 9, 16, 30))).map(p => `${p.source.slice(0, 2)}:${p.value}`).join('|')",
+        "st:5|st:.|st:1|st:.|st:2026|st:, |st:15|sh: Uhr\u{2009}–\u{2009}|en:9|en:.|en:2|en:.|en:2026|en:, |en:16|sh: Uhr",
+    ),
+    (
+        "new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: 'numeric', dayPeriod: 'short' }).formatRange(Date.UTC(2026, 0, 5, 9), Date.UTC(2026, 0, 5, 14))",
+        "9 in the morning\u{2009}–\u{2009}2 in the afternoon",
+    ),
+    (
+        "new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }).formatRange(new Date(Date.UTC(2026, 0, 5, 15, 7, 9, 120)), new Date(Date.UTC(2026, 1, 9, 16, 30)))",
+        "2026/1/5 – 2026/2/9",
+    ),
+    ("['resolvedOptions'].map(m => new Intl.DateTimeFormat('en-GB', { hour: 'numeric', dayPeriod: 'short' })[m]().dayPeriod).join()", ""),
+    (
+        "[1, 2, 3].map(i => new Date(Date.UTC(2026, 0, i, 12)).toLocaleDateString(i === 2 ? 'de' : 'en-US', i === 3 ? { month: 'long', day: 'numeric' } : undefined)).join()",
+        "1/1/2026,2.1.2026,January 3",
+    ),
+    ("(() => { new Date(0).toLocaleDateString(); try { new Date(0).toLocaleDateString('') } catch (e) { return e.name } })()", "RangeError"),
+    ("new Intl.DisplayNames('en', { type: 'language' }).of('zh-Hans')", "Simplified Chinese"),
+    ("new Intl.DisplayNames('zh', { type: 'language' }).of('zh-Hant-TW')", "中文（繁体，台湾）"),
+    ("new Intl.DisplayNames('de', { type: 'currency' }).of('CNY')", "Renminbi Yuan"),
+    ("new Intl.DateTimeFormat('en', { timeZone: 'UTC', year: 'numeric' }).format(8.64e15)", "275760"),
+    ("[['USD', 'CNY', 'XYZ'].map(c => Intl.supportedValuesOf('currency').includes(c))].join()", "true,true,false"),
+    (
+        "new Intl.DateTimeFormat('fr-BE', { timeZone: 'UTC', dateStyle: 'long', timeStyle: 'long' }).formatRange(Date.UTC(2026, 0, 5, 15, 7, 9), Date.UTC(2026, 0, 8, 15, 7, 9))",
+        "5 janvier 2026 à 15:07:09 TU\u{2009}–\u{2009}8 janvier 2026 à 15:07:09 TU",
+    ),
+    (
+        "new Intl.DateTimeFormat('de', { timeZone: 'UTC', dateStyle: 'full', timeStyle: 'full' }).formatRange(Date.UTC(2026, 0, 5, 15, 7, 9), Date.UTC(2026, 0, 5, 17, 7, 9))",
+        "Montag, 5. Januar 2026, 15:07:09 UTC\u{2009}–\u{2009}17:07:09 UTC",
+    ),
+    (
+        "new Intl.DateTimeFormat('es-AR', { timeZone: 'UTC', dateStyle: 'short', timeStyle: 'short' }).formatRange(Date.UTC(2026, 0, 5, 15, 7, 9), Date.UTC(2026, 0, 8, 15, 7, 9))",
+        "5/1/26, 15:07 a el 8/1/26, 15:07",
+    ),
+    (
+        "new Intl.DateTimeFormat('zh-Hant-MO', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' }).formatRange(Date.UTC(2026, 0, 5, 15, 7, 9), Date.UTC(2026, 0, 8, 15, 7, 9))",
+        "5/1（週一） 至 8/1（週四）",
+    ),
+    (
+        "new Intl.DateTimeFormat('fr-CA', { timeZone: 'UTC', hour: 'numeric', dayPeriod: 'long', hour12: true }).formatRange(Date.UTC(2026, 0, 5, 15, 7, 9), Date.UTC(2026, 0, 8, 15, 7, 9))",
+        "2026-01-05 3 h après-midi\u{2009}–\u{2009}2026-01-08 3 h après-midi",
+    ),
+    ("['en-DE', 'ff-Latn-GH', 'fr-CA', 'es', 'bo-IN'].map(l => new Intl.DateTimeFormat(l, { hour: 'numeric' }).resolvedOptions().hourCycle).join()", "h23,h12,h23,h23,h12"),
+    ("try { new Intl.NumberFormat('en').formatRange(1, NaN) } catch (e) { `${e.name}: ${e.message}` }", "RangeError: Invalid end : NaN"),
+    ("try { new Intl.NumberFormat('en').formatRange(1) } catch (e) { e.name }", "TypeError"),
+    ("try { new Intl.DateTimeFormat('en').formatRange(0) } catch (e) { e.name }", "TypeError"),
+    ("try { new Intl.DateTimeFormat('en').formatRange(0, NaN) } catch (e) { e.name }", "RangeError"),
 ];
 
 const INTL_HOST: &[(&str, &str)] = &[
@@ -281,7 +459,7 @@ const INTL_HOST: &[(&str, &str)] = &[
     ("new Date(1970, 0, 1).getTime()", "-28800000"),
     ("new Date('1970-01-01T00:00').getTime()", "-28800000"),
     ("new Date('1970-01-01').getTime()", "0"),
-    ("new Date(0).toLocaleTimeString('en-US')", "8:00:00\u{202f}AM"),
+    ("new Date(0).toLocaleTimeString('en-US')", "8:00:00 AM"),
 ];
 
 fn outcome<P: Platform>(platform: &P, text: &str) -> String {

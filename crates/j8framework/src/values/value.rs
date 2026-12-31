@@ -1,3 +1,5 @@
+use core::ptr::NonNull;
+
 use crate::{Collect, ScopeLocal, Trace, Tracer, gc_from_raw};
 
 use crate::{JsBigInt, JsObject, JsString, JsSymbol};
@@ -230,6 +232,21 @@ unsafe impl Trace for Value<'_> {
             }
             _ => return,
         };
+    }
+}
+
+unsafe impl paragc::WeakEdge for Value<'_> {
+    fn data(&self) -> Option<NonNull<u8>> {
+        match self.kind() {
+            ValueKind::String(_) | ValueKind::Symbol(_) | ValueKind::BigInt(_) | ValueKind::Object(_) => NonNull::new(Self::address::<u8>(self.bits & ValueBits::PAYLOAD).cast_mut()),
+            _ => None,
+        }
+    }
+
+    fn set_data(&mut self, data: NonNull<u8>) {
+        let address = data.as_ptr().expose_provenance() as u64;
+        debug_assert!(address <= ValueBits::PAYLOAD, "GC address beyond 48 bits");
+        self.bits = self.bits & !ValueBits::PAYLOAD | address;
     }
 }
 

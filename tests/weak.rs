@@ -198,3 +198,50 @@ fn a_weak_map_lets_go_of_the_value_of_a_dead_key() {
         });
     }
 }
+
+#[test]
+fn a_value_that_reaches_its_own_key_does_not_keep_the_entry() {
+    for (jit, threshold) in MODES {
+        with_js(jit, threshold, |js| {
+            js.run(
+                "globalThis.wm = new WeakMap(); globalThis.other = new WeakMap(); globalThis.held = {}; globalThis.refs = []; \
+                 (function () { \
+                     const seen = (o) => (refs.push(new WeakRef(o)), o); \
+                     const own = {}; wm.set(own, seen({ own })); \
+                     const a = {}, b = {}; wm.set(a, seen({ b })); other.set(b, seen({ a })); \
+                     const s = Symbol(); wm.set(s, seen([s])); \
+                     const self = seen({}); wm.set(self, self); \
+                 })(); \
+                 (function () { const inner = {}; wm.set(held, { inner }); other.set(inner, { deep: [held] }); })();",
+            );
+            js.collect();
+            assert!(js.truth("refs.length === 5 && refs.every(r => r.deref() === undefined)"), "one collection is enough: jit {jit} threshold {threshold:?}");
+            assert!(js.truth("other.get(wm.get(held).inner).deep[0] === held"), "a value found only through another table stays: jit {jit} threshold {threshold:?}");
+            js.run("globalThis.last = new WeakRef(wm.get(held)); held = undefined;");
+            js.collect();
+            assert!(js.truth("last.deref() === undefined"), "jit {jit} threshold {threshold:?}");
+        });
+    }
+}
+
+#[test]
+fn a_weak_map_is_the_same_after_its_dead_keys_leave_holes() {
+    for (jit, threshold) in MODES {
+        with_js(jit, threshold, |js| {
+            let n = rounds(threshold, 2000);
+            js.run(&format!(
+                "globalThis.wm = new WeakMap(); globalThis.keys = []; \
+                 globalThis.fill = (from) => {{ for (let i = 0; i < {n}; i++) {{ const k = {{}}; wm.set(k, [k, from + i]); if (i % 10 === 0) keys.push([k, from + i]); }} }}; \
+                 globalThis.found = () => keys.every(([k, v]) => wm.has(k) && wm.get(k)[0] === k && wm.get(k)[1] === v);"
+            ));
+            for round in 0..5 {
+                js.run(&format!("fill({})", round * n));
+                js.collect();
+                assert!(js.truth("found()"), "round {round}: jit {jit} threshold {threshold:?}");
+            }
+            assert!(js.truth("keys.every(([k, v], i) => i % 2 || (wm.set(k, [k, -v]), keys[i][1] = -v, true)) && found()"), "jit {jit} threshold {threshold:?}");
+            js.collect();
+            assert!(js.truth("found() && keys.every(([k]) => wm.delete(k) && !wm.has(k) && !wm.delete(k) && wm.get(k) === undefined)"), "jit {jit} threshold {threshold:?}");
+        });
+    }
+}

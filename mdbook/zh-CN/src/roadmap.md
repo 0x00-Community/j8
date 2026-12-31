@@ -23,8 +23,7 @@ j8 的主线是 test262 通过率（`PLAN.md`）。每一阶段：往语义表�
 - eval 代码里的 annexB 块级函数；
 - 字符串改为能表示落单代理项的存储（当前 UTF-8）；
 - `WeakRef` / `FinalizationRegistry` 的真弱引用（当前强引用）；
-- Intl 的其余部分：`RelativeTimeFormat`、`formatRange`、CLDR 的货币 / 单位 / 百分比格式、`Locale`、
-  `DisplayNames`、`ListFormat`、`Segmenter`。
+- Intl 里 ICU4X 没有数据的部分：约 75 种使用人数很少的语言（如 `agq`、`bem`、`dz`）的月份、星期与数字写法，现在按通用写法输出。
 
 ## JIT
 

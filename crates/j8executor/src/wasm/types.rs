@@ -3,6 +3,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use j8framework::{ExternalCharge, Mutation};
+
 use j8bytecode::{WasmCompositeType, WasmFieldType, WasmFuncType, WasmHeapType, WasmModule, WasmRefType, WasmStorageType, WasmSubType, WasmValType};
 
 const REC: u32 = 1 << 31;
@@ -71,43 +73,97 @@ pub struct TypeInfo {
     pub layout: Arc<Layout>,
 }
 
+/// The types a realm has seen, which stay as long as it does: the heap counts them, and refuses more where there is no room.
 #[derive(Default)]
 pub struct Types {
     list: Vec<TypeInfo>,
     groups: BTreeMap<Box<[WasmSubType]>, u32>,
+    /// About how many bytes the two take.
+    size: usize,
+    held: Option<ExternalCharge>,
 }
+
+/// Makes room for so many bytes of types in what the heap counts of them; false when there is none.
+pub type Room<'a> = &'a mut dyn FnMut(&mut Option<ExternalCharge>, usize) -> bool;
 
 impl Types {
     pub fn get(&self, id: u32) -> &TypeInfo {
         &self.list[id as usize]
     }
 
-    pub fn canonicalize(&mut self, module: &WasmModule) -> Vec<u32> {
+    const COUNTED_STEP: usize = 4096;
+
+    /// The room of the heap of `mc`, while `has_room` says there is some.
+    pub fn room<'a>(mc: &'a Mutation<'_>, has_room: impl Fn(usize) -> bool + 'a) -> impl FnMut(&mut Option<ExternalCharge>, usize) -> bool + 'a {
+        move |held, size| {
+            let more = size.next_multiple_of(Self::COUNTED_STEP).saturating_sub(held.as_ref().map_or(0, ExternalCharge::bytes));
+            if more == 0 {
+                return true;
+            }
+            if !has_room(more) {
+                return false;
+            }
+            let charge = mc.gc_scope().charge_held(more);
+            match held {
+                Some(held) => held.merge(charge),
+                None => *held = Some(charge),
+            }
+            true
+        }
+    }
+
+    /// The ids of the module's types here; None when there is no room for one, which is not added.
+    pub fn canonicalize(&mut self, module: &WasmModule, room: Room<'_>) -> Option<Vec<u32>> {
         let mut ids: Vec<u32> = Vec::with_capacity(module.types.len());
         let mut start = 0u32;
         for &n in &module.groups {
             let end = start + n;
             let key: Box<[WasmSubType]> = module.types[start as usize..end as usize].iter().map(|t| t.map(&|i| if (start..end).contains(&i) { REC | (i - start) } else { ids[i as usize] })).collect();
-            let base = self.group(key);
+            let base = self.group(key, room)?;
             ids.extend(base..base + n);
             start = end;
         }
-        ids
+        Some(ids)
     }
 
     pub fn char_array(&mut self) -> u32 {
         let field = WasmFieldType { storage: WasmStorageType::I16, mutable: true };
-        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite: WasmCompositeType::Array(field) }]))
+        self.own(WasmCompositeType::Array(field))
     }
 
+    /// For a type of the host's or the engine's own.
     pub fn func(&mut self, ty: &WasmFuncType) -> u32 {
-        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite: WasmCompositeType::Func(ty.clone()) }]))
+        self.own(WasmCompositeType::Func(ty.clone()))
     }
 
-    fn group(&mut self, key: Box<[WasmSubType]>) -> u32 {
+    /// As [`Self::func`] for a type a script names.
+    pub fn func_within(&mut self, ty: &WasmFuncType, room: Room<'_>) -> Option<u32> {
+        self.alone(WasmCompositeType::Func(ty.clone()), room)
+    }
+
+    fn own(&mut self, composite: WasmCompositeType) -> u32 {
+        self.alone(composite, &mut |_, _| true).unwrap_or_else(|| unreachable!("nothing refuses the type"))
+    }
+
+    fn alone(&mut self, composite: WasmCompositeType, room: Room<'_>) -> Option<u32> {
+        self.group(Box::new([WasmSubType { is_final: true, supertype: None, composite }]), room)
+    }
+
+    /// About how many bytes `list` and `groups` take for one more type.
+    fn cost(t: &WasmSubType) -> usize {
+        let fields = if let WasmCompositeType::Struct(fields) = &t.composite { fields.len() } else { 1 };
+        2 * t.size() + size_of::<TypeInfo>() + size_of::<Layout>() + fields * size_of::<Field>()
+    }
+
+    fn group(&mut self, key: Box<[WasmSubType]>, room: Room<'_>) -> Option<u32> {
         if let Some(&base) = self.groups.get(&key) {
-            return base;
+            return Some(base);
         }
+        let size = self.size + key.iter().map(Self::cost).sum::<usize>();
+        if !room(&mut self.held, size) {
+            return None;
+        }
+        self.size = size;
         let base = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
         for t in &key {
             let sub = t.map(&|i| if i & REC == 0 { i } else { base + (i & !REC) });
@@ -119,7 +175,7 @@ impl Types {
             self.list.push(TypeInfo { sub, layout: Arc::new(layout) });
         }
         self.groups.insert(key, base);
-        base
+        Some(base)
     }
 
     pub fn sub(&self, a: u32, b: u32) -> bool {

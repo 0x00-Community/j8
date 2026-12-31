@@ -30,6 +30,31 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        what: "a character before a string is none, and NaN is its start",
+        text: r"const at = [-1, NaN, 5]; at.map((i) => JSON.stringify(['abc'.charAt(i), 'abc'.charCodeAt(i), 'abc'.slice(i), 'abc'.slice(NaN, i)])).join('|')",
+        want: r#"["",null,"c","ab"]|["a",97,"abc",""]|["",null,"","abc"]"#,
+    },
+    Case {
+        what: "a number in another base has the digits that tell it from the next one",
+        text: r"[(0.1).toString(3), (0.1).toString(36), (1 / 3).toString(16), (2 ** 60 * 1.37).toString(7), (0.999999999999999999).toString(2), (-7.25).toString(2), (2 ** 32 + 10), (() => { try { return (1).toString(2 ** 32 + 10) } catch (e) { return e.name } })()].join('|')",
+        want: "0.0022002200220022002200220022002201|0.3lllllllllm|0.55555555555554|2553651425665004432600|1|-111.01|4294967306|RangeError",
+    },
+    Case {
+        what: "numbers are read as far as they go",
+        text: r"[parseFloat('1.2.3'), parseFloat('1e+'), parseFloat('.e1'), parseFloat('\ufeff.5e1x'), parseInt('\ufeff12px'), parseInt('9007199254740993'), Object.is(parseFloat('-0'), -0)].join('|')",
+        want: "1.2|1|NaN|5|12|9007199254740992|true",
+    },
+    Case {
+        what: "powers of ten and lengths are rounded once",
+        text: r"const off = []; for (let e = -280; e < 299; e++) if (10 ** e !== Number('1e' + e)) off.push(e); [off, Math.hypot(1e200, 1e200), Math.hypot(NaN, -Infinity), Math.exp(1) === Math.E, (9.999999999999999e-22).toPrecision(16)].join('|')",
+        want: "|1.414213562373095e+200|Infinity|true|9.999999999999999e-22",
+    },
+    Case {
+        what: "constants stay, and half a surrogate pair is no URI",
+        text: r"Math.PI = 3; delete Number.NaN; [Math.PI > 3.1, 'NaN' in Number, ...['\ud800', 'a\udc00'].map((s) => { try { return encodeURIComponent(s) } catch (e) { return e.name } })].join('|')",
+        want: "true|true|URIError|URIError",
+    },
+    Case {
         what: "numeric dates are read with a space before the time",
         text: r"const t = (s) => new Date(s).getTime(); const same = (a, b) => t(a) === t(b) && t(a) === t(a); [same('1997-3-8 1:1:1.5', '1997-03-08T01:01:01.500'), same('+001997-3-8 11:19', '1997-03-08T11:19'), same('1997-03-08 11:19:10-07', '1997-03-08T11:19:10-07:00'), same('3/8/1997', '1997-03-08T00:00'), same('97/3/8', '1997-03-08T00:00'), same('3/8/97', '1997-03-08T00:00'), same('may 1 5', '2005-05-01T00:00'), same('Mar 8 1997 10:00:00 GMT+0530', '1997-03-08T10:00:00+05:30')].join('|')",
         want: "true|true|true|true|true|true|true|true",

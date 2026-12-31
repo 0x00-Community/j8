@@ -1,19 +1,22 @@
-use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
+use j8framework::json::{ESCAPE, unescaped_prefix};
 
-use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, Key, ObjectData, Property, PropertyKey, Scope, ShapeRef, Slot, SmallStr, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, SmallStr, Value};
 
 use crate::{Args, Installer};
+
+/// The property of an object of `JSON.rawJSON`
+const RAW: &str = "rawJSON";
 
 /// Output past this many bytes holds more than [`j8framework::MAX_STRING_LENGTH`] code units (a code unit takes at most three UTF-8 bytes), so
 /// stringify stops there instead of building text it cannot return.
 const OUT_MAX: usize = 3 * j8framework::MAX_STRING_LENGTH;
 
 const MAX_GAP: usize = 10;
-
-const SHAPES_CACHED: usize = 8;
 
 const PAR_ARRAY: usize = 1 << 14;
 
@@ -26,18 +29,6 @@ const SHAPES_WRITTEN: usize = 32;
 const RESERVE_MAX: usize = 1 << 20;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-
-const ESCAPE: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0;
-    while i < 0x20 {
-        t[i] = 1;
-        i += 1;
-    }
-    t[b'"' as usize] = 1;
-    t[b'\\' as usize] = 1;
-    t
-};
 
 /// The bytes an ASCII byte takes quoted: two for a short escape (`\n`), six for `\u00XX`.
 const fn escaped_len(b: u8) -> usize {
@@ -92,347 +83,33 @@ fn plain_bounds(v: Value<'_>) -> Option<(usize, usize)> {
     })
 }
 
-#[inline]
-fn has_zero_byte(word: u64) -> bool {
-    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 != 0
-}
-
-#[inline]
-fn unescaped_prefix(bytes: &[u8]) -> usize {
-    let special = |&b: &u8| ESCAPE[usize::from(b)] != 0;
-    let initial = bytes.len().min(8);
-    if let Some(at) = bytes[..initial].iter().position(special) {
-        return at;
-    }
-    if bytes.len() == initial {
-        return initial;
-    }
-    initial + unescaped_words(&bytes[initial..])
-}
-
-#[inline(never)]
-fn unescaped_words(bytes: &[u8]) -> usize {
-    let special = |&b: &u8| ESCAPE[usize::from(b)] != 0;
-    let (words, tail) = bytes.as_chunks::<8>();
-    for (i, word) in words.iter().enumerate() {
-        let word = u64::from_ne_bytes(*word);
-        if has_zero_byte(word & u64::from_ne_bytes([0xe0; 8])) || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8])) || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8])) {
-            let start = i * 8;
-            return start + bytes[start..start + 8].iter().position(special).expect("a special byte in this word");
-        }
-    }
-    bytes.len() - tail.len() + tail.iter().position(special).unwrap_or(tail.len())
-}
-
-struct Parser<'s, 'a, 'scope, 'x> {
-    a: &'a mut Scope<'scope, 'x>,
-    text: &'s str,
-    pos: usize,
-    shapes: Vec<(Vec<String>, ShapeRef<'scope>)>,
-    spare_pairs: Vec<Vec<(Cow<'s, str>, Value<'scope>)>>,
-    spare_items: Vec<Vec<Value<'scope>>>,
-    scratch: String,
-}
-
-impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
-    fn error(&self, what: &str) -> Error {
-        let found = self.text[self.pos..].chars().next().map_or_else(|| String::from("end of JSON input"), |c| alloc::format!("token '{}'", HiddenSurrogates::shown(c.encode_utf8(&mut [0; 4]))));
-        self.a.throw(ErrorKind::Syntax, &alloc::format!("Unexpected {found} in JSON at position {} ({what})", self.pos))
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.text.as_bytes().get(self.pos) {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.pos).copied()
-    }
-
-    fn eat(&mut self, lit: &[u8]) -> bool {
-        if self.text.as_bytes()[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, b: u8, what: &str) -> Result<(), Error> {
-        if self.peek() == Some(b) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(self.error(what))
-        }
-    }
-
-    fn value(&mut self) -> Result<Value<'scope>, Error> {
-        self.a.check_stop()?;
-        self.skip_ws();
-        let v = match self.peek() {
-            Some(b'{') => self.object()?,
-            Some(b'[') => self.array()?,
-            Some(b'"') => self.string_value()?,
-            Some(b'-' | b'0'..=b'9') => self.number()?,
-            Some(b't') if self.eat(b"true") => true.into(),
-            Some(b'f') if self.eat(b"false") => false.into(),
-            Some(b'n') if self.eat(b"null") => Value::Null,
-            _ => return Err(self.error("expected a value")),
-        };
-        self.skip_ws();
-        Ok(v)
-    }
-
-    fn object(&mut self) -> Result<Value<'scope>, Error> {
-        self.a.check_stack()?;
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(self.a.object().into());
-        }
-        let mut pairs = self.spare_pairs.pop().unwrap_or_default();
-        pairs.clear();
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(self.error("expected a property name"));
-            }
-            let k = self.string()?;
-            self.skip_ws();
-            self.expect(b':', "expected ':'")?;
-            let v = self.value()?;
-            pairs.push((k, v));
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    let o = self.build(&pairs);
-                    pairs.clear();
-                    self.spare_pairs.push(pairs);
-                    return Ok(o.into());
-                }
-                _ => return Err(self.error("expected ',' or '}'")),
-            }
-        }
-    }
-
-    fn build(&mut self, pairs: &[(Cow<'s, str>, Value<'scope>)]) -> JsObject<'scope> {
-        let n = pairs.len();
-        if let Some(hit) = self.shapes.iter().rposition(|(keys, shape)| shape.len() == n && keys.len() == n && keys.iter().zip(pairs).all(|(k, (p, _))| k.as_str() == p.as_ref())) {
-            let last = self.shapes.len() - 1;
-            if hit != last {
-                self.shapes.swap(hit, last);
-            }
-            let o = self.a.object_with(n);
-            o.fill(self.a.mc, self.shapes[last].1, pairs.iter().map(|&(_, v)| Slot::Data(v)));
-            return o;
-        }
-        let o = self.a.object_with(n);
-        for (k, v) in pairs {
-            o.define(self.a.mc, k, Property::data(*v));
-        }
-        if self.shapes.len() < SHAPES_CACHED
-            && let Some(shape) = o.get().props().shape().filter(|s| s.len() == n)
-        {
-            self.shapes.push((pairs.iter().map(|(k, _)| String::from(k.as_ref())).collect(), shape));
-        }
-        o
-    }
-
-    fn array(&mut self) -> Result<Value<'scope>, Error> {
-        self.a.check_stack()?;
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(self.a.array_from_slice(&[]).into());
-        }
-        let mut items = self.spare_items.pop().unwrap_or_default();
-        items.clear();
-        loop {
-            items.push(self.value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    let o = self.a.array_from_slice(&items);
-                    items.clear();
-                    self.spare_items.push(items);
-                    return Ok(o.into());
-                }
-                _ => return Err(self.error("expected ',' or ']'")),
-            }
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u16, Error> {
-        let digits = self.text.get(self.pos..self.pos + 4).filter(|d| d.bytes().all(|c| c.is_ascii_hexdigit())).ok_or_else(|| self.error("bad \\u escape"))?;
-        self.pos += 4;
-        u16::from_str_radix(digits, 16).map_err(|_| self.error("bad \\u escape"))
-    }
-
-    /// A property name of the text, which is read as [`j8framework::JsStr::name`] gives it, so names in it are names already.
-    fn string(&mut self) -> Result<Cow<'s, str>, Error> {
-        let start = self.pos + 1;
-        let text: &'s str = self.text;
-        let end = start + unescaped_prefix(&text.as_bytes()[start..]);
-        if text.as_bytes().get(end) == Some(&b'"') {
-            self.pos = end + 1;
-            return Ok(Cow::Borrowed(&text[start..end]));
-        }
-        self.pos = end;
-        let mut out = String::from(&text[start..end]);
-        self.escaped(&mut out)?;
-        // an escaped half and one written out can make a pair
-        Ok(Cow::Owned(HiddenSurrogates::reveal(&out).map_or(out, |units| HiddenSurrogates::hide(units.iter().copied()))))
-    }
-
-    /// Like `string`, but makes the JS string directly: escaped text is
-    /// decoded into a reused buffer instead of a fresh `String`.
-    fn string_value(&mut self) -> Result<Value<'scope>, Error> {
-        let start = self.pos + 1;
-        let text: &'s str = self.text;
-        let end = start + unescaped_prefix(&text.as_bytes()[start..]);
-        if text.as_bytes().get(end) == Some(&b'"') {
-            self.pos = end + 1;
-            return Ok(self.a.name_string(&text[start..end]).into());
-        }
-        self.pos = end;
-        let mut out = core::mem::take(&mut self.scratch);
-        out.clear();
-        out.push_str(&text[start..end]);
-        let v = self.escaped(&mut out).map(|()| self.a.name_string(&out).into());
-        self.scratch = out;
-        v
-    }
-
-    fn escaped(&mut self, out: &mut String) -> Result<(), Error> {
-        let mut units: Vec<u16> = Vec::new();
-        loop {
-            let b = self.peek().ok_or_else(|| self.error("unterminated string"))?;
-            if b != b'\\' && !units.is_empty() {
-                out.push_str(&HiddenSurrogates::hide(units.iter().copied()));
-                units.clear();
-            }
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                0..=0x1f => return Err(self.error("bad control character in string")),
-                b'\\' => {
-                    self.pos += 1;
-                    let e = self.peek().ok_or_else(|| self.error("unterminated string"))?;
-                    self.pos += 1;
-                    let simple = match e {
-                        b'"' => Some('"'),
-                        b'\\' => Some('\\'),
-                        b'/' => Some('/'),
-                        b'b' => Some('\u{8}'),
-                        b'f' => Some('\u{c}'),
-                        b'n' => Some('\n'),
-                        b'r' => Some('\r'),
-                        b't' => Some('\t'),
-                        b'u' => None,
-                        _ => {
-                            self.pos -= 1;
-                            return Err(self.error("bad escape"));
-                        }
-                    };
-                    match simple {
-                        Some(ch) => {
-                            if !units.is_empty() {
-                                out.push_str(&HiddenSurrogates::hide(units.iter().copied()));
-                                units.clear();
-                            }
-                            out.push(ch);
-                        }
-                        None => units.push(self.hex4()?),
-                    }
-                }
-                _ => {
-                    // The run ends at an ASCII special byte, so it ends on a char boundary.
-                    let run = unescaped_prefix(&self.text.as_bytes()[self.pos..]);
-                    out.push_str(&self.text[self.pos..self.pos + run]);
-                    self.pos += run;
-                }
-            }
-        }
-    }
-
-    fn number(&mut self) -> Result<Value<'scope>, Error> {
-        let start = self.pos;
-        let neg = self.peek() == Some(b'-');
-        if neg {
-            self.pos += 1;
-        }
-        let digits_at = self.pos;
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while let Some(b'0'..=b'9') = self.peek() {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(self.error("bad number")),
-        }
-        let digits_end = self.pos;
-        let mut plain = true;
-        if self.peek() == Some(b'.') {
-            plain = false;
-            self.pos += 1;
-            let frac = self.pos;
-            while let Some(b'0'..=b'9') = self.peek() {
-                self.pos += 1;
-            }
-            if self.pos == frac {
-                return Err(self.error("bad number"));
-            }
-        }
-        if let Some(b'e' | b'E') = self.peek() {
-            plain = false;
-            self.pos += 1;
-            if let Some(b'+' | b'-') = self.peek() {
-                self.pos += 1;
-            }
-            let exp = self.pos;
-            while let Some(b'0'..=b'9') = self.peek() {
-                self.pos += 1;
-            }
-            if self.pos == exp {
-                return Err(self.error("bad number"));
-            }
-        }
-        if plain && digits_end - digits_at <= 15 {
-            return Ok(int_f64(&self.text.as_bytes()[digits_at..digits_end], neg).into());
-        }
-        let x: f64 = self.text[start..self.pos].parse().map_err(|_| self.error("bad number"))?;
-        Ok(x.into())
-    }
-}
-
-struct CachedShape<'scope> {
+/// The enumerable properties of a shape, with their names as they are written.
+struct CachedShape {
     ptr: usize,
-    shape: ShapeRef<'scope>,
-    base: usize,
-    n: usize,
+    keys: Vec<CachedKey>,
+    /// The quoted names of `keys`, one after another.
+    quoted: String,
 }
 
+struct CachedKey {
+    at: usize,
+    name: SmallStr,
+    /// Where its quoted name ends.
+    end: usize,
+}
+
+/// Any of the page's functions can be collected in, which moves values. So what the writer goes on with is among the handles, from `first` on:
+/// the replacer, the object that holds the value to write, and the objects and arrays around what is being written. The last one is the holder of
+/// what is being written, and every use after a call reads it there again.
 struct Writer<'scope> {
     gap: String,
     indent: String,
-    allow: Option<Vec<JsString<'scope>>>,
-    replacer: Option<Value<'scope>>,
-    stack: j8framework::Visiting<'scope>,
+    allow: Option<Rc<[SmallStr]>>,
+    replaces: bool,
+    first: usize,
     clean_shapes: Vec<usize>,
     clean_protos: Vec<JsObject<'scope>>,
-    quoted: String,
-    cached_shapes: Vec<CachedShape<'scope>>,
-    cached_at: Vec<usize>,
-    cached_len: Vec<usize>,
+    cached_shapes: Vec<Rc<CachedShape>>,
     plain: Vec<Value<'scope>>,
 }
 
@@ -493,10 +170,27 @@ impl<'scope> Writer<'scope> {
         Ok(props.listed().into_iter().filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))).collect())
     }
 
+    /// Forgets what was found out, which the page's code that ran since `before` can have changed.
     #[cold]
-    fn user_code(&mut self) {
+    fn user_code(&mut self, a: &Scope<'scope, '_>, before: u64) {
         self.clean_shapes.clear();
         self.clean_protos.clear();
+        if a.mc.generation() != before {
+            self.cached_shapes.clear();
+        }
+    }
+
+    /// Calls a function of the page.
+    fn call(&mut self, a: &mut Scope<'scope, '_>, f: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let before = a.mc.generation();
+        let r = a.call_safe(f, this, args);
+        self.user_code(a, before);
+        r
+    }
+
+    /// The object or array whose properties are being written.
+    fn holder(a: &Scope<'scope, '_>) -> JsObject<'scope> {
+        a.handles.last().and_then(|v| v.as_object()).expect("what holds a value is among the handles")
     }
 
     fn owns_to_json(&mut self, o: JsObject<'scope>) -> bool {
@@ -544,23 +238,28 @@ impl<'scope> Writer<'scope> {
         }
     }
 
-    fn resolve_to_json(&mut self, a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Value<'scope>, Error> {
-        const KEY: &str = "toJSON";
-        if self.to_json_absent(v) {
+    /// Reads `toJSON` of `v`, which can be a getter or a trap.
+    fn read_to_json(&mut self, a: &mut Scope<'scope, '_>, v: &mut Value<'scope>) -> Result<Value<'scope>, Error> {
+        let before = a.mc.generation();
+        let read = *v;
+        let r = a.keeping(core::slice::from_mut(v), |a| a.get_named_safe(read, "toJSON"));
+        self.user_code(a, before);
+        r
+    }
+
+    /// The `toJSON` of `v`, which moves when looking for it runs the page's code.
+    fn resolve_to_json(&mut self, a: &mut Scope<'scope, '_>, v: &mut Value<'scope>) -> Result<Value<'scope>, Error> {
+        if self.to_json_absent(*v) {
             return Ok(Value::Undefined);
         }
-        let Some(mut o) = v.as_object() else {
-            self.user_code();
-            return a.get_named(v, KEY);
-        };
+        let Some(mut o) = v.as_object() else { return self.read_to_json(a, v) };
         let mut root = true;
         loop {
             if self.clean_protos.iter().any(|&p| j8framework::ScopeLocal::ptr_eq(p, o)) {
                 return Ok(Value::Undefined);
             }
             if !o.get().is_plain() || self.owns_to_json(o) {
-                self.user_code();
-                return a.get_named(v, KEY);
+                return self.read_to_json(a, v);
             }
             let Some(p) = o.get().proto() else {
                 if !root {
@@ -576,34 +275,35 @@ impl<'scope> Writer<'scope> {
         }
     }
 
-    fn property(&mut self, a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: &str, read: Option<Value<'scope>>, out: &mut String) -> Result<bool, Error> {
+    /// Writes the property `key` of the holder, false for one that is left out.
+    fn property(&mut self, a: &mut Scope<'scope, '_>, key: &str, read: Option<Value<'scope>>, out: &mut String) -> Result<bool, Error> {
         let mut v = match read {
             Some(v) => v,
             None => {
-                let v = a.get_named(holder, key)?;
-                self.user_code();
+                let before = a.mc.generation();
+                let v = a.get_named_safe(Self::holder(a).into(), key)?;
+                self.user_code(a, before);
                 v
             }
         };
         if matches!(v.kind(), ValueKind::Object(_) | ValueKind::BigInt(_)) {
-            let to_json = self.resolve_to_json(a, v)?;
+            let to_json = self.resolve_to_json(a, &mut v)?;
             if a.is_callable(to_json) {
                 let k = a.name_string(key);
-                v = a.call(to_json, v, &[k.into()])?;
-                self.user_code();
+                v = self.call(a, to_json, v, &[k.into()])?;
             }
         }
-        if let Some(r) = self.replacer {
+        if self.replaces {
             let k = a.name_string(key);
-            v = a.call(r, holder, &[k.into(), v])?;
-            self.user_code();
+            v = self.call(a, a.handles[self.first], Self::holder(a).into(), &[k.into(), v])?;
         }
         self.write_value(a, v, out)
     }
 
     fn write_value(&mut self, a: &mut Scope<'scope, '_>, v: Value<'scope>, out: &mut String) -> Result<bool, Error> {
         a.check_stop()?;
-        match Self::unwrapped(a, v)?.kind() {
+        let v = if v.as_object().is_some() && v.unwrapped().as_object().is_none() { self.unwrapped_safe(a, v)? } else { v };
+        match v.kind() {
             ValueKind::Null => out.push_str("null"),
             ValueKind::Number(x) if !x.is_finite() => out.push_str("null"),
             ValueKind::Bool(true) => out.push_str("true"),
@@ -611,21 +311,42 @@ impl<'scope> Writer<'scope> {
             ValueKind::String(s) => Self::write_string(a, out, j8framework::ScopeLocal::get(s))?,
             ValueKind::Number(x) => push_number(out, x),
             ValueKind::BigInt(_) => return Err(a.throw(ErrorKind::Type, "Do not know how to serialize a BigInt")),
+            ValueKind::Object(o) if matches!(o.borrow().kind, ObjectKind::RawJson) => match a.get_named(v, RAW)?.as_string() {
+                Some(raw) if out.len().saturating_add(raw.as_str().len()) <= OUT_MAX => out.push_str(raw.as_str()),
+                _ => return Err(a.string_too_long()),
+            },
             ValueKind::Object(o) if !o.is_callable() => {
                 a.check_stack()?;
-                if !self.stack.enter(o) {
+                // Circles are rare: comparing with all of them has no branch in the loop
+                let bits = v.bits();
+                if a.handles[self.first + 2..].iter().fold(false, |found, around| found | (around.bits() == bits)) {
                     return Err(a.throw(ErrorKind::Type, "Converting circular structure to JSON"));
                 }
-                if a.is_array(o.into())? {
-                    self.array(a, o, out)?;
+                let array = a.is_array(v)?;
+                a.handles.push(v);
+                if array {
+                    self.array(a, out)?;
                 } else {
-                    self.object(a, o, out)?;
+                    self.object(a, out)?;
                 }
-                self.stack.leave();
+                a.handles.pop();
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// [`Self::unwrapped`] for a caller that has everything it goes on with among the handles.
+    #[inline(never)]
+    fn unwrapped_safe(&mut self, a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let before = a.mc.generation();
+        let r = match v.unwrapped().kind() {
+            ValueKind::String(_) => a.to_string_safe(v)?.into(),
+            ValueKind::Number(_) => a.to_number_safe(v)?.into(),
+            _ => return Self::unwrapped(a, v),
+        };
+        self.user_code(a, before);
+        Ok(r)
     }
 
     /// What an object made of a primitive stands for; anything else itself.
@@ -682,7 +403,7 @@ impl<'scope> Writer<'scope> {
         out.reserve(step.saturating_mul(rest).min(RESERVE_MAX));
     }
 
-    fn one(&mut self, a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: &str, read: Option<Value<'scope>>, out: &mut String, first: &mut bool) -> Result<(), Error> {
+    fn one(&mut self, a: &mut Scope<'scope, '_>, key: &str, read: Option<Value<'scope>>, out: &mut String, first: &mut bool) -> Result<(), Error> {
         let mark = out.len();
         if !*first {
             out.push(',');
@@ -696,7 +417,7 @@ impl<'scope> Writer<'scope> {
         if !self.gap.is_empty() {
             out.push(' ');
         }
-        if self.property(a, holder, key, read, out)? {
+        if self.property(a, key, read, out)? {
             *first = false;
         } else {
             out.truncate(mark);
@@ -704,66 +425,55 @@ impl<'scope> Writer<'scope> {
         Ok(())
     }
 
-    fn object_allow(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
-        let keys = self.allow.clone().unwrap_or_default();
-        for k in keys {
-            let text = j8framework::SmallStr::from(k.name());
-            self.one(a, o.into(), &text, None, out, first)?;
-        }
-        Ok(())
+    fn object_allow(&mut self, a: &mut Scope<'scope, '_>, allow: &[SmallStr], out: &mut String, first: &mut bool) -> Result<(), Error> {
+        allow.iter().try_for_each(|k| self.one(a, k, None, out, first))
     }
 
-    fn object_keys(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
-        let keys = Self::keys(a, o)?;
+    fn object_keys(&mut self, a: &mut Scope<'scope, '_>, out: &mut String, first: &mut bool) -> Result<(), Error> {
+        let o = Self::holder(a);
+        let before = a.mc.generation();
         let shape = o.get().props().shape_id();
-        for (k, at) in keys {
-            let read = at.filter(|_| shape.is_some() && o.get().props().shape_id() == shape).and_then(|i| o.get().props().read_data(i));
-            self.one(a, o.into(), &k, read, out, first)?;
+        for (k, at) in Self::keys(a, o)? {
+            // A collection moves the object and its shape: from then on the properties are looked up
+            let at = at.filter(|_| shape.is_some() && a.mc.generation() == before);
+            let read = at.filter(|_| o.get().props().shape_id() == shape).and_then(|i| o.get().props().read_data(i));
+            self.one(a, &k, read, out, first)?;
         }
         Ok(())
     }
 
-    fn object_cached(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
+    fn object_cached(&mut self, a: &mut Scope<'scope, '_>, out: &mut String, first: &mut bool) -> Result<(), Error> {
+        let o = Self::holder(a);
         let ptr = o.get().props().shape_id().expect("shaped object");
-        if let Some(hit) = self.cached_shapes.iter().position(|c| c.ptr == ptr) {
-            return self.write_cached(a, o, hit, out, first);
+        if let Some(c) = self.cached_shapes.iter().find(|c| c.ptr == ptr) {
+            return self.write_cached(a, &Rc::clone(c), out, first);
         }
         if self.cached_shapes.len() >= SHAPES_WRITTEN || o.get().props().may_have_indices() {
-            return self.object_keys(a, o, out, first);
+            return self.object_keys(a, out, first);
         }
         let shape = o.get().props().shape().expect("shape pointer is live");
-        let n = shape.len();
-        let base = self.cached_at.len();
-        for i in 0..n {
-            if !shape.attrs(i).enumerable() {
-                self.cached_at.push(usize::MAX);
-                self.cached_len.push(0);
-                continue;
-            }
-            let start = self.quoted.len();
-            if !key_fits(start, shape.key(i)) {
+        let (mut keys, mut quoted) = (Vec::with_capacity(shape.len()), String::new());
+        for at in (0..shape.len()).filter(|&at| shape.attrs(at).enumerable()) {
+            let name = shape.key(at);
+            if !key_fits(quoted.len(), name) {
                 return Err(a.string_too_long());
             }
-            Self::quote_name(&mut self.quoted, shape.key(i));
-            self.cached_at.push(start);
-            self.cached_len.push(self.quoted.len() - start);
+            Self::quote_name(&mut quoted, name);
+            keys.push(CachedKey { at, name: SmallStr::from(name), end: quoted.len() });
         }
-        self.cached_shapes.push(CachedShape { ptr: shape.id(), shape, base, n });
-        self.write_cached(a, o, self.cached_shapes.len() - 1, out, first)
+        let cached = Rc::new(CachedShape { ptr, keys, quoted });
+        self.cached_shapes.push(Rc::clone(&cached));
+        self.write_cached(a, &cached, out, first)
     }
 
-    fn write_cached(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, hit: usize, out: &mut String, first: &mut bool) -> Result<(), Error> {
-        let (base, n, ptr) = {
-            let c = &self.cached_shapes[hit];
-            (c.base, c.n, c.ptr)
-        };
-        for i in 0..n {
-            let start = self.cached_at[base + i];
-            if start == usize::MAX {
-                continue;
-            }
-            let len = self.cached_len[base + i];
-            if out.len().saturating_add(len) > OUT_MAX {
+    fn write_cached(&mut self, a: &mut Scope<'scope, '_>, cached: &CachedShape, out: &mut String, first: &mut bool) -> Result<(), Error> {
+        let before = a.mc.generation();
+        let o = Self::holder(a);
+        let mut start = 0;
+        for k in &cached.keys {
+            let quoted = &cached.quoted[start..k.end];
+            start = k.end;
+            if out.len().saturating_add(quoted.len()) > OUT_MAX {
                 return Err(a.string_too_long());
             }
             let mark = out.len();
@@ -771,18 +481,16 @@ impl<'scope> Writer<'scope> {
                 out.push(',');
             }
             self.newline(out);
-            out.push_str(&self.quoted[start..start + len]);
+            out.push_str(quoted);
             out.push(':');
             if !self.gap.is_empty() {
                 out.push(' ');
             }
-            let read = if o.get().props().shape_id() == Some(ptr) { o.get().props().read_data(i) } else { None };
+            // As in `object_keys`
+            let read = if a.mc.generation() == before && o.get().props().shape_id() == Some(cached.ptr) { o.get().props().read_data(k.at) } else { None };
             let wrote = match read {
-                Some(v) if self.replacer.is_none() && self.to_json_absent(v) => self.write_value(a, v, out)?,
-                _ => {
-                    let key = SmallStr::from(self.cached_shapes[hit].shape.key(i));
-                    self.property(a, o.into(), &key, read, out)?
-                }
+                Some(v) if !self.replaces && self.to_json_absent(v) => self.write_value(a, v, out)?,
+                _ => self.property(a, &k.name, read, out)?,
             };
             if wrote {
                 *first = false;
@@ -793,19 +501,21 @@ impl<'scope> Writer<'scope> {
         Ok(())
     }
 
-    fn object(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> Result<(), Error> {
+    /// Writes the last of the handles as an object.
+    fn object(&mut self, a: &mut Scope<'scope, '_>, out: &mut String) -> Result<(), Error> {
         let outer = if self.gap.is_empty() { String::new() } else { self.indent.clone() };
         if !self.gap.is_empty() {
             self.indent.push_str(&self.gap);
         }
         out.push('{');
         let mut first = true;
-        if self.allow.is_some() {
-            self.object_allow(a, o, out, &mut first)?;
-        } else if self.replacer.is_none() && o.get().has_ordinary_properties() && !o.get().props().is_dict() && o.get().props().shape_id().is_some() {
-            self.object_cached(a, o, out, &mut first)?;
+        let o = Self::holder(a);
+        if let Some(allow) = self.allow.clone() {
+            self.object_allow(a, &allow, out, &mut first)?;
+        } else if !self.replaces && o.get().has_ordinary_properties() && !o.get().props().is_dict() && o.get().props().shape_id().is_some() {
+            self.object_cached(a, out, &mut first)?;
         } else {
-            self.object_keys(a, o, out, &mut first)?;
+            self.object_keys(a, out, &mut first)?;
         }
         if !self.gap.is_empty() {
             self.indent = outer;
@@ -836,7 +546,7 @@ impl<'scope> Writer<'scope> {
     /// Writes a dense array of primitives (false for any other array). Text that cannot be a string is refused before it is written: one pass counts the
     /// fewest code units and the most bytes the elements take, and only output whose most may pass [`OUT_MAX`] is checked element by element.
     fn plain_array(&mut self, a: &Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> Result<bool, Error> {
-        if self.replacer.is_some() || !self.gap.is_empty() || !o.is_array() {
+        if self.replaces || !self.gap.is_empty() || !o.is_array() {
             return Ok(false);
         }
         let Some(len) = Self::dense_len(o) else {
@@ -949,7 +659,9 @@ impl<'scope> Writer<'scope> {
         out.push(']');
     }
 
-    fn array(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String) -> Result<(), Error> {
+    /// Writes the last of the handles as an array.
+    fn array(&mut self, a: &mut Scope<'scope, '_>, out: &mut String) -> Result<(), Error> {
+        let o = Self::holder(a);
         if self.plain_array(a, o, out)? {
             return Ok(());
         }
@@ -960,6 +672,7 @@ impl<'scope> Writer<'scope> {
         let dense = Self::dense_len(o);
         let len = if let Some(n) = dense { n } else { Self::array_len(a, o)? };
         out.push('[');
+        let generation = a.mc.generation();
         for i in 0..len {
             let before = out.len();
             if i > 0 {
@@ -968,8 +681,8 @@ impl<'scope> Writer<'scope> {
             self.newline(out);
             let mut buf = [0u8; 10];
             let key = fmt_index(i, &mut buf);
-            let read = dense.and_then(|n| Self::element_at(o, i, n));
-            if !self.property(a, o.into(), key, read, out)? {
+            let read = dense.and_then(|n| Self::element_at(if a.mc.generation() == generation { o } else { Self::holder(a) }, i, n));
+            if !self.property(a, key, read, out)? {
                 out.push_str("null");
             }
             if out.len() > OUT_MAX {
@@ -990,31 +703,155 @@ impl<'scope> Writer<'scope> {
     }
 }
 
+/// Where the values of a parsed text are in it: what a reviver gets as `context.source`.
+enum Node {
+    Primitive(core::ops::Range<usize>),
+    /// The place of the array or object among those of the text, and its children
+    Array(usize, Vec<Node>),
+    Object(usize, BTreeMap<String, Node>),
+}
+
+/// Reads the text once more, along with the value it gave
+struct Parsed<'s, 'scope> {
+    text: &'s str,
+    pos: usize,
+    objects: Vec<Value<'scope>>,
+}
+
+impl<'scope> Parsed<'_, 'scope> {
+    fn byte(&self) -> u8 {
+        self.text.as_bytes().get(self.pos).copied().unwrap_or_default()
+    }
+
+    fn skip(&mut self, of: impl Fn(u8) -> bool) {
+        while self.pos < self.text.len() && of(self.byte()) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        self.skip(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    }
+
+    fn string(&mut self) {
+        self.pos += 1;
+        while self.pos < self.text.len() && self.byte() != b'"' {
+            self.pos += if self.byte() == b'\\' { 2 } else { 1 };
+        }
+        self.pos += 1;
+    }
+
+    /// `value` is None for one that a later property of the same name took the place of
+    fn node(&mut self, a: &mut Scope<'scope, '_>, value: Option<Value<'scope>>) -> Result<Node, Error> {
+        a.check_stack()?;
+        self.skip_ws();
+        let start = self.pos;
+        let close = match self.byte() {
+            b'{' => b'}',
+            b'[' => b']',
+            b'"' => {
+                self.string();
+                return Ok(Node::Primitive(start..self.pos));
+            }
+            _ => {
+                self.skip(|b| !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'));
+                return Ok(Node::Primitive(start..self.pos));
+            }
+        };
+        let place = self.objects.len();
+        self.objects.push(value.unwrap_or_default());
+        let own = value.and_then(Value::as_object);
+        let (mut items, mut properties) = (Vec::new(), BTreeMap::new());
+        self.pos += 1;
+        loop {
+            self.skip_ws();
+            match self.byte() {
+                b if b == close => break,
+                b',' => self.pos += 1,
+                _ if close == b']' => {
+                    let item = own.and_then(|o| o.elements().get(items.len()));
+                    items.push(self.node(a, item)?);
+                }
+                _ => {
+                    let from = self.pos;
+                    self.string();
+                    let name = a.parse_json(&self.text[from..self.pos])?;
+                    let name = a.to_string(name)?;
+                    self.skip_ws();
+                    self.pos += 1;
+                    let property = own.map(|o| a.get_named(o.into(), name.name())).transpose()?;
+                    let node = self.node(a, property)?;
+                    properties.insert(name.name().into(), node);
+                }
+            }
+        }
+        self.pos += 1;
+        Ok(if close == b']' { Node::Array(place, items) } else { Node::Object(place, properties) })
+    }
+}
+
 struct Json;
 
 impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
         a.work(text.len() / 4)?;
-        let text = text.name();
-        let mut p = Parser { a, text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
-        let v = p.value()?;
-        if p.pos != text.len() {
-            return Err(p.error("unexpected trailing input"));
-        }
+        let v = a.parse_json(text.name())?;
         let reviver = args.at(1);
         if !a.is_callable(reviver) {
             return Ok(v);
         }
+        let text = String::from(text.name());
+        let mut parsed = Parsed { text: &text, pos: 0, objects: Vec::new() };
+        let node = parsed.node(a, Some(v))?;
+        let objects = a.array(parsed.objects);
         let root = a.object();
         root.set(a.mc, "", v);
         let key = a.string("");
-        Self::revive(a, root.into(), key, reviver)
+        Self::revive(a, [root.into(), key.into(), reviver, objects.into()], &text, Some(&node))
     }
 
-    fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>) -> Result<Value<'scope>, Error> {
+    /// `JSON.rawJSON`: a frozen object that `stringify` writes as the text it was made of, which is the JSON of a primitive.
+    fn raw_json<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let text = a.to_string(args.at(0))?;
+        let name = text.name();
+        let edge = |b: Option<&u8>| b.is_none_or(|b| matches!(b, b'\t' | b'\n' | b'\r' | b' '));
+        if edge(name.as_bytes().first()) || edge(name.as_bytes().last()) || matches!(name.as_bytes().first(), Some(b'{' | b'[')) {
+            return Err(a.throw(ErrorKind::Syntax, "Invalid value for JSON.rawJSON"));
+        }
+        a.parse_json(name)?;
+        let o = ObjectData { kind: ObjectKind::RawJson, ..ObjectData::default() }.alloc(a.mc);
+        o.define(a.mc, RAW, Property::data(text.into()));
+        a.set_integrity_level(o, j8framework::Integrity::Frozen)?;
+        Ok(o.into())
+    }
+
+    fn is_raw_json<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(args.at(0).as_object().is_some_and(|o| matches!(o.borrow().kind, ObjectKind::RawJson)).into())
+    }
+
+    /// Whether `v` is still what the text gave at `node`.
+    fn unchanged<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, text: &str, node: &Node, objects: Value<'scope>) -> Result<bool, Error> {
+        Ok(match node {
+            Node::Primitive(_) if v.as_object().is_some() => false,
+            Node::Primitive(at) => a.parse_json(&text[at.clone()])?.same_value(v),
+            #[expect(clippy::cast_precision_loss, reason = "a text has fewer objects than 2^53")]
+            Node::Array(place, _) | Node::Object(place, _) => a.get_index(objects, *place as f64)?.same_value(v),
+        })
+    }
+
+    /// `given` is the holder, the key, the reviver and the arrays and objects of the text. Nothing the caller had is used once this returned: the reviver can
+    /// be collected in, which moves values.
+    fn revive<'scope>(a: &mut Scope<'scope, '_>, given: [Value<'scope>; 4], text: &str, node: Option<&Node>) -> Result<Value<'scope>, Error> {
         a.check_stack()?;
-        let v = a.get_named(holder, key.name())?;
+        let [holder, key, reviver, objects] = given;
+        let name = a.to_string(key)?;
+        let v = a.get_named(holder, name.name())?;
+        let node = match node {
+            Some(node) if Self::unchanged(a, v, text, node, objects)? => Some(node),
+            _ => None,
+        };
+        let mut held = [holder, key, reviver, objects, v];
         if let Some(o) = v.as_object() {
             let keys = if a.is_array(v)? { None } else { Some(Writer::keys(a, o)?) };
             let n = match &keys {
@@ -1023,26 +860,43 @@ impl Json {
             };
             for i in 0..n {
                 a.check_stop()?;
-                let k = match &keys {
-                    Some(keys) => a.name_string(&keys[i as usize].0),
-                    None => a.string(fmt_index(i, &mut [0; 10])),
+                let mut digits = [0; 10];
+                let (name, k) = match &keys {
+                    Some(keys) => (&*keys[i as usize].0, a.name_string(&keys[i as usize].0)),
+                    None => {
+                        let name = fmt_index(i, &mut digits);
+                        (name, a.string(name))
+                    }
                 };
-                let nv = Self::revive(a, v, k, reviver)?;
+                let child = match node {
+                    Some(Node::Array(_, items)) => items.get(i as usize),
+                    Some(Node::Object(_, properties)) => properties.get(name),
+                    _ => None,
+                };
+                let given = [held[4], k.into(), held[2], held[3]];
+                let nv = a.keeping(&mut held, |a| Self::revive(a, given, text, child))?;
+                let o = held[4].as_object().expect("a held object");
                 if nv == Value::Undefined {
-                    a.delete(v, k.name())?;
+                    a.delete(o.into(), name)?;
                 } else {
-                    a.create_data_property(o, j8framework::Key::Str(k.name()), nv)?;
+                    a.create_data_property(o, j8framework::Key::Str(name), nv)?;
                 }
             }
         }
-        a.call(reviver, holder, &[key.into(), v])
+        let [holder, key, reviver, _, v] = held;
+        let context = a.object();
+        if let Some(Node::Primitive(at)) = node {
+            let source = a.name_string(&text[at.clone()]);
+            context.set(a.mc, "source", source.into());
+        }
+        a.call_safe(reviver, holder, &[key, v, context.into()])
     }
 
     fn stringify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (replacer, allow) = match args.at(1).kind() {
             f if a.is_callable(Value::from(f)) => (Some(Value::from(f)), None),
             ValueKind::Object(o) if a.is_array(o.into())? => {
-                let mut keys: Vec<JsString<'scope>> = Vec::new();
+                let mut keys: Vec<SmallStr> = Vec::new();
                 for i in 0..Writer::array_len(a, o)? {
                     a.check_stop()?;
                     let item = a.get_named(o.into(), fmt_index(i, &mut [0; 10]))?;
@@ -1050,13 +904,13 @@ impl Json {
                         ValueKind::String(_) | ValueKind::Number(_) => Some(a.to_string(item)?),
                         _ => None,
                     };
-                    if let Some(k) = k
-                        && !keys.iter().any(|e| **e == *k)
+                    if let Some(k) = k.map(|k| SmallStr::from(k.name()))
+                        && !keys.contains(&k)
                     {
                         keys.push(k);
                     }
                 }
-                (None, Some(keys))
+                (None, Some(keys.into()))
             }
             _ => (None, None),
         };
@@ -1073,21 +927,20 @@ impl Json {
             gap,
             indent: String::new(),
             allow,
-            replacer,
-            stack: j8framework::Visiting::default(),
+            replaces: replacer.is_some(),
+            first: a.handles.len(),
             clean_shapes: Vec::new(),
             clean_protos: Vec::new(),
-            quoted: String::new(),
             cached_shapes: Vec::new(),
-            cached_at: Vec::new(),
-            cached_len: Vec::new(),
             plain: Vec::new(),
         };
         let wrapper = ObjectData { proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc);
         wrapper.set(a.mc, "", args.at(0));
-        let key = SmallStr::from("");
+        a.handles.extend([replacer.unwrap_or_default(), wrapper.into()]);
         let mut out = String::new();
-        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.try_string(&out)?.into()) } else { Ok(Value::Undefined) }
+        let written = w.property(a, "", None, &mut out);
+        a.handles.truncate(w.first);
+        if written? { Ok(a.try_string(&out)?.into()) } else { Ok(Value::Undefined) }
     }
 }
 
@@ -1095,6 +948,8 @@ impl Installer<'_, '_> {
     pub(crate) fn json(&mut self) {
         let j = self.plain();
         self.method(j, "parse", Json::parse, 2);
+        self.method(j, "rawJSON", Json::raw_json, 1);
+        self.method(j, "isRawJSON", Json::is_raw_json, 1);
         self.method(j, "stringify", Json::stringify, 3);
         self.set(self.context.global, "JSON", j.into());
     }
@@ -1158,16 +1013,6 @@ fn fmt_index(i: u32, buf: &mut [u8; 10]) -> &str {
         }
     }
     core::str::from_utf8(&buf[at..]).expect("digits are ascii")
-}
-
-fn int_f64(digits: &[u8], neg: bool) -> f64 {
-    let mut n = 0u64;
-    for &d in digits {
-        n = n * 10 + (u64::from(d) - u64::from(b'0'));
-    }
-    #[expect(clippy::cast_precision_loss, reason = "at most 15 digits, exact in f64")]
-    let x = n as f64;
-    if neg { -x } else { x }
 }
 
 fn quote_from(out: &mut String, s: &str, mut i: usize) {

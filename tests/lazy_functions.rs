@@ -125,6 +125,7 @@ fn it_is_like_any_other_function() {
         ("function f() { ~ return this.a + arguments[0] } f.call({ a: 1 }, 2) + f.apply({ a: 3 }, [4]) + f.bind({ a: 5 }, 6)()", "21"),
         ("function f() { ~ class C { #p = 1; m() { return function (o) { ~ return o.#p } } } return new C().m()(new C()) } f()", "1"),
         ("function f(n) { ~ let s = 0; for (let i = 0; i < n; i++) s += g(i); return s } function g(x) { ~ return x & 7 } f(20000)", "70000"),
+        ("let log = []; function f(n) { ~ using a = { [Symbol.dispose]() { log.push(n) } }; { using b = { [Symbol.dispose]() { log.push('b') } } } return log.push('r') } f(1); f(2); log.join()", "b,r,1,b,r,2"),
         ("function f() { ~ return /a(b+)/.exec('xabbb')[1] + `${1 + 1}` + ((x) => String.raw(x))`\\n` } f()", "bbb2\\n"),
     ]);
 }

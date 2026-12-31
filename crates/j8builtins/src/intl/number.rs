@@ -9,13 +9,16 @@ use icu_decimal::{CompactDecimalFormatter, DecimalFormatter, DecimalFormatterPre
 use icu_locale_core::Locale;
 use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::NumberingSystem;
+use icu_plurals::PluralOperands;
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, Hint, JsObject, Scope, Value, ValueKind};
 use writeable::Part;
 
+use super::affix::{Affixes, Around, CurrencyName, Mark, Quantity};
+use super::cldr::Cldr;
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 
-use super::service::{Hosted, LITERAL, Pieces, Service, TARGET_SLOT};
+use super::service::{Hosted, LITERAL, Pieces, RangePieces, Service, Source, TARGET_SLOT};
 use crate::Args;
 
 choices! {
@@ -35,12 +38,8 @@ choices! {
     Grouping { Min2 = "min2", Auto = "auto", Always = "always", True = "true", False = "false" }
 }
 
-const NAN: &str = "NaN";
 const INFINITY: &str = "∞";
-const EXPONENT: &str = "E";
-const PERCENT: &str = "%";
-const AFFIX_SPACE: &str = "\u{a0}";
-const UNIT_MARK: &str = "\u{0}";
+const COMPACT: &str = "compact";
 const PERCENT_SHIFT: i16 = 2;
 const ENGINEERING_STEP: i16 = 3;
 
@@ -389,6 +388,7 @@ pub(crate) struct NumberFormat {
     decimal: DecimalFormatter,
     exponent: DecimalFormatter,
     compact: Option<CompactDecimalFormatter>,
+    affixes: Affixes,
     settings: Settings,
 }
 
@@ -555,7 +555,8 @@ impl NumberFormat {
                 )
             }
         };
-        Ok(Self { decimal, exponent, compact, settings })
+        let affixes = settings.affixes(locale).ok_or_else(|| a.throw(ErrorKind::Range, "Unsupported number format options"))?;
+        Ok(Self { decimal, exponent, compact, affixes, settings })
     }
 
     fn exponent_for(&self, magnitude: i16) -> i16 {
@@ -595,180 +596,143 @@ impl NumberFormat {
     fn compact_part(parts: &[&Part]) -> &'static str {
         match parts.last() {
             Some(p) if p.category == "decimal" => p.value,
-            _ => "compact",
+            _ => COMPACT,
         }
     }
 
-    fn sign(&self, value: &mut Decimal, negative: bool) {
-        if negative && value.sign != Sign::Negative {
-            value.sign = Sign::Negative;
-        }
-        value.apply_sign_display(self.settings.sign_display.into());
+    fn data_locale(&self) -> DataLocale {
+        Tags::parse(&self.settings.locale).map_or_default(|l| DataLocale::from(&l.id))
     }
 
-    fn special(&self, text: &str, kind: &'static str, negative: bool) -> Pieces {
-        let zero_like = kind == "nan" && self.settings.sign_display == SignDisplay::ExceptZero;
-        let mut probe = Decimal::from(u8::from(!zero_like));
-        self.sign(&mut probe, negative);
-        let mut out = Pieces::default();
-        for (k, t) in Pieces::collect(&self.decimal.format(&probe), Self::number_part).0 {
-            if k == "integer" {
-                out.push(kind, text);
-            } else {
-                out.push(k, &t);
+    fn mark(&self, sign: Sign, approximately: &str) -> Mark {
+        let mut text = Pieces::default();
+        text.affix("approximatelySign", approximately);
+        if sign != Sign::None {
+            let one = Decimal::from(1u8).with_sign(sign);
+            for (kind, t) in Pieces::collect(&self.decimal.format(&one), Self::number_part).0 {
+                if kind != "integer" {
+                    text.affix(kind, &t);
+                }
             }
         }
-        out
+        Mark { negative: sign == Sign::Negative, text }
     }
 
-    fn finite(&self, x: &Decimal) -> Pieces {
+    fn shape(&self, x: &Numeric) -> Shape {
+        let special = |kind: &'static str, text: &str, negative: bool| {
+            let zero_like = kind == "nan" && self.settings.sign_display == SignDisplay::ExceptZero;
+            let mut probe = Decimal::from(u8::from(!zero_like));
+            if negative {
+                probe.sign = Sign::Negative;
+            }
+            probe.apply_sign_display(self.settings.sign_display.into());
+            let mut body = Pieces::default();
+            body.push(kind, text);
+            Shape { body, sign: probe.sign, compact: Around::default(), operands: None }
+        };
+        match x {
+            Numeric::NotANumber => special("nan", Cldr::nan(&self.data_locale(), &self.settings.numbering_system), false),
+            Numeric::Infinite(negative) => special("infinity", INFINITY, *negative),
+            Numeric::Finite(d) => self.finite(d),
+        }
+    }
+
+    fn finite(&self, x: &Decimal) -> Shape {
         let mut x = x.clone();
         if self.settings.style == Style::Percent {
             x.absolute.multiply_pow10(PERCENT_SHIFT);
         }
         let negative = x.sign == Sign::Negative;
         let (mut value, exponent) = self.scaled(&x);
-        self.sign(&mut value, negative);
+        if negative {
+            value.sign = Sign::Negative;
+        }
+        value.apply_sign_display(self.settings.sign_display.into());
+        let sign = core::mem::replace(&mut value.sign, Sign::None);
+        let mut shape = Shape { body: Pieces::default(), sign, compact: Around::default(), operands: Some(Self::operands(&value, exponent)) };
         match (&self.compact, self.settings.notation) {
             (Some(c), Notation::Compact) => match c.format_with_exponent(&value, u8::try_from(exponent).unwrap_or(0)) {
-                Ok(w) => Self::split_compact(Pieces::collect(&w, Self::compact_part)),
-                Err(_) => Pieces::collect(&self.decimal.format(&value), Self::number_part),
+                Ok(w) => shape.split_compact(&Pieces::collect(&w, Self::compact_part)),
+                Err(_) => shape.body = Pieces::collect(&self.decimal.format(&value), Self::number_part),
             },
             (_, Notation::Scientific | Notation::Engineering) => {
-                let mut out = Pieces::collect(&self.decimal.format(&value), Self::number_part);
-                out.push("exponentSeparator", EXPONENT);
+                let out = &mut shape.body;
+                *out = Pieces::collect(&self.decimal.format(&value), Self::number_part);
+                out.push("exponentSeparator", Cldr::exponent(&self.data_locale(), &self.settings.numbering_system));
                 if exponent < 0 {
-                    out.push("exponentMinusSign", "-");
+                    for (kind, text) in self.mark(Sign::Negative, "").text.0 {
+                        out.push(if kind == LITERAL { LITERAL } else { "exponentMinusSign" }, &text);
+                    }
                 }
                 let e = Decimal::from(exponent.unsigned_abs());
                 let digits = Pieces::collect(&self.exponent.format(&e), Self::number_part);
                 for (_, t) in digits.0 {
                     out.push("exponentInteger", &t);
                 }
-                out
             }
-            _ => Pieces::collect(&self.decimal.format(&value), Self::number_part),
+            _ => shape.body = Pieces::collect(&self.decimal.format(&value), Self::number_part),
+        }
+        shape
+    }
+
+    pub(crate) fn operands(rounded: &Decimal, exponent: i16) -> PluralOperands {
+        match u8::try_from(exponent) {
+            Ok(e) if e > 0 => PluralOperands::from_significand_and_exponent(&rounded.absolute, e),
+            _ => PluralOperands::from(rounded),
         }
     }
 
-    fn split_compact(p: Pieces) -> Pieces {
-        let mut out = Pieces::default();
-        for (k, t) in p.0 {
-            if k != "compact" {
-                out.push(k, &t);
-                continue;
-            }
-            let core = t.trim();
-            let lead = &t[..t.len() - t.trim_start().len()];
-            let tail = &t[t.trim_end().len()..];
-            out.push(LITERAL, lead);
-            out.push("compact", core);
-            out.push(LITERAL, tail);
-        }
-        out
+    fn near(&self, shape: &Shape, approximately: &str) -> Around {
+        self.affixes.near(&self.mark(shape.sign, approximately)).around(&shape.compact)
     }
 
     pub(crate) fn pieces(&self, x: &Numeric) -> Pieces {
-        let mut out = match x {
-            Numeric::NotANumber => self.special(NAN, "nan", false),
-            Numeric::Infinite(negative) => self.special(INFINITY, "infinity", *negative),
-            Numeric::Finite(d) => self.finite(d),
-        };
-        match (&self.settings.currency, &self.settings.unit) {
-            (Some((code, ..)), _) => Self::prefix_currency(out, code),
-            (_, Some((unit, display))) => match self.unit_pattern(unit, *display, x) {
-                Some((before, after)) => {
-                    let mut wrapped = Pieces::default();
-                    Self::affix(&mut wrapped, &before);
-                    for (k, t) in out.0 {
-                        wrapped.push(k, &t);
-                    }
-                    Self::affix(&mut wrapped, &after);
-                    wrapped
-                }
-                None => {
-                    out.push(LITERAL, AFFIX_SPACE);
-                    out.push("unit", unit);
-                    out
-                }
-            },
-            _ if self.settings.style == Style::Percent => {
-                out.push("percentSign", PERCENT);
-                out
-            }
-            _ => out,
-        }
+        let shape = self.shape(x);
+        self.affixes.far(Quantity::One(shape.operands)).wrap(&self.near(&shape, "").wrap(&shape.body))
     }
 
-    fn affix(out: &mut Pieces, text: &str) {
-        let word = text.trim_matches(char::is_whitespace);
-        let Some(at) = text.find(word).filter(|_| !word.is_empty()) else {
-            out.push(LITERAL, text);
-            return;
-        };
-        out.push(LITERAL, &text[..at]);
-        out.push("unit", word);
-        out.push(LITERAL, &text[at + word.len()..]);
-    }
-
-    fn unit_pattern(&self, unit: &str, display: UnitDisplay, x: &Numeric) -> Option<(String, String)> {
-        use icu_experimental::dimension::provider::units::categorized_display_names as names;
-        let width = match display {
-            UnitDisplay::Short => "short",
-            UnitDisplay::Narrow => "narrow",
-            UnitDisplay::Long => "long",
-        };
-        let attribute = format!("{width}-{unit}");
-        let attributes = DataMarkerAttributes::try_from_str(&attribute).ok()?;
-        let locale = Tags::parse(&self.settings.locale)?;
-        let data_locale = DataLocale::from(&locale.id);
-        let mut metadata = DataRequestMetadata::default();
-        metadata.silent = true;
-        let req = DataRequest { id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale), metadata };
-        let baked = &icu_experimental::provider::Baked;
-        macro_rules! first_loaded {
-            ($($marker:ident),*) => {
-                None$(.or_else(|| DataProvider::<names::$marker>::load(baked, req).ok().map(|r| r.payload.cast::<names::UnitsNamesDurationCoreV1>())))*
-            };
+    /// As ICU does it: what both ends have in common is written once, except for a lone
+    /// character next to the number
+    pub(crate) fn range(&self, x: &Numeric, y: &Numeric) -> RangePieces {
+        let (start, end) = (self.shape(x), self.shape(y));
+        let data = self.data_locale();
+        let mut out = RangePieces::default();
+        if start.sign == end.sign && start.body == end.body && start.compact == end.compact {
+            let near = self.near(&start, Cldr::approximately(&data, &self.settings.numbering_system));
+            out.push(Source::Shared, &self.affixes.far(Quantity::One(start.operands)).wrap(&near.wrap(&start.body)));
+            return out;
         }
-        let payload = first_loaded!(
-            UnitsNamesDurationCoreV1,
-            UnitsNamesDurationExtendedV1,
-            UnitsNamesDurationOutlierV1,
-            UnitsNamesLengthCoreV1,
-            UnitsNamesLengthExtendedV1,
-            UnitsNamesLengthOutlierV1,
-            UnitsNamesMassCoreV1,
-            UnitsNamesMassExtendedV1,
-            UnitsNamesMassOutlierV1,
-            UnitsNamesVolumeCoreV1,
-            UnitsNamesVolumeExtendedV1,
-            UnitsNamesVolumeOutlierV1,
-            UnitsNamesAreaCoreV1,
-            UnitsNamesAreaExtendedV1,
-            UnitsNamesAreaOutlierV1
-        )?;
-        let rules = icu_plurals::PluralRules::try_new_cardinal(icu_plurals::PluralRulesPreferences::from(&locale)).ok()?;
-        let operands = match x {
-            Numeric::Finite(d) => icu_plurals::PluralOperands::from(&self.rounded(d).0),
-            _ => icu_plurals::PluralOperands::from(0u8),
-        };
-        let filled = payload.get().get(operands, &rules).interpolate_to_string([UNIT_MARK]);
-        let (before, after) = filled.split_once(UNIT_MARK)?;
-        Some((String::from(before), String::from(after)))
-    }
-
-    fn prefix_currency(number: Pieces, code: &str) -> Pieces {
-        let mut out = Pieces::default();
-        let mut placed = false;
-        for (k, t) in number.0 {
-            if !placed && !matches!(k, "minusSign" | "plusSign") {
-                out.push("currency", code);
-                out.push(LITERAL, AFFIX_SPACE);
-                placed = true;
-            }
-            out.push(k, &t);
+        let far = self.affixes.far(Quantity::Range(start.operands, end.operands));
+        if far.alone {
+            out.push(Source::Shared, &far.before);
+            return out;
         }
+        let (near_start, near_end) = (self.near(&start, ""), self.near(&end, ""));
+        let shared = near_start == near_end && near_start.chars() > 1;
+        let repeated = (!shared && near_start.chars() + near_end.chars() > 0) || self.settings.notation == Notation::Scientific || self.settings.notation == Notation::Engineering;
+        let pattern = Cldr::range(&data, &self.settings.numbering_system);
+        let between = pattern.trim_start_matches("{0}").trim_end_matches("{1}");
+        let mut separator = Pieces::default();
+        if repeated && !between.starts_with(char::is_whitespace) {
+            separator.push(LITERAL, " ");
+        }
+        separator.push(LITERAL, between);
+        if repeated && !between.ends_with(char::is_whitespace) {
+            separator.push(LITERAL, " ");
+        }
+        out.push(Source::Shared, &far.before);
+        if shared {
+            out.push(Source::Shared, &near_start.before);
+            out.push(Source::Start, &start.body);
+            out.push(Source::Shared, &separator);
+            out.push(Source::End, &end.body);
+            out.push(Source::Shared, &near_start.after);
+        } else {
+            out.push(Source::Start, &near_start.wrap(&start.body));
+            out.push(Source::Shared, &separator);
+            out.push(Source::End, &near_end.wrap(&end.body));
+        }
+        out.push(Source::Shared, &far.after);
         out
     }
 
@@ -777,7 +741,46 @@ impl NumberFormat {
     }
 }
 
+/// A number rounded and written, without its sign and what the style puts around it
+struct Shape {
+    body: Pieces,
+    sign: Sign,
+    compact: Around,
+    operands: Option<PluralOperands>,
+}
+
+impl Shape {
+    fn split_compact(&mut self, pieces: &Pieces) {
+        for (kind, text) in &pieces.0 {
+            match (*kind, self.body.0.is_empty()) {
+                (COMPACT, true) => self.compact.before.affix(COMPACT, text),
+                (COMPACT, false) => self.compact.after.affix(COMPACT, text),
+                _ => self.body.push(kind, text),
+            }
+        }
+    }
+}
+
 impl Settings {
+    fn affixes(&self, locale: &Locale) -> Option<Affixes> {
+        let locale = Locale::from(locale.id.clone());
+        let nu = self.numbering_system.as_str();
+        match (&self.currency, &self.unit) {
+            (Some((code, CurrencyDisplay::Name, _)), _) => Affixes::currency_name(&locale, code),
+            (Some((code, display, sign)), _) => {
+                let name = match display {
+                    CurrencyDisplay::NarrowSymbol => CurrencyName::Narrow,
+                    CurrencyDisplay::Symbol => CurrencyName::Symbol,
+                    CurrencyDisplay::Code | CurrencyDisplay::Name => CurrencyName::Code,
+                };
+                Affixes::currency(&locale, nu, code, name, *sign == CurrencySign::Accounting)
+            }
+            (_, Some((unit, display))) => Affixes::unit(&locale, nu, unit, display.name(), *display == UnitDisplay::Long),
+            _ if self.style == Style::Percent => Some(Affixes::percent(&locale, nu)),
+            _ => Some(Affixes::None),
+        }
+    }
+
     fn resolved<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
         let o = a.object();
         let text = |a: &mut Scope<'scope, '_>, s: &str| -> Value<'scope> { a.string(s).into() };
@@ -843,6 +846,32 @@ impl NumberFormats {
         let x = Numeric::read(a, args.at(0))?;
         let pieces = Self::with(a, this, "formatToParts", |n| n.pieces(&x))?;
         pieces.array(a)
+    }
+
+    fn range<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<RangePieces, Error> {
+        Self::with(a, this, method, |_| ())?;
+        for (name, v) in [("start", args.at(0)), ("end", args.at(1))] {
+            if matches!(v.kind(), ValueKind::Undefined) {
+                return Err(a.throw(ErrorKind::Type, &format!("Invalid {name} : undefined")));
+            }
+        }
+        let start = Numeric::read(a, args.at(0))?;
+        let end = Numeric::read(a, args.at(1))?;
+        for (name, x) in [("start", &start), ("end", &end)] {
+            if matches!(x, Numeric::NotANumber) {
+                return Err(a.throw(ErrorKind::Range, &format!("Invalid {name} : NaN")));
+            }
+        }
+        Self::with(a, this, method, |n| n.range(&start, &end))
+    }
+
+    pub(crate) fn format_range<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let range = Self::range(a, this, args, "Intl.NumberFormat.prototype.formatRange")?;
+        Ok(a.string(&range.text()).into())
+    }
+
+    pub(crate) fn format_range_to_parts<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::range(a, this, args, "Intl.NumberFormat.prototype.formatRangeToParts")?.array(a)
     }
 
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
