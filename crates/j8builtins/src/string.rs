@@ -397,22 +397,16 @@ impl Strings {
         limit: usize,
         put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (text, sep): (Vec<u16>, Vec<u16>) = (s.encode_utf16().collect(), sep.encode_utf16().collect());
-        let mut n = 0;
+        a.work_on(s.byte_len())?;
+        let sep: Vec<u16> = sep.encode_utf16().collect();
         let mut from = 0;
-        let mut at = 0;
-        while at + sep.len() <= text.len() && n < limit {
-            if text[at..].starts_with(&sep) {
-                put(a, a.slice_units(s, from..at).into())?;
-                n += 1;
-                at += sep.len();
-                from = at;
-            } else {
-                at += 1;
-            }
-        }
-        if n < limit {
-            put(a, a.slice_units(s, from..text.len()).into())?;
+        for _ in 0..limit {
+            a.check_stop()?;
+            let Some(at) = s.wide().and_then(|text| Self::find(text, &sep, from)) else {
+                return put(a, a.slice_units(s, from..s.utf16_len()).into());
+            };
+            put(a, a.slice_units(s, from..at).into())?;
+            from = at + sep.len();
         }
         Ok(())
     }
