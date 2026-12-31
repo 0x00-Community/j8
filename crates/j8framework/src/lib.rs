@@ -40,7 +40,7 @@ mod weak;
 
 pub use backing::{Backing, External, SharedMemory, WaitResult};
 pub use bigint::Numeric;
-pub use context::{Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, WellKnown};
+pub use context::{Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLast, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, WellKnown};
 pub use dispose::{Disposal, DisposeStack, Resource};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;

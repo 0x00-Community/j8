@@ -2,9 +2,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, Key, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, Units, Value};
+use j8framework::{Error, ErrorKind, JsObject, JsString, Key, ObjectData, ObjectKind, Property, RegExpData, RegExpLast, Scope, Slot, SmallStr, Units, Value};
 use j8framework::{ScopeLocal, Static};
 
 use crate::buffer::Buffers;
@@ -641,6 +642,80 @@ impl Regexps {
         r.map_or(Value::Undefined, |r| a.array(alloc::vec![Self::index(r.start), Self::index(r.end)]).into())
     }
 
+    /// Keeps what `RegExp.$1` and the like tell: `o` has just matched in `s` at `at`.
+    fn matched<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, s: JsString<'scope>, at: usize) {
+        let compiled = o.regexp().expect("checked to be a regexp").compiled;
+        a.context.get().regexp_last.record(a.mc, compiled, s, at as u64);
+    }
+
+    /// The last match and the text it is in.
+    fn last_match<'scope>(a: &Scope<'scope, '_>) -> Option<(JsString<'scope>, Found)> {
+        let last = &a.context.get().regexp_last;
+        let (compiled, s) = (last.compiled.get()?, last.subject.get()?);
+        let c = compiled.0.downcast_ref::<Compiled>()?;
+        let bits = last.at.load(Ordering::Relaxed);
+        let mut at = usize::try_from(bits & !(RegExpLast::FINAL | RegExpLast::INPUT)).ok()?;
+        let units = s.units();
+        let mut found = Self::find_in(c, &s, units, at, false)?;
+        if bits & RegExpLast::FINAL != 0 {
+            while let Some(m) = Self::find_in(c, &s, units, found.range.end.max(at + 1), false) {
+                at = m.range.start;
+                found = m;
+            }
+        }
+        last.at.store(found.range.start as u64 | bits & RegExpLast::INPUT, Ordering::Relaxed);
+        Some((s, found))
+    }
+
+    fn legacy<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<(), Error> {
+        if this == a.context.regexp_ctor.into() {
+            return Ok(());
+        }
+        Err(a.throw(ErrorKind::Type, "The static properties of the last match belong to RegExp itself"))
+    }
+
+    fn last_part<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, part: impl FnOnce(&Found, usize) -> Option<core::ops::Range<usize>>) -> Result<Value<'scope>, Error> {
+        Self::legacy(a, this)?;
+        let cut = Self::last_match(a).and_then(|(s, m)| part(&m, s.units().len()).map(|r| Self::cut(a, s, s.units(), r.start, r.end)));
+        Ok(cut.unwrap_or_else(|| a.context.empty.into()))
+    }
+
+    fn last_group<'scope, const N: usize>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::last_part(a, this, |m, _| m.groups.get(N - 1).cloned().flatten())
+    }
+
+    fn last_whole<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::last_part(a, this, |m, _| Some(m.range.clone()))
+    }
+
+    fn last_paren<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::last_part(a, this, |m, _| m.groups.iter().next_back().cloned().flatten())
+    }
+
+    fn left_context<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::last_part(a, this, |m, _| Some(0..m.range.start))
+    }
+
+    fn right_context<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::last_part(a, this, |m, len| Some(m.range.end..len))
+    }
+
+    fn last_input<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::legacy(a, this)?;
+        let last = &a.context.get().regexp_last;
+        let set = last.at.load(Ordering::Relaxed) & RegExpLast::INPUT != 0;
+        Ok(if set { last.input.get() } else { last.subject.get() }.unwrap_or(a.context.empty).into())
+    }
+
+    fn set_last_input<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::legacy(a, this)?;
+        let s = a.to_string(args.at(0))?;
+        let last = &a.context.get().regexp_last;
+        last.input.set(a.mc.gc_scope(), Some(s));
+        last.at.fetch_or(RegExpLast::INPUT, Ordering::Relaxed);
+        Ok(Value::Undefined)
+    }
+
     fn builtin_exec<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
         let li = a.get_named(o.into(), "lastIndex")?;
         let last = a.to_length(li)?;
@@ -669,6 +744,7 @@ impl Regexps {
             }
             return Ok(Value::Null);
         };
+        Self::matched(a, o, s, m.range.start);
         if global || sticky {
             Self::write_last(a, o, direct, m.range.end)?;
         }
@@ -844,15 +920,22 @@ impl Regexps {
                     items.push(cached.map_or_else(|| Self::cut(a, s, units, i, i + 1), Value::from));
                     start = i + 1;
                 }
+                if start > 0 {
+                    Self::matched(a, o, s, start - 1);
+                }
                 return true;
             }
             let (unicode, sticky, n) = (c.unicode(), c.sticky(), units.len());
-            let mut start = 0usize;
+            let (mut start, mut last) = (0usize, None);
             while start <= n {
                 let Some(range) = Self::locate(c, &s, units, start, sticky).filter(|r| !sticky || r.start <= start) else { break };
                 let next = if range.is_empty() { Self::hop(units, range.end, unicode) } else { range.end };
                 items.push(Self::cut(a, s, units, range.start, range.end));
+                last = Some(range.start);
                 start = next;
+            }
+            if let Some(at) = last {
+                Self::matched(a, o, s, at);
             }
             true
         });
@@ -866,10 +949,13 @@ impl Regexps {
         Ok(a.array(items).into())
     }
 
-    fn fast_search<'scope>(o: JsObject<'scope>, s: JsString<'scope>) -> Value<'scope> {
+    fn fast_search<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, s: JsString<'scope>) -> Value<'scope> {
         let units = s.units();
         match Self::with_program(o, |c| Self::locate(c, &s, units, 0, c.sticky()).filter(|r| !c.sticky() || r.start == 0).map(|r| r.start)) {
-            Some(i) => Self::index(i),
+            Some(i) => {
+                Self::matched(a, o, s, i);
+                Self::index(i)
+            }
             None => (-1.0).into(),
         }
     }
@@ -892,16 +978,22 @@ impl Regexps {
         let mut items = Vec::new();
         if units.is_empty() {
             let matched = Self::with_program(o, |c| Self::locate(c, &s, units, 0, true).is_some_and(|r| r.start == 0));
-            if !matched {
+            if matched {
+                Self::matched(a, o, s, 0);
+            } else {
                 items.push(s.into());
             }
             return a.array(items).into();
         }
-        Self::with_program(o, |c| Self::split_scan(a, c, s, units, lim, &mut items));
+        if let Some(at) = Self::with_program(o, |c| Self::split_scan(a, c, s, units, lim, &mut items)) {
+            Self::matched(a, o, s, at);
+        }
         a.array(items).into()
     }
 
-    fn split_scan<'scope>(a: &Scope<'scope, '_>, c: &Compiled, s: JsString<'scope>, units: Units<'_>, lim: f64, items: &mut Vec<Value<'scope>>) {
+    /// Puts the pieces of `s` into `items` and tells where the last match of `c` is.
+    fn split_scan<'scope>(a: &Scope<'scope, '_>, c: &Compiled, s: JsString<'scope>, units: Units<'_>, lim: f64, items: &mut Vec<Value<'scope>>) -> Option<usize> {
+        let mut last = None;
         if let (Some(atom), Units::Ascii(_)) = (c.atom.as_deref(), units)
             && atom.is_ascii()
         {
@@ -912,16 +1004,17 @@ impl Regexps {
             while p < n && Self::room(items.len(), lim) {
                 let Some(rel) = text[p..].find(atom) else { break };
                 let q = p + rel;
+                last = Some(q);
                 items.push(Self::cut(a, s, units, p, q));
                 if !Self::room(items.len(), lim) {
-                    return;
+                    return last;
                 }
                 p = q + step;
             }
             if Self::room(items.len(), lim) {
                 items.push(Self::cut(a, s, units, p, n));
             }
-            return;
+            return last;
         }
         let (n, unicode) = (units.len(), c.unicode());
         let mut p = 0usize;
@@ -937,6 +1030,7 @@ impl Regexps {
                     q = at;
                     continue;
                 }
+                last = Some(at);
                 q = at;
                 let end = m.range.end.min(n);
                 if end == p {
@@ -945,7 +1039,7 @@ impl Regexps {
                 }
                 items.push(Self::cut(a, s, units, p, q));
                 if !Self::room(items.len(), lim) {
-                    return;
+                    return last;
                 }
                 for g in &m.groups {
                     items.push(match g {
@@ -953,7 +1047,7 @@ impl Regexps {
                         None => Value::Undefined,
                     });
                     if !Self::room(items.len(), lim) {
-                        return;
+                        return last;
                     }
                 }
                 p = end;
@@ -970,6 +1064,7 @@ impl Regexps {
                     q = at;
                     continue;
                 }
+                last = Some(at);
                 q = at;
                 let end = range.end.min(n);
                 if end == p {
@@ -978,7 +1073,7 @@ impl Regexps {
                 }
                 items.push(Self::cut(a, s, units, p, q));
                 if !Self::room(items.len(), lim) {
-                    return;
+                    return last;
                 }
                 p = end;
                 q = end;
@@ -987,6 +1082,7 @@ impl Regexps {
         if Self::room(items.len(), lim) {
             items.push(Self::cut(a, s, units, p, n));
         }
+        last
     }
 
     fn length_from_number(n: f64) -> f64 {
@@ -1042,7 +1138,7 @@ impl Regexps {
         }
     }
 
-    fn quick_exec<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: &str, units: Units<'_>) -> Result<Option<Found>, Error> {
+    fn quick_exec<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, units: Units<'_>) -> Result<Option<Found>, Error> {
         let len = units.len();
         let (global, sticky, found) = Self::with_program(o, |c| {
             let (global, sticky) = (c.global(), c.sticky());
@@ -1052,7 +1148,7 @@ impl Regexps {
             let found = if fits {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
                 let start = last as usize;
-                Self::find_in(c, s, units, start, sticky).filter(|m| !sticky || m.range.start <= start)
+                Self::find_in(c, &s, units, start, sticky).filter(|m| !sticky || m.range.start <= start)
             } else {
                 None
             };
@@ -1060,6 +1156,9 @@ impl Regexps {
         });
         if global || sticky {
             Self::set_last(a, o, found.as_ref().map_or(0, |m| m.range.end));
+        }
+        if let Some(m) = &found {
+            Self::matched(a, o, s, m.range.start);
         }
         Ok(found)
     }
@@ -1145,10 +1244,19 @@ impl Regexps {
                 let buf = if !c.sticky()
                     && let Some(atom) = c.atom.as_deref()
                 {
-                    Self::swap(text, atom, repl)
+                    let buf = Self::swap(text, atom, repl);
+                    if buf.is_some() {
+                        a.context.get().regexp_last.record(a.mc, o.regexp().expect("checked to be a regexp").compiled, s, RegExpLast::FINAL);
+                    }
+                    buf
                 } else {
                     let sticky = c.sticky();
-                    Self::paint(text, repl, &|at| Self::span(c, text, at, sticky).filter(|r| !sticky || r.start == at))
+                    let last = core::cell::Cell::new(0);
+                    let buf = Self::paint(text, repl, &|at| Self::span(c, text, at, sticky).filter(|r| !sticky || r.start == at).inspect(|r| last.set(r.start)));
+                    if buf.is_some() {
+                        Self::matched(a, o, s, last.get());
+                    }
+                    buf
                 };
                 Self::set_last(a, o, 0);
                 return buf;
@@ -1166,7 +1274,10 @@ impl Regexps {
             if c.sticky() {
                 Self::set_last(a, o, found.as_ref().map_or(0, |r| r.end));
             }
-            found.map(|r| Self::splice(text, r, repl))
+            found.map(|r| {
+                Self::matched(a, o, s, r.start);
+                Self::splice(text, r, repl)
+            })
         });
         match buf {
             Some(buf) => a.string_from(&buf, true).into(),
@@ -1198,9 +1309,12 @@ impl Regexps {
                 found.push(m);
                 start = next;
             }
+            if let Some(m) = found.last() {
+                Self::matched(a, o, s, m.range.start);
+            }
             Self::set_last(a, o, 0);
         } else {
-            found.extend(Self::quick_exec(a, o, last, &s, units)?);
+            found.extend(Self::quick_exec(a, o, last, s, units)?);
         }
         if found.is_empty() {
             return Ok(Some(s.into()));
@@ -1247,22 +1361,26 @@ impl Regexps {
     fn test1<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, arg: Value<'scope>) -> Option<Value<'scope>> {
         let s = arg.as_string()?;
         let (o, last) = Self::open(a, this, false)?;
-        Some(Self::fast_test(a, o, last, &s).into())
+        Some(Self::fast_test(a, o, last, s).into())
     }
 
     fn test<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let r = Self::this_object(a, this)?;
         let s = a.to_string(args.at(0))?;
         if let Some((o, last)) = Self::open(a, r, false) {
-            return Ok(Self::fast_test(a, o, last, &s).into());
+            return Ok(Self::fast_test(a, o, last, s).into());
         }
         Ok((Self::regexp_exec(a, r, s)? != Value::Null).into())
     }
 
-    fn fast_test<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: &j8framework::JsStr) -> bool {
+    fn fast_test<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>) -> bool {
         Self::with_program(o, |c| {
             if !c.global() && !c.sticky() {
-                return Self::matches(c, s);
+                let yes = Self::matches(c, &s);
+                if yes {
+                    Self::matched(a, o, s, 0);
+                }
+                return yes;
             }
             let units = s.units();
             let len = units.len();
@@ -1272,11 +1390,14 @@ impl Regexps {
             let found = if fits {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
                 let start = cursor as usize;
-                Self::locate(c, s, units, start, c.sticky()).filter(|r| !c.sticky() || r.start <= start)
+                Self::locate(c, &s, units, start, c.sticky()).filter(|r| !c.sticky() || r.start <= start)
             } else {
                 None
             };
             Self::set_last(a, o, found.as_ref().map_or(0, |r| r.end));
+            if let Some(r) = &found {
+                Self::matched(a, o, s, r.start);
+            }
             found.is_some()
         })
     }
@@ -1702,7 +1823,7 @@ impl Regexps {
                 ValueKind::String(s) => s,
                 _ => a.to_string(raw)?,
             };
-            return Ok(Self::fast_search(o, s));
+            return Ok(Self::fast_search(a, o, s));
         }
         let s = a.to_string(raw)?;
         let previous = a.get_named(r, "lastIndex")?;
@@ -1831,13 +1952,12 @@ impl Regexps {
                     out.push('\\');
                     out.push(c);
                 }
-                ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\'' | '`' | '"' => _ = write!(out, "\\x{:02x}", u32::from(c)),
+                ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\'' | '`' | '"' | ' ' | '\u{a0}' => _ = write!(out, "\\x{:02x}", u32::from(c)),
                 '\t' => out.push_str("\\t"),
                 '\n' => out.push_str("\\n"),
                 '\u{b}' => out.push_str("\\v"),
                 '\u{c}' => out.push_str("\\f"),
                 '\r' => out.push_str("\\r"),
-                ' ' => out.push_str("\\x20"),
                 _ if Strings::is_space(c) => {
                     for u in c.encode_utf16(&mut [0; 2]) {
                         let _ = write!(out, "\\u{:04x}", *u);
@@ -1892,7 +2012,7 @@ impl Regexps {
     fn search<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let recv = Self::subject(a, this)?;
         if let Some((rx, _, s)) = Self::prepared(a, recv, args.at(0), false, SYM_SEARCH)? {
-            return Ok(Self::fast_search(rx, s));
+            return Ok(Self::fast_search(a, rx, s));
         }
         Self::dispatch(a, this, args.at(0), a.context.symbols.search, Value::Undefined)
     }
@@ -2061,14 +2181,46 @@ impl Regexps {
 }
 
 impl<'scope> Installer<'_, 'scope> {
+    /// `RegExp.input`, `RegExp.$1` and the like: <https://github.com/tc39/proposal-regexp-legacy-features>
+    fn last_match(&self, ctor: JsObject<'scope>) {
+        let r = self.context;
+        for name in ["input", "$_"] {
+            let get = r.named_native(self.mc, Regexps::last_input, &alloc::format!("get {name}"), 0);
+            let set = r.named_native(self.mc, Regexps::set_last_input, &alloc::format!("set {name}"), 1);
+            ctor.borrow_mut(self.mc).define(name, Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
+        }
+        let last: [(&str, j8framework::NativeFn); 17] = [
+            ("lastMatch", Regexps::last_whole),
+            ("$&", Regexps::last_whole),
+            ("lastParen", Regexps::last_paren),
+            ("$+", Regexps::last_paren),
+            ("leftContext", Regexps::left_context),
+            ("$`", Regexps::left_context),
+            ("rightContext", Regexps::right_context),
+            ("$'", Regexps::right_context),
+            ("$1", Regexps::last_group::<1>),
+            ("$2", Regexps::last_group::<2>),
+            ("$3", Regexps::last_group::<3>),
+            ("$4", Regexps::last_group::<4>),
+            ("$5", Regexps::last_group::<5>),
+            ("$6", Regexps::last_group::<6>),
+            ("$7", Regexps::last_group::<7>),
+            ("$8", Regexps::last_group::<8>),
+            ("$9", Regexps::last_group::<9>),
+        ];
+        for (name, f) in last {
+            self.getter(ctor, name, f);
+        }
+    }
+
     pub(crate) fn regexp(&mut self) {
         let r = self.context;
         let proto = r.regexp_proto;
-        let ctor = self.constructor("RegExp", Regexps::construct, proto, 2);
+        let ctor = self.adopt_constructor(r.regexp_ctor, "RegExp", Regexps::construct, proto, 2);
         self.method(ctor, "escape", Regexps::escape, 1);
         let species = r.named_native(self.mc, Regexps::species, "get [Symbol.species]", 0);
         ctor.borrow_mut(self.mc).define_symbol(r.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });
-        r.regexp_ctor.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Regexps::construct));
+        self.last_match(ctor);
         self.method(proto, "exec", Regexps::exec, 1);
         self.method(proto, "test", Regexps::test, 1);
         self.method(proto, "toString", Regexps::to_string, 0);

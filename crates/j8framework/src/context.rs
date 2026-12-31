@@ -116,6 +116,7 @@ pub struct Context<'scope> {
     pub regexp_literals: [Slot<'scope, RegExpLiteralEntry<'scope>>; RegExpCompiled::BUCKETS],
     pub regexp_pristine: Cow<'scope, Option<RegExpPristine<'scope>>>,
     pub regexp_literal: Cow<'scope, crate::Static<Option<RegExpLiteral>>>,
+    pub regexp_last: RegExpLast<'scope>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     /// `Array.prototype.values`, which is what iterates arrays unless a script replaced it.
     pub array_values: Cow<'scope, Option<JsObject<'scope>>>,
@@ -242,6 +243,34 @@ impl RegExpCompiled<'_> {
     }
 }
 
+/// The last match of this realm's regular expressions, which `RegExp.$1`, `RegExp.lastMatch` and the like tell. Only what is needed
+/// to find it again is kept, so that a match costs next to nothing more: hardly any script asks.
+#[derive(Default, Collect)]
+#[collect(no_drop)]
+pub struct RegExpLast<'scope> {
+    pub compiled: Slot<'scope, crate::Static<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>,
+    pub subject: Slot<'scope, crate::JsStr<'scope>>,
+    /// What a script set `RegExp.input` to, in force while [`RegExpLast::INPUT`] is on.
+    pub input: Slot<'scope, crate::JsStr<'scope>>,
+    /// Where to look for the match from, with the two flags.
+    pub at: AtomicU64,
+}
+
+impl<'scope> RegExpLast<'scope> {
+    /// The match is the last of all those from the place on, not the first.
+    pub const FINAL: u64 = 1 << 63;
+    pub const INPUT: u64 = 1 << 62;
+
+    #[inline]
+    pub fn record(&self, mc: &Mutation<'scope>, compiled: ScopeLocal<'scope, crate::Static<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>, subject: JsString<'scope>, at: u64) {
+        if !self.compiled.get().is_some_and(|c| ScopeLocal::ptr_eq(c, compiled)) {
+            self.compiled.set(mc.gc_scope(), Some(compiled));
+        }
+        self.subject.set(mc.gc_scope(), Some(subject));
+        self.at.store(at, Ordering::Relaxed);
+    }
+}
+
 impl fmt::Debug for Context<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Context")
@@ -299,7 +328,7 @@ impl<'scope> Context<'scope> {
             promise_ctor: placeholder(function_proto),
             error_ctor: placeholder(function_proto),
             regexp_proto: derived(object_proto),
-            regexp_ctor: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp)), ..ObjectData::default() }.alloc(mc),
+            regexp_ctor: placeholder(function_proto),
             eval: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_eval)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
             bigint_proto: derived(object_proto),
             map_proto: derived(object_proto),
@@ -334,6 +363,7 @@ impl<'scope> Context<'scope> {
             regexp_literals: core::array::from_fn(|_| Slot::default()),
             regexp_pristine: Cow::new(mc, None),
             regexp_literal: Cow::new(mc, crate::Static(None)),
+            regexp_last: RegExpLast::default(),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             array_values: Cow::new(mc, None),
             builtin_nexts: Cow::new(mc, [None; 4]),
