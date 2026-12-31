@@ -14,7 +14,7 @@ J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8comp
 
 | Variable | Effect |
 |---|---|
-| `J8_JIT_LOG=1` | prints every compilation (instructions, bytes, time) and every deopt (reason, place) |
+| `J8_JIT_LOG=1` | prints every compilation (bytes, time) and every deopt (reason, place) |
 | `J8_JIT_IR=1` | prints the compiled graph |
 | `J8_JIT_BIN=<dir>` | writes each piece of machine code to `f<function>-<entry>.bin`, for objdump |
 | `J8_NOJIT=1` | interpreter only, in the benchmark samples |

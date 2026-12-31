@@ -6,10 +6,10 @@ use core::cell::RefCell;
 use j8builtins::Builtins;
 use j8executor::Executor;
 use j8framework::{CreateParams, FuncId, Isolate, Source};
-use j8ir::Kind;
 use j8platform::DefaultPlatform;
 
 use super::{Jit, Loop};
+use crate::shared::Kind;
 
 const SCRIPT: &str = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }
 function twice(x) { return x + x; }

@@ -4,11 +4,11 @@
 
 The JIT of [j8](https://github.com/0x00-Community/j8) (x86-64 Unix and Windows, AArch64 Linux). It owns bytecode ⇒ machine code and the JIT
 scheduling itself: it implements the executor's `Tier`; hot functions and hot loops are built into a speculative SSA graph
-(`j8graph`, `j8ir`), which becomes machine code through mliruno, is loaded into executable memory and runs in place
-of interpretation.
+of [jellygas](https://github.com/Jabberwocky238/jellygas), which optimizes it, makes machine code of it through mliruno and installs that; it runs in
+place of interpretation.
 
 ```text
-j8bytecode ─ j8graph ─▶ graph ─ j8codegen: llvm.func, mliruno ─▶ machine code (x86-64, AArch64)
+j8bytecode ─ js_source / wasm_source ─▶ graph ─ jellygas: optimize, expand, mliruno ─▶ machine code (x86-64, AArch64)
 ```
 
 [mliruno](https://crates.io/crates/mliruno) compiles a function as a whole, registers included. There is no other code

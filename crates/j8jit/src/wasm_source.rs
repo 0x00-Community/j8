@@ -245,7 +245,7 @@ fn access(op: Bc) -> Option<(Access, Rep, bool)> {
         Bc::I64Store32 => (4, false, Rep::I64, true),
         _ => return None,
     };
-    Some((Access { bytes, signed, anywhere: false }, rep, store))
+    Some((Access { bytes, signed, anywhere: false, lasting: false }, rep, store))
 }
 
 /// A function and the registers it has here besides its own.

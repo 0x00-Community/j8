@@ -7,6 +7,7 @@ use j8executor::Executor;
 use j8framework::{Callback, Error, FuncId, Scope, Value, ValueBits};
 
 use crate::js::Jit;
+use crate::js_source::NATIVE_ARGS;
 use crate::runtime::{self, Ctx, NativeFn};
 
 pub struct NativeCallback {
@@ -25,13 +26,10 @@ pub struct NativeCallback {
 }
 
 impl NativeCallback {
-    /// The arguments native code takes.
-    const ARGS: usize = 3;
-
     pub fn prepare<'scope>(jit: &Jit, exe: &Executor<'_>, a: &Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> Option<Callback<'scope>> {
         let closure = callee.as_object()?.closure()?;
         let f = exe.jit_closure_function(&closure);
-        if f.params() > Self::ARGS || !f.plain() || !jit.may_be_native(f.id()) {
+        if f.params() > NATIVE_ARGS || !f.plain() || !jit.may_be_native(f.id()) {
             return None;
         }
         let receiver = match this.bits() {

@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
 use functable::{Executor, MultiThreadExecutor};
-use j8codegen::NativeBackend;
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
+use jellygas::{Backend, Isa};
 
 /// What `make` returns; `None` when it panicked, which has been printed: a function that can't be compiled is one for the interpreter, not the
 /// end of the script. `make` must leave nothing half done behind.
@@ -22,40 +22,43 @@ pub fn guarded<T>(make: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(AssertUnwindSafe(make)).ok()
 }
 
-/// What is known of the machine, each made when it is needed first.
-#[derive(Clone, Default)]
-struct Isas {
-    js: OnceCell<j8codegen::Isa>,
-    wasm: OnceCell<jellygas::Isa>,
-}
+/// Whether code is generated for the architecture this is built for: it is one of those named by a feature, or none is.
+pub const HOST: bool = cfg!(any(
+    all(feature = "arch-x86", target_arch = "x86_64"),
+    all(feature = "arch-arm", target_arch = "aarch64"),
+    all(feature = "arch-riscv", target_arch = "riscv64"),
+    all(not(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
+));
 
-/// The compilers of a thread, each made when it is needed first.
+/// The compiler of a thread, made when it is needed first.
 #[derive(Default)]
 pub struct Compilers {
-    isas: Isas,
-    js: OnceCell<NativeBackend>,
-    wasm: OnceCell<jellygas::Backend>,
+    /// What is known of the machine.
+    isa: OnceCell<Isa>,
+    backend: OnceCell<Backend>,
 }
 
 impl Compilers {
-    pub fn js(&self) -> &NativeBackend {
-        self.js.get_or_init(|| self.isas.js.get_or_init(Default::default).backend())
+    pub fn backend(&self) -> &Backend {
+        self.backend.get_or_init(|| self.isa.get_or_init(Isa::default).backend())
     }
+}
 
-    pub fn wasm(&self) -> &jellygas::Backend {
-        self.wasm.get_or_init(|| self.isas.wasm.get_or_init(Default::default).backend())
+impl From<Isa> for Compilers {
+    fn from(isa: Isa) -> Self {
+        Self { isa: isa.into(), backend: OnceCell::new() }
     }
 }
 
 /// Compiles one thing after another.
 #[derive(Default)]
 pub struct Worker {
-    compilers: Compilers,
+    compiler: Compilers,
     done: usize,
 }
 
 impl Worker {
-    /// After how many jobs the compilers are made anew: they keep every constant, type and name they have seen.
+    /// After how many jobs the compiler is made anew: it keeps every constant, type and name it has seen.
     const RENEW: usize = 1000;
 
     /// `None` when the job panicked: a compiler, which may be left half done, is made anew.
@@ -64,7 +67,7 @@ impl Worker {
             self.renew();
         }
         self.done += 1;
-        let made = guarded(|| job(&self.compilers));
+        let made = guarded(|| job(&self.compiler));
         if made.is_none() {
             self.renew();
         }
@@ -72,8 +75,8 @@ impl Worker {
     }
 
     fn renew(&mut self) {
-        let isas = self.compilers.isas.clone();
-        *self = Self { compilers: Compilers { isas, ..Compilers::default() }, done: 0 };
+        let isa = self.compiler.isa.clone();
+        *self = Self { compiler: Compilers { isa, backend: OnceCell::new() }, done: 0 };
     }
 
     /// Runs the jobs of `desk` until it is closed and none is left; sleeps while there is none.
@@ -129,9 +132,9 @@ impl Background {
         let theirs = Arc::clone(&desk);
         let serve = move || {
             let desk = &*theirs;
-            let isas = Isas { js: j8codegen::Isa::default().into(), wasm: jellygas::Isa::default().into() };
-            let serve = |isas: Isas| move || Worker { compilers: Compilers { isas, ..Compilers::default() }, done: 0 }.serve(desk);
-            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isas.clone())).collect());
+            let isa = Isa::default();
+            let serve = |isa: Isa| move || Worker { compiler: isa.into(), done: 0 }.serve(desk);
+            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone())).collect());
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
         Some(Self(desk))

@@ -701,6 +701,9 @@ impl Executor<'_> {
         if l.tier.get() == 0 && n < t.threshold() {
             return Ok(false);
         }
+        // Machine code that stops for the host's turn leaves its frames here, and goes on from the innermost with the native stack empty: only this
+        // sees how many there are
+        Self::within(a, st.level())?;
         let raw = self.raw_frame(a.stop);
         let r = t.enter(&mut Entry { exe: self, a, st, budget, handed: None });
         drop(raw);

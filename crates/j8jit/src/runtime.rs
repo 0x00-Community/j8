@@ -1,19 +1,18 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use j8codegen::sysv;
 
 use j8executor::{DeoptFrame, Entry, Executor};
 use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 
-use crate::js::{Deopt, Jit, Src};
-use j8codegen::{RESUMED, Reason, THREW};
-use j8ir::{ARGS_WORDS, BUF_WORDS, CONTEXT_TAG, Element, INT_TAG, OBJECT_TAG, Shared};
-use j8ir::{Helper, Rep, Slot, Store};
+use jellygas::{Context, Frame, Language, Rep, Slot};
+
+use crate::js::{Exit, Jit};
+use crate::js_nodes::{Element, Helper, Js, Store};
+use crate::shared::{ARGS_WORDS, INT_TAG, OBJECT_TAG, Reason, Shared};
+use crate::sysv::sysv;
 
 /// The bytecode instructions machine code runs before it asks the runtime again.
 pub const BUDGET_CHUNK: i64 = 8192;
-
-pub const DEPTH_LIMIT: u64 = 2000;
 
 pub const NATIVE_STACK: u64 = 1 << 20;
 
@@ -21,19 +20,18 @@ pub const NATIVE_STACK: u64 = 1 << 20;
 pub(crate) const STACK_MARGIN: u64 = NATIVE_STACK / 4;
 
 /// The native code of a function: the context, the callee, its receiver and three arguments.
-pub type NativeFn = j8codegen::sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
+pub type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
 
 #[repr(C)]
 pub struct Ctx {
     /// What machine code reads and writes, at the offsets it names.
-    shared: Shared,
+    pub engine: Context<Shared>,
     pub entry: *mut core::ffi::c_void,
     pub exe: *const core::ffi::c_void,
     pub scope: *mut core::ffi::c_void,
     pub jit: *const Jit,
     pub error: Option<Error>,
-    /// Set when a deopt of the outermost native frame handed its frames back to the interpreter that entered it,
-    /// so `run_native` resumes there instead of taking the native code's return value.
+    /// Machine code the interpreter entered has handed its frames back to it, so that it goes on there instead of taking what the code returned.
     pub resumed: bool,
     /// The frame of the outermost native function, once it is entered.
     outermost: u64,
@@ -46,10 +44,10 @@ pub struct Ctx {
 impl Ctx {
     /// Hands what machine code used to the executor, which charges it to the running execution.
     pub fn settle(&mut self, exe: &Executor) {
-        let used = self.granted - self.budget;
+        let used = self.granted - self.engine.budget;
         exe.owe(usize::try_from(used).unwrap_or(0));
         self.used += used;
-        self.granted = self.budget;
+        self.granted = self.engine.budget;
     }
 
     /// The steps machine code took since it was entered, once they are settled.
@@ -58,14 +56,14 @@ impl Ctx {
     }
 
     fn grant(&mut self) {
-        self.budget = BUDGET_CHUNK;
+        self.engine.budget = BUDGET_CHUNK;
         self.granted = BUDGET_CHUNK;
     }
 
     /// Has the next poll ask the runtime; what was used stays noted.
     fn poll_soon(&mut self) {
-        self.granted -= self.budget;
-        self.budget = 0;
+        self.granted -= self.engine.budget;
+        self.engine.budget = 0;
     }
 
     pub fn new(e: &mut Entry<'_, '_, '_, '_, '_>, jit: &Jit) -> Box<Ctx> {
@@ -84,7 +82,6 @@ impl Ctx {
             c.used = 0;
             c.pending = 0;
             c.refresh_ptrs(a);
-            c.acc = ValueBits::UNDEFINED;
             c.epoch = jit.bump();
             c.miss = 0;
             c.stack_floor = jit.stack_floor();
@@ -97,28 +94,22 @@ impl Ctx {
             return c;
         }
         let mut c = Box::new(Ctx {
-            shared: Shared {
-                budget: BUDGET_CHUNK,
-                pending: 0,
-                global: 0,
-                script_scope: 0,
-                object_proto: 0,
-                ret: 0,
-                ret_pc: 0,
-                acc: ValueBits::UNDEFINED,
-                exit: 0,
-                limit: DEPTH_LIMIT,
-                epoch: jit.bump(),
-                miss: 0,
-                stack_floor: jit.stack_floor(),
-                array_proto: 0,
-                indexed_cache: 0,
-                string_proto: 0,
-                chars: 0,
-                empty: 0,
-                args: [0; ARGS_WORDS],
-                buf: [0; BUF_WORDS],
-            },
+            engine: Context::with(
+                BUDGET_CHUNK,
+                Shared {
+                    pending: 0,
+                    global: 0,
+                    script_scope: 0,
+                    object_proto: 0,
+                    epoch: jit.bump(),
+                    miss: 0,
+                    stack_floor: jit.stack_floor(),
+                    string_proto: 0,
+                    chars: 0,
+                    empty: 0,
+                    args: [0; ARGS_WORDS],
+                },
+            ),
             entry: core::ptr::null_mut(),
             exe,
             scope: agent,
@@ -152,8 +143,6 @@ impl Ctx {
         self.global = addr(a.context.global);
         self.script_scope = addr(a.context.script_scope);
         self.object_proto = addr(a.context.object_proto);
-        self.array_proto = addr(a.context.array_proto);
-        self.indexed_cache = a.context.indexed_cache_addr();
         self.string_proto = addr(a.context.string_proto);
         self.chars = a.context.chars.as_ptr() as usize as u64;
         self.empty = Value::String(a.context.empty).bits() & ValueBits::PAYLOAD;
@@ -204,13 +193,13 @@ impl core::ops::Deref for Ctx {
     type Target = Shared;
 
     fn deref(&self) -> &Shared {
-        &self.shared
+        &self.engine.own
     }
 }
 
 impl core::ops::DerefMut for Ctx {
     fn deref_mut(&mut self) -> &mut Shared {
-        &mut self.shared
+        &mut self.engine.own
     }
 }
 
@@ -225,18 +214,14 @@ pub(crate) unsafe fn passed<'scope>(w: u64) -> Value<'scope> {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "an i32 sign-extended to 64 bits")]
-unsafe fn boxed<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
+unsafe fn value<'scope>(rep: Rep, bits: u64) -> Value<'scope> {
     let v = match rep {
         Rep::I32 => Value::Number(f64::from(bits as i64 as i32)),
         Rep::F64 => Value::Number(f64::from_bits(bits)),
         Rep::Bool => Value::Bool(bits & 1 != 0),
-        Rep::Ptr => unsafe { val(bits | OBJECT_TAG) },
-        // No context is undefined, as the interpreter keeps it: a context word with a null address reads as none but the
-        // collector, which takes every word at or above WORD_POINTER_MIN for a pointer, would follow it
-        Rep::Ctx if bits & ValueBits::PAYLOAD == 0 => Value::Undefined,
-        Rep::Ctx => unsafe { val(bits | CONTEXT_TAG) },
+        Rep::I64 => unsafe { val(bits | OBJECT_TAG) },
         Rep::Word | Rep::None => unsafe { passed(bits) },
-        Rep::I64 | Rep::F32 => unreachable!("a number only WebAssembly has"),
+        Rep::F32 => unreachable!("a number only WebAssembly has"),
     };
     debug_assert!(!v.is_pointer() || v.bits() & ValueBits::PAYLOAD != 0, "a tagged null: {rep:?} {bits:#x}");
     v
@@ -255,13 +240,13 @@ sysv! {
     pub fn j8_alloc(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         let ctx = unsafe { &mut *ctx };
         let jit = ctx.jit();
-        let (Helper::Alloc(k), n) = jit.call(id) else { unreachable!("machine code calls it to make an object") };
+        let (Helper::Alloc(shape), n) = jit.call(id) else { unreachable!("machine code calls it to make an object") };
         let (exe, s) = unsafe { ctx.parts() };
         let few = [a, b, c, d];
         let ops = if n > few.len() { &ctx.args[..n] } else { &few[..n] };
         let proto = unsafe { val(ops[0] | OBJECT_TAG) }.as_object();
         let o = ObjectData::ordinary(s.mc, proto, n - 1);
-        if let Some(shape) = jit.shape(k) {
+        if let Some(shape) = shape {
             o.fill(s.mc, unsafe { shape.handle() }, ops[1..].iter().map(|&w| PropSlot::Data(unsafe { passed(w) })));
         }
         if s.stop.is_set() || exe.owes_much() {
@@ -450,14 +435,14 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             0
         }
         Helper::GlobalProbe(k) => {
-            let (f, _, pc, expect) = jit.site(k);
-            let v = exe.jit_global_load(a, f, pc as usize, false)?;
-            if let Some(want) = expect
+            let site = jit.site(k);
+            let v = exe.jit_global_load(a, site.func, site.pc as usize, false)?;
+            if let Some(want) = site.expect
                 && v.as_object().and_then(|o| o.closure()).is_none_or(|c| c.func != want)
             {
                 return Ok(GLOBAL_MISS);
             }
-            if !exe.jit_global_is_let(a, f, pc as usize) {
+            if !exe.jit_global_is_let(a, site.func, site.pc as usize) {
                 unsafe {
                     let cache = ops[0] as usize as *mut u64;
                     cache.write(epoch);
@@ -540,27 +525,26 @@ sysv! {
     }
 }
 
+/// Machine code has left: goes on in the interpreter. Of native code, what the call gives.
 fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
-    let d = jit.deopt(ctx.exit);
+    let d = jit.left(ctx);
     let mut entry = (!ctx.entry.is_null()).then(|| unsafe { ctx.entry() });
     let handed = entry.as_ref().is_some_and(|e| e.has_handed());
     assert!(!handed || d.reason == Reason::Throw, "only a call hands over");
     let reason = if handed { Reason::Handed } else { d.reason };
     // An instruction that threw or called has run; one that machine code leaves at runs again and is charged then.
-    ctx.budget -= i64::from(d.state().owed) + i64::from(d.reason == Reason::Throw);
+    ctx.engine.budget -= i64::from(d.owed) + i64::from(d.reason == Reason::Throw);
     let (exe, a) = unsafe { ctx.parts() };
     jit.learn(exe, &d, reason);
-    let frames = frames(a, ctx, &d);
+    let frames = frames(a, &d);
     ctx.epoch = jit.bump();
     let throw = if reason == Reason::Throw { ctx.error.take() } else { None };
-    // When the frame that deopts is the outermost native one, an interpreter entered it. Its frames then go
-    // back to that interpreter, as an Enter or OSR deopt's do, rather than into a nested execute: the interpreter
-    // is not beneath a raw frame there, so it can serve the collection or interrupt the poll stopped for.
-    if d.native
-        && frame == ctx.outermost
+    // An interpreter entered the outermost code. The frames then go back to that interpreter rather than into a nested execute: it is not beneath a raw
+    // frame there, so it can serve the collection or interrupt the poll stopped for.
+    if (!d.is_native() || frame == ctx.outermost)
         && let Some(e) = entry
     {
         e.resume(frames);
@@ -568,91 +552,77 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
         ctx.error = throw;
         return 0;
     }
-    if d.native {
-        if let Some(e) = &mut entry
-            && (handed || reason == Reason::Poll && e.hands_over())
-        {
-            // The code that called this one leaves in turn
-            return match e.hand_over(frames) {
-                Ok(()) => ctx.handed(),
-                Err(err) => ctx.fail(err),
-            };
-        }
-        ctx.pending = 0;
-        let thrown = match throw {
-            Some(Error::Exception) => Some(a.take_exception()),
-            Some(other) => return ctx.fail(other),
-            None => None,
-        };
-        let r = match entry {
-            Some(e) => e.resume_called(frames, thrown),
-            None => exe.resume_frames(a, frames, thrown).map(Some),
-        };
-        if d.reason == Reason::Poll || a.stop.is_set() {
-            // What these frames could not serve is for the caller's next poll, which the budget granted here would put off
-            ctx.poll_soon();
-        }
-        return match r {
-            Ok(Some(v)) => v.bits(),
-            Ok(None) => ctx.handed(),
+    if let Some(e) = &mut entry
+        && (handed || reason == Reason::Poll && e.hands_over())
+    {
+        // The code that called this one leaves in turn
+        return match e.hand_over(frames) {
+            Ok(()) => ctx.handed(),
             Err(err) => ctx.fail(err),
         };
     }
-    let e = unsafe { ctx.entry() };
-    e.resume(frames);
-    match throw {
-        Some(err) => {
-            ctx.error = Some(err);
-            THREW as u64
-        }
-        None => RESUMED as u64,
+    ctx.pending = 0;
+    let thrown = match throw {
+        Some(Error::Exception) => Some(a.take_exception()),
+        Some(other) => return ctx.fail(other),
+        None => None,
+    };
+    let r = match entry {
+        Some(e) => e.resume_called(frames, thrown),
+        None => exe.resume_frames(a, frames, thrown).map(Some),
+    };
+    if d.reason == Reason::Poll || a.stop.is_set() {
+        // What these frames could not serve is for the caller's next poll, which the budget granted here would put off
+        ctx.poll_soon();
+    }
+    match r {
+        Ok(Some(v)) => v.bits(),
+        Ok(None) => ctx.handed(),
+        Err(err) => ctx.fail(err),
     }
 }
 
-fn frames<'scope>(a: &mut Scope<'scope, '_>, ctx: &Ctx, d: &Deopt) -> Vec<DeoptFrame<'scope>> {
+/// The frames to go on with, after making the objects and doing the stores that machine code put off.
+fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>> {
     let st = d.state();
-    let mut objs: Vec<Value<'scope>> = Vec::with_capacity(st.objects.len());
     let get = |v: u32| -> Value<'scope> {
-        let (rep, src) = d.value(v);
-        let bits = match src {
-            Src::Buf(i) => ctx.buf[i as usize],
-            Src::Const(b) => b,
-        };
-        unsafe { boxed(rep, bits) }
+        let (bits, rep) = d.value(v);
+        unsafe { value(rep, bits) }
     };
-    let slot = |objs: &[Value<'scope>], s: &Slot| -> Value<'scope> {
-        match s {
-            Slot::Value(v) => get(*v),
-            Slot::Virtual(i) => objs[*i as usize],
+    let slot = |objects: &[Value<'scope>], s: &Slot| -> Value<'scope> {
+        match *s {
+            Slot::Value(v) => get(v),
+            Slot::Object(i) => objects[i as usize],
+            Slot::Dead => Value::Undefined,
         }
     };
+    let mut objects: Vec<Value<'scope>> = Vec::with_capacity(st.objects.len());
     for o in &st.objects {
-        let proto = get(o.proto).as_object();
-        let fields: Vec<Value<'scope>> = o.fields.iter().map(|s| slot(&objs, s)).collect();
-        let ob = ObjectData::ordinary(a.mc, proto, fields.len());
-        if let Some(s) = &o.shape {
-            ob.fill(a.mc, unsafe { s.handle() }, fields.into_iter().map(PropSlot::Data));
+        let mut fields: Vec<Value<'scope>> = o.fields.iter().map(|s| slot(&objects, s)).collect();
+        let proto = fields.remove(0).as_object();
+        let made = ObjectData::ordinary(a.mc, proto, fields.len());
+        if let Some(s) = &o.kind {
+            made.fill(a.mc, unsafe { s.handle() }, fields.into_iter().map(PropSlot::Data));
         }
-        objs.push(Value::Object(ob));
+        objects.push(Value::Object(made));
     }
-    let slot = |s: &Slot| slot(&objs, s);
-    for (c, idx, s) in &st.writes {
-        let env = get(*c);
-        let env = unsafe { val::<'scope>((env.bits() & ValueBits::PAYLOAD) | CONTEXT_TAG) }.as_context();
-        if let Some(env) = env {
-            j8framework::Env::set(env, a.mc, *idx as usize, slot(s));
+    let slot = |s: &Slot| slot(&objects, s);
+    for (c, i, s) in &st.writes {
+        if let Some(env) = get(*c).as_context() {
+            j8framework::Env::set(env, a.mc, usize::try_from(*i).expect("a slot"), slot(s));
         }
     }
-    st.frames
-        .iter()
-        .map(|f| DeoptFrame {
-            func: f.func,
+    let frame = |f: &Frame<<Js as Language>::Func, Vec<Slot>>| {
+        let (own, constructed) = f.slots.split_at(f.slots.len() - if f.func.construct { 2 } else { 0 });
+        DeoptFrame {
+            func: f.func.id,
             pc: f.pc as usize,
-            regs: f.regs.iter().map(slot).collect(),
-            argc: if f.argc == u32::MAX { usize::MAX } else { f.argc as usize },
-            construct: f.construct.as_ref().map(|(n, t)| (slot(n), slot(t))),
-        })
-        .collect()
+            regs: own.iter().map(slot).collect(),
+            argc: f.func.argc.map_or(usize::MAX, |n| n as usize),
+            construct: if let [target, this] = constructed { Some((slot(target), slot(this))) } else { None },
+        }
+    };
+    st.frames.iter().map(frame).collect()
 }
 
 sysv! {

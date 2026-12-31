@@ -7,9 +7,9 @@ use alloc::{format, vec};
 use core::any::Any;
 
 use j8executor::{Compiled, WasmCtx, WasmJitFunction, WasmMachine};
-use jellygas::{Backend, Code, Graph, Host};
+use jellygas::{Backend, Graph, Host};
 
-use crate::background::{Answer, guarded};
+use crate::background::{Answer, HOST, guarded};
 use crate::js::{Jit, Work};
 use crate::wasm_source::{Wasm, WasmSource};
 
@@ -23,36 +23,6 @@ pub struct Pending {
 
 /// The machine code of a function's graphs.
 type Machine = Result<Vec<jellygas::Compiled>, String>;
-
-/// The machine code there is, made with the first.
-#[derive(Default)]
-pub struct Installed {
-    code: Option<Code>,
-    bytes: usize,
-}
-
-impl Installed {
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn place(&mut self, made: jellygas::Compiled) -> Result<u64, String> {
-        let code = match &mut self.code {
-            Some(code) => code,
-            none => none.insert(Code::new()?),
-        };
-        self.bytes += made.size();
-        Ok(code.install(made)? as usize as u64)
-    }
-}
-
-/// Whether code is generated for the architecture this is built for: it is one of those named by a feature, or none is.
-const HOST: bool = cfg!(any(
-    all(feature = "arch-x86", target_arch = "x86_64"),
-    all(feature = "arch-arm", target_arch = "aarch64"),
-    all(feature = "arch-riscv", target_arch = "riscv64"),
-    all(not(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
-));
 
 /// The graphs of a function: entered by a call and, when it has loops, at the head of the loop `WasmCtx::osr` names.
 fn graphs(f: &WasmJitFunction<'_>) -> Result<Vec<Graph<Wasm>>, String> {
@@ -71,7 +41,7 @@ fn graphs(f: &WasmJitFunction<'_>) -> Result<Vec<Graph<Wasm>>, String> {
 
 /// They never go back to the interpreter and ask it themselves whether to go on, so the host is asked for nothing.
 fn compile(backend: &Backend, graphs: &[Graph<Wasm>], function: u64) -> Machine {
-    let host = Host { resume: 0, poll: 0, first: 0 };
+    let host = Host { resume: 0, poll: 0, first: 0, values: <jellygas::Context>::AT };
     (0..).zip(graphs).map(|(i, g): (u32, _)| backend.compile(g, &format!("wasm {function:x} {i}"), 2 + WasmCtx::PARAMS, &host)).collect()
 }
 
@@ -92,7 +62,7 @@ impl Jit {
                     None => return Compiled::Never,
                 };
                 let this = f.this;
-                match self.work(move |c| compile(c.wasm(), &graphs, this)) {
+                match self.work(move |c| compile(c.backend(), &graphs, this)) {
                     Work::Done(made) => made,
                     Work::Later(answer) => {
                         self.keep_wasm(f.this, Pending { owner: Arc::clone(&f.owner), answer });
