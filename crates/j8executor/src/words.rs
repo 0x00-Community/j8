@@ -7,7 +7,7 @@ use core::cell::RefCell;
 
 use j8bytecode::SourcePosition;
 use j8compiler::{Wanted, Worded, wording};
-use j8framework::{Error, ErrorKind, Scope, Value};
+use j8framework::{Error, ErrorKind, ModuleKind, Scope, Value};
 
 use crate::{Executor, FuncId, Loaded};
 
@@ -27,6 +27,11 @@ struct KeptWords {
 }
 
 impl Executor<'_> {
+    /// Whether the source of the code is the host's own and not to be shown.
+    pub(crate) fn keeps_source(&self, a: &Scope<'_, '_>, loaded: &Loaded) -> bool {
+        self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == ModuleKind::Entry)
+    }
+
     /// How the code that runs words what its instruction is about.
     fn worded(&self, a: &Scope<'_, '_>, wanted: Wanted) -> Option<Worded> {
         let (_, frame) = self.frames().next()?;
@@ -34,7 +39,7 @@ impl Executor<'_> {
         let at = loaded.prepared().insns.get(frame.insn)?.start;
         let SourcePosition { offset, source } = loaded.func.bytecode.position_at(at)?;
         let pattern = source & SourcePosition::PATTERN != 0;
-        if pattern != (wanted == Wanted::TakenApart) || (pattern && offset != at) || !a.has_stack(ROOM) {
+        if pattern != (wanted == Wanted::TakenApart) || (pattern && offset != at) || self.keeps_source(a, loaded) || !a.has_stack(ROOM) {
             return None;
         }
         if let Some(k) = self.kept_words.0.borrow().iter().find(|k| k.code == loaded.id && k.at == at && k.wanted == wanted) {

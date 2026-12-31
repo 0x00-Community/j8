@@ -647,6 +647,13 @@ fn switches_over_integers() {
     as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
 }
 
+/// An error whose message is the error itself is shown without looking into it for ever.
+#[test]
+fn an_error_in_its_own_message() {
+    let text = "(() => { const e = new Error('x'); e.message = e; try { null[e]; } catch (f) { return f.message; } })()";
+    as_in_v8(text, "Cannot read properties of null (reading 'Error: [object Object]')\n");
+}
+
 #[test]
 fn elements_of_typed_arrays_and_rounding() {
     as_in_v8(include_str!("elements.js"), include_str!("elements.expected"));

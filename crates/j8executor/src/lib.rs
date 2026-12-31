@@ -3172,7 +3172,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn source_text(&self, a: &Scope<'scope, '_>, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
-        if self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == j8framework::ModuleKind::Entry) {
+        if self.keeps_source(a, loaded) {
             return None;
         }
         let range = loaded.func.source.clone()?;

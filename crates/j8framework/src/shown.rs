@@ -65,7 +65,9 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn error_shown(&self, o: JsObject<'scope>) -> String {
-        let part = |key| self.data_property(o, key).filter(|v| *v != Value::Undefined).map(|v| self.describe(v));
+        // an object in there is not looked into: it could be the error itself
+        let text = |v: Value<'scope>| v.as_object().map_or_else(|| self.describe(v), |o| format!("[object {}]", self.tag_shown(o)));
+        let part = |key| self.data_property(o, key).filter(|v| *v != Value::Undefined).map(text);
         let (name, message) = (part("name").unwrap_or_else(|| String::from("Error")), part("message").unwrap_or_default());
         match (name.is_empty(), message.is_empty()) {
             (true, _) => message,
