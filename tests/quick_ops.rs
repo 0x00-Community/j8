@@ -2,8 +2,8 @@
 
 use j8builtins::Builtins;
 use j8bytecode::{Asm, Unit};
-use j8compiler::{Compile, DebugInfo};
 use j8executor::Executor;
+use j8executor::{Compile, DebugInfo};
 use j8framework::{CodeKind, CreateParams, Isolate, Source};
 use j8platform::DefaultPlatform;
 

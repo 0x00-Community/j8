@@ -1,6 +1,6 @@
 # 编译器：JS ⇒ 字节码
 
-`crates/j8compiler` 把 JavaScript 编成 [j8 字节码](bytecode.md)（`j8bytecode::Unit`），用 [oxc](https://oxc.rs) 解析。
+`j8executor` 的编译器（`src/compiler`） 把 JavaScript 编成 [j8 字节码](bytecode.md)（`j8bytecode::Unit`），用 [oxc](https://oxc.rs) 解析。
 **所有 JS 运行前都先过这里**——脚本、ES 模块、动态代码（`eval`、`Function`）。j8 不设 AST 解释层。
 
 ```text
@@ -73,7 +73,7 @@ oxc 解析出 AST，再用 `oxc_semantic` 做语义检查。规范要求的**早
 宿主一般不直接调编译器，由执行器自己调用：
 
 ```rust,ignore
-use j8compiler::{Compile, DebugInfo};
+use j8executor::{Compile, DebugInfo};
 use j8framework::{CodeKind, Source};
 
 let unit = j8bytecode::Unit::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;

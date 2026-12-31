@@ -1,6 +1,6 @@
 # Compiler: JS ⇒ bytecode
 
-`crates/j8compiler` compiles JavaScript to [j8 bytecode](bytecode.md) (`j8bytecode::Unit`), parsing with
+The compiler of `j8executor` (`src/compiler`) compiles JavaScript to [j8 bytecode](bytecode.md) (`j8bytecode::Unit`), parsing with
 [oxc](https://oxc.rs). **Every piece of JS goes through it before running**: scripts, ES modules and dynamic code
 (`eval`, `Function`). j8 has no AST interpreter.
 
@@ -79,7 +79,7 @@ caller when nothing covers it. `finally` uses a pair of registers, completion ki
 Hosts rarely call the compiler; the executor does:
 
 ```rust,ignore
-use j8compiler::{Compile, DebugInfo};
+use j8executor::{Compile, DebugInfo};
 use j8framework::{CodeKind, Source};
 
 let unit = j8bytecode::Unit::compile(&Source { text: "1 + 2", file: "a.js" }, CodeKind::Script, DebugInfo::Omit)?;

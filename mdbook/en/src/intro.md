@@ -7,7 +7,7 @@ underneath.
 It follows V8's layering:
 
 ```text
-JS source ─ oxc parse ─ j8compiler ─▶ j8 bytecode ─ j8executor interprets ──────────┐
+JS source ─ oxc parse ─ j8executor: compile ─▶ j8 bytecode ─ interpret ─────────────┐
                                                                                     ├─▶ result
              hot functions / hot loops ─ j8jit speculative compile ─▶ machine code ─┘
 ```
@@ -44,5 +44,5 @@ Every commit must keep it with zero regressions, and the same baseline runs with
 ## Releases
 
 Every crate is on crates.io: the facade `j8` picks components by feature, and the sub-crates (`j8bytecode`,
-`j8compiler`, `j8executor` …) are published on their own too. dune is published as `j8dune` (the name `dune` is taken).
+`j8executor` …) are published on their own too. dune is published as `j8dune` (the name `dune` is taken).
 Licensed under BSD-3-Clause.

@@ -79,7 +79,7 @@ isolate.enter(&cx, &executor, |scope| {
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # 和 V8 对比的基准
 ```
 
@@ -90,13 +90,11 @@ cd samples/benchv8 && cargo run --release                   # 和 V8 对比的�
 | `j8` | 根包: 按 feature 重新导出下面各 crate, 以及绑定宏 |
 | `j8framework` | 核心类型与 trait: `Isolate`、`Scope`、`Context`、`Value`、`Platform`、`Intrinsics`, JS 运算语义 |
 | `j8bytecode` | JS 与 WebAssembly 共用的指令集, 文本汇编 / 打印 |
-| `j8compiler` | JS ⇒ 字节码 |
-| `j8executor` | 字节码执行器、事件循环 |
+| `j8executor` | JS / WebAssembly ⇒ 字节码, 字节码执行器、事件循环 |
 | `j8jit` | JIT 层 |
 | `j8builtins` | 内建对象 |
 | `j8platform` | `DefaultPlatform`: 线程池、时钟 |
-| `j8binding` / `j8macros` | Rust ⇄ JS 绑定 |
-| `j8napi` | Node-API |
+| `j8binding` / `j8macros` | Rust ⇄ JS 绑定、Node-API |
 | `j8lockfree` | 无锁数据结构 |
 
 `samples/*` 是独立的包, 依赖已发布的 `j8`. dune（基于 j8 的 Node 兼容运行时）在独立仓库: [0x00-Community/dune](https://github.com/0x00-Community/dune).

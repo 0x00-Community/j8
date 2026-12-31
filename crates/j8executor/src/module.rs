@@ -1,6 +1,6 @@
+use crate::compiler::Compile;
 use alloc::string::String;
 use alloc::vec::Vec;
-use j8compiler::Compile;
 
 use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 

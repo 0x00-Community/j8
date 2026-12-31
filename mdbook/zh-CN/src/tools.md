@@ -2,11 +2,11 @@
 
 ## 看字节码
 
-j8compiler 的 `list` 测试按函数打印一段脚本的代码，格式是[字节码](bytecode.md#文本形式)一章的文本形式：
+j8executor 的 `list` 测试按函数打印一段脚本的代码，格式是[字节码](bytecode.md#文本形式)一章的文本形式：
 
 ```sh
-J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST=a.js cargo test -p j8executor list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 ```
 
 ## JIT 的调试开关

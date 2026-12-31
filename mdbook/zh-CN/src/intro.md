@@ -6,7 +6,7 @@ j8 是**用 Rust 从头写的 JavaScript 引擎**。除了解析器用 [oxc](htt
 它照着 V8 的分层来：
 
 ```text
-JS 源码 ─ oxc 解析 ─ j8compiler ─▶ j8 字节码 ─ j8executor 解释 ───────────┐
+JS 源码 ─ oxc 解析 ─ j8executor 编译 ─▶ j8 字节码 ─ 解释 ─────────────────┐
                                                                          ├─▶ 结果
                        热函数 / 热循环 ─ j8jit 推测式编译 ─▶ 机器码 ─────┘
 ```
@@ -41,5 +41,5 @@ j8 的主线是 [test262](https://github.com/tc39/test262) 通过率。基线 `t
 
 ## 发布
 
-全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8compiler`、`j8executor` ……）
+全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8executor` ……）
 也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 BSD-3-Clause。

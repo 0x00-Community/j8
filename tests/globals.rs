@@ -334,7 +334,7 @@ fn a_huge_global_object_becomes_a_dictionary() {
 #[test]
 fn the_declarations_of_a_script_become_properties_of_the_global_object() {
     let own = "Object.keys(globalThis).filter(k => /^q\\d/.test(k)).join()";
-    let many: String = (0..3000).map(|i| format!("function q{i}() {{ return {i}; }} var q{i}; ")).collect();
+    let many = (0..3000).map(|i| format!("function q{i}() {{ return {i}; }} var q{i}; ")).collect::<Vec<_>>().concat();
     let cases = [
         (format!("var q1, q2; function q3() {{}} var q1; {own}"), "q1,q2,q3"),
         (format!("var q1 = 5; function q1() {{ return 1; }} function q1() {{ return 2; }} var q1; {own} + typeof q1"), "q1number"),

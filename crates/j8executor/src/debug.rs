@@ -3,8 +3,8 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
+use crate::compiler::{Compile, DebugInfo};
 use j8bytecode::{CatchPrediction, Unit as Module};
-use j8compiler::{Compile, DebugInfo};
 use j8framework::{CallSite, Closure, ContextKind, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, Value, ValueKind};
 
 use crate::{Executor, Frame, Loaded, State};

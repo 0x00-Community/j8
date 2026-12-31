@@ -5,14 +5,12 @@
 ```text
                         j8（门面：按 feature 汇总、导出绑定宏与 runtime!）
                                         │
-   ┌──────────────┬───────────────┬─────┴──────┬─────────────┬────────────┐
- j8jit        j8executor      j8builtins   j8platform    j8binding     j8napi
-   │   ╲          │   ╲            │            │             │            │
-   │    ╲     j8compiler ╲         │            │             │            │
-   │     ╲        │       ╲        │            │             │            │
-   │      └── j8bytecode ──┴───────┼────────────┼─────────────┼────────────┘
-   │                               │            │             │
-   └───────────────────────── j8framework ──────┴─────────────┘
+   ┌──────────────┬───────────────┬─────┴──────┬─────────────┐
+ j8jit ──────▶ j8executor      j8builtins   j8platform    j8binding
+   │              │                │            │             │
+   └─ j8bytecode ─┤                │            │             │
+                  │                │            │             │
+                  └────────── j8framework ──────┴─────────────┘
                                    │
                     paragc · j8lockfree · j8macros
 ```
@@ -21,17 +19,15 @@
 |---|---|
 | `j8framework` | 核心框架层：定义各层要实现的 trait（`Platform`、`Invoke`、`Intrinsics`）和共用的结构体（`Isolate`、`Scope`、`Scope`、`Context`、`Value`、对象模型、宿主对象、任务队列）。JS 运算语义挂在 `Scope` 上。不依赖任何其他层 |
 | `j8bytecode` | JS 与 WebAssembly 共用的指令集；依赖根，不依赖其他 j8 crate |
-| `j8compiler` | JS ⇒ 字节码（oxc 解析，代码生成照 V8 的 `BytecodeGenerator`） |
-| `j8executor` | 字节码执行器 `Executor<'p>`（`eval`，可续跑的 `start` / `resume`），带内联缓存、分片执行、JIT 钩子，以及驱动它的事件循环 |
+| `j8executor` | JS / WebAssembly ⇒ 字节码（oxc 解析 JS，代码生成照 V8 的 `BytecodeGenerator`），以及它的执行器 `Executor<'p>`（`eval`，可续跑的 `start` / `resume`），带内联缓存、分片执行、JIT 钩子，以及驱动它的事件循环 |
 | `j8jit` | 推测式 JIT（x86-64 Unix 和 Windows）：实现执行器的 `Tier` |
 | `j8builtins` | 标准内建对象：实现 `Intrinsics` |
 | `j8platform` | `Platform` 的标准库实现：线程池、时钟、模块加载 |
-| `j8binding` | Rust ⇄ JS 绑定的运行时（`FromJs` / `IntoJs`、宿主对象） |
-| `j8napi` | Node-API：原生插件链接的 C 接口 |
+| `j8binding` | Rust ⇄ JS 绑定的运行时（`FromJs` / `IntoJs`、宿主对象），以及 Node-API：原生插件链接的 C 接口 |
 | `j8lockfree` | 手写的无锁基础件（`no_std`） |
 | `j8macros` | 过程宏：字节码表生成、堆类型、绑定宏 |
 
-依赖方向的规矩：**各层只依赖 `j8framework`**（执行器另外依赖编译器与字节码，JIT 依赖执行器），`j8framework`
+依赖方向的规矩：**各层只依赖 `j8framework`**（执行器另外依赖字节码，JIT 依赖执行器），`j8framework`
 不依赖任何层，只依赖 paragc 与无锁基础件。所以内建对象不知道执行器，平台不知道内建对象——它们都只对着
 `j8framework` 里的 trait 写。
 
@@ -52,7 +48,7 @@
 
 1. **宿主建环境。** dune 用 `j8::runtime!` 声明的运行时在一个事件循环线程上建 `Isolate`（一个 GC 堆）、
    `Executor`、`Context`（`Builtins` 装好全局对象），跑完 JS 序言（[搭一个宿主](embedding.md)）。
-2. **编译。** 执行器拿到源码，交给 `j8compiler`：oxc 解析并做语义检查（早期错误在这里报 `SyntaxError`），
+2. **编译。** 执行器拿到源码，交给自己的编译器（`src/compiler`）：oxc 解析并做语义检查（早期错误在这里报 `SyntaxError`），
    作用域分析决定每个变量放寄存器、上下文槽还是全局对象，代码生成器出三地址指令，
    结果是 `j8bytecode::Unit`（一组 `Function`，每个带自己的 `Code`）。
    多个运行时跑同样的序言时，`CodeCache` 让同一份源码只编译一次（[执行器](executor.md)）。

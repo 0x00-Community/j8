@@ -100,7 +100,7 @@ for (let i = 0; i < 10; i++) s = add(s, i);
 s
 ```
 
-compiles to (`J8_LIST=<file or source> cargo test -p j8compiler list -- --ignored --nocapture` prints it):
+compiles to (`J8_LIST=<file or source> cargo test -p j8executor list -- --ignored --nocapture` prints it):
 
 ```text
 == 0  params=0 registers=10

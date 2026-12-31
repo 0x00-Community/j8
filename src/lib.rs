@@ -20,6 +20,7 @@ pub use j8executor::{EventLoop, EventLoopSet, Meter, Purse, Reclaimer, Usage, Ve
 #[cfg(all(feature = "executor", feature = "builtins"))]
 pub use runtime::{Host, HostPlatform, Runtime};
 
+pub use j8binding as binding;
 pub use j8binding::Glue;
 pub use j8framework as frame;
 
@@ -27,15 +28,11 @@ pub use j8framework as frame;
 pub use j8builtins as builtins;
 #[cfg(feature = "bytecode")]
 pub use j8bytecode as bytecode;
-#[cfg(feature = "compiler")]
-pub use j8compiler as compiler;
 #[cfg(feature = "executor")]
 pub use j8executor as executor;
 #[cfg(feature = "jit")]
 pub use j8jit as jit;
 #[cfg(feature = "lockfree")]
 pub use j8lockfree as lockfree;
-#[cfg(feature = "napi")]
-pub use j8napi as napi;
 #[cfg(feature = "platform")]
 pub use j8platform as platform;

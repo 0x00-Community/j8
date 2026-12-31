@@ -3,8 +3,8 @@ use alloc::sync::Arc;
 use core::hash::BuildHasher;
 use std::hash::RandomState;
 
+use crate::compiler::{Compile, DebugInfo};
 use j8bytecode::Unit as Module;
-use j8compiler::{Compile, DebugInfo};
 use j8framework::{Error, ModuleInfo, Source};
 use j8lockfree::Chain;
 

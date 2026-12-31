@@ -11,7 +11,6 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
 use j8bytecode::{Constant, Context, EvalDeclaration, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
-use j8compiler::Compile;
 use j8framework::{
     Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
     Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
@@ -19,6 +18,7 @@ use j8framework::{
 use j8lockfree::SegVec;
 
 mod cache;
+mod compiler;
 mod debug;
 mod event_loop;
 mod ic;
@@ -32,6 +32,7 @@ mod wasm;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
+pub use compiler::{Compile, CompileWasm, DebugInfo, WasmError, WasmErrorKind};
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
@@ -2375,7 +2376,7 @@ impl Executor<'_> {
                 if !real {
                     return Ok(callee);
                 }
-                let (caller, strict) = j8compiler::EvalCaller::decode(arg(3).as_number());
+                let (caller, strict) = crate::compiler::EvalCaller::decode(arg(3).as_number());
                 let src = s.source_text();
                 let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
@@ -2385,7 +2386,7 @@ impl Executor<'_> {
                     },
                     None => &[],
                 };
-                let module = match j8compiler::compile_direct_unit(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
+                let module = match crate::compiler::compile_direct_unit(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
                     Ok(m) => m,
                     Err(e) => return Err(a.raise(e)),
                 };
