@@ -2328,7 +2328,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The property name of a string literal, see [`j8framework::JsStr::name`]; hidden source text has names in it already.
-    fn literal_name(&self, s: oxc_str::JSStr<'a>) -> &'a str {
+    pub(crate) fn literal_name(&self, s: oxc_str::JSStr<'a>) -> &'a str {
         match s.as_str() {
             Some(t) if self.hidden || !HiddenSurrogates::any(t) => t,
             _ => self.alloc.alloc_str(&HiddenSurrogates::hide(s.encode_utf16())),

@@ -335,7 +335,7 @@ impl Objects {
                 };
                 let t = a.get_symbol(o.into(), a.context.symbols.to_string_tag, o.into())?;
                 if let ValueKind::String(s) = t.kind() {
-                    return Ok(a.string(&alloc::format!("[object {}]", &**s)).into());
+                    return Ok(a.built_name(&alloc::format!("[object {}]", s.name()))?.into());
                 }
                 tag
             }

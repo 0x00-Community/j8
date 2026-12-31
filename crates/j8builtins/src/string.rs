@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsString, Scope, Units, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsString, Scope, Units, Value};
 use memchr::memmem;
 
 use crate::{Args, Installer};
@@ -80,21 +80,7 @@ impl Strings {
     }
 
     fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: fn(&str) -> String) -> Result<Value<'scope>, Error> {
-        let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.built(&map(&s))?.into()) };
-        let mut out = Vec::with_capacity(w.len());
-        let mut run = String::new();
-        for c in char::decode_utf16(w.iter().copied()) {
-            match c {
-                Ok(c) => run.push(c),
-                Err(e) => {
-                    out.extend(map(&run).encode_utf16());
-                    run.clear();
-                    out.push(e.unpaired_surrogate());
-                }
-            }
-        }
-        out.extend(map(&run).encode_utf16());
-        Ok(a.built_units(&out)?.into())
+        Ok(a.built_name(&HiddenSurrogates::map(s.name(), map))?.into())
     }
 
     fn trim_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, start: bool, end: bool) -> Value<'scope> {
@@ -348,12 +334,34 @@ impl Strings {
                     } else {
                         s.encode_utf16().take(limit).map(|c| Self::from_units(a, &[c])).collect()
                     }
+                } else if s.lone_surrogates() || sep.lone_surrogates() {
+                    Self::split_units(a, s, sep, limit)
                 } else {
                     Self::split_by(a, s, &sep, limit)
                 }
             }
         };
         Ok(a.array(items).into())
+    }
+
+    fn split_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, sep: JsString<'scope>, limit: usize) -> Vec<Value<'scope>> {
+        let (text, sep): (Vec<u16>, Vec<u16>) = (s.encode_utf16().collect(), sep.encode_utf16().collect());
+        let mut items = Vec::new();
+        let mut from = 0;
+        let mut at = 0;
+        while at + sep.len() <= text.len() && items.len() < limit {
+            if text[at..].starts_with(&sep) {
+                items.push(a.slice_units(s, from..at).into());
+                at += sep.len();
+                from = at;
+            } else {
+                at += 1;
+            }
+        }
+        if items.len() < limit {
+            items.push(a.slice_units(s, from..text.len()).into());
+        }
+        items
     }
 
     // UTF-8 on both sides: every byte match starts and ends on a char boundary, as str::split finds them
@@ -393,7 +401,7 @@ impl Strings {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked non-negative and the product within the string limit")]
-        Ok(a.string(&s.repeat(n as usize)).into())
+        Ok(a.name_string(&s.name().repeat(n as usize)).into())
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
@@ -427,12 +435,12 @@ impl Strings {
     }
 
     fn concat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let mut out = String::from(&**Self::this(a, this)?);
+        let mut out = String::from(Self::this(a, this)?.name());
         for &v in args {
-            out.push_str(&a.to_string(v)?);
-            a.fits(out.len() / 3)?;
+            out.push_str(a.to_string(v)?.name());
+            a.fits(out.len() / 4)?;
         }
-        Ok(a.built(&out)?.into())
+        Ok(a.built_name(&out)?.into())
     }
 
     fn number<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

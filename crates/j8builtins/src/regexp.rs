@@ -1487,7 +1487,7 @@ impl Regexps {
         let p = a.to_string(p)?;
         let f = a.get_named(r, "flags")?;
         let f = a.to_string(f)?;
-        Ok(a.string(&alloc::format!("/{}/{}", &**p, &**f)).into())
+        Ok(a.built_name(&alloc::format!("/{}/{}", p.name(), f.name()))?.into())
     }
 
     fn escape_pattern(source: &str) -> String {

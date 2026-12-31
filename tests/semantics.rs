@@ -636,15 +636,16 @@ fn long_strings_as_in_v8() {
     as_in_v8(include_str!("string_limit.js"), include_str!("string_limit.expected"));
 }
 
+/// Half a surrogate pair is kept by whatever puts strings together: `[...text].join('')` with the halves of an emoji is the emoji.
+#[test]
+fn lone_surrogates_as_in_v8() {
+    as_in_v8(include_str!("surrogate_text.js"), include_str!("surrogate_text.expected"));
+}
+
 /// What an error says: which expression of the source could not be called, iterated, taken apart or changed.
 #[test]
 fn messages_as_in_v8() {
     as_in_v8(include_str!("messages.js"), include_str!("messages.expected"));
-}
-
-#[test]
-fn switches_over_integers() {
-    as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
 }
 
 /// An error whose message is the error itself is shown without looking into it for ever.
@@ -652,6 +653,11 @@ fn switches_over_integers() {
 fn an_error_in_its_own_message() {
     let text = "(() => { const e = new Error('x'); e.message = e; try { null[e]; } catch (f) { return f.message; } })()";
     as_in_v8(text, "Cannot read properties of null (reading 'Error: [object Object]')\n");
+}
+
+#[test]
+fn switches_over_integers() {
+    as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
 }
 
 #[test]

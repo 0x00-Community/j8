@@ -9,7 +9,7 @@ use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::{CollationCaseFirst, CollationNumericOrdering, CollationType};
 use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_provider::prelude::*;
-use j8framework::{Error, ErrorKind, JsObject, Scope, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsObject, JsStr, Scope, Value};
 
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 
@@ -131,8 +131,14 @@ impl Collation<'_> {
         Ok(Self { collator, settings: Settings { locale: resolved.tag(), usage, sensitivity, ignore_punctuation, collation, numeric, case_first } })
     }
 
-    pub(crate) fn compare(&self, x: &str, y: &str) -> f64 {
-        match self.collator.compare(x, y) {
+    pub(crate) fn compare(&self, x: &JsStr<'_>, y: &JsStr<'_>) -> f64 {
+        let order = if x.lone_surrogates() || y.lone_surrogates() {
+            let units = |s: &JsStr<'_>| s.encode_utf16().collect::<Vec<u16>>();
+            self.collator.compare_utf16(&units(x), &units(y))
+        } else {
+            self.collator.compare(x, y)
+        };
+        match order {
             Ordering::Less => -1.0,
             Ordering::Equal => 0.0,
             Ordering::Greater => 1.0,
@@ -220,8 +226,8 @@ impl Cases {
         let language = requested.first().map_or_else(|| Tags::default_locale(a).id.language, |l| l.id.language);
         let id = LanguageIdentifier::from(language);
         let mapper = CaseMapper::new();
-        let out = if upper { mapper.uppercase_to_string(s.as_str(), &id) } else { mapper.lowercase_to_string(s.as_str(), &id) };
-        Ok(a.string(&out).into())
+        let out = HiddenSurrogates::map(s.name(), |run| if upper { mapper.uppercase_to_string(run, &id) } else { mapper.lowercase_to_string(run, &id) }.into_owned());
+        Ok(a.built_name(&out)?.into())
     }
 
     pub(crate) fn to_upper<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

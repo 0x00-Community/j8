@@ -2421,7 +2421,7 @@ impl Executor<'_> {
                     Some(t) => t.into(),
                     None => {
                         let Some(Constant::Template(t)) = loaded.func.bytecode.constants.get(usize::try_from(o[0]).unwrap_or(0)) else { unreachable!("a template description") };
-                        let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.string(s).into())).collect();
+                        let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.name_string(s).into())).collect();
                         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
                         let cooked = a.array(cooked);
                         let raw = a.array(raw);

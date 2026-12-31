@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsSymbol, Scope, SymbolData, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, JsSymbol, Scope, SymbolData, Value};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use unicode_normalization::UnicodeNormalization;
@@ -97,20 +97,20 @@ impl Texts {
         let mut out = String::new();
         let mut i = 0.0;
         while i < len {
-            a.fits(out.len() / 3)?;
+            a.fits(out.len() / 4)?;
             let seg = a.get_index(literals.into(), i)?;
-            out.push_str(&a.to_string(seg)?);
+            out.push_str(a.to_string(seg)?.name());
             if i + 1.0 >= len {
                 break;
             }
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "index is non-negative")]
             let k = i as usize + 1;
             if let Some(&sub) = args.get(k) {
-                out.push_str(&a.to_string(sub)?);
+                out.push_str(a.to_string(sub)?.name());
             }
             i += 1.0;
         }
-        Ok(a.built(&out)?.into())
+        Ok(a.built_name(&out)?.into())
     }
 
     fn this_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsString<'scope>, Error> {
@@ -177,13 +177,13 @@ impl Texts {
                 _ => return Err(a.throw(ErrorKind::Range, "The normalization form should be one of NFC, NFD, NFKC, NFKD.")),
             },
         };
-        let out: String = match form {
-            Form::Nfc => s.nfc().collect(),
-            Form::Nfd => s.nfd().collect(),
-            Form::Nfkc => s.nfkc().collect(),
-            Form::Nfkd => s.nfkd().collect(),
-        };
-        Ok(a.built(&out)?.into())
+        let out = HiddenSurrogates::map(s.name(), |run| match form {
+            Form::Nfc => run.nfc().collect(),
+            Form::Nfd => run.nfd().collect(),
+            Form::Nfkc => run.nfkc().collect(),
+            Form::Nfkd => run.nfkd().collect(),
+        });
+        Ok(a.built_name(&out)?.into())
     }
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -213,9 +213,9 @@ impl Texts {
         let mut open = alloc::format!("<{tag}");
         if let Some(attr) = attr {
             let v = a.to_string(args.at(0))?;
-            let _ = write!(open, " {attr}=\"{}\"", v.replace('"', "&quot;"));
+            let _ = write!(open, " {attr}=\"{}\"", v.name().replace('"', "&quot;"));
         }
-        Ok(a.built(&alloc::format!("{open}>{}</{tag}>", &**s))?.into())
+        Ok(a.built_name(&alloc::format!("{open}>{}</{tag}>", s.name()))?.into())
     }
 
     fn this_number<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<f64, Error> {

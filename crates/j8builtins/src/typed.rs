@@ -550,22 +550,22 @@ impl Typed {
         a.fits(len.saturating_sub(1).saturating_mul(sep.utf16_len()))?;
         let mut out = String::new();
         for k in 0..len {
-            a.fits(out.len() / 3)?;
+            a.fits(out.len() / 4)?;
             if k > 0 {
-                out.push_str(&sep);
+                out.push_str(sep.name());
             }
             let v = a.get_index(o.into(), Self::f(k))?;
             if v != Value::Undefined {
-                out.push_str(&a.to_string(v)?);
+                out.push_str(a.to_string(v)?.name());
             }
         }
-        Ok(a.built(&out)?.into())
+        Ok(a.built_name(&out)?.into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, _, _, len) = Self::validate(a, this)?;
         let joined = crate::LocaleJoin::join(a, o, Self::f(len), args)?;
-        Ok(a.built(&joined)?.into())
+        Ok(a.built_name(&joined)?.into())
     }
 
     fn elements<'scope>(a: &Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize) -> Vec<Value<'scope>> {

@@ -62,10 +62,6 @@ struct Parser<'s, 'a, 'scope, 'x> {
 }
 
 impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
-    fn units(text: &str) -> Vec<u16> {
-        HiddenSurrogates::reveal(text).unwrap_or_else(|| text.encode_utf16().collect())
-    }
-
     /// What is wrong at this position, by line and column too.
     #[cold]
     #[inline(never)]
@@ -76,7 +72,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     #[cold]
     fn placed(&self, what: &str) -> Error {
         const NEW_LINE: [u16; 2] = [0x0a, 0x0d];
-        let before = Self::units(&self.text[..self.pos]);
+        let before = HiddenSurrogates::units(&self.text[..self.pos]);
         let breaks = before.iter().enumerate().filter(|&(i, u)| NEW_LINE.contains(u) && !(*u == NEW_LINE[1] && before.get(i + 1) == Some(&NEW_LINE[0])));
         let line = 1 + breaks.count();
         let column = 1 + before.iter().rev().take_while(|u| !NEW_LINE.contains(u)).count();
@@ -98,7 +94,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         if NOT_JSON.contains(&self.text) {
             return Error::Syntax(alloc::format!("\"{}\" is not valid JSON", self.text));
         }
-        let (all, at) = (Self::units(self.text), Self::units(&self.text[..self.pos]).len());
+        let (all, at) = (HiddenSurrogates::units(self.text), HiddenSurrogates::units(&self.text[..self.pos]).len());
         let long = all.len() > 2 * AROUND;
         let from = if long { at.saturating_sub(AROUND) } else { 0 };
         let to = if long && at + AROUND < all.len() { at + AROUND } else { all.len() };

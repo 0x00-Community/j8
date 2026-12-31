@@ -105,7 +105,7 @@ impl ListFormats {
                 let e = a.throw(ErrorKind::Type, "Iterable yielded a value that is not a string");
                 return Err(a.iterator_close_abrupt(it.iterator, e));
             }
-            out.push(String::from(&**a.to_string(v)?));
+            out.push(String::from(a.to_string(v)?.name()));
         }
         Ok(out)
     }
@@ -114,7 +114,7 @@ impl ListFormats {
         Self::with(a, this, "Intl.ListFormat.prototype.format", |_| ())?;
         let items = Self::strings(a, args.at(0))?;
         let text = Self::with(a, this, "format", |l| l.formatter.format_to_string(items.iter().map(String::as_str)))?;
-        Ok(a.string(&text).into())
+        Ok(a.built_name(&text)?.into())
     }
 
     pub(crate) fn format_to_parts<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

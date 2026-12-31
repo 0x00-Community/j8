@@ -780,6 +780,32 @@ impl HiddenSurrogates {
         Self::reveal(name).map_or(name.into(), |units| String::from_utf16_lossy(&units).into())
     }
 
+    /// The code units of the string whose name is `name`.
+    pub fn units(name: &str) -> alloc::vec::Vec<u16> {
+        Self::reveal(name).unwrap_or_else(|| name.encode_utf16().collect())
+    }
+
+    /// `map` over the text of a string, around its lone surrogates.
+    pub fn map(name: &str, map: impl Fn(&str) -> String) -> String {
+        if !Self::any(name) {
+            return map(name);
+        }
+        let mut out = String::with_capacity(name.len());
+        let mut run = String::new();
+        for c in char::decode_utf16(Self::units(name)) {
+            match c {
+                Ok(c) => run.push(c),
+                Err(e) => {
+                    out.push_str(&Self::name(&map(&run)));
+                    run.clear();
+                    out.push_str(&Self::hide(core::iter::once(e.unpaired_surrogate())));
+                }
+            }
+        }
+        out.push_str(&Self::name(&map(&run)));
+        out
+    }
+
     pub fn reveal(text: &str) -> Option<alloc::vec::Vec<u16>> {
         if !Self::any(text) {
             return None;

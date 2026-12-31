@@ -411,6 +411,16 @@ impl<'scope> Scope<'scope, '_> {
 
     #[cold]
     #[inline(never)]
+    /// As [`Scope::built`] for text put together from names, see [`crate::JsStr::name`]: halves of a surrogate pair that meet are one
+    /// character again.
+    pub fn built_name(&self, name: &str) -> Result<JsString<'scope>, Error> {
+        if name.len() > crate::JsStr::MAX_LENGTH {
+            self.fits(name.len() / 4)?;
+            self.fits(HiddenSurrogates::units(name).len())?;
+        }
+        Ok(self.name_string(name))
+    }
+
     pub fn string_too_long(&self) -> Error {
         self.throw(ErrorKind::Range, "Invalid string length")
     }

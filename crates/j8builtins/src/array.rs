@@ -483,21 +483,21 @@ impl Arrays {
         if o.is_array() && (len - 1.0) * sep.utf16_len() as f64 > j8framework::JsStr::MAX_LENGTH as f64 {
             return Err(a.string_too_long());
         }
-        if let Some(s) = Self::join_plain(a, o, len, &sep)? {
-            return Ok(a.built(&s)?.into());
+        if let Some(s) = Self::join_plain(a, o, len, sep.name())? {
+            return Ok(a.built_name(&s)?.into());
         }
         Self::unless_joining(a, o, |a| {
             let mut out = String::new();
             let mut k = 0.0;
             while k < len {
                 if k > 0.0 {
-                    out.push_str(&sep);
+                    out.push_str(sep.name());
                 }
                 let v = a.get_index(o.into(), k)?;
                 if !v.is_nullish() {
-                    out.push_str(&a.to_string(v)?);
+                    out.push_str(a.to_string(v)?.name());
                 }
-                a.fits(out.len() / 3)?;
+                a.fits(out.len() / 4)?;
                 k += 1.0;
             }
             Ok(out)
@@ -510,7 +510,7 @@ impl Arrays {
         }
         let joined = join(a);
         a.joining().leave();
-        Ok(a.built(&joined?)?.into())
+        Ok(a.built_name(&joined?)?.into())
     }
 
     fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: &str) -> Result<Option<String>, Error> {
@@ -536,7 +536,7 @@ impl Arrays {
                 ValueKind::Number(x) => Part::Number(x),
                 ValueKind::String(s) => {
                     texts += s.byte_len();
-                    Part::Text(j8framework::ScopeLocal::get(s))
+                    Part::Text(j8framework::ScopeLocal::get(s).name())
                 }
                 ValueKind::Bool(true) => Part::Text("true"),
                 ValueKind::Bool(false) => Part::Text("false"),
@@ -1349,17 +1349,18 @@ impl Arrays {
             .iter()
             .map(|v| match v.kind() {
                 ValueKind::Number(_) => next.next().map_or("", String::as_str),
-                ValueKind::String(s) => &**j8framework::ScopeLocal::get(s),
+                ValueKind::String(s) => j8framework::ScopeLocal::get(s).name(),
                 ValueKind::Bool(true) => "true",
                 ValueKind::Bool(false) => "false",
                 _ => "null",
             })
             .collect();
         let bytewise = keys.iter().all(|k| !k.chars().any(|c| c >= '\u{E000}'));
+        let units: Vec<Vec<u16>> = if bytewise { Vec::new() } else { keys.iter().map(|k| j8framework::HiddenSurrogates::units(k)).collect() };
         let mut order: Vec<u32> = (0..u32::try_from(keys.len()).ok()?).collect();
         let cmp = |&i: &u32, &j: &u32| {
-            let (x, y) = (keys[i as usize], keys[j as usize]);
-            if bytewise { x.cmp(y) } else { x.encode_utf16().cmp(y.encode_utf16()) }
+            let (i, j) = (i as usize, j as usize);
+            if bytewise { keys[i].cmp(keys[j]) } else { units[i].cmp(&units[j]) }
         };
         a.par().sort_by(&mut order, &cmp);
         Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect())
