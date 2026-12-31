@@ -480,6 +480,11 @@ impl<'a> Decls<'a> {
         }
     }
 
+    /// Whether the parameters have an expression, which could use one of them before it has its value.
+    pub fn computed(p: &FormalParameters<'_>) -> bool {
+        p.items.iter().any(|i| i.initializer.is_some() || Self::computes(&i.pattern)) || p.rest.as_ref().is_some_and(|r| Self::computes(&r.rest.argument))
+    }
+
     /// The context where an eval declares has a name at least.
     pub fn eval_vars(&mut self, name: &'a str, params: &FormalParameters<'_>) {
         self.add(Decl { name, key: EVAL_VARS_KEY | Self::key(params.span), kind: DeclKind::Var, ready: None });
@@ -510,14 +515,16 @@ impl<'a> Decls<'a> {
             d.add(Decl { name: THIS, key, kind: DeclKind::This, ready: None });
             d.add(Decl { name: NEW_TARGET, key: NEW_TARGET_KEY | (key & POSITION_MASK), kind: DeclKind::NewTarget, ready: None });
         }
+        let computed = params.is_some_and(Self::computed);
         for (i, p) in params.into_iter().flat_map(|p| p.items.iter()).enumerate() {
+            let ready = computed.then_some(p.span.end);
             match &p.pattern {
-                BindingPattern::BindingIdentifier(id) => d.add(Self::ident(id, DeclKind::Param(u16::try_from(i).unwrap_or(u16::MAX)))),
-                pat => d.pattern(pat, DeclKind::Var, None),
+                BindingPattern::BindingIdentifier(id) => d.add(Decl { ready, ..Self::ident(id, DeclKind::Param(u16::try_from(i).unwrap_or(u16::MAX))) }),
+                pat => d.pattern(pat, DeclKind::Var, ready),
             }
         }
         if let Some(r) = params.and_then(|p| p.rest.as_ref()) {
-            d.pattern(&r.rest.argument, DeclKind::Var, None);
+            d.pattern(&r.rest.argument, DeclKind::Var, computed.then_some(r.span.end));
         }
         let named = d.0.get(ARGUMENTS).is_some();
         d.body(params, stmts, sloppy, this.is_none());

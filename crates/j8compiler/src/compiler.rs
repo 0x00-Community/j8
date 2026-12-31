@@ -948,7 +948,9 @@ impl<'a> Compiler<'a, '_> {
                     _ => Binding::Reg(self.temp()),
                 }
             };
-            names.push(Bound { name: d.name, binding, constant: matches!(d.kind, DeclKind::Const), ready: d.ready, self_name: matches!(d.kind, DeclKind::SelfName) });
+            // A parameter that stays in its register is there from the start: `param_names` says when it can be used.
+            let ready = d.ready.filter(|_| !matches!((d.kind, binding), (DeclKind::Param(_), Binding::Reg(_))));
+            names.push(Bound { name: d.name, binding, constant: matches!(d.kind, DeclKind::Const), ready, self_name: matches!(d.kind, DeclKind::SelfName) });
         }
         let mut scope = None;
         let context = if slots > 0 {
@@ -977,7 +979,7 @@ impl<'a> Compiler<'a, '_> {
         self.levels.push(Level { func, names, context, scope, dynamic, mark, switch: false, cells: false, locals });
         for (d, &b) in decls.iter().zip(&bindings) {
             let skip = self.for_init_text.is_some_and(|t| !t.contains(d.name)) && matches!(b, Binding::Reg(_));
-            if d.ready.is_some() && !skip {
+            if d.ready.is_some() && !skip && !matches!((d.kind, b), (DeclKind::Param(_), Binding::Reg(_))) {
                 self.b().load_the_hole();
                 self.bind(b);
             }
@@ -1011,14 +1013,13 @@ impl<'a> Compiler<'a, '_> {
                     None
                 }
                 DeclKind::Arguments if self.used.contains(&d.key) => {
-                    let mapped = self.frame().simple_params && !self.frame().strict;
-                    self.b().create_arguments(mapped);
-                    self.bind(b);
+                    self.create_arguments(b);
                     None
                 }
                 DeclKind::Var | DeclKind::Let | DeclKind::Const | DeclKind::NewTarget | DeclKind::Arguments => None,
             };
             if let Some(r) = fixed
+                && d.ready.is_none()
                 && !matches!(b, Binding::Reg(own) if own == r)
             {
                 self.b().ldar(r);
@@ -1026,6 +1027,12 @@ impl<'a> Compiler<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    fn create_arguments(&mut self, b: Binding) {
+        let mapped = self.frame().simple_params && !self.frame().strict;
+        self.b().create_arguments(mapped);
+        self.bind(b);
     }
 
     /// The functions of a body whose parameters are not simple.
@@ -1131,16 +1138,18 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
+    /// Whether `name` is a parameter that has not got its value yet, where the parameters are compiled.
+    fn parameter_to_come(&mut self, name: &str) -> bool {
+        let f = self.frame();
+        f.prologue && f.param_names.iter().any(|&(n, index)| n == name && index >= f.param_dead_zone)
+    }
+
     pub fn load_at(&mut self, name: &'a str, pos: u32) {
-        if self.frame().prologue {
-            let current = self.frame().param_dead_zone;
-            let later = self.frame().param_names.iter().any(|&(n, index)| n == name && index >= current);
-            if later {
-                self.b().at(pos);
-                self.b().load_the_hole();
-                self.b().throw_reference_error_if_hole(name);
-                return;
-            }
+        if self.parameter_to_come(name) {
+            self.b().at(pos);
+            self.b().load_the_hole();
+            self.b().throw_reference_error_if_hole(name);
+            return;
         }
         let r = self.resolve(name);
         if matches!(r.place, Place::Global(_) | Place::Lookup(_)) || r.needs_check(pos) {
@@ -1180,7 +1189,7 @@ impl<'a> Compiler<'a, '_> {
             return;
         }
         let r = self.resolve(name);
-        let check = !init && r.needs_check(pos);
+        let check = !init && (r.needs_check(pos) || self.parameter_to_come(name));
         if check || (r.constant && !init) {
             let value = self.temp();
             self.b().star(value);
@@ -1506,6 +1515,7 @@ impl<'a> Compiler<'a, '_> {
                 self.frame().eval_parameter_scope = Some(index);
             }
         }
+        let computed = Decls::computed(params);
         for (i, p) in (0u16..).zip(&params.items) {
             let reg = Register::parameter(i32::from(i) + 1);
             self.frame().param_dead_zone = i;
@@ -1523,7 +1533,7 @@ impl<'a> Compiler<'a, '_> {
             match &p.pattern {
                 BindingPattern::BindingIdentifier(id) => {
                     let name = id.name.as_str();
-                    if p.initializer.is_some() && !matches!(self.lookup(name).0, Place::Reg(r) if r == reg) {
+                    if computed && !matches!(self.lookup(name).0, Place::Reg(r) if r == reg) {
                         self.b().ldar(reg);
                         self.store(name, true);
                     }

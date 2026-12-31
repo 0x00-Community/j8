@@ -412,3 +412,38 @@ fn a_function_of_the_body_sees_what_an_eval_declares() {
     ];
     check(cases.into_iter());
 }
+
+/// A parameter has no value before its turn comes, whether it is read, written or asked for its type, in a closure too.
+#[test]
+fn a_parameter_is_not_there_before_its_turn() {
+    let wrong = [
+        "(function(a = a) {})()",
+        "(function(a = (a = 3)) {})()",
+        "(function(a = typeof a) {})()",
+        "(function(a = b, b) {})()",
+        "(function(a = (b = 1), b) {})()",
+        "(function({ a = a } = {}) {})()",
+        "(function({ a = (a = 3) } = {}) {})()",
+        "(function({ a = typeof b, b } = {}) {})()",
+        "(function([b] = [typeof b]) {})()",
+        "(function(a = (() => b)(), b) { return () => b })()",
+        "(function(a = (() => { b = 1 })(), b) { return () => b })()",
+        "(function(a = eval('b'), b) {})()",
+        "(function(a = (() => r)(), ...r) {})()",
+        "(function(a = r, ...[r]) {})()",
+        "((a = b, { b }) => {})(undefined, {})",
+        "(function*(a = b, b) {})()",
+    ];
+    check(wrong.map(|code| (code, "ReferenceError")).into_iter());
+    let right = [
+        ("return (function(a, b = a, c = () => a + b) { return c() })(1)", "2"),
+        ("return (function(a, { b, c = b } = { b: a }, ...[d = c]) { return (() => [a, b, c, d].join())() })(1)", "1,1,1,1"),
+        ("return (function(a = 1, b) { b = 5; return (() => a + b)() })()", "6"),
+        ("return (function(a, b = () => a) { a = 7; return b() })(1)", "7"),
+        ("return (function(a, b = () => { a = 9 }) { b(); return a })(1)", "9"),
+        ("return (function(a, b = 2) { return [a, (() => b)(), arguments.length].join() })(1)", "1,2,1"),
+        ("return [...(function*(a, b = a) { yield () => a; yield b })(4)].map((v) => typeof v === 'function' ? v() : v).join()", "4,4"),
+        ("return (function(a, b = 1) { function a() {} return typeof a + (() => b)() })(1)", "function1"),
+    ];
+    check(right.into_iter());
+}
