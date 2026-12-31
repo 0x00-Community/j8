@@ -130,3 +130,29 @@ fn a_realm_without_web_assembly_throws() {
         });
     });
 }
+
+const THROWING: &str = r#"(module
+    (import "host" "f" (func $f (param i32)))
+    (tag $t (export "t") (param i32))
+    (global $cleaned (export "cleaned") (mut i32) (i32.const 0))
+    (func (export "clean") (param i32) try (call $f (local.get 0)) catch_all (global.set $cleaned (i32.add (global.get $cleaned) (i32.const 1))) rethrow 0 end)
+    (func (export "take") (param i32) (result i32) try (result i32) (call $f (local.get 0)) i32.const -1 catch $t end))"#;
+
+#[test]
+fn exceptions_of_the_first_proposal_pass_between_script_and_module() {
+    let buf = wast::parser::ParseBuffer::new(THROWING).expect("tokens");
+    let bytes = wast::parser::parse::<wast::Wat<'_>>(&buf).unwrap_or_else(|e| panic!("{e}")).encode().expect("a module");
+    let script = format!(
+        "const thrown = new Error('own');
+        const {{ t, cleaned, clean, take }} = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes:?})), {{ host: {{ f(how) {{
+            if (how === 1) throw thrown;
+            if (how === 2) throw new WebAssembly.Exception(t, [42], {{ traceStack: true }});
+        }} }} }}).exports;
+        const of = (f) => {{ try {{ return f() }} catch (e) {{ return e }} }};
+        clean(0);
+        const traced = of(() => clean(2)), plain = new WebAssembly.Exception(t, [1]);
+        JSON.stringify([of(() => clean(1)) === thrown, traced.is(t), traced.getArg(t, 0), cleaned.value, take(0), take(2), of(() => take(1)) === thrown,
+            /^Error\\n    at f /.test(traced.stack), plain.stack === undefined, Object.hasOwn(plain, 'stack')])"
+    );
+    with_js(false, &WebAssembly::from(Builtins), |js| assert_eq!(text(js, &script), "[true,true,42,2,-1,42,true,true,true,false]"));
+}
