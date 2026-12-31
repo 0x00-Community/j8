@@ -172,6 +172,11 @@ name = "jit_lazy"
 path = "tests/jit_lazy.rs"
 
 [[test]]
+name = "declarations"
+path = "tests/declarations.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_stack"
 path = "tests/jit_stack.rs"
 

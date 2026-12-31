@@ -6,6 +6,7 @@ mod eval;
 mod expr;
 mod names;
 mod nesting;
+mod redeclare;
 mod scope;
 mod wasm;
 

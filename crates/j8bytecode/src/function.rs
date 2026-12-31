@@ -58,6 +58,10 @@ pub struct ContextVariable {
 pub enum EvalDeclaration {
     Var = 1,
     Function = 2,
+    /// The `var` that a function of a block is as well (Annex B.3.3), unless the name is taken
+    Hoisted = 3,
+    /// As that, of a script
+    HoistedGlobal = 4,
 }
 
 impl TryFrom<i32> for EvalDeclaration {
@@ -67,6 +71,8 @@ impl TryFrom<i32> for EvalDeclaration {
         match v {
             1 => Ok(EvalDeclaration::Var),
             2 => Ok(EvalDeclaration::Function),
+            3 => Ok(EvalDeclaration::Hoisted),
+            4 => Ok(EvalDeclaration::HoistedGlobal),
             v => Err(v),
         }
     }
