@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use j8bytecode::{ContextVariable, ScopeType, VariableMode, VariableRole};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern,
@@ -58,6 +59,23 @@ impl Decl<'_> {
     /// Whether only a function of a block makes it a `var`.
     pub fn hoisted(&self) -> bool {
         self.key & !POSITION_MASK == ANNEXB_KEY
+    }
+
+    /// What it is in the context of a scope.
+    pub fn variable(&self, scope_type: ScopeType) -> ContextVariable {
+        let mode = match self.kind {
+            DeclKind::Let => VariableMode::Let,
+            // That of a block is in the way of a `var` of an eval.
+            DeclKind::Function(..) if scope_type == ScopeType::BlockScope => VariableMode::Let,
+            DeclKind::Const | DeclKind::SelfName => VariableMode::Const,
+            _ => VariableMode::Var,
+        };
+        let role = match self.parameter() {
+            Some(i) => VariableRole::Parameter(i),
+            None if matches!(self.kind, DeclKind::SelfName) => VariableRole::FunctionName,
+            None => VariableRole::Local,
+        };
+        ContextVariable { name: self.name.into(), mode, role }
     }
 
     pub fn parameter(&self) -> Option<u16> {
@@ -447,6 +465,35 @@ impl<'a> Decls<'a> {
         d
     }
 
+    /// Whether the parameters are names and nothing else.
+    pub fn simple(p: &FormalParameters<'_>) -> bool {
+        p.rest.is_none() && p.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)))
+    }
+
+    /// Whether a pattern of the parameters has an expression in it.
+    fn computes(p: &BindingPattern<'_>) -> bool {
+        match p {
+            BindingPattern::BindingIdentifier(_) => false,
+            BindingPattern::ObjectPattern(o) => o.properties.iter().any(|b| b.computed || Self::computes(&b.value)),
+            BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().any(Self::computes) || a.rest.as_ref().is_some_and(|r| Self::computes(&r.argument)),
+            BindingPattern::AssignmentPattern(_) => true,
+        }
+    }
+
+    /// The context where an eval declares has a name at least.
+    pub fn eval_vars(&mut self, name: &'a str, params: &FormalParameters<'_>) {
+        self.add(Decl { name, key: EVAL_VARS_KEY | Self::key(params.span), kind: DeclKind::Var, ready: None });
+    }
+
+    /// What a function declares outside its parameters.
+    pub fn body(&mut self, params: Option<&'a FormalParameters<'a>>, stmts: &'a [Statement<'a>], sloppy: bool, arrow: bool) {
+        self.vars(stmts);
+        self.lexical(stmts);
+        if sloppy {
+            self.annexb_vars(stmts, params, arrow);
+        }
+    }
+
     pub fn function(
         this: Option<Key>,
         self_name: Option<&'a BindingIdentifier<'a>>,
@@ -457,7 +504,7 @@ impl<'a> Decls<'a> {
     ) -> Self {
         let mut d = Self::default();
         if let (Some(name), Some(p)) = (eval_vars, params) {
-            d.add(Decl { name, key: EVAL_VARS_KEY | Self::key(p.span), kind: DeclKind::Var, ready: None });
+            d.eval_vars(name, p);
         }
         if let Some(key) = this {
             d.add(Decl { name: THIS, key, kind: DeclKind::This, ready: None });
@@ -473,11 +520,7 @@ impl<'a> Decls<'a> {
             d.pattern(&r.rest.argument, DeclKind::Var, None);
         }
         let named = d.0.get(ARGUMENTS).is_some();
-        d.vars(stmts);
-        d.lexical(stmts);
-        if sloppy {
-            d.annexb_vars(stmts, params, this.is_none());
-        }
+        d.body(params, stmts, sloppy, this.is_none());
         if let Some(key) = this {
             let arguments = Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None };
             match d.0.get_mut(ARGUMENTS) {
@@ -539,6 +582,12 @@ struct Level<'a> {
     this: Option<Key>,
     /// every name is in `captured` and `used`; the levels around it are then marked too
     captured: bool,
+    /// While its parameters are walked, what the body declares
+    body: Decls<'a>,
+    /// The keys from here on are those of its parameters, not its own name
+    parameters: Key,
+    /// The parameters may see a name that the body declares
+    split: bool,
 }
 
 pub(crate) struct Resolver<'a> {
@@ -552,6 +601,8 @@ pub(crate) struct Resolver<'a> {
     eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
     pub eval_fns: HashSet<u32>,
     pub eval_this: HashSet<Key>,
+    /// The functions whose body has a scope of its own, inside that of the parameters
+    pub split: HashSet<u32>,
     pub suspends: HashMap<u32, u32>,
     pub suspend_count: u32,
     async_generator: bool,
@@ -578,6 +629,7 @@ impl<'a> Resolver<'a> {
             eval_scopes,
             eval_fns: HashSet::new(),
             eval_this: HashSet::new(),
+            split: HashSet::new(),
             suspends: HashMap::new(),
             suspend_count: 0,
             async_generator: false,
@@ -621,12 +673,16 @@ impl<'a> Resolver<'a> {
     fn level(&mut self, func: u32, names: Names<'a, (&'a str, Key)>) {
         let own = names.get(THIS).map(|&(_, key)| key);
         let this = own.or_else(|| self.levels.last().and_then(|l| l.this));
-        self.levels.push(Level { func, names, this, captured: false });
+        self.levels.push(Level { func, names, this, captured: false, body: Decls::default(), parameters: 0, split: false });
     }
 
     fn reference(&mut self, name: &str) {
         let mut dynamic = false;
-        for l in self.levels.iter().rev() {
+        for l in self.levels.iter_mut().rev() {
+            // What a parameter starts as is read before the body has a variable with that name, by a closure also after
+            let closure = l.func != self.func;
+            let parameter = l.names.get(name).is_some_and(|&(_, key)| (l.parameters..=POSITION_MASK).contains(&key));
+            l.split |= (closure || !parameter) && l.body.0.get(name).is_some();
             if let Some(&(_, key)) = l.names.get(name) {
                 if dynamic || l.func != self.func {
                     self.captured.insert(key);
@@ -650,6 +706,9 @@ impl<'a> Resolver<'a> {
         if let Some(key) = self.levels.last().and_then(|l| l.this) {
             self.eval_this.insert(key);
         }
+        for l in &mut self.levels {
+            l.split |= !l.body.0.is_empty();
+        }
         self.capture_all();
     }
 
@@ -672,8 +731,46 @@ impl<'a> Resolver<'a> {
         outer
     }
 
+    /// The scope of a function and, when the parameters could tell the difference, that of its body in it.
+    fn parameters(&mut self, this: Option<Key>, self_name: Option<&'a BindingIdentifier<'a>>, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>], eval: bool) -> (u32, Decls<'a>) {
+        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, params));
+        let declare = |stmts: &'a [Statement<'a>], sloppy: bool| Decls::function(this, self_name, Some(params), stmts, sloppy, vars);
+        let mut d = declare(if Decls::simple(params) { stmts } else { &[] }, !self.strict);
+        let outer = self.enter_function(&d);
+        if !Decls::simple(params) {
+            let mut body = Decls::default();
+            // An eval in the body may declare what a parameter is called
+            let dynamic =
+                vars.filter(|_| params.items.iter().any(|p| p.initializer.is_some() || Decls::computes(&p.pattern)) || params.rest.as_ref().is_some_and(|r| Decls::computes(&r.rest.argument)));
+            if let Some(vars) = dynamic {
+                body.eval_vars(vars, params);
+            }
+            body.body(Some(params), stmts, !self.strict, this.is_none());
+            let level = self.levels.last_mut().expect("the function's level");
+            (level.body, level.parameters, level.split) = (body, Decls::key(params.span), dynamic.is_some());
+        }
+        self.params(params);
+        let level = self.levels.last_mut().expect("the function's level");
+        let body = core::mem::take(&mut level.body);
+        if level.split {
+            self.split.insert(params.span.start);
+            for b in body.0.iter().filter(|b| matches!(b.kind, DeclKind::Var)) {
+                // It starts as what the parameter is
+                self.used.extend(level.names.get(b.name).map(|&(_, key)| key));
+            }
+            self.push(&body);
+        } else if !body.0.is_empty() {
+            d = declare(stmts, !self.strict);
+            level.names = d.0.iter().map(|d| (d.name, d.key)).collect();
+        }
+        if eval {
+            self.capture_all();
+        }
+        (outer, d)
+    }
+
     fn leave_function(&mut self, outer: u32) {
-        self.levels.pop();
+        while self.levels.pop_if(|l| l.func == self.func).is_some() {}
         self.func = outer;
     }
 
@@ -685,19 +782,12 @@ impl<'a> Resolver<'a> {
         if eval {
             self.eval_fns.insert(f.params.span.start);
         }
-        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &f.params));
-        let d = Decls::function(Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, Some(&f.params), &body.statements, !self.strict, vars);
-        let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(f.generator, f.r#async);
-        if eval {
-            self.capture_all();
-        }
-        self.params(&f.params);
+        let (outer, d) = self.parameters(Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, &f.params, &body.statements, eval);
         self.statements(&body.statements);
         self.leave_suspends(&f.params, f.generator || f.r#async, suspends);
-        let simple = f.params.rest.is_none() && f.params.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)));
         let args_key = ARGUMENTS_KEY | (Decls::this_key(f.span) & POSITION_MASK);
-        if !self.strict && simple && self.used.contains(&args_key) {
+        if !self.strict && Decls::simple(&f.params) && self.used.contains(&args_key) {
             for d in d.0.iter().filter(|d| d.parameter().is_some()) {
                 self.captured.insert(d.key);
             }
@@ -719,14 +809,8 @@ impl<'a> Resolver<'a> {
         if eval {
             self.eval_fns.insert(a.params.span.start);
         }
-        let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &a.params));
-        let d = Decls::function(None, None, Some(&a.params), stmts, !self.strict, vars);
-        let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(false, a.r#async);
-        if eval {
-            self.capture_all();
-        }
-        self.params(&a.params);
+        let (outer, _) = self.parameters(None, None, &a.params, stmts, eval);
         match &a.body {
             ArrowFunctionBody::FunctionBody(_) => self.statements(stmts),
             e => {

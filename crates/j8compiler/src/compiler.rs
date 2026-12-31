@@ -234,6 +234,8 @@ struct Frame<'a> {
     hoists: Vec<(&'a str, Register)>,
     var_level: Option<usize>,
     eval: bool,
+    /// An eval in it declares its `var`s there
+    dynamic: bool,
     prologue: bool,
     eval_parameter_scope: Option<usize>,
     simple_params: bool,
@@ -279,6 +281,7 @@ pub struct Compiler<'a, 's> {
     levels: Vec<Level<'a>>,
     pub chains: Vec<Label>,
     eval_fns: HashSet<u32>,
+    split: HashSet<u32>,
     eval_this: HashSet<Key>,
     suspends: std::collections::HashMap<u32, u32>,
     completion_assign: HashSet<u32>,
@@ -500,7 +503,8 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
-        let Resolver { captured, used, eval_fns, eval_this, suspends, .. } = Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
+        let Resolver { captured, used, eval_fns, eval_this, split, suspends, .. } =
+            Resolver::script(&program.body, Decls::this_key(program.span), &allocator, local.as_ref(), strict, eval_scopes, None);
         let mut c = Compiler {
             src,
             alloc: &allocator,
@@ -513,6 +517,7 @@ impl Compiler<'_, '_> {
             chains: Vec::new(),
             eval_fns,
             eval_this,
+            split,
             suspends,
             completion_assign: HashSet::new(),
             completion_reset: HashSet::new(),
@@ -672,7 +677,7 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Compiler::module_layout(src, program)?;
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let Resolver { captured, used, eval_fns, eval_this, suspends, suspend_count, .. } =
+        let Resolver { captured, used, eval_fns, eval_this, split, suspends, suspend_count, .. } =
             Resolver::script(&program.body, Decls::this_key(program.span), &allocator, None, true, eval_scopes, Some(&[order]));
         let mut c = Compiler {
             src,
@@ -686,6 +691,7 @@ impl Compiler<'_, '_> {
             chains: Vec::new(),
             eval_fns,
             eval_this,
+            split,
             suspends,
             completion_assign: HashSet::new(),
             completion_reset: HashSet::new(),
@@ -922,6 +928,7 @@ impl<'a> Compiler<'a, '_> {
     fn enter(&mut self, decls: &Decls<'a>, scope_type: ScopeType) -> Result<(), Error> {
         let func = self.frames.len() - 1;
         let mark = self.b().mark();
+        let dynamic = scope_type == ScopeType::FunctionScope && self.frame().dynamic;
         let mut slots = 0u32;
         let mut names = Names::default();
         let mut variables = Vec::new();
@@ -931,19 +938,7 @@ impl<'a> Compiler<'a, '_> {
             }
             let binding = if self.captured.contains(&d.key) {
                 slots += 1;
-                let mode = match d.kind {
-                    DeclKind::Let => VariableMode::Let,
-                    // That of a block is in the way of a `var` of an eval
-                    DeclKind::Function(..) if scope_type == ScopeType::BlockScope => VariableMode::Let,
-                    DeclKind::Const | DeclKind::SelfName => VariableMode::Const,
-                    _ => VariableMode::Var,
-                };
-                let role = match d.parameter() {
-                    Some(i) => VariableRole::Parameter(i),
-                    None if matches!(d.kind, DeclKind::SelfName) => VariableRole::FunctionName,
-                    None => VariableRole::Local,
-                };
-                variables.push(ContextVariable { name: d.name.into(), mode, role });
+                variables.push(d.variable(scope_type));
                 Binding::Context(Context::MIN_SLOTS + slots - 1)
             } else {
                 match d.kind {
@@ -957,12 +952,14 @@ impl<'a> Compiler<'a, '_> {
         }
         let mut scope = None;
         let context = if slots > 0 {
-            let info = ScopeInfo { scope_type: Some(scope_type), variables, has_extension: false };
+            let info = ScopeInfo { scope_type: Some(scope_type), variables, has_extension: dynamic };
             let k = self.constant(Constant::Scope(info.clone()));
             scope = Some(k);
             match scope_type {
                 ScopeType::FunctionScope => {
-                    self.frame().scope = Some(info);
+                    if self.levels.last().is_none_or(|l| l.func != func) {
+                        self.frame().scope = Some(info);
+                    }
                     self.b().create_function_context(k, slots);
                 }
                 _ => self.b().create_block_context(k),
@@ -977,7 +974,7 @@ impl<'a> Compiler<'a, '_> {
         let bindings: Vec<Binding> = names.iter().map(|n| n.binding).collect();
         let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.used.contains(&d.key)).collect();
         let locals = self.open_locals(&decls, &bindings);
-        self.levels.push(Level { func, names, context, scope, dynamic: false, mark, switch: false, cells: false, locals });
+        self.levels.push(Level { func, names, context, scope, dynamic, mark, switch: false, cells: false, locals });
         for (d, &b) in decls.iter().zip(&bindings) {
             let skip = self.for_init_text.is_some_and(|t| !t.contains(d.name)) && matches!(b, Binding::Reg(_));
             if d.ready.is_some() && !skip {
@@ -1240,7 +1237,7 @@ impl<'a> Compiler<'a, '_> {
         let length = u16::try_from(params.map_or(0, |p| p.items.iter().take_while(|i| i.initializer.is_none()).count())).unwrap_or(u16::MAX);
         let strict = flavor.strict || self.class_depth > 0 || self.frames.last().is_some_and(|f| f.strict);
         let default_constructor = matches!(body, Body::DefaultConstructor { .. });
-        let simple_params = params.is_some_and(|p| p.rest.is_none() && p.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_))));
+        let simple_params = params.is_some_and(Decls::simple);
         let next_home = self.next_home.take();
         let source = self.next_source.take();
         let home = if flavor.kind == Kind::Arrow { self.frames.last().and_then(|f| f.home) } else { next_home };
@@ -1277,6 +1274,7 @@ impl<'a> Compiler<'a, '_> {
             hoists: Vec::new(),
             var_level: None,
             eval: false,
+            dynamic: params.is_some_and(|p| !strict && self.eval_fns.contains(&p.span.start)),
             prologue: false,
             eval_parameter_scope: None,
             simple_params,
@@ -1298,10 +1296,11 @@ impl<'a> Compiler<'a, '_> {
             Body::Statements(s) => s,
             _ => &[],
         };
-        let sloppy_eval = params.is_some_and(|p| !strict && self.eval_fns.contains(&p.span.start));
         // An arrow may declare nothing, and yet needs a context for the `var`s of an eval
-        let vars = params.filter(|_| sloppy_eval && this.is_none()).map(|p| Hidden::eval_vars(self.alloc, p));
-        let mut decls = Decls::function(this, self_name, params, stmts, !strict, vars);
+        let vars = params.filter(|_| self.frame().dynamic && this.is_none()).map(|p| Hidden::eval_vars(self.alloc, p));
+        let split = params.is_some_and(|p| self.split.contains(&p.span.start));
+        let depth = self.levels.len();
+        let mut decls = Decls::function(this, self_name, params, if split { &[] } else { stmts }, !strict, vars);
         if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.used.contains(&d.key)) {
             for d in &decls.0 {
                 if d.parameter().is_some() {
@@ -1354,12 +1353,6 @@ impl<'a> Compiler<'a, '_> {
             self.b().ldar(Register::function_closure());
             self.store(Hidden::THIS_FUNCTION, true);
         }
-        if sloppy_eval && let Some(l) = self.levels.last_mut() {
-            l.dynamic = true;
-            if let Some(s) = self.frames.last_mut().and_then(|f| f.scope.as_mut()) {
-                s.has_extension = true;
-            }
-        }
         if !strict {
             self.frame().var_level = Some(self.levels.len() - 1);
             self.frame().annexb = Decls::annexb_functions(stmts, params, this.is_none()).iter().map(|f| f.span.start).collect();
@@ -1381,7 +1374,7 @@ impl<'a> Compiler<'a, '_> {
             && !async_function
         {
             self.frame().prologue = true;
-            self.prologue(p)?;
+            self.prologue(p, stmts)?;
             self.frame().prologue = false;
         }
         if flavor.generator && !flavor.asynchronous {
@@ -1428,7 +1421,7 @@ impl<'a> Compiler<'a, '_> {
                 |c| {
                     if let Some(p) = params {
                         c.frame().prologue = true;
-                        c.prologue(p)?;
+                        c.prologue(p, stmts)?;
                         c.frame().prologue = false;
                     }
                     c.function_body(body)
@@ -1441,7 +1434,7 @@ impl<'a> Compiler<'a, '_> {
         } else {
             self.function_body(body)?;
         }
-        self.levels.pop();
+        self.levels.truncate(depth);
         let f = self.frames.pop().expect("the function's frame");
         let at = f.index;
         self.module[at] = SharedFunction { source: source.map(|s| s.start..s.end), ..f.finish() };
@@ -1487,7 +1480,7 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    fn prologue(&mut self, params: &'a FormalParameters<'a>) -> Result<(), Error> {
+    fn prologue(&mut self, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>]) -> Result<(), Error> {
         if !self.frame().simple_params {
             let names: Vec<(&'a str, u16)> = params
                 .items
@@ -1499,7 +1492,7 @@ impl<'a> Compiler<'a, '_> {
                 })
                 .collect();
             self.frame().param_names = names;
-            if !self.strict_here() && self.eval_fns.contains(&params.span.start) {
+            if self.frame().dynamic {
                 // Sloppy eval in a default initializer declares vars outside the parameter bindings.
                 let this = (self.frame().flavor.kind != Kind::Arrow).then_some(0);
                 let variables = Decls::function(this, None, Some(params), &[], false, None)
@@ -1547,7 +1540,42 @@ impl<'a> Compiler<'a, '_> {
             self.release(t);
         }
         self.frame().eval_parameter_scope = None;
+        if self.split.contains(&params.span.start) {
+            self.body_scope(params, stmts)?;
+        }
         self.body_functions()
+    }
+
+    /// The scope of a body that the parameters must not see into. A `var` starts as the parameter with its name.
+    fn body_scope(&mut self, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>]) -> Result<(), Error> {
+        let (sloppy, arrow) = (!self.strict_here(), self.frame().flavor.kind == Kind::Arrow);
+        let level = self.levels.len();
+        let mut decls = Decls::default();
+        if self.frame().dynamic {
+            decls.eval_vars(Hidden::eval_vars(self.alloc, params), params);
+        }
+        decls.body(Some(params), stmts, sloppy, arrow);
+        let mut starts = Vec::new();
+        for d in decls.0.iter().filter(|d| matches!(d.kind, DeclKind::Var)) {
+            if self.levels[level - 1].names.get(d.name).is_some_and(|n| !n.self_name) {
+                let v = self.temp();
+                self.load(d.name);
+                self.b().star(v);
+                starts.push((d.name, v));
+            }
+        }
+        self.enter(&decls, ScopeType::FunctionScope)?;
+        for d in decls.0.iter().filter(|d| matches!(d.kind, DeclKind::Var)) {
+            if let Some(&(name, v)) = starts.iter().find(|s| s.0 == d.name) {
+                self.b().ldar(v);
+                self.store(name, true);
+            } else if let Place::Reg(r) = self.lookup(d.name).0 {
+                self.b().load_undefined();
+                self.b().star(r);
+            }
+        }
+        self.frame().var_level = sloppy.then_some(level);
+        Ok(())
     }
 
     pub fn bind_pattern(&mut self, p: &'a BindingPattern<'a>, value: Register, init: bool) -> Result<(), Error> {
@@ -2857,6 +2885,7 @@ impl<'a> Compiler<'a, '_> {
             hoists: Vec::new(),
             var_level: None,
             eval: false,
+            dynamic: false,
             prologue: false,
             eval_parameter_scope: None,
             simple_params: false,
@@ -2996,6 +3025,7 @@ impl<'a> Compiler<'a, '_> {
             hoists: Vec::new(),
             var_level: None,
             eval: eval && direct,
+            dynamic: false,
             prologue: false,
             eval_parameter_scope: None,
             simple_params: false,

@@ -1494,8 +1494,7 @@ impl Executor<'_> {
         let mut e = env;
         while let Some(c) = e {
             if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
+                if s.slot(name).is_some_and(|(_, n)| n.lexical) {
                     return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
                 }
                 if s.kind == ContextKind::Function && c.extension.is_some() {
@@ -1524,32 +1523,27 @@ impl Executor<'_> {
         }
     }
 
+    /// Nothing is in its way: [`Self::check_eval`] was asked.
     fn declare_eval<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, value: Option<Value<'scope>>) -> Result<(), Error> {
         let mut e = env;
         while let Some(c) = e {
-            if let Some(s) = c.shape.map(|s| self.context_shape(s)) {
-                let body_started = |i: usize| s.kind != ContextKind::Function || !matches!(c.load(i).kind(), ValueKind::Uninit);
-                if s.slot(name).is_some_and(|(i, n)| n.lexical && body_started(i)) {
-                    return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-                }
-                if s.kind == ContextKind::Function && c.extension.is_some() {
-                    if let Some((i, n)) = s.slot(name)
-                        && !(n.lexical || n.function_name)
-                    {
-                        if let Some(v) = value {
-                            Env::set(c, a.mc, i, v);
-                        }
-                        return Ok(());
+            if let Some(s) = c.shape.map(|s| self.context_shape(s))
+                && s.kind == ContextKind::Function
+                && c.extension.is_some()
+            {
+                if let Some((i, n)) = s.slot(name)
+                    && !(n.lexical || n.function_name)
+                {
+                    if let Some(v) = value {
+                        Env::set(c, a.mc, i, v);
                     }
-                    break;
+                    return Ok(());
                 }
+                break;
             }
             e = c.parent;
         }
         let target = self.var_scope(a, env);
-        if ScopeLocal::ptr_eq(target, a.context.global) && self.script_slot(a, name).is_some() {
-            return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
-        }
         let existing = target.borrow().get_own(a.mc, name);
         match (existing, value) {
             (Some(_), None) => {}

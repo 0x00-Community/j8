@@ -299,3 +299,116 @@ fn a_function_of_a_block_stays_in_when_the_name_is_taken_around_it() {
     check(arguments.into_iter());
     check([("{ function f() { return 1 } { function f() { return 2 } } } return f()", "1"), ("{ function f() { return 1 } } { function f() { return 2 } } return f()", "2")].into_iter());
 }
+
+/// Whether it can be declared or not, what comes after a function of a block goes on, and an error after it is that error.
+#[test]
+fn a_function_of_a_block_that_cannot_be_declared_leaves_no_error_behind() {
+    let after = "try { null.x } catch (e) { r.push(e.name) } try { r.push(1) } finally { r.push(2) } r.join()";
+    let scripts = [
+        ("let taken = 1; var r = []; 'ready'".to_owned(), "ready"),
+        // One script after the other: the name is taken, then free
+        (format!("r = []; {{ function taken() {{}} }} r.push(typeof taken); {after}"), "number,TypeError,1,2"),
+        (format!("r = []; {{ function free() {{}} }} r.push(typeof free); {after}"), "function,TypeError,1,2"),
+        // The same in an eval
+        (format!("(() => {{ let own = 1, r = []; return eval(\"{{ function own() {{}} }} r.push(typeof own); {after}\") }})()"), "number,TypeError,1,2"),
+        (format!("(() => {{ let r = []; return eval(\"{{ function own() {{}} }} r.push(typeof own); {after}\") }})()"), "function,TypeError,1,2"),
+        // One that has to be declared still throws
+        ("try { (0, eval)('var taken') } catch (e) { e.name + (() => { try { return 3 } finally {} })() }".to_owned(), "SyntaxError3"),
+    ];
+    let platform = DefaultPlatform::default();
+    for jit in [false, true] {
+        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let executor = if jit { Executor::default().with_tier(j8jit::Jit::from(0)) } else { Executor::default() };
+        let cx = isolate.create_context(&Builtins);
+        for (text, want) in &scripts {
+            let g = executor.eval(&mut isolate, &cx, &Source { text, file: "script.js" }).expect("it runs");
+            let got = isolate.enter(&cx, &executor, |a| {
+                let v = a.local(&g);
+                String::from(&**a.to_string(v).expect("a string"))
+            });
+            assert_eq!(got, *want, "jit {jit}: {text}");
+        }
+    }
+}
+
+/// What a body declares with `let` is there from the start of it, also when it has no value yet, but not for an eval in the parameters.
+#[test]
+fn an_eval_cannot_declare_what_the_body_declares_further_down() {
+    let eval = |code: &str, rest: &str| format!("let r = []; try {{ r.push(eval({code:?})) }} catch (e) {{ r.push(e.name) }} {rest}; r.push(typeof a); return r.join()");
+    let cases = [
+        (eval("var a = 1", "let a = 2"), "SyntaxError,number"),
+        (eval("function a() {}", "const a = 2"), "SyntaxError,number"),
+        (eval("var a", "class a {}"), "SyntaxError,function"),
+        (eval("eval('var a')", "let a = 2"), "SyntaxError,number"),
+        (eval("{ function a() {} } 7", "let a = 2"), "7,number"),
+        (eval("(() => eval('var a = 1; a'))()", "let a = 2"), "1,number"),
+        (eval("var a = 1; a", ""), "1,number"),
+        ("return (function(p = eval('var x = 1; x')) { let x = 2; return p + x })()".to_owned(), "3"),
+        ("return (function(p = eval('eval(\"var x = 1; x\")')) { let x = 2; return p + x })()".to_owned(), "3"),
+        ("return (function(p = eval('{ function x() { return 1 } } x()')) { const x = 2; return p + x })()".to_owned(), "3"),
+        ("return (([] = eval('var x = 1; [x]')) => { let x = 2; return x })()".to_owned(), "2"),
+    ];
+    check(cases.iter().map(|(body, want)| (body.as_str(), *want)));
+}
+
+/// What a parameter starts as is outside the body: the names the body declares are not there, nor what it gives them.
+#[test]
+fn the_expressions_of_parameters_do_not_see_into_the_body() {
+    let forms = |params: &str, body: &str, want: &'static str| {
+        let own = body.replace("return", "yield");
+        [
+            (format!("let x = 1; return (function({params}) {{ {body} }})()"), want),
+            (format!("let x = 1; return (({params}) => {{ {body} }})()"), want),
+            (format!("let x = 1; return ({{ m({params}) {{ {body} }} }}).m()"), want),
+            (format!("let x = 1; return (function*({params}) {{ {own} }})().next().value"), want),
+        ]
+    };
+    let cases = [
+        forms("q = x", "let x = 2; return q + x", "3"),
+        forms("q = () => x", "let x = 2; return q() + x", "3"),
+        forms("q = () => x", "var x = 2; return q() + x", "3"),
+        forms("q = () => x", "function x() {} return q() + typeof x", "1function"),
+        forms("{ p = () => x } = {}", "class x {} return p() + typeof x", "1function"),
+        forms("q = () => { x = 7 }", "var x = 2; q(); return x", "2"),
+        forms("q = () => { x = 7; return x }", "return q() + x", "14"),
+        forms("q = eval('() => x')", "let x = 2; return q() + x", "3"),
+        // Those of the body: a `var` starts as the parameter, and is another variable from then on
+        forms("a = 1, q = () => a", "var a; return [a, q()].join()", "1,1"),
+        forms("a = 1, q = () => a", "var a = 2; return [a, q()].join()", "2,1"),
+        forms("a = 1, q = () => { a = 5 }", "var a; q(); return a", "1"),
+        forms("a = 1, q = () => a", "function a() {} return typeof a + q()", "function1"),
+        forms("a = 1, q = () => a", "eval('var a = 2'); return [a, q()].join()", "2,1"),
+        forms("a, q = () => typeof z", "eval('var z = 2'); return q() + z", "undefined2"),
+        // The body gives the parameter itself something else
+        forms("a = 1, q = () => a", "a = 2; return [a, q()].join()", "2,2"),
+        forms("a = 1, q = () => { a = 5 }", "q(); return a", "5"),
+        forms("a = 1, b = a", "var a = 3; return [a, b].join()", "3,1"),
+    ];
+    check(cases.iter().flatten().map(|(code, want)| (code.as_str(), *want)));
+    let more = [
+        ("return (function g(q = g) { let g = 2; return typeof q + g })()", "function2"),
+        ("return (function f(q = () => f) { var f; return typeof q() + f })()", "functionundefined"),
+        ("return (function(q = arguments) { let arguments = 2; return typeof q + arguments })()", "object2"),
+        ("return (function(q = () => arguments) { var arguments; return q() === arguments })()", "true"),
+        ("return (function({ b } = { b: 5 }) { eval('var b'); return b })()", "undefined"),
+        ("return (function({ b }) { eval('var b'); return b })({ b: 5 })", "5"),
+        ("return (function(q = x) { let x = 2 })()", "ReferenceError"),
+        ("let x = 1, r; (async (q = () => x) => { var x = 2; r = q() + x })(); return r", "3"),
+        ("let x = 1; class A { constructor(q = () => x) { let x = 2; this.v = q() + x } } return new A().v", "3"),
+    ];
+    check(more.into_iter());
+}
+
+/// A function of the body is made before the eval runs, and sees what that declares all the same.
+#[test]
+fn a_function_of_the_body_sees_what_an_eval_declares() {
+    let cases = [
+        ("let b = 'B'; return (function() { eval('var b = 8'); function c() { return b } return c() })()", "8"),
+        ("let b = 'B'; return (() => { eval('var b = 8'); function c() { return () => b } return c()() })()", "8"),
+        ("let b = 'B'; return (function(q = 1) { eval('var b = 8'); function c() { return b } return c() })()", "8"),
+        ("let b = 'B'; return (function() { eval('var b = 8'); function c() { b = 3 } c(); return b })() + b", "3B"),
+        ("let b = 'B'; return (function() { eval('1'); function c() { return b } return c() })()", "B"),
+        ("let b = 'B'; return (function() { 'use strict'; eval('var b = 8'); function c() { return b } return c() })()", "B"),
+    ];
+    check(cases.into_iter());
+}
