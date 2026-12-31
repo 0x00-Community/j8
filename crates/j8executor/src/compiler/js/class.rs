@@ -5,6 +5,8 @@ use j8framework::{Error, HiddenSurrogates};
 use oxc_ast::ast::{Class, ClassElement, Expression, MethodDefinition, MethodDefinitionKind, PropertyKey};
 use oxc_span::{GetSpan, Span};
 
+use alloc::sync::Arc;
+
 use super::Compiler;
 use crate::compiler::class_info::{ClassInfo, Private};
 use crate::compiler::emit::{Label, Reg};
@@ -61,7 +63,7 @@ impl<'a> Compiler<'a, '_> {
     /// `d = ` the class.
     pub(super) fn class(&mut self, c: &'a Class<'a>, inferred: &'a str, d: Reg) -> Result<(), Error> {
         let info = self.class_info(c)?;
-        let decls = Decls::class_scope(c, self.alloc);
+        let decls = Decls::class_scope(c, self.alloc, self.origin);
         for decl in &decls.0 {
             if decl.name.starts_with(['.', '#', '%']) {
                 self.captured.insert(decl.key);
@@ -69,16 +71,15 @@ impl<'a> Compiler<'a, '_> {
         }
         self.class_depth += 1;
         self.enter(&decls, ScopeType::ClassScope)?;
-        self.classes.push(info);
-        let r = self.class_members(c, inferred, d);
-        self.classes.pop();
+        self.levels.last_mut().expect("the scope of the class").class = Some(Arc::clone(&info));
+        let r = self.class_members(c, &info, inferred, d);
         self.leave();
         self.class_depth -= 1;
         r
     }
 
-    fn class_info(&self, c: &'a Class<'a>) -> Result<ClassInfo<'a>, Error> {
-        let mut info = ClassInfo { privates: Vec::new(), brands: [Hidden::brand(self.alloc, c.span, false), Hidden::brand(self.alloc, c.span, true)], brand: false, fields: false };
+    fn class_info(&self, c: &'a Class<'a>) -> Result<Arc<ClassInfo>, Error> {
+        let mut info = ClassInfo { privates: Vec::new(), start: self.origin.wrapping_add(c.span.start), brand: false, fields: false };
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) => {
@@ -87,26 +88,26 @@ impl<'a> Compiler<'a, '_> {
                     let statik = m.r#static;
                     info.brand |= !statik;
                     let (get, set) = (m.kind == MethodDefinitionKind::Get, m.kind == MethodDefinitionKind::Set);
-                    match info.privates.iter_mut().find(|(n, _)| *n == name) {
+                    match info.privates.iter_mut().find(|(n, _)| **n == *name) {
                         Some((_, Private::Accessor { get: g, set: s, .. })) => {
                             *g |= get;
                             *s |= set;
                         }
                         Some(_) => {}
-                        None => info.privates.push((name, if get || set { Private::Accessor { statik, get, set } } else { Private::Method { statik } })),
+                        None => info.privates.push((name.into(), if get || set { Private::Accessor { statik, get, set } } else { Private::Method { statik } })),
                     }
                 }
                 ClassElement::PropertyDefinition(p) => {
                     info.fields |= !p.r#static;
                     if let PropertyKey::PrivateIdentifier(id) = &p.key {
-                        info.privates.push((Hidden::private(self.alloc, id), Private::Field));
+                        info.privates.push((Hidden::private(self.alloc, id).into(), Private::Field));
                     }
                 }
                 ClassElement::StaticBlock(_) => {}
                 e => return Err(self.unsupported(e.span(), "class element")),
             }
         }
-        Ok(info)
+        Ok(Arc::new(info))
     }
 
     fn class_method(&mut self, name: &str, m: &'a MethodDefinition<'a>, kind: Kind, statik: bool) -> Result<u32, Error> {
@@ -174,15 +175,12 @@ impl<'a> Compiler<'a, '_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "follows V8's BuildClassLiteral step by step")]
-    fn class_members(&mut self, c: &'a Class<'a>, inferred: &'a str, d: Reg) -> Result<(), Error> {
+    fn class_members(&mut self, c: &'a Class<'a>, info: &ClassInfo, inferred: &'a str, d: Reg) -> Result<(), Error> {
         let name = c.id.as_ref().map_or(inferred, |id| id.name.as_str());
         let derived = c.heritage.is_some();
-        let info = self.classes.last().expect("this class");
-        let privates = info.privates.clone();
-        let [brand_binding, static_brand_binding] = info.brands;
-        let brand = info.brand;
-        let static_brand = privates.iter().any(|(_, p)| matches!(p, Private::Method { statik: true } | Private::Accessor { statik: true, .. }));
-        if brand {
+        let [brand_binding, static_brand_binding] = [false, true].map(|statik| Hidden::brand(self.alloc, info.start, statik));
+        let static_brand = info.privates.iter().any(|(_, p)| matches!(p, Private::Method { statik: true } | Private::Accessor { statik: true, .. }));
+        if info.brand {
             self.private_symbol(Runtime::CreatePrivateBrandSymbol, name, brand_binding);
         }
         if static_brand {
@@ -290,12 +288,13 @@ impl<'a> Compiler<'a, '_> {
         if c.id.is_some() {
             self.store(name, true, ctor);
         }
-        for (n, p) in &privates {
+        for (n, p) in &info.privates {
             let Private::Accessor { statik, .. } = *p else { continue };
+            let n = self.alloc.alloc_str(n);
             let pair = self.temps(2);
             for (slot, want) in [(pair, MethodDefinitionKind::Get), (pair.offset(1), MethodDefinitionKind::Set)] {
                 let found = c.body.body.iter().find_map(|e| match e {
-                    ClassElement::MethodDefinition(m) if m.kind == want && matches!(&m.key, PropertyKey::PrivateIdentifier(id) if Hidden::private(self.alloc, id) == *n) => Some(m),
+                    ClassElement::MethodDefinition(m) if m.kind == want && matches!(&m.key, PropertyKey::PrivateIdentifier(id) if Hidden::private(self.alloc, id) == n) => Some(m),
                     _ => None,
                 });
                 match found {
@@ -318,7 +317,7 @@ impl<'a> Compiler<'a, '_> {
             self.op(Op::DefineKeyed, ctor, ctor, key);
             self.release(key);
         }
-        if self.classes.last().is_some_and(|i| i.fields) {
+        if info.fields {
             self.next_home = Some(Hidden::HOME);
             let f = self.function("", Kind::Initializer { statik: false }.into(), Some(Decls::this_key(c.body.span)), None, None, Body::Fields { class: c, statik: false })?;
             let t = self.temp();
@@ -397,12 +396,17 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn private_kind(&self, name: &str) -> Option<Private> {
-        self.classes.iter().rev().find_map(|c| c.privates.iter().find(|(n, _)| *n == name).map(|&(_, p)| p))
+        self.classes().find_map(|c| c.privates.iter().find(|(n, _)| **n == *name).map(|&(_, p)| p))
     }
 
     pub(super) fn brand_of(&self, name: &str, statik: bool) -> &'a str {
-        let class = self.classes.iter().rev().find(|c| c.privates.iter().any(|(n, _)| *n == name));
-        class.map_or("", |c| c.brands[usize::from(statik)])
+        let class = self.classes().find(|c| c.privates.iter().any(|(n, _)| **n == *name));
+        class.map_or("", |c| Hidden::brand(self.alloc, c.start, statik))
+    }
+
+    /// The classes around the code being compiled, from the innermost.
+    pub(super) fn classes(&self) -> impl Iterator<Item = &ClassInfo> {
+        self.levels.iter().rev().filter_map(|l| l.class.as_deref()).chain(self.around.classes())
     }
 
     /// Throws unless `obj` carries the brand of the class declaring `name`.
@@ -523,9 +527,9 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn instance_init(&mut self, this: Reg) {
-        let Some(info) = self.classes.last() else { return };
+        let Some(info) = self.classes().next() else { return };
         let (brand, fields) = (info.brand, info.fields);
-        let binding = info.brands[0];
+        let binding = Hidden::brand(self.alloc, info.start, false);
         if brand {
             self.define_instance_brand(this, binding, false);
         }

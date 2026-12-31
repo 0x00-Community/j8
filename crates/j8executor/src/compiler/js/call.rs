@@ -134,7 +134,10 @@ impl<'a> Compiler<'a, '_> {
         let callee = callee.without_parentheses();
         // Also `(function () {}).call(this)`
         let called = callee.as_member_expression().map_or(callee, |m| m.object().without_parentheses());
-        self.called_here = if let Expression::FunctionExpression(f) = called { Some(f.span.start) } else { None };
+        self.called_here = match called {
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => Some(called.span().start),
+            _ => None,
+        };
         let receiver = w.offset(1);
         if let Some(m) = callee.as_member_expression() {
             return self.member_callee(m, w);

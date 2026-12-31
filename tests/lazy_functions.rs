@@ -65,6 +65,15 @@ fn what_is_in_a_function_is_not_there_before_it_is_called() {
     assert_eq!(loaded(&format!("{f} f(); f()")), 6, "it is compiled once");
     assert_eq!(loaded(&format!("{f} function g() {{ ~ return f() }} 1")), 3);
     assert_eq!(loaded(&format!("{f} function g() {{ ~ return f() }} g()")), 7);
+    // Arrow functions, methods and what is in a class as well
+    assert_eq!(loaded("var f = () => { ~ return () => 1 }"), 2);
+    assert_eq!(loaded("var f = () => { ~ return () => 1 }; f()"), 3);
+    assert_eq!(loaded("var o = { m() { ~ return () => 1 }, get g() { ~ return () => 1 } }"), 3);
+    assert_eq!(loaded("var o = { m() { ~ return () => 1 }, get g() { ~ return () => 1 } }; o.m(); o.g"), 5);
+    // The script, the constructor and two methods
+    assert_eq!(loaded("class C { m() { ~ return () => 1 } static #s() { ~ return () => 1 } }"), 4);
+    assert_eq!(loaded("class C { m() { ~ return () => 1 } static #s() { ~ return () => 1 } } new C().m()"), 5);
+    assert_eq!(loaded("var x = 1; (() => { ~ return function g() { ~ return () => 1 } })()"), 3);
     // Not those that are short, called where they are written, or beside an eval
     assert_eq!(loaded("function f() { return () => 1 }"), 3);
     assert_eq!(loaded("var x = 1; (function () { ~ return function g() { ~ return () => 1 } })()"), 3);
@@ -125,9 +134,101 @@ fn it_is_like_any_other_function() {
         ("function f() { ~ return this.a + arguments[0] } f.call({ a: 1 }, 2) + f.apply({ a: 3 }, [4]) + f.bind({ a: 5 }, 6)()", "21"),
         ("function f() { ~ class C { #p = 1; m() { return function (o) { ~ return o.#p } } } return new C().m()(new C()) } f()", "1"),
         ("function f(n) { ~ let s = 0; for (let i = 0; i < n; i++) s += g(i); return s } function g(x) { ~ return x & 7 } f(20000)", "70000"),
-        ("let log = []; function f(n) { ~ using a = { [Symbol.dispose]() { log.push(n) } }; { using b = { [Symbol.dispose]() { log.push('b') } } } return log.push('r') } f(1); f(2); log.join()", "b,r,1,b,r,2"),
+        (
+            "let log = []; function f(n) { ~ using a = { [Symbol.dispose]() { log.push(n) } }; { using b = { [Symbol.dispose]() { log.push('b') } } } return log.push('r') } f(1); f(2); log.join()",
+            "b,r,1,b,r,2",
+        ),
         ("function f() { ~ return /a(b+)/.exec('xabbb')[1] + `${1 + 1}` + ((x) => String.raw(x))`\\n` } f()", "bbb2\\n"),
     ]);
+}
+
+#[test]
+fn an_arrow_function_is_part_of_the_function_around_it() {
+    check(&[
+        ("function f() { return () => { ~ return [this.a, arguments[1], new.target === undefined].join() } } f.call({ a: 1 }, 2, 3)()", "1,3,true"),
+        ("function F() { this.g = () => { ~ return new.target === F && this.g !== undefined } } new F().g()", "true"),
+        ("function f() { return () => { ~ return () => { ~ return this.a + arguments.length } } } f.call({ a: 1 }, 2, 3)()()", "3"),
+        ("function f(x) { let g = () => { ~ arguments[0] = 5; return x }; return g() + x } f(1)", "10"),
+        ("var g = () => { ~ return this === globalThis }; g()", "true"),
+        ("'use strict'; var g = () => { ~ return this === globalThis && (function () { return this })() === undefined }; g()", "true"),
+        ("var g = async (x) => { ~ return this === globalThis && await x }; var r; g(1).then(v => r = v); typeof r", "undefined"),
+        ("var o = { get v() { return () => { ~ return this.x } }, x: 4 }; o.v()", "4"),
+        ("var a = 2, g = ({ x, y: [z] } = {}, w = x + a, ...r) => { ~ return [x, z, w, r].join() }; g({ x: 1, y: [2] }, undefined, 7, 8) + g.length + g.name", "1,2,3,7,80g"),
+        ("var g = x => x ~ + 1; g(1)", "2"),
+        ("var g = x => ({ x ~ }); g(3).x", "3"),
+        ("var g = (x) => { ~ return x }; g.toString() === '(x) => { ~ return x }' && !('prototype' in g)", "true"),
+        ("var g = () => { ~ }; try { new g() } catch (e) { e.name }", "TypeError"),
+        ("function* f() { yield () => { ~ return this.a } } f.call({ a: 9 }).next().value()", "9"),
+        ("var o = { x: 1 }; with (o) { var f = () => { ~ return x } } o.x = 3; f()", "3"),
+        ("[1, 2, 3].map((x) => { ~ return x * 2 }).filter((x) => { ~ return x > 2 }).join()", "4,6"),
+    ]);
+}
+
+#[test]
+fn a_method_has_its_home_and_its_key_is_evaluated_once() {
+    check(&[
+        ("var p = { m() { return 'p' + this.x } }; var o = { __proto__: p, x: 1, m() { ~ return super.m() + 'o' } }; o.m()", "p1o"),
+        ("var p = { m() { return 'p' } }; var o = { __proto__: p, m() { ~ return () => { ~ return super.m() + super['m']() } } }; o.m()()", "pp"),
+        ("var p = { get v() { return this.x } }; var o = { __proto__: p, x: 6, get v() { ~ return super.v + 1 }, set v(n) { ~ this.x = n } }; o.v = 8; o.v", "9"),
+        ("var n = 0; var o = { [(n++, 'k')](a, b) { ~ return a + b + n } }; o.k(1, 2) + o.k(1, 2) + o.k.name + o.k.length", "8k2"),
+        ("function* g() { return { [yield 1]() { ~ return 'm' }, async [yield 2]() { ~ } } } var i = g(); i.next(); i.next('a'); var o = i.next('b').value; o.a() + Object.keys(o)", "ma,b"),
+        ("var o = { *g() { ~ yield 1; yield 2 }, async a() { ~ await 1 }, async *b() { ~ yield 1 } }; [...o.g()].join() + typeof o.a().then + typeof o.b().next", "1,2functionfunction"),
+        (
+            "var o = { await() { ~ return 1 }, async yield() { ~ }, get get() { ~ return 2 }, 'a b'() { ~ return 3 }, 7() { ~ return 4 } }; [o.await(), typeof o.yield(), o.get, o['a b'](), o[7]()].join()",
+            "1,object,2,3,4",
+        ),
+        ("var o = { m() { ~ return this === o } }; o.m() && o.m.toString() === 'm() { ~ return this === o }'", "true"),
+        ("var o = { m() { ~ return 1 } }; try { new o.m() } catch (e) { e.name }", "TypeError"),
+        ("var o = { m() { ~ return typeof m } }; o.m()", "undefined"),
+    ]);
+}
+
+#[test]
+fn what_is_in_a_class_knows_the_class() {
+    check(&[
+        (
+            "class C { #p = 1; get #a() { ~ return this.#p } set #a(v) { ~ this.#p = v } #m() { ~ return this.#a } go() { ~ this.#a = 5; return this.#m() + this.#p + (#p in this) } } new C().go()",
+            "11",
+        ),
+        ("class C { static #p = 1; static #m() { ~ return this.#p } static go() { ~ return () => { ~ return this.#m() + C.#p } } } C.go()()", "2"),
+        ("class C { #m() { ~ } go(o) { ~ return o.#m } } try { new C().go({}) } catch (e) { e.name }", "TypeError"),
+        ("class C { #m() { ~ } go() { ~ this.#m = 1 } } try { new C().go() } catch (e) { e.name + e.message }", "TypeErrorPrivate method '#m' is not writable"),
+        (
+            "class A { m() { return 'a' + this.x } static s() { return 's' } } class B extends A { x = 1; m() { ~ return super.m() } static s() { ~ return () => { ~ return super.s() } } } new B().m() + B.s()()",
+            "a1s",
+        ),
+        (
+            "class A { constructor() { this.x = 1 } } class B extends A { #p = 2; #m() { ~ return this.#p } constructor() { let f = () => { ~ super(); return this.#m() }; let r = f(); this.y = r + this.x } } new B().y",
+            "3",
+        ),
+        (
+            "class A {} class B extends A { constructor() { let f = () => { ~ return this }; try { f() } catch (e) { var r = e.name } super(); this.r = r + (f() === this) } } new B().r",
+            "ReferenceErrortrue",
+        ),
+        (
+            "class A {} class B extends A { constructor() { function g() { ~ return 1 } let f = () => { ~ return this }; try { f() } catch (e) { var r = e.name } super(); this.r = r + g() } } new B().r",
+            "ReferenceError1",
+        ),
+        ("class A {} class B extends A { constructor() { let f = () => { ~ super() }; f(); try { f() } catch (e) { this.r = e.name } } } new B().r", "ReferenceError"),
+        ("class A { constructor() { this.t = new.target } } class B extends A { constructor() { (() => { ~ super() })() } } new B().t === B", "true"),
+        ("class C { f = () => { ~ return this.x }; x = 3; static g = () => { ~ return this === C } } new C().f() + String(C.g())", "3true"),
+        ("class C { static r; static { let f = () => { ~ return this }; this.r = f() === C } } C.r", "true"),
+        ("class C { m() { ~ return (function () { return this })() } } new C().m()", "undefined"),
+        ("class C { m() { ~ C = 1 } } try { new C().m() } catch (e) { e.name }", "TypeError"),
+        ("class C { async *[Symbol.asyncIterator]() { ~ yield 1 } static async s() { ~ } } typeof new C()[Symbol.asyncIterator]().next + typeof C.s()", "functionobject"),
+        ("class C { static /* c */ m() { ~ return 1 } } C.m.toString() === 'm() { ~ return 1 }' && C.m()", "1"),
+    ]);
+}
+
+/// The brands of a class are named by its place, and a class in a function that is parsed again has another.
+#[test]
+fn classes_in_a_method_do_not_hide_the_one_around_it() {
+    for before in 0..64 {
+        let space = " ".repeat(before);
+        let text =
+            format!("{space}class C {{ #m() {{ return 1 }} go() {{class D {{ #n() {{ return 2 }} go(c) {{ ~ return c.#m() + this.#n() }} }} ~ return new D().go(this) + this.#m() }} }} new C().go()");
+        assert_eq!(run(None, &text), "4", "{before}");
+    }
 }
 
 #[test]
@@ -135,6 +236,9 @@ fn its_errors_say_where_they_are() {
     let cases = [
         ("\n\nfunction f() { ~\n  null.x }\ntry { f() } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g).join() }", "lazy.js:4:8,lazy.js:5:7"),
         ("function f() { ~\n return function () { ~\n\n   throw new Error('é') } }\ntry { f()() } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g)[0] }", "lazy.js:4:10"),
+        ("\n\nvar f = () => { ~\n  null.x }\ntry { f() } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g).join() }", "lazy.js:4:8,lazy.js:5:7"),
+        ("var o = {\n async *['é']() {},\n m() { ~\n  null.x } }\ntry { o.m() } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g)[0] }", "lazy.js:4:8"),
+        ("class C {\n static async *g() { ~\n  null.x } }\nvar r; C.g().next().catch(e => { r = e }); try { null.x } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g)[0] }", "lazy.js:4:55"),
         ("'é'; function f() { ~\n 'é'; null.x }\ntry { f() } catch (e) { e.stack.match(/lazy.js:\\d+:\\d+/g)[0] }", "lazy.js:2:12"),
     ];
     for (text, want) in cases {
@@ -148,6 +252,10 @@ fn a_function_that_is_never_called_is_checked() {
         for tier in TIERS {
             let got = run(tier, &format!("function f() {{ ~ {bad} }} 'loaded'"));
             assert_ne!(got, "loaded", "JIT: {tier:?}, {bad}");
+            for around in ["var f = () => { ~ BAD }", "var o = { m() { ~ BAD } }", "class C { m() { ~ BAD } }"] {
+                let got = run(tier, &format!("{} 'loaded'", around.replace("BAD", bad)));
+                assert_ne!(got, "loaded", "JIT: {tier:?}, {around}, {bad}");
+            }
         }
     }
 }

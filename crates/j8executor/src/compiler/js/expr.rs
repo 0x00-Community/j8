@@ -336,7 +336,10 @@ impl<'a> Compiler<'a, '_> {
                 let n = self.plain_function(f, true, "")?;
                 self.closure(d, n);
             }
-            Expression::ArrowFunctionExpression(a) => self.arrow(a, "", d)?,
+            Expression::ArrowFunctionExpression(a) => {
+                let n = self.arrow(a, "")?;
+                self.closure(d, n);
+            }
             Expression::ClassExpression(c) => self.class(c, "", d)?,
             Expression::NewTarget(t) => self.load_at(NEW_TARGET, t.span.start, d),
             Expression::TaggedTemplateExpression(t) => self.tagged_template(t, d)?,
@@ -504,14 +507,18 @@ impl<'a> Compiler<'a, '_> {
                 self.closure(d, n);
                 Ok(())
             }
-            Expression::ArrowFunctionExpression(a) => self.arrow(a, name, d),
+            Expression::ArrowFunctionExpression(a) => {
+                let n = self.arrow(a, name)?;
+                self.closure(d, n);
+                Ok(())
+            }
             Expression::ClassExpression(c) if c.id.is_none() => self.class(c, name, d),
             Expression::ParenthesizedExpression(p) => self.expr_named(&p.expression, name, d),
             e => self.expr(e, d),
         }
     }
 
-    fn arrow(&mut self, a: &'a ArrowFunctionExpression<'a>, name: &str, d: Reg) -> Result<(), Error> {
+    pub(in crate::compiler) fn arrow(&mut self, a: &'a ArrowFunctionExpression<'a>, name: &str) -> Result<u32, Error> {
         let body = match &a.body {
             ArrowFunctionBody::FunctionBody(b) => Body::Statements(&b.statements),
             e => Body::Expression(e.as_expression().expect("an arrow's body is a block or an expression")),
@@ -521,9 +528,7 @@ impl<'a> Compiler<'a, '_> {
             _ => false,
         };
         self.next_source = Some(a.span);
-        let n = self.function(name, Flavor { kind: Kind::Arrow, generator: false, asynchronous: a.r#async, strict, statik: false }, None, None, Some(&a.params), body)?;
-        self.closure(d, n);
-        Ok(())
+        self.function(name, Flavor { kind: Kind::Arrow, generator: false, asynchronous: a.r#async, strict, statik: false }, None, None, Some(&a.params), body)
     }
 
     /// Jumps to `end` when `v` already is the value of `v op …`.

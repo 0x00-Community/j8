@@ -131,7 +131,7 @@ impl<'a> Compiler<'a, '_> {
                 self.frame().scope = Some(ScopeInfo { scope_type: Some(ScopeType::ScriptScope), variables, has_extension: false });
             }
             let mark = self.mark();
-            self.levels.push(Level { func: 0, names: lexical, context: None, scope: None, dynamic: false, mark, switch: false, locals: usize::MAX, saved: None });
+            self.levels.push(Level { func: 0, names: lexical, context: None, scope: None, dynamic: false, mark, switch: false, locals: usize::MAX, class: None, saved: None });
             if !declarations.is_empty() {
                 let k = self.constant(Constant::Declarations(declarations));
                 let args = self.temps(2);
@@ -393,7 +393,7 @@ impl<'a> Compiler<'a, '_> {
                 self.mov(ctx, parent);
                 self.op_n(Op::NewWithContext, ctx, object, k);
                 let func = self.frames.len() - 1;
-                self.levels.push(Level { func, names: Names::default(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX, saved: None });
+                self.levels.push(Level { func, names: Names::default(), context: Some(ctx), scope: None, dynamic: true, mark, switch: false, locals: usize::MAX, class: None, saved: None });
                 self.statement(&w.body)?;
                 self.leave();
                 self.release(object);
@@ -816,7 +816,7 @@ impl<'a> Compiler<'a, '_> {
         self.op_n(Op::NewCatchContext, ctx, ex, k);
         self.clear_pending_message();
         let names = Names::from([Bound { name, binding: Binding::Context(Context::MIN_SLOTS), constant: false, ready: None, self_name: false }]);
-        self.levels.push(Level { func, names, context: Some(ctx), scope: Some(k), dynamic: false, mark, switch: false, locals: usize::MAX, saved: None });
+        self.levels.push(Level { func, names, context: Some(ctx), scope: Some(k), dynamic: false, mark, switch: false, locals: usize::MAX, class: None, saved: None });
         if matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
             self.block(&c.body)?;
         } else {

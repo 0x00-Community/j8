@@ -25,13 +25,13 @@ its choice, `effect(e)` nowhere.
 
 ## Functions are compiled when they are called
 
-A script is parsed and checked as a whole, and its top level compiled. A `function` in it is **put off**: the unit has its
+A script is parsed and checked as a whole, and its top level compiled. A function in it, an arrow function or a method as well, is **put off**: the unit has its
 name, `length`, kind and place in the text, but no code, and `lazy.rs` keeps what the names around it are bound to
-(`Outside`). Its first call parses that piece of text again and compiles it, with the functions in it put off in turn. It
+(`Outside`), `this`, `super` and the private names of a class among them. Its first call parses that piece of text again and compiles it, with the functions in it put off in turn. It
 keeps its `FuncId`, so closures made before do not notice. Isolates that share a `CodeCache` share what is made.
 
 Compiled at once are functions that would not gain: those of less than 80 bytes, those called where they are written, and
-those that take up most of the text (the wrapper of a bundle). So are, for now, arrow functions and methods, what is in a
+those that take up most of the text (the wrapper of a bundle). So are the constructor and the field initializers of a
 class, scripts with a direct `eval`, eval code, and everything while a debugger is attached.
 
 Early errors are still reported when the script is loaded; only the limits of the bytecode (65536 registers or constants)

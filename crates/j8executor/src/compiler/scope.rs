@@ -111,6 +111,11 @@ impl<'a> Decls<'a> {
     /// Of the `this` of a script or module: where one begins, a function may begin too.
     pub const TOP_THIS: Key = THIS_KEY | POSITION_MASK;
 
+    /// Where the function begins whose `this` it is.
+    pub fn start(this: Key) -> u32 {
+        u32::try_from(this & POSITION_MASK).expect("a position")
+    }
+
     pub fn this_key(span: Span) -> Key {
         THIS_KEY | Key::from(span.start)
     }
@@ -430,13 +435,14 @@ impl<'a> Decls<'a> {
         d
     }
 
-    pub fn class_scope(c: &'a Class<'a>, alloc: &'a Allocator) -> Self {
+    /// `origin` is where the text begins in that of the script.
+    pub fn class_scope(c: &'a Class<'a>, alloc: &'a Allocator, origin: u32) -> Self {
         let mut d = Self::default();
         if let Some(id) = &c.id {
             d.add(Self::lexical_ident(id, DeclKind::Const, c.span.end));
         }
         let hidden = |name, span: Span| Decl { name, key: Self::key(span), kind: DeclKind::Const, ready: None };
-        let brands = [Hidden::brand(alloc, c.span, false), Hidden::brand(alloc, c.span, true)];
+        let brands = [false, true].map(|statik| Hidden::brand(alloc, origin.wrapping_add(c.span.start), statik));
         for (i, name) in (1..).zip(Hidden::CLASS.into_iter().chain(brands)) {
             d.add(hidden(name, Span::new(c.span.start + i, c.span.start + i)));
         }
@@ -565,8 +571,8 @@ impl Hidden {
     pub const FIELDS: &str = ".instance_members_initializer";
     pub const CLASS: [&str; 3] = [Self::HOME, Self::STATIC_HOME, Self::FIELDS];
 
-    pub fn brand(alloc: &Allocator, class: Span, statik: bool) -> &str {
-        alloc.alloc_str(&format!("{}@{}", if statik { ".static_brand" } else { ".brand" }, class.start))
+    pub fn brand(alloc: &Allocator, class: u32, statik: bool) -> &str {
+        alloc.alloc_str(&format!("{}@{}", if statik { ".static_brand" } else { ".brand" }, class))
     }
 
     pub const CATCH: &str = ".catch";
@@ -816,7 +822,7 @@ impl<'a> Resolver<'a> {
         self.strict = saved;
     }
 
-    fn arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
+    pub fn arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
         let stmts: &'a [Statement<'a>] = match &a.body {
             ArrowFunctionBody::FunctionBody(b) => &b.statements,
             _ => &[],
@@ -855,7 +861,7 @@ impl<'a> Resolver<'a> {
         if let Some(h) = &c.heritage {
             self.expr(&h.expression);
         }
-        self.push(&Decls::class_scope(c, self.alloc));
+        self.push(&Decls::class_scope(c, self.alloc, 0));
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) => {

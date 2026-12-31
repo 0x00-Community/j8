@@ -66,7 +66,7 @@ impl<'a> Compiler<'a, '_> {
         };
         let bindings: Vec<Binding> = names.iter().map(|n| n.binding).collect();
         let locals = self.open_locals(&decls, &bindings);
-        self.levels.push(Level { func, names, context, scope, dynamic, mark, switch: false, locals, saved: None });
+        self.levels.push(Level { func, names, context, scope, dynamic, mark, switch: false, locals, class: None, saved: None });
         let hole = self.temp();
         let mut has_hole = false;
         for (d, &b) in decls.iter().zip(&bindings) {
@@ -205,7 +205,7 @@ impl<'a> Compiler<'a, '_> {
                 depth += 1;
             }
         }
-        if let Some(found) = self.around.as_ref().and_then(|o| o.resolve(name, depth)) {
+        if let Some(found) = self.around.scopes.as_ref().and_then(|o| o.resolve(name, depth)) {
             return found;
         }
         if self.frames.first().is_some_and(|f| f.eval) {
@@ -325,7 +325,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn is_self_name(&self, name: &str) -> bool {
-        self.levels.iter().rev().find_map(|l| l.names.get(name).map(|n| n.self_name && !l.dynamic)).unwrap_or_else(|| self.around.as_ref().is_some_and(|o| o.is_self_name(name)))
+        self.levels.iter().rev().find_map(|l| l.names.get(name).map(|n| n.self_name && !l.dynamic)).unwrap_or_else(|| self.around.scopes.as_ref().is_some_and(|o| o.is_self_name(name)))
     }
 
     /// `store_at` for a `v` that is dead afterwards: a variable in a register is written by the instruction that

@@ -24,13 +24,25 @@ impl<'a> Compiler<'a, '_> {
     ) -> Result<u32, Error> {
         let count = params.map_or(0, |p| p.items.len());
         let n = u16::try_from(count).map_err(|_| self.unsupported(params.map_or(Span::default(), |p| p.span), "more than 65535 parameters"))?;
-        let index = self.open_function();
         let length = params.map_or(0, |p| Self::length(p));
-        let strict = flavor.strict || self.class_depth > 0 || self.strict();
+        let strict = flavor.strict || self.strict_here();
         let simple_params = params.is_some_and(Decls::simple);
         let next_home = self.next_home.take();
         let source = self.next_source.take();
-        let home = if flavor.kind == Kind::Arrow { self.frames.last().and_then(|f| f.home) } else { next_home };
+        let home = if flavor.kind == Kind::Arrow { self.home() } else { next_home };
+        if let Some(d) = source.and_then(|s| self.defer(name, flavor, Span::new(this.map_or(s.start, Decls::start), s.end), n, self_name.is_some(), home)) {
+            self.unit.push(Function {
+                name: name.into(),
+                kind: flavor.v8_kind(false),
+                strict,
+                length,
+                scope: None,
+                source: source.map(|s| self.origin.wrapping_add(s.start)..self.origin.wrapping_add(s.end)),
+                code: Code::default(),
+            });
+            return Ok(d.index);
+        }
+        let index = self.open_function();
         let eval_caller = match flavor.kind {
             Kind::Arrow => self.eval_caller(),
             Kind::Constructor { derived: true } => EvalCaller::Derived,
@@ -97,8 +109,8 @@ impl<'a> Compiler<'a, '_> {
             eval_bindings.push((Hidden::EVAL_HOME, Some(home)));
         }
         if derived && can_eval {
-            let info = self.classes.last().expect("a derived constructor's class");
-            eval_bindings.push((Hidden::EVAL_BRAND, info.brand.then_some(info.brands[0])));
+            let info = self.classes().next().expect("a derived constructor's class");
+            eval_bindings.push((Hidden::EVAL_BRAND, info.brand.then_some(Hidden::brand(self.alloc, info.start, false))));
             eval_bindings.push((Hidden::EVAL_FIELDS, info.fields.then_some(Hidden::FIELDS)));
         }
         for (index, &(name, _)) in eval_bindings.iter().enumerate() {
@@ -124,8 +136,13 @@ impl<'a> Compiler<'a, '_> {
             self.frame().var_level = Some(self.levels.len() - 1);
             self.frame().annexb = Decls::annexb_functions(stmts, params, this.is_none()).iter().map(|f| f.span.start).collect();
         }
-        if derived && let Some(t) = self.levels.last_mut().and_then(|l| l.names.get_mut(THIS)) {
+        if derived
+            && let Some(l) = self.levels.last_mut()
+            && let Some(t) = l.names.get_mut(THIS)
+        {
             t.ready = Some(u32::MAX);
+            // The functions declared here do not see it
+            l.saved = None;
         }
         if flavor.kind == (Kind::Constructor { derived: false }) {
             let this = self.temp();
@@ -598,24 +615,7 @@ impl<'a> Compiler<'a, '_> {
         self.plain_function(f, false, "")
     }
 
-    pub(super) fn plain_function(&mut self, f: &'a AstFunction<'a>, self_name: bool, inferred: &str) -> Result<u32, Error> {
-        let Some(d) = self.defer(f, self_name) else { return self.now(f, self_name, inferred) };
-        let flavor = Flavor::from((f, Kind::Normal));
-        let span = self.origin.wrapping_add(f.span.start)..self.origin.wrapping_add(f.span.end);
-        self.unit.push(Function {
-            name: f.id.as_ref().map_or(inferred, |id| id.name.as_str()).into(),
-            kind: flavor.v8_kind(false),
-            strict: flavor.strict || self.strict_here(),
-            length: Self::length(&f.params),
-            scope: None,
-            source: Some(span),
-            code: Code::default(),
-        });
-        Ok(d.index)
-    }
-
-    /// [`Self::plain_function`] that is not put off.
-    pub(in crate::compiler) fn now(&mut self, f: &'a AstFunction<'a>, self_name: bool, inferred: &str) -> Result<u32, Error> {
+    pub(in crate::compiler) fn plain_function(&mut self, f: &'a AstFunction<'a>, self_name: bool, inferred: &str) -> Result<u32, Error> {
         let flavor = Flavor::from((f, Kind::Normal));
         let body = f.body.as_ref().ok_or_else(|| self.unsupported(f.span, "a function without a body"))?;
         let name = f.id.as_ref().map_or(inferred, |id| id.name.as_str());
@@ -623,7 +623,7 @@ impl<'a> Compiler<'a, '_> {
         self.function(name, flavor, Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, Some(&f.params), Body::Statements(&body.statements))
     }
 
-    pub(super) fn method(&mut self, name: &str, f: &'a AstFunction<'a>, kind: Kind) -> Result<u32, Error> {
+    pub(in crate::compiler) fn method(&mut self, name: &str, f: &'a AstFunction<'a>, kind: Kind) -> Result<u32, Error> {
         let flavor = Flavor::from((f, kind));
         let body = f.body.as_ref().ok_or_else(|| self.unsupported(f.span, "a method without a body"))?;
         self.function(name, flavor, Some(Decls::this_key(f.span)), None, Some(&f.params), Body::Statements(&body.statements))

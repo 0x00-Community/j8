@@ -11,13 +11,15 @@ use j8bytecode::Unit;
 use j8framework::{CodeKind, Error, ModuleInfo, Source};
 use j8lockfree::OnceBox;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Function as AstFunction, Statement};
+use oxc_ast::ast::{Expression, ObjectPropertyKind, Statement};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 use rustc_hash::{FxHashMap, FxHashSet as HashSet};
 
+use super::class_info::ClassInfo;
 use super::eval::EvalCaller;
+use super::flavor::{Flavor, Kind};
 use super::js::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved};
 use super::scope::{Decls, Resolver};
 
@@ -53,15 +55,32 @@ pub(crate) struct Deferred {
     /// Its place in its unit.
     pub index: u32,
     pub params: u16,
+    /// Of a method: from its parameters on.
     text: Range<u32>,
+    flavor: Flavor,
     self_name: bool,
-    /// The code around it is.
-    strict: bool,
     module: bool,
     hidden: bool,
-    outside: Option<Arc<Outside>>,
+    around: Around,
     /// For the other isolates that run the script from a cache.
     made: OnceBox<Program>,
+}
+
+/// What a function that is put off needs to know of the code around it.
+#[derive(Clone, Default)]
+pub(crate) struct Around {
+    pub scopes: Option<Arc<Outside>>,
+    pub strict: bool,
+    /// The name of its home object, of an arrow function that of the function around it.
+    pub home: Option<&'static str>,
+    /// Of an arrow function: what it is in.
+    pub caller: EvalCaller,
+}
+
+impl Around {
+    pub fn classes(&self) -> impl Iterator<Item = &ClassInfo> {
+        Outside::outwards(self.scopes.as_deref()).filter_map(|o| o.class.as_deref())
+    }
 }
 
 /// What the names of a scope are bound to, for the functions in it that are put off. Those in registers are not there:
@@ -71,6 +90,7 @@ pub(crate) struct Outside {
     names: FxHashMap<Box<str>, Known>,
     context: bool,
     dynamic: bool,
+    class: Option<Arc<ClassInfo>>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +114,11 @@ impl Outside {
         for (name, known) in level.names.iter().filter_map(Self::known) {
             names.entry(name).or_insert(known);
         }
-        Arc::new(Self { parent, names, context: level.context.is_some(), dynamic: level.dynamic })
+        Arc::new(Self { parent, names, context: level.context.is_some(), dynamic: level.dynamic, class: level.class.clone() })
+    }
+
+    fn outwards(from: Option<&Self>) -> impl Iterator<Item = &Self> {
+        core::iter::successors(from, |o| o.parent.as_deref())
     }
 
     /// What `name` is, `depth` contexts further in; `None` for a global.
@@ -119,8 +143,7 @@ impl Outside {
     }
 
     pub fn is_self_name(&self, name: &str) -> bool {
-        let mut around = core::iter::successors(Some(self), |o| o.parent.as_deref());
-        around.find_map(|o| o.names.get(name).map(|n| n.self_name && !o.dynamic)).unwrap_or(false)
+        Self::outwards(Some(self)).find_map(|o| o.names.get(name).map(|n| n.self_name && !o.dynamic)).unwrap_or(false)
     }
 }
 
@@ -135,28 +158,29 @@ impl Drop for Outside {
 }
 
 impl Compiler<'_, '_> {
-    /// Puts `f` off when it can be and is worth it.
-    pub(super) fn defer(&mut self, f: &AstFunction<'_>, self_name: bool) -> Option<Arc<Deferred>> {
+    /// Puts the function at `span` off when it can be and is worth it.
+    pub(super) fn defer(&mut self, name: &str, flavor: Flavor, span: Span, params: u16, self_name: bool, home: Option<&'static str>) -> Option<Arc<Deferred>> {
         // What takes up most of the text is a wrapper around it, which is called at once
-        let now = self.called_here.take() == Some(f.span.start) || f.span.size() as usize > self.src.text.len() / 2;
+        let now = self.called_here.take() == Some(span.start) || span.size() as usize > self.src.text.len() / 2;
         // As the name of an expression, which it is parsed as later, these are errors
-        let resumed = (f.generator || f.r#async) && f.id.as_ref().is_some_and(|id| matches!(id.name.as_str(), "await" | "yield"));
-        // The code around an `eval` depends on more than names, and so does what uses the private names of a class
-        if !self.lazy || now || resumed || f.span.size() < WORTH_IT || !self.eval_this.is_empty() || !self.classes.is_empty() {
+        let resumed = flavor.kind == Kind::Normal && (flavor.generator || flavor.asynchronous) && matches!(name, "await" | "yield");
+        // What these do depends on the class
+        let of_class = matches!(flavor.kind, Kind::Constructor { .. } | Kind::Initializer { .. });
+        // The code around an `eval` depends on more than names
+        if !self.lazy || now || resumed || of_class || span.size() < WORTH_IT || !self.eval_this.is_empty() {
             return None;
         }
         let index = u32::try_from(self.unit.len()).ok()?;
-        let params = u16::try_from(f.params.items.len()).ok()?;
-        let text = self.origin.wrapping_add(f.span.start)..self.origin.wrapping_add(f.span.end);
-        let (strict, module, hidden, outside) = (self.strict_here(), self.module, self.hidden, self.outside());
-        let d = Arc::new(Deferred { index, params, text, self_name, strict, module, hidden, outside, made: OnceBox::default() });
+        let text = self.origin.wrapping_add(span.start)..self.origin.wrapping_add(span.end);
+        let around = Around { scopes: self.outside(), strict: self.strict_here(), home, caller: self.eval_caller() };
+        let d = Arc::new(Deferred { index, params, text, flavor, self_name, module: self.module, hidden: self.hidden, around, made: OnceBox::default() });
         self.later.push(Arc::clone(&d));
         Some(d)
     }
 
     fn outside(&mut self) -> Option<Arc<Outside>> {
         let known = self.levels.iter().rposition(|l| l.saved.is_some());
-        let mut parent = known.map_or_else(|| self.around.clone(), |i| self.levels[i].saved.clone());
+        let mut parent = known.map_or_else(|| self.around.scopes.clone(), |i| self.levels[i].saved.clone());
         for l in &mut self.levels[known.map_or(0, |i| i + 1)..] {
             l.saved = Some(Outside::of(l, parent));
             parent = l.saved.clone();
@@ -172,13 +196,27 @@ impl Deferred {
             return Ok(made.clone());
         }
         let text = script.get(self.text.start as usize..self.text.end as usize).expect("the text of a function");
-        // Not a statement: it may have no name
-        let made = self.parse(&Source { text: &alloc::format!("({text})"), file: &alloc::format!("{file}: function {name}") }, name)?;
+        let made = self.parse(&Source { text: &alloc::format!("{}{text}{}", self.before(), if self.is_method() { "})" } else { ")" }), file: &alloc::format!("{file}: function {name}") }, name)?;
         // Only a cache holds on to it besides who asks
         if Arc::strong_count(self) > 1 {
             self.made.get_or_init(|| made.clone());
         }
         Ok(made)
+    }
+
+    fn is_method(&self) -> bool {
+        matches!(self.flavor.kind, Kind::Method | Kind::Getter | Kind::Setter)
+    }
+
+    /// What makes an expression of the text: a function may have no name, the key of a method may be any code.
+    fn before(&self) -> &'static str {
+        match (self.is_method(), self.flavor.asynchronous, self.flavor.generator) {
+            (false, ..) => "(",
+            (true, false, false) => "({m",
+            (true, false, true) => "({*m",
+            (true, true, false) => "({async m",
+            (true, true, true) => "({async*m",
+        }
     }
 
     fn parse(&self, src: &Source<'_>, name: &str) -> Result<Program, Error> {
@@ -190,23 +228,37 @@ impl Deferred {
         let options = ParseOptions { parse_regular_expression: true, ..ParseOptions::default() };
         let kind = if self.module { SourceType::mjs() } else { SourceType::script() };
         let ret = Parser::new(&allocator, src.text, kind).with_options(options).parse();
-        let mut e = match ret.program.body.first() {
-            Some(Statement::ExpressionStatement(s)) => &s.expression,
-            _ => return Err(src.unsupported(0, "a function that does not parse again")),
+        let again = || src.unsupported(0, "a function that does not parse again");
+        let Some(Statement::ExpressionStatement(s)) = ret.program.body.first() else { return Err(again()) };
+        let e = s.expression.without_parentheses();
+        let method = match e {
+            Expression::ObjectExpression(o) => match o.properties.first() {
+                Some(ObjectPropertyKind::ObjectProperty(p)) => &p.value,
+                _ => return Err(again()),
+            },
+            e => e,
         };
-        while let Expression::ParenthesizedExpression(p) = e {
-            e = &p.expression;
-        }
-        let Expression::FunctionExpression(f) = e else { return Err(src.unsupported(0, "a function that does not parse again")) };
         let checked = SemanticBuilder::new().build(&ret.program);
-        let mut r = Resolver::script(&[], Decls::TOP_THIS, &allocator, None, self.strict, HashSet::default(), None);
-        r.function(f, self.self_name);
+        let mut r = Resolver::script(&[], Decls::TOP_THIS, &allocator, None, self.around.strict, HashSet::default(), None);
+        match method {
+            Expression::FunctionExpression(f) => r.function(f, self.self_name),
+            Expression::ArrowFunctionExpression(a) => r.arrow(a),
+            _ => return Err(again()),
+        }
         r.written_once = Compiler::written_once(checked.semantic.scoping());
         let mut c = Compiler::new(src, &allocator, r, self.hidden, DebugInfo::Omit, long);
-        // The text starts one early, for the parenthesis
-        (c.lazy, c.module, c.origin) = (true, self.module, self.text.start.wrapping_sub(1));
-        (c.around, c.around_strict) = (self.outside.clone(), self.strict);
-        c.now(f, self.self_name, name)?;
+        let before = u32::try_from(self.before().len()).expect("a few bytes");
+        (c.lazy, c.module, c.origin) = (true, self.module, self.text.start.wrapping_sub(before));
+        (c.around, c.called_here) = (self.around.clone(), Some(before));
+        match method {
+            Expression::FunctionExpression(f) if self.is_method() => {
+                c.next_home = self.around.home;
+                c.method(name, f, self.flavor.kind)?
+            }
+            Expression::FunctionExpression(f) => c.plain_function(f, self.self_name, name)?,
+            Expression::ArrowFunctionExpression(a) => c.arrow(a, name)?,
+            _ => return Err(again()),
+        };
         Ok((!c.overflow).then(|| c.compiled()))
     }
 }

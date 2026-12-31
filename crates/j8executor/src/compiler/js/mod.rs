@@ -35,7 +35,7 @@ use crate::compiler::emit::{Emitter, JumpTable, Label, Overflow, Reg};
 use crate::compiler::eval::EvalCaller;
 use crate::compiler::flavor::Flavor;
 use crate::compiler::layout::{Layout, ModuleName};
-use crate::compiler::lazy::{Deferred, Outside, Program};
+use crate::compiler::lazy::{Around, Deferred, Outside, Program};
 use crate::compiler::names::{Named, Names};
 use crate::compiler::nesting::Nesting;
 use crate::compiler::redeclare::Redeclarations;
@@ -110,6 +110,8 @@ pub(super) struct Level<'a> {
     /// A `switch` scope: every read checks the hole, the cases may run in any order.
     switch: bool,
     locals: usize,
+    /// The class whose scope it is.
+    pub class: Option<Arc<ClassInfo>>,
     /// It and the scopes around it, for the functions put off, once there is one.
     pub saved: Option<Arc<Outside>>,
 }
@@ -297,8 +299,7 @@ pub(crate) struct Compiler<'a, 's> {
     /// The symbols assigned in exactly one place.
     written_once: HashSet<oxc_syntax::symbol::SymbolId>,
     for_init_text: Option<&'a str>,
-    pub(super) classes: Vec<ClassInfo<'a>>,
-    next_home: Option<&'static str>,
+    pub(super) next_home: Option<&'static str>,
     next_source: Option<Span>,
     pub(super) hidden: bool,
     debug: DebugInfo,
@@ -312,9 +313,8 @@ pub(crate) struct Compiler<'a, 's> {
     /// Where the text begins in that of the script.
     pub(super) origin: u32,
     pub(super) module: bool,
-    /// The scopes around the function that was put off, and whether they are strict.
-    pub(super) around: Option<Arc<Outside>>,
-    pub(super) around_strict: bool,
+    /// What is around the function that was put off.
+    pub(super) around: Around,
     /// Where the function begins that is called where it is written.
     pub(super) called_here: Option<u32>,
 }
@@ -345,7 +345,6 @@ impl<'a, 's> Compiler<'a, 's> {
             completion_reset: HashSet::default(),
             written_once,
             for_init_text: None,
-            classes: Vec::new(),
             next_home: None,
             next_source: None,
             hidden,
@@ -356,8 +355,7 @@ impl<'a, 's> Compiler<'a, 's> {
             later: Vec::new(),
             origin: 0,
             module: false,
-            around: None,
-            around_strict: false,
+            around: Around::default(),
             called_here: None,
         }
     }
@@ -513,7 +511,7 @@ impl Compiler<'_, '_> {
                 ModuleName::Import(i) => Bound { name, binding: Binding::Import(-1 - i32::from(i)), constant: true, ready: None, self_name: false },
             })
             .collect();
-        c.levels.push(Level { func: usize::MAX, names: bound, context: None, scope: None, dynamic: false, mark: 0, switch: false, locals: usize::MAX, saved: None });
+        c.levels.push(Level { func: usize::MAX, names: bound, context: None, scope: None, dynamic: false, mark: 0, switch: false, locals: usize::MAX, class: None, saved: None });
         // Keep names in slot order so direct eval can resolve the same bindings as module code.
         let variables = names
             .iter()
@@ -577,11 +575,16 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn strict(&self) -> bool {
-        self.frames.last().map_or(self.around_strict, |f| f.strict)
+        self.frames.last().map_or(self.around.strict, |f| f.strict)
     }
 
-    fn eval_caller(&self) -> EvalCaller {
-        self.frames.last().map_or(EvalCaller::default(), |f| f.eval_caller)
+    pub(super) fn eval_caller(&self) -> EvalCaller {
+        self.frames.last().map_or(self.around.caller, |f| f.eval_caller)
+    }
+
+    /// The name of the home object that `super` refers to in an arrow function here.
+    pub(super) fn home(&self) -> Option<&'static str> {
+        self.frames.last().map_or(self.around.home, |f| f.home)
     }
 
     fn function_can_eval(&self, span: Span) -> bool {
