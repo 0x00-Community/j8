@@ -14,10 +14,11 @@ use crate::sysv::sysv;
 /// The bytecode instructions machine code runs before it asks the runtime again.
 pub const BUDGET_CHUNK: i64 = 8192;
 
-pub const NATIVE_STACK: u64 = 1 << 20;
+/// The native stack what machine code calls has for itself.
+pub(crate) const STACK_MARGIN: u64 = 64 << 10;
 
-#[cfg(windows)]
-pub(crate) const STACK_MARGIN: u64 = NATIVE_STACK / 4;
+/// The native stack there has to be for machine code to be entered.
+pub(crate) const STACK_ROOM: u64 = 256 << 10;
 
 /// The native code of a function: the context, the callee, its receiver and three arguments.
 pub type NativeFn = sysv!(unsafe fn(*mut Ctx, u64, u64, u64, u64, u64) -> u64);
@@ -84,7 +85,7 @@ impl Ctx {
             c.refresh_ptrs(a);
             c.epoch = jit.bump();
             c.miss = 0;
-            c.stack_floor = jit.stack_floor();
+            c.stack_floor = Jit::stack_floor(a);
             c.entry = core::ptr::null_mut();
             c.exe = exe;
             c.scope = agent;
@@ -103,7 +104,7 @@ impl Ctx {
                     object_proto: 0,
                     epoch: jit.bump(),
                     miss: 0,
-                    stack_floor: jit.stack_floor(),
+                    stack_floor: Jit::stack_floor(a),
                     string_proto: 0,
                     chars: 0,
                     empty: 0,
@@ -513,7 +514,7 @@ fn enter(ctx: *mut Ctx, frame: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if ctx.stack_floor == u64::MAX {
         ctx.outermost = frame;
-        ctx.stack_floor = ctx.jit().stack_floor();
+        ctx.stack_floor = Jit::stack_floor(unsafe { ctx.parts() }.1);
     }
     u64::from(frame < ctx.stack_floor)
 }
@@ -553,7 +554,7 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
         return 0;
     }
     if let Some(e) = &mut entry
-        && (handed || reason == Reason::Poll && e.hands_over())
+        && (handed || matches!(reason, Reason::Poll | Reason::Depth) && e.hands_over())
     {
         // The code that called this one leaves in turn
         return match e.hand_over(frames) {

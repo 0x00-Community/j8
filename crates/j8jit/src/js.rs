@@ -227,7 +227,6 @@ pub struct Jit {
     debug: Debug,
     ctx: Cell<Option<Box<Ctx>>>,
     ctxs: RefCell<Vec<Box<Ctx>>>,
-    floor: Cell<u64>,
     epoch: Cell<u64>,
     /// How often native code was installed or given up.
     installs: Cell<u64>,
@@ -260,7 +259,6 @@ impl From<u32> for Jit {
             debug: Debug::from_env(),
             ctx: Cell::new(None),
             ctxs: RefCell::new(Vec::new()),
-            floor: Cell::new(0),
             epoch: Cell::new(1),
             installs: Cell::new(0),
             st: RefCell::new(State::default()),
@@ -329,23 +327,19 @@ impl Jit {
         }
     }
 
-    pub(crate) fn stack_floor(&self) -> u64 {
-        if self.floor.get() == 0 {
-            let here = 0u8;
-            let at = core::ptr::from_ref(&here) as u64;
-            #[cfg(not(windows))]
-            let floor = at.saturating_sub(runtime::NATIVE_STACK);
-            #[cfg(windows)]
-            let floor = at.saturating_sub(runtime::NATIVE_STACK).max(runtime::stack_low().saturating_add(runtime::STACK_MARGIN));
-            self.floor.set(floor);
-        }
-        self.floor.get()
+    /// Machine code entered below this goes back to the interpreter: what it calls still has to find room above the limit of the scope.
+    pub(crate) fn stack_floor(a: &Scope<'_, '_>) -> u64 {
+        let floor = (a.stack_limit() as u64).saturating_add(runtime::STACK_MARGIN);
+        #[cfg(windows)]
+        let floor = floor.max(runtime::stack_low().saturating_add(runtime::STACK_ROOM));
+        floor
     }
 
-    pub(crate) fn stack_room(&self) -> bool {
+    /// Whether it is worth entering machine code here.
+    pub(crate) fn stack_room(a: &Scope<'_, '_>) -> bool {
         let here = 0u8;
         let at = core::ptr::from_ref(&here) as u64;
-        at > self.stack_floor() + runtime::NATIVE_STACK / 4
+        at > Self::stack_floor(a).saturating_add(runtime::STACK_ROOM)
     }
 
     /// Machine code moved its epoch on to `e` (`Op::GlobalStored`): those given out later are past it, so that no two
@@ -716,7 +710,7 @@ impl Tier for Jit {
         let f = e.function();
         let id = f.id();
         f.tier_word().set(1);
-        if !self.stack_room() || e.function().code().insns.is_empty() {
+        if !Self::stack_room(e.scope()) || e.function().code().insns.is_empty() {
             return Tiered::Interpret;
         }
         if Self::native_entry(e) {
@@ -763,7 +757,7 @@ impl Tier for Jit {
         let f = e.function();
         let id = f.id();
         f.tier_word().set(1);
-        if !self.stack_room() {
+        if !Self::stack_room(e.scope()) {
             return Tiered::Interpret;
         }
         let code = {

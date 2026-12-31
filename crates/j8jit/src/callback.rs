@@ -59,7 +59,7 @@ impl NativeCallback {
             me.code = jit.native_code(me.func).map(|t| t.code);
         }
         let stopped = a.stop.halts() || a.gc_safe.get() && a.stop.is_set();
-        let Some(code) = me.code.filter(|_| !stopped && jit.stack_room()) else {
+        let Some(code) = me.code.filter(|_| !stopped && Jit::stack_room(a)) else {
             me.epoch = 0;
             return None;
         };

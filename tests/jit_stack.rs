@@ -1,6 +1,7 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use std::fmt::Write;
+use std::num::NonZeroUsize;
 
 use j8builtins::Builtins;
 use j8executor::Executor;
@@ -16,8 +17,12 @@ enum Tier {
 }
 
 fn eval(text: &str, tier: Tier) -> String {
+    eval_with(text, tier, CreateParams::default())
+}
+
+fn eval_with(text: &str, tier: Tier, params: CreateParams) -> String {
     let platform = DefaultPlatform::default();
-    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let mut isolate = Isolate::new(&platform, params);
     let executor = match tier {
         Tier::Interpreter => Executor::default(),
         Tier::Immediate => Executor::default().with_tier(j8jit::Jit::from(0)),
@@ -57,6 +62,26 @@ fn frames_of_many_pages_run_below_the_stack_touched_so_far() {
 fn deep_recursion_is_a_range_error() {
     let text = "function rec(n) { if (n <= 0) return 0; return rec(n - 1) + 1; } try { rec(100000); 'returned'; } catch (e) { e instanceof RangeError ? 'range' : 'other'; }";
     assert_eq!(eval(text, Tier::Immediate), "range");
+}
+
+/// The frames of machine code take native stack and those of the interpreter do not; a script can go as deep with it. It may go somewhat deeper, as the
+/// depth is only counted where machine code is entered.
+#[test]
+fn a_recursion_the_interpreter_can_do_does_not_run_out_of_native_stack_in_machine_code() {
+    let text = |depth: u32| {
+        format!(
+            "function one(x) {{ return x; }} function down(n) {{ return n > 0 ? down(n - 1) + 1 : [1].map(one)[0]; }}
+             for (let i = 0; i < 50; i++) down(20);
+             try {{ String(down({depth})); }} catch (e) {{ e instanceof RangeError ? 'range' : 'other'; }}"
+        )
+    };
+    for tier in [Tier::Interpreter, Tier::Immediate] {
+        for size in [400 << 10, 984 << 10] {
+            let params = || CreateParams { stack_size: NonZeroUsize::new(size), ..CreateParams::default() };
+            assert_eq!(eval_with(&text(9_900), tier, params()), "9901", "{size} bytes");
+            assert_eq!(eval_with(&text(100_000), tier, params()), "range", "{size} bytes");
+        }
+    }
 }
 
 #[cfg(windows)]
