@@ -498,8 +498,9 @@ impl<'e> WasmSource<'e> {
         Ok(())
     }
 
-    /// Defines the registers that are not the function's own from the context: those `wanted`.
-    fn reload(&self, h: &mut At<'_, 'e>, wanted: impl Fn(&At<'_, 'e>, usize) -> bool) -> R<()> {
+    /// Defines the registers that are not the function's own from the context, or only those that are `live`.
+    fn reload(&self, h: &mut At<'_, 'e>, live: bool) -> R<()> {
+        let wanted = |h: &At<'_, 'e>, r| !live || h.is_live(r);
         if self.f.memory64.is_some() {
             for (r, off) in [(self.mem_base(), WasmCtx::MEM_BASE), (self.mem_len(), WasmCtx::MEM_LEN)] {
                 if wanted(h, r) {
@@ -559,7 +560,7 @@ impl<'e> WasmSource<'e> {
         let code = Self::bits(h, Rep::I64, self.f.this);
         let s = Self::callback(h, self.f.step, &[pc, regs, code]);
         Self::check(h, s)?;
-        self.reload(h, |_, _| true)?;
+        self.reload(h, false)?;
         self.unspill(h, 0..self.n)
     }
 
@@ -590,7 +591,7 @@ impl<'e> WasmSource<'e> {
             Self::callback(h, address, &[what, callee, args])
         };
         Self::check(h, s)?;
-        self.reload(h, |_, _| true)?;
+        self.reload(h, false)?;
         // What lies above the window belongs to the callee; the results are at its start.
         self.unspill(h, from..self.n)
     }
@@ -905,7 +906,7 @@ impl<'e> Source for WasmSource<'e> {
             };
             h.set(r, v);
         }
-        self.reload(h, Here::is_live)
+        self.reload(h, true)
     }
 
     fn enter_inlined(&self, _: &mut At<'_, 'e>, _: &[V]) -> R<()> {
@@ -934,7 +935,7 @@ impl<'e> Source for WasmSource<'e> {
         h.unless(some, |h| {
             let s = Self::callback(h, self.f.poll, &[]);
             Self::check(h, s)?;
-            self.reload(h, Here::is_live)
+            self.reload(h, true)
         })
     }
 
