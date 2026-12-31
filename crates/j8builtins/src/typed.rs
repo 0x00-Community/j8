@@ -550,8 +550,10 @@ impl Typed {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
+        a.fits(len.saturating_sub(1).saturating_mul(sep.utf16_len()))?;
         let mut out = String::new();
         for k in 0..len {
+            a.fits(out.len() / 3)?;
             if k > 0 {
                 out.push_str(&sep);
             }
@@ -560,13 +562,13 @@ impl Typed {
                 out.push_str(&a.to_string(v)?);
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, _, _, len) = Self::validate(a, this)?;
         let joined = crate::LocaleJoin::join(a, o, Self::f(len), args)?;
-        Ok(a.string(&joined).into())
+        Ok(a.built(&joined)?.into())
     }
 
     fn elements<'scope>(a: &Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize) -> Vec<Value<'scope>> {

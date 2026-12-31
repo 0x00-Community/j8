@@ -22,6 +22,8 @@ const CASES: &[(&str, &str)] = &[
     ("[10, 9, 1].sort().join()", "1,10,9"),
     // map 跳过空洞，结果里保留空洞
     ("[1, , 3].map(x => x * 2).join('|')", "2||6"),
+    // 写出来的 JSON 超过字符串上限时抛错
+    ("var s = 'a'.repeat(2 ** 28); JSON.stringify([s, s])", "Uncaught RangeError: Invalid string length"),
     // 显式 String() 允许把 Symbol 转成字符串（对应隐式 ToString 会抛错）
     ("String(Symbol('x'))", "Symbol(x)"),
     ("'' + Symbol('x')", "Uncaught TypeError: Cannot convert a Symbol value to a string"),
@@ -626,6 +628,12 @@ fn what_the_last_match_was() {
 #[test]
 fn dates_are_read_from_many_texts() {
     as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
+}
+
+/// A string that would be too long is an error, not one that later parts of the engine cannot hold.
+#[test]
+fn long_strings_as_in_v8() {
+    as_in_v8(include_str!("string_limit.js"), include_str!("string_limit.expected"));
 }
 
 #[test]

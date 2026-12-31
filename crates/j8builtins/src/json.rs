@@ -300,7 +300,7 @@ impl<'scope> Writer<'scope> {
         } else {
             out.truncate(mark);
         }
-        Ok(())
+        a.fits(out.len() / 3)
     }
 
     fn object_allow(&mut self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>, out: &mut String, first: &mut bool) -> Result<(), Error> {
@@ -540,6 +540,7 @@ impl<'scope> Writer<'scope> {
             if !self.property(a, o.into(), key, read, out)? {
                 out.push_str("null");
             }
+            a.fits(out.len() / 3)?;
             if i == 0 && len > 1 {
                 Self::reserve_rest(out, out.len().saturating_sub(before), (len - 1) as usize);
             }
@@ -791,7 +792,7 @@ impl Json {
         wrapper.borrow_mut(a.mc).set("", args.at(0));
         let key = SmallStr::from("");
         let mut out = String::new();
-        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.string(&out).into()) } else { Ok(Value::Undefined) }
+        if w.property(a, wrapper.into(), &key, None, &mut out)? { Ok(a.built(&out)?.into()) } else { Ok(Value::Undefined) }
     }
 }
 

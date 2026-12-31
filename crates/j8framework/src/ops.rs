@@ -388,6 +388,33 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::slice_units(self.mc, of, r)
     }
 
+    /// The string of a text that was put together and may have become too long for one.
+    pub fn built(&self, text: &str) -> Result<JsString<'scope>, Error> {
+        if text.len() > crate::JsStr::MAX_LENGTH {
+            self.fits(text.len() / 3)?;
+            self.fits(text.encode_utf16().count())?;
+        }
+        Ok(self.string(text))
+    }
+
+    /// As [`Scope::built`], of code units.
+    pub fn built_units(&self, units: &[u16]) -> Result<JsString<'scope>, Error> {
+        self.fits(units.len())?;
+        Ok(self.string_units(units))
+    }
+
+    /// Whether a string can have `units` code units. A text in UTF-8 has at least a third as many as it has bytes.
+    #[inline]
+    pub fn fits(&self, units: usize) -> Result<(), Error> {
+        if units > crate::JsStr::MAX_LENGTH { Err(self.string_too_long()) } else { Ok(()) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn string_too_long(&self) -> Error {
+        self.throw(ErrorKind::Range, "Invalid string length")
+    }
+
     pub fn string_units(&self, units: &[u16]) -> JsString<'scope> {
         crate::JsStr::alloc_units(self.mc, units)
     }
@@ -564,10 +591,14 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// What adding two values gives when one is a string and the other needs no code of the program to become one. None also when
+    /// the string would be too long: [`Scope::binary`] throws then.
     #[inline]
     pub fn try_concat(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Option<Value<'scope>> {
         match (lhs.kind(), rhs.kind()) {
-            (ValueKind::String(a), ValueKind::String(b)) => Some(Value::String(crate::JsStr::concat(self.mc, a, b))),
+            (ValueKind::String(a), ValueKind::String(b)) => (a.utf16_len() + b.utf16_len() <= crate::JsStr::MAX_LENGTH).then(|| Value::String(crate::JsStr::concat(self.mc, a, b))),
+            (ValueKind::String(s), _) if s.utf16_len() > crate::JsStr::MAX_LENGTH - Self::PRIMITIVE_MAX => None,
+            (_, ValueKind::String(s)) if s.utf16_len() > crate::JsStr::MAX_LENGTH - Self::PRIMITIVE_MAX => None,
             (ValueKind::String(s), ValueKind::Number(x)) => Some(self.concat_number(s, x, false)),
             (ValueKind::Number(x), ValueKind::String(s)) => Some(self.concat_number(s, x, true)),
             (ValueKind::String(s), _) => Self::primitive_bytes(rhs).map(|t| Value::String(crate::JsStr::concat_ascii(self.mc, s, t, false))),
@@ -575,6 +606,9 @@ impl<'scope> Scope<'scope, '_> {
             _ => None,
         }
     }
+
+    /// More than any number, `undefined` or `false` has characters.
+    const PRIMITIVE_MAX: usize = 32;
 
     fn primitive_bytes(v: Value<'scope>) -> Option<&'static [u8]> {
         match v.kind() {
@@ -672,6 +706,7 @@ impl<'scope> Scope<'scope, '_> {
             }
             if matches!(l.kind(), ValueKind::String(_)) || matches!(r.kind(), ValueKind::String(_)) {
                 let (a, b) = (self.to_string(l)?, self.to_string(r)?);
+                self.fits(a.utf16_len() + b.utf16_len())?;
                 return Ok(Value::String(crate::JsStr::concat(self.mc, a, b)));
             }
             (l, r)

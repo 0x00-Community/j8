@@ -45029,6 +45029,7 @@ staging/sm/String/regress-369778.js
 staging/sm/String/replace-GetMethod.js
 staging/sm/String/replace-bad-dollar-single-quote.js
 staging/sm/String/replace-flags.js
+staging/sm/String/replace-math.js
 staging/sm/String/replace-throws-nonwritable-lastIndex-global.js
 staging/sm/String/replace-updates-global-lastIndex.js
 staging/sm/String/replace.js

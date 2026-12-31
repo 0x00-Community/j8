@@ -30,6 +30,9 @@ const SYM_SEARCH: usize = 3;
 
 const SYM_SPLIT: usize = 4;
 
+/// What a text put together is when it is longer than a string can be.
+struct TooLong;
+
 struct Found {
     range: core::ops::Range<usize>,
     groups: Vec<Option<core::ops::Range<usize>>>,
@@ -1225,15 +1228,15 @@ impl Regexps {
         Some(from + at)
     }
 
-    fn splice(text: &str, r: core::ops::Range<usize>, repl: &str) -> SmallStr {
-        SmallStr::build(text.len() - r.len() + repl.len(), |out| {
+    fn splice(text: &str, r: core::ops::Range<usize>, repl: &str) -> Result<SmallStr, TooLong> {
+        Self::build(text.len() - r.len() + repl.len(), |out| {
             out.push(&text[..r.start]);
             out.push(repl);
             out.push(&text[r.end..]);
         })
     }
 
-    fn paint(text: &str, repl: &str, find: &impl Fn(usize) -> Option<core::ops::Range<usize>>) -> Option<SmallStr> {
+    fn paint(text: &str, repl: &str, find: &impl Fn(usize) -> Option<core::ops::Range<usize>>) -> Result<Option<SmallStr>, TooLong> {
         let n = text.len();
         let step = |r: &core::ops::Range<usize>| if r.is_empty() { r.end + 1 } else { r.end };
         let (mut at, mut prev, mut len, mut any) = (0, 0, 0, false);
@@ -1246,10 +1249,10 @@ impl Regexps {
             at = step(&r);
         }
         if !any {
-            return None;
+            return Ok(None);
         }
         len += n - prev;
-        Some(SmallStr::build(len, |out| {
+        let painted = Self::build(len, |out| {
             let (mut at, mut prev) = (0, 0);
             while at <= n
                 && let Some(r) = find(at)
@@ -1260,16 +1263,21 @@ impl Regexps {
                 at = step(&r);
             }
             out.push(&text[prev..]);
-        }))
+        })?;
+        Ok(Some(painted))
     }
 
-    fn swap(text: &str, needle: &str, repl: &str) -> Option<SmallStr> {
-        let first = Self::seek(text, needle, 0)?;
+    fn build(len: usize, fill: impl FnOnce(&mut j8framework::Pieces)) -> Result<SmallStr, TooLong> {
+        if len > j8framework::JsStr::MAX_LENGTH { Err(TooLong) } else { Ok(SmallStr::build(len, fill)) }
+    }
+
+    fn swap(text: &str, needle: &str, repl: &str) -> Result<Option<SmallStr>, TooLong> {
+        let Some(first) = Self::seek(text, needle, 0) else { return Ok(None) };
         if let ([from], [to]) = (needle.as_bytes(), repl.as_bytes())
             && from.is_ascii()
             && to.is_ascii()
         {
-            return Some(SmallStr::build(text.len(), |out| out.push_swapped(text, *from, *to)));
+            return Ok(Some(SmallStr::build(text.len(), |out| out.push_swapped(text, *from, *to))));
         }
         let len = if needle.len() == repl.len() {
             text.len()
@@ -1281,7 +1289,7 @@ impl Regexps {
             }
             text.len() - count * needle.len() + count * repl.len()
         };
-        Some(SmallStr::build(len, |out| {
+        let swapped = Self::build(len, |out| {
             let (mut prev, mut at) = (0, Some(first));
             while let Some(i) = at {
                 out.push(&text[prev..i]);
@@ -1290,17 +1298,18 @@ impl Regexps {
                 at = Self::seek(text, needle, prev);
             }
             out.push(&text[prev..]);
-        }))
+        })?;
+        Ok(Some(swapped))
     }
 
-    fn replace_fast<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, repl: &str) -> Value<'scope> {
+    fn replace_fast<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, repl: &str) -> Result<Value<'scope>, TooLong> {
         let text: &str = &s;
         let buf = Self::with_program(o, |c| {
             if c.global() {
                 let buf = if !c.sticky()
                     && let Some(atom) = c.atom.as_deref()
                 {
-                    let buf = Self::swap(text, atom, repl);
+                    let buf = Self::swap(text, atom, repl)?;
                     if buf.is_some() {
                         a.context.get().regexp_last.record(a.mc, o.regexp().expect("checked to be a regexp").compiled, s, RegExpLast::FINAL);
                     }
@@ -1308,14 +1317,14 @@ impl Regexps {
                 } else {
                     let sticky = c.sticky();
                     let last = core::cell::Cell::new(0);
-                    let buf = Self::paint(text, repl, &|at| Self::span(c, text, at, sticky).filter(|r| !sticky || r.start == at).inspect(|r| last.set(r.start)));
+                    let buf = Self::paint(text, repl, &|at| Self::span(c, text, at, sticky).filter(|r| !sticky || r.start == at).inspect(|r| last.set(r.start)))?;
                     if buf.is_some() {
                         Self::matched(a, o, s, last.get());
                     }
                     buf
                 };
                 Self::set_last(a, o, 0);
-                return buf;
+                return Ok(buf);
             }
             let cursor = if c.sticky() { Self::length_from_number(last) } else { 0.0 };
             #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
@@ -1330,15 +1339,11 @@ impl Regexps {
             if c.sticky() {
                 Self::set_last(a, o, found.as_ref().map_or(0, |r| r.end));
             }
-            found.map(|r| {
-                Self::matched(a, o, s, r.start);
-                Self::splice(text, r, repl)
-            })
-        });
-        match buf {
-            Some(buf) => a.string_from(&buf, true).into(),
-            None => s.into(),
-        }
+            let Some(r) = found else { return Ok(None) };
+            Self::matched(a, o, s, r.start);
+            Self::splice(text, r, repl).map(Some)
+        })?;
+        Ok(buf.map_or(s, |buf| a.string_from(&buf, true)).into())
     }
 
     fn quick_replace<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, with: JsString<'scope>) -> Result<Option<Value<'scope>>, Error> {
@@ -1347,7 +1352,7 @@ impl Regexps {
             return Ok(None);
         }
         if dollars == 0 && s.unit_ascii() && with.unit_ascii() {
-            return Ok(Some(Self::replace_fast(a, o, last, s, &with)));
+            return Self::replace_fast(a, o, last, s, &with).map(Some).map_err(|TooLong| a.string_too_long());
         }
         let units = s.units();
         let (global, unicode) = Self::with_program(o, |c| (c.global(), c.unicode()));
@@ -1389,10 +1394,11 @@ impl Regexps {
             } else {
                 out.extend_from_slice(&template);
             }
+            a.fits(out.len())?;
             next = end;
         }
         out.extend_from_slice(&units[next..]);
-        Ok(Some(a.string_units(&out).into()))
+        Ok(Some(a.built_units(&out)?.into()))
     }
 
     fn regexp_exec<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
@@ -1688,6 +1694,7 @@ impl Regexps {
         let mut i = 0;
         let m = captures.len();
         while i < template.len() {
+            a.fits(out.len())?;
             let c = template[i];
             let Some(n) = template.get(i + 1).copied().filter(|_| c == dollar) else {
                 out.push(c);
@@ -1795,7 +1802,7 @@ impl Regexps {
         a.handles.extend([with, s.into()]);
         let out = Self::replaced(a, at, count, &units, functional);
         a.handles.truncate(at);
-        Ok(a.string_units(&out?).into())
+        Ok(a.built_units(&out?)?.into())
     }
 
     /// `units` with the matches replaced: the `count` handles from `at` on, with what to replace them by and the text itself after them.
@@ -1840,6 +1847,7 @@ impl Regexps {
             if position >= next {
                 out.extend_from_slice(&units[next..position]);
                 out.extend(replacement);
+                a.fits(out.len())?;
                 next = (position + matched.len()).min(units.len());
             }
         }
@@ -2022,7 +2030,7 @@ impl Regexps {
                 _ => out.push(c),
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn subject<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<Value<'scope>, Error> {
@@ -2132,40 +2140,37 @@ impl Regexps {
         if !a.is_callable(with) {
             let repl = a.to_string(with)?;
             if s.unit_ascii() && needle.unit_ascii() && repl.unit_ascii() && Self::dollars(&repl) == 0 {
-                return Ok(Self::replace_ascii(a, s, &needle, &repl, all));
+                return Self::replace_ascii(a, s, &needle, &repl, all).map_err(|TooLong| a.string_too_long());
             }
             return Self::replace_pattern(a, s, needle, repl.into(), false, all);
         }
         Self::replace_pattern(a, s, needle, with, true, all)
     }
 
-    fn replace_gaps<'scope>(a: &Scope<'scope, '_>, text: &str, repl: &str, all: bool) -> Value<'scope> {
+    fn replace_gaps<'scope>(a: &Scope<'scope, '_>, text: &str, repl: &str, all: bool) -> Result<Value<'scope>, TooLong> {
         if !all {
-            return a.string_from(&Self::splice(text, 0..0, repl), true).into();
+            return Ok(a.string_from(&Self::splice(text, 0..0, repl)?, true).into());
         }
-        let buf = SmallStr::build(repl.len() * (text.len() + 1) + text.len(), |out| {
+        let buf = Self::build(repl.len() * (text.len() + 1) + text.len(), |out| {
             for i in 0..text.len() {
                 out.push(repl);
                 out.push(&text[i..=i]);
             }
             out.push(repl);
-        });
-        a.string_from(&buf, true).into()
+        })?;
+        Ok(a.string_from(&buf, true).into())
     }
 
-    fn replace_ascii<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, needle: &str, repl: &str, all: bool) -> Value<'scope> {
+    fn replace_ascii<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, needle: &str, repl: &str, all: bool) -> Result<Value<'scope>, TooLong> {
         let text: &str = &s;
         if needle.is_empty() {
             if repl.is_empty() {
-                return s.into();
+                return Ok(s.into());
             }
             return Self::replace_gaps(a, text, repl, all);
         }
-        let buf = if all { Self::swap(text, needle, repl) } else { Self::seek(text, needle, 0).map(|p| Self::splice(text, p..p + needle.len(), repl)) };
-        match buf {
-            Some(buf) => a.string_from(&buf, true).into(),
-            None => s.into(),
-        }
+        let buf = if all { Self::swap(text, needle, repl)? } else { Self::seek(text, needle, 0).map(|p| Self::splice(text, p..p + needle.len(), repl)).transpose()? };
+        Ok(buf.map_or(s, |buf| a.string_from(&buf, true)).into())
     }
 
     fn replace_pattern<'scope>(a: &mut Scope<'scope, '_>, s: JsString<'scope>, needle: JsString<'scope>, with: Value<'scope>, functional: bool, all: bool) -> Result<Value<'scope>, Error> {
@@ -2194,20 +2199,21 @@ impl Regexps {
                 Self::substitution(a, &needle_units, &units, p, &[], Value::Undefined, &template)?
             };
             out.extend(replacement);
+            a.fits(out.len())?;
             end = p + needle_units.len();
         }
         out.extend_from_slice(&units[end.min(units.len())..]);
-        Ok(a.string_units(&out).into())
+        Ok(a.built_units(&out)?.into())
     }
 
     fn replace2<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, search: Value<'scope>, with: Value<'scope>) -> Option<Value<'scope>> {
         let (rx, last) = Self::open(a, search, true)?;
         let s = this.as_string()?;
         let repl = with.as_string()?;
-        if Self::dollars(&repl) != 0 || !s.unit_ascii() || !repl.unit_ascii() || !Self::symbol_holds(a, SYM_REPLACE) {
+        if Self::dollars(&repl) != 0 || !s.unit_ascii() || !repl.unit_ascii() || s.utf16_len() + repl.utf16_len() > j8framework::JsStr::MAX_LENGTH || !Self::symbol_holds(a, SYM_REPLACE) {
             return None;
         }
-        Some(Self::replace_fast(a, rx, last, s, &repl))
+        Self::replace_fast(a, rx, last, s, &repl).ok()
     }
 
     fn replace<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

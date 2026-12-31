@@ -352,6 +352,9 @@ impl<'scope> JsStr<'scope> {
         })
     }
 
+    /// The code units a string has at most, as in V8.
+    pub const MAX_LENGTH: usize = (1 << 29) - 24;
+
     fn length(n: usize) -> u32 {
         u32::try_from(n).ok().filter(|n| n & Self::NAMED == 0).expect("a string is shorter than 2 GiB")
     }

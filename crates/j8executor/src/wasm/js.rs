@@ -1069,6 +1069,7 @@ impl Js {
             }
             Builtin::Concat => {
                 let (x, y) = (Self::string(js(a, 0))?, Self::string(js(a, 1))?);
+                a.fits(x.utf16_len() + y.utf16_len()).map_err(Fault::Js)?;
                 out(Value::from(j8framework::JsStr::concat(a.mc, x, y)).bits())
             }
             Builtin::Substring => {

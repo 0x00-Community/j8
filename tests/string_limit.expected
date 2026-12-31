@@ -1,0 +1,17 @@
+two texts: RangeError: Invalid string length
+two texts that fit: 536870888
+a template: RangeError: Invalid string length
+a number: RangeError: Invalid string length
+true: 536870888
+undefined: RangeError: Invalid string length
+concat: RangeError: Invalid string length
+replaceAll: RangeError: Invalid string length
+replaceAll of nothing: RangeError: Invalid string length
+replace by a text: RangeError: Invalid string length
+replace by a pattern: RangeError: Invalid string length
+replace by a function: RangeError: Invalid string length
+holes: RangeError: Invalid string length
+raw: RangeError: Invalid string length
+join: RangeError: Invalid string length
+join of objects: RangeError: Invalid string length
+doubled: RangeError: Invalid string length

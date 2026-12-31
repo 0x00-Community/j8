@@ -97,6 +97,7 @@ impl Texts {
         let mut out = String::new();
         let mut i = 0.0;
         while i < len {
+            a.fits(out.len() / 3)?;
             let seg = a.get_index(literals.into(), i)?;
             out.push_str(&a.to_string(seg)?);
             if i + 1.0 >= len {
@@ -109,7 +110,7 @@ impl Texts {
             }
             i += 1.0;
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn this_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsString<'scope>, Error> {
@@ -182,7 +183,7 @@ impl Texts {
             Form::Nfkc => s.nfkc().collect(),
             Form::Nfkd => s.nfkd().collect(),
         };
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -214,7 +215,7 @@ impl Texts {
             let v = a.to_string(args.at(0))?;
             let _ = write!(open, " {attr}=\"{}\"", v.replace('"', "&quot;"));
         }
-        Ok(a.string(&alloc::format!("{open}>{}</{tag}>", &**s)).into())
+        Ok(a.built(&alloc::format!("{open}>{}</{tag}>", &**s))?.into())
     }
 
     fn this_number<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<f64, Error> {
@@ -546,7 +547,7 @@ impl Texts {
                 }
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn uri_error(a: &Scope<'_, '_>) -> Error {
@@ -652,7 +653,7 @@ impl Texts {
                 _ => _ = write!(out, "%u{u:04X}"),
             }
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn unescape<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

@@ -204,6 +204,7 @@ impl LocaleJoin {
                 let s = a.call(f, v, &passed)?;
                 out.push_str(&a.to_string(s)?);
             }
+            a.fits(out.len() / 3)?;
             k += 1.0;
         }
         Ok(out)

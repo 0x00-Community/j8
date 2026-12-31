@@ -484,8 +484,12 @@ impl Arrays {
             ValueKind::Undefined => a.string(","),
             v => a.to_string(Value::from(v))?,
         };
-        if let Some(s) = Self::join_plain(a, o, len, &sep) {
-            return Ok(a.string(&s).into());
+        #[expect(clippy::cast_precision_loss, reason = "length comparison; precision is sufficient")]
+        if o.is_array() && (len - 1.0) * sep.utf16_len() as f64 > j8framework::JsStr::MAX_LENGTH as f64 {
+            return Err(a.string_too_long());
+        }
+        if let Some(s) = Self::join_plain(a, o, len, &sep)? {
+            return Ok(a.built(&s)?.into());
         }
         Self::unless_joining(a, o, |a| {
             let mut out = String::new();
@@ -498,6 +502,7 @@ impl Arrays {
                 if !v.is_nullish() {
                     out.push_str(&a.to_string(v)?);
                 }
+                a.fits(out.len() / 3)?;
                 k += 1.0;
             }
             Ok(out)
@@ -510,35 +515,40 @@ impl Arrays {
         }
         let joined = join(a);
         a.joining().leave();
-        Ok(a.string(&joined?).into())
+        Ok(a.built(&joined?)?.into())
     }
 
-    fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: &str) -> Option<String> {
+    fn join_plain<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, len: f64, sep: &str) -> Result<Option<String>, Error> {
         #[derive(Clone, Copy)]
         enum Part<'s> {
             Number(f64),
             Text(&'s str),
         }
         if !o.is_array() {
-            return None;
+            return Ok(None);
         }
         let d = o.borrow();
         let items = o.elements().to_vec();
         #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
         let dense = items.len() as f64 == len && d.sparse_length() == 0;
         if !dense || !items.iter().all(|v| matches!(v.kind(), ValueKind::Number(_) | ValueKind::String(_) | ValueKind::Bool(_) | ValueKind::Null | ValueKind::Undefined)) {
-            return None;
+            return Ok(None);
         }
+        let mut texts = 0;
         let parts: Vec<Part<'_>> = items
             .iter()
             .map(|v| match v.kind() {
                 ValueKind::Number(x) => Part::Number(x),
-                ValueKind::String(s) => Part::Text(j8framework::ScopeLocal::get(s)),
+                ValueKind::String(s) => {
+                    texts += s.byte_len();
+                    Part::Text(j8framework::ScopeLocal::get(s))
+                }
                 ValueKind::Bool(true) => Part::Text("true"),
                 ValueKind::Bool(false) => Part::Text("false"),
                 _ => Part::Text(""),
             })
             .collect();
+        a.fits(texts / 3)?;
         let pieces = a.par().chunks(&parts, &|chunk: &[Part<'_>]| {
             let mut s = String::new();
             for (i, p) in chunk.iter().enumerate() {
@@ -560,7 +570,7 @@ impl Arrays {
             }
             out.push_str(p);
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

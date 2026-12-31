@@ -8,7 +8,8 @@ use memchr::memmem;
 
 use crate::{Args, Installer};
 
-const MAX_STRING_LENGTH: f64 = 536_870_888.0;
+#[expect(clippy::cast_precision_loss, reason = "far below 2^53")]
+const MAX_STRING_LENGTH: f64 = j8framework::JsStr::MAX_LENGTH as f64;
 
 // haystacks shorter than this (in bytes) are searched without building a memmem::Finder
 const SHORT: usize = 64;
@@ -78,8 +79,8 @@ impl Strings {
         Ok(if x < 0.0 { None } else { s.code_unit(x as usize) })
     }
 
-    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: fn(&str) -> String) -> Value<'scope> {
-        let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return a.string(&map(&s)).into() };
+    fn case<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: fn(&str) -> String) -> Result<Value<'scope>, Error> {
+        let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.built(&map(&s))?.into()) };
         let mut out = Vec::with_capacity(w.len());
         let mut run = String::new();
         for c in char::decode_utf16(w.iter().copied()) {
@@ -93,7 +94,7 @@ impl Strings {
             }
         }
         out.extend(map(&run).encode_utf16());
-        a.string_units(&out).into()
+        Ok(a.built_units(&out)?.into())
     }
 
     fn trim_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, start: bool, end: bool) -> Value<'scope> {
@@ -298,12 +299,12 @@ impl Strings {
 
     fn to_upper_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Ok(Self::case(a, s, str::to_uppercase))
+        Self::case(a, s, str::to_uppercase)
     }
 
     fn to_lower_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this(a, this)?;
-        Ok(Self::case(a, s, str::to_lowercase))
+        Self::case(a, s, str::to_lowercase)
     }
 
     fn trim<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -429,8 +430,9 @@ impl Strings {
         let mut out = String::from(&**Self::this(a, this)?);
         for &v in args {
             out.push_str(&a.to_string(v)?);
+            a.fits(out.len() / 3)?;
         }
-        Ok(a.string(&out).into())
+        Ok(a.built(&out)?.into())
     }
 
     fn number<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
