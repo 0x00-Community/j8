@@ -58,6 +58,9 @@ pub trait Invoke<'scope> {
 
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
 
+    /// Whether it is a plain function of code that is not strict.
+    fn is_sloppy_function(&self, closure: &crate::Closure<'scope>) -> bool;
+
     fn resume(&self, agent: &mut Scope<'scope, '_>, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error>;
 
     fn callback(&self, _agent: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> Callback<'scope> {
@@ -342,6 +345,11 @@ impl<'scope> Scope<'scope, '_> {
         invoke.callback(self, callee, this)
     }
 
+    /// Whether `v` is a plain function of code that is not strict.
+    pub fn is_sloppy_function(&self, v: Value<'scope>) -> bool {
+        v.as_object().and_then(|o| o.closure()).is_some_and(|c| self.invoke.is_sloppy_function(&c))
+    }
+
     pub fn is_constructor(&self, v: Value<'scope>) -> bool {
         let Some(o) = v.as_object() else { return false };
         match &o.borrow().kind {
@@ -360,8 +368,23 @@ impl<'scope> Scope<'scope, '_> {
         }
         match (self.get_named(new_target, "prototype")?).kind() {
             ValueKind::Object(p) => Ok(p),
-            _ => Ok(fallback),
+            _ => self.function_behind(new_target).map(|()| fallback),
         }
+    }
+
+    /// Finds the function `v` stands for, to know its realm; there is none behind a revoked proxy.
+    pub fn function_behind(&mut self, v: Value<'scope>) -> Result<(), Error> {
+        let mut next = v.as_object();
+        while let Some(o) = next {
+            next = match self.proxy_parts(o) {
+                Some(parts) => Some(parts?.0),
+                None => match &o.borrow().kind {
+                    crate::ObjectKind::Bound(b) => b.target.as_object(),
+                    _ => None,
+                },
+            };
+        }
+        Ok(())
     }
 
     pub fn create_from_ctor(&mut self, new_target: Value<'scope>, fallback: JsObject<'scope>, kind: crate::ObjectKind<'scope>) -> Result<JsObject<'scope>, Error> {

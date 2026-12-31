@@ -1163,7 +1163,13 @@ impl Executor<'_> {
             },
             _ => a.get_named(new_target, "prototype")?,
         };
-        let proto = proto.as_object().unwrap_or(a.context.object_proto);
+        let proto = match proto.as_object() {
+            Some(p) => p,
+            None => {
+                a.function_behind(new_target)?;
+                a.context.object_proto
+            }
+        };
         Ok(ObjectData::ordinary(a.mc, Some(proto), usize::from(ctor.instance_size.get())))
     }
 
@@ -2420,8 +2426,9 @@ impl Executor<'_> {
                         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
                         let cooked = a.array(cooked);
                         let raw = a.array(raw);
-                        let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
-                        cooked.borrow_mut(a.mc).define("raw", frozen(raw.into()));
+                        a.set_integrity_level(raw, j8framework::Integrity::Frozen)?;
+                        cooked.borrow_mut(a.mc).define("raw", Property::fixed(raw.into()));
+                        a.set_integrity_level(cooked, j8framework::Integrity::Frozen)?;
                         a.context.templates.update(a.mc, |m| {
                             let mut m = m.clone();
                             m.insert(key, cooked);
@@ -2613,7 +2620,7 @@ impl Executor<'_> {
         let mut dd = o.borrow_mut(a.mc);
         dd.define("length", hidden(len.into()));
         if strict {
-            let thrower = a.context.named_native(a.mc, Self::throw_type_error, "", 0);
+            let thrower = a.context.throw_type_error;
             dd.define("callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
         } else {
             dd.define("callee", hidden(f.slot(regs, Frame::CLOSURE)));
@@ -2638,10 +2645,6 @@ impl Executor<'_> {
             }
         }
         slots.iter().any(Option::is_some).then_some(j8framework::ArgumentsMap { env, slots })
-    }
-
-    fn throw_type_error<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn define_class<'scope>(a: &mut Scope<'scope, '_>, b: &j8bytecode::ClassBoilerplate, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -3161,6 +3164,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
+    }
+
+    fn is_sloppy_function(&self, closure: &Closure<'scope>) -> bool {
+        let loaded = self.code(closure);
+        loaded.constructs && loaded.wraps_this
     }
 
     fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {

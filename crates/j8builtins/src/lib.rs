@@ -173,12 +173,6 @@ impl<'scope> Installer<'_, 'scope> {
         }
     }
 
-    fn not_constructor(&self, f: JsObject<'scope>) {
-        if let j8framework::ObjectKind::Native(native) = &mut f.borrow_mut(self.mc).kind {
-            native.constructor = false;
-        }
-    }
-
     fn getter(&self, target: JsObject<'scope>, name: &str, f: j8framework::NativeFn) {
         let g = self.context.named_native(self.mc, f, &alloc::format!("get {name}"), 0);
         target.borrow_mut(self.mc).define(name, j8framework::Property { slot: j8framework::Slot::Accessor { get: Some(g), set: None }, enumerable: false, writable: false, configurable: true });

@@ -1523,29 +1523,30 @@ impl<'scope> Scope<'scope, '_> {
             return Err(self.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
         };
         let Some(target) = target else { return Ok(None) };
-        let len = match target.kind() {
-            ValueKind::Object(t) => (t.is_array() && t.sparse_length() == 0).then(|| t.elements().len()),
-            _ => None,
-        };
-        let len = match len {
-            #[expect(clippy::cast_precision_loss, reason = "the element count is far below 2^53")]
-            Some(n) => n as f64,
-            None => {
-                let l = self.get_named(target, "length")?;
-                self.to_number(l)?
-            }
-        };
-        let i = f64::from(u32::try_from(index).unwrap_or(u32::MAX));
-        let finished = i.partial_cmp(&len) != Some(core::cmp::Ordering::Less);
-        if let ObjectKind::Iterator(IteratorState::Array { target, index, .. }) = &mut o.borrow_mut(self.mc).kind {
-            if finished {
-                *target = None;
-            } else {
-                *index += 1;
-            }
+        let r = self.array_iter_item(o, target, f64::from(u32::try_from(index).unwrap_or(u32::MAX)), kind);
+        // An error ends it as the last element does.
+        if !matches!(r, Ok(Some(_)))
+            && let ObjectKind::Iterator(IteratorState::Array { target, .. }) = &mut o.borrow_mut(self.mc).kind
+        {
+            *target = None;
         }
-        if finished {
+        r
+    }
+
+    fn array_iter_item(&mut self, o: JsObject<'scope>, target: Value<'scope>, i: f64, kind: IterKind) -> Result<Option<Value<'scope>>, Error> {
+        let len = match target.as_object().and_then(Self::typed_array) {
+            #[expect(clippy::cast_precision_loss, reason = "the element count is far below 2^53")]
+            Some((k, view)) => match Self::view_length(&view, k.size()) {
+                Some(n) => n as f64,
+                None => return Err(self.throw(ErrorKind::Type, "Cannot iterate over a detached or out-of-bounds TypedArray")),
+            },
+            None => self.length_of_array_like(target)?,
+        };
+        if i >= len {
             return Ok(None);
+        }
+        if let ObjectKind::Iterator(IteratorState::Array { index, .. }) = &mut o.borrow_mut(self.mc).kind {
+            *index += 1;
         }
         Ok(Some(match kind {
             IterKind::Keys => i.into(),
@@ -1742,10 +1743,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn create_this(&mut self, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
-        let proto = match (self.get_named(new_target, "prototype")?).kind() {
-            ValueKind::Object(p) => p,
-            _ => self.context.object_proto,
-        };
+        let proto = self.proto_from_ctor(new_target, self.context.object_proto)?;
         Ok(ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(self.mc))
     }
 }

@@ -71,6 +71,18 @@ impl Functions {
 }
 
 impl<'scope> Installer<'_, 'scope> {
+    fn restricted(&self) {
+        let r = self.context;
+        let thrower = r.throw_type_error;
+        self.fixed(thrower, "length", 0.0.into());
+        self.fixed(thrower, "name", self.text(""));
+        thrower.borrow_mut(self.mc).set_non_extensible(true);
+        for name in ["arguments", "caller"] {
+            let slot = Slot::Accessor { get: Some(thrower), set: Some(thrower) };
+            r.function_proto.borrow_mut(self.mc).define(name, Property { slot, enumerable: false, writable: false, configurable: true });
+        }
+    }
+
     pub(crate) fn functions(&mut self) {
         let r = self.context;
         let ctor = self.constructor("Function", Functions::function, r.function_proto, 1);
@@ -96,5 +108,6 @@ impl<'scope> Installer<'_, 'scope> {
         r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval));
         r.name_function(self.mc, r.eval, "eval", Some(1));
         r.global.borrow_mut(self.mc).define("eval", Property::hidden(r.eval.into()));
+        self.restricted();
     }
 }
