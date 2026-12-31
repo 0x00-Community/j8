@@ -62,9 +62,9 @@ pub use limits::{Charge, ExternalMemory, Limits};
 pub use module::{Evaluation, ImportEntry, ImportName, MODULE_TYPE_ATTRIBUTE, ModuleInfo, ModuleKind, ModuleRecord, ModuleRequest, ModuleStatus, Resolution, ResolvedBinding};
 pub use object::{
     Accessor, ArgumentsMap, BigIntData, Bound, BufferData, Capability, Closure, ClosureFn, Code, Collection, ContextKind, ContextName, ContextShape, Coroutine, CoroutineState, ElementKind, Env, Few,
-    Forward, FunctionInfo, HelperKind, HelperState, HiddenSurrogates, Host, HostData, HostHook, HostObject, HostReaction, IterKind, IteratorHelper, IteratorState, Job, JsBigInt, JsEnv, JsObject,
-    JsStr, JsString, JsSymbol, MapKey, Native, NativeClosure, NativeFn, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, Pieces, Property, ProxyData, Reaction, RegExpData, RegExpShared,
-    Request, Settled, Settlement, ShapeId, Shift, Slot, SmallStr, Suspended, SymbolData, Units, ViewData, Waiting,
+    Forward, FunctionInfo, HelperKind, HelperState, HiddenSurrogates, Host, HostData, HostHook, HostObject, HostReaction, IterKind, IteratorHelper, IteratorState, Job, Joint, JointIterator,
+    JointMode, JsBigInt, JsEnv, JsObject, JsStr, JsString, JsSymbol, MapKey, Native, NativeClosure, NativeFn, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, Pieces, Property, ProxyData,
+    Reaction, RegExpData, RegExpShared, Request, Settled, Settlement, ShapeId, Shift, Slot, SmallStr, Suspended, SymbolData, Units, ViewData, Waiting,
 };
 pub use ops::{BinaryOp, CompareOp, ErrorKind, Hint, IterRecord, Numbers, UnaryOp, number_text};
 pub use paragc;

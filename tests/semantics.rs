@@ -636,6 +636,12 @@ fn long_strings_as_in_v8() {
     as_in_v8(include_str!("string_limit.js"), include_str!("string_limit.expected"));
 }
 
+/// `Iterator.concat`, `zip`, `zipKeyed`, `join` and `includes`; expected as Chrome 159 gives it.
+#[test]
+fn iterators_over_several_as_in_v8() {
+    as_in_v8(include_str!("iterators.js"), include_str!("iterators.expected"));
+}
+
 /// Half a surrogate pair is kept by whatever puts strings together: `[...text].join('')` with the halves of an emoji is the emoji.
 #[test]
 fn lone_surrogates_as_in_v8() {

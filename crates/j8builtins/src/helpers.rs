@@ -1,13 +1,16 @@
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
 use j8framework::{Error, ErrorKind, HelperKind, HelperState, IterRecord, IteratorHelper, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Slot, Value};
 
+use crate::joint::Joints;
 use crate::{Args, Installer};
 
 pub(crate) struct Helpers;
 
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const ITERATOR_PROTO: &str = "Cannot assign to this property of Iterator.prototype";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,16 @@ enum Probe {
     Some,
     Every,
     Find,
+}
+
+impl Probe {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Some => "some",
+            Self::Every => "every",
+            Self::Find => "find",
+        }
+    }
 }
 
 impl Helpers {
@@ -35,10 +48,10 @@ impl Helpers {
         Ok(IterRecord { iterator: o, next })
     }
 
-    fn this_object<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<Value<'scope>, Error> {
+    fn this_object<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Value<'scope>, Error> {
         match this.kind() {
             ValueKind::Object(_) => Ok(this),
-            _ => Err(a.throw(ErrorKind::Type, "Iterator.prototype method called on a non-object")),
+            _ => Err(a.throw(ErrorKind::Type, &alloc::format!("Iterator.prototype.{method} called on non-object"))),
         }
     }
 
@@ -67,7 +80,7 @@ impl Helpers {
     }
 
     fn with_callback<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], kind: HelperKind) -> Result<Value<'scope>, Error> {
-        let this = Self::this_object(a, this)?;
+        let this = Self::this_object(a, this, kind.name())?;
         Self::callable(a, this, args.at(0))?;
         Self::make(a, this, kind, args.at(0), 0.0)
     }
@@ -85,17 +98,15 @@ impl Helpers {
     }
 
     fn limited<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], kind: HelperKind) -> Result<Value<'scope>, Error> {
-        let this = Self::this_object(a, this)?;
+        let this = Self::this_object(a, this, kind.name())?;
         let n = a.to_number(args.at(0));
         let n = Self::close_on(a, this, n)?;
-        if n.is_nan() {
-            return Err(Self::reject(a, this, ErrorKind::Range, "limit must be a number"));
+        let whole = j8framework::rounding::trunc(n);
+        if n.is_nan() || whole < 0.0 || (whole.is_finite() && whole > MAX_SAFE_INTEGER) {
+            let what = a.describe(args.at(0));
+            return Err(Self::reject(a, this, ErrorKind::Range, &alloc::format!("{what} must be positive")));
         }
-        let n = a.to_integer_or_infinity(n.into())?;
-        if n < 0.0 {
-            return Err(Self::reject(a, this, ErrorKind::Range, "limit must not be negative"));
-        }
-        Self::make(a, this, kind, Value::Undefined, n)
+        Self::make(a, this, kind, Value::Undefined, whole)
     }
 
     fn take<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -106,13 +117,13 @@ impl Helpers {
         Self::limited(a, this, args, HelperKind::Drop)
     }
 
-    fn flattenable<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, strings: bool) -> Result<IterRecord<'scope>, Error> {
+    pub(crate) fn flattenable<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, strings: bool) -> Result<IterRecord<'scope>, Error> {
         match v.kind() {
             ValueKind::Object(_) => {}
             ValueKind::String(_) if strings => {}
             _ => {
                 let t = a.describe(v);
-                return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not an object")));
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not iterable")));
             }
         }
         let method = a.get_symbol(v, a.context.symbols.iterator, v)?;
@@ -201,7 +212,14 @@ impl Helpers {
         }
     }
 
+    fn joint(this: Value<'_>) -> Option<JsObject<'_>> {
+        this.as_object().filter(|o| matches!(o.borrow().kind, ObjectKind::JointIterator(_)))
+    }
+
     fn helper_next<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(o) = Self::joint(this) {
+            return Joints::next(a, o);
+        }
         let (o, mut h) = Self::helper(a, this)?;
         match h.state {
             HelperState::Running => return Err(a.throw(ErrorKind::Type, "Generator is already running")),
@@ -219,6 +237,9 @@ impl Helpers {
     }
 
     fn helper_return<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(o) = Self::joint(this) {
+            return Joints::finish(a, o);
+        }
         let (o, h) = Self::helper(a, this)?;
         match h.state {
             HelperState::Running => return Err(a.throw(ErrorKind::Type, "Generator is already running")),
@@ -234,15 +255,15 @@ impl Helpers {
         Ok(a.iter_result(Value::Undefined, true).into())
     }
 
-    fn consumer<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, f: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
-        let this = Self::this_object(a, this)?;
+    fn consumer<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, f: Value<'scope>, method: &str) -> Result<IterRecord<'scope>, Error> {
+        let this = Self::this_object(a, this, method)?;
         Self::callable(a, this, f)?;
         Self::direct(a, this)
     }
 
     fn reduce<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
-        let it = Self::consumer(a, this, f)?;
+        let it = Self::consumer(a, this, f, "reduce")?;
         let (mut acc, mut counter) = if args.len() >= 2 {
             (args[1], 0.0)
         } else {
@@ -259,8 +280,55 @@ impl Helpers {
         Ok(acc)
     }
 
+    fn join<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let this = Self::this_object(a, this, "join")?;
+        let separator = match args.at(0).kind() {
+            ValueKind::Undefined => Ok(a.string(",")),
+            v => a.to_string(Value::from(v)),
+        };
+        let separator = Self::close_on(a, this, separator)?;
+        let it = Self::direct(a, this)?;
+        let mut out = String::new();
+        let mut first = true;
+        while let Some(v) = a.iterator_step(it)? {
+            if !core::mem::take(&mut first) {
+                out.push_str(separator.name());
+            }
+            if !v.is_nullish() {
+                let piece = a.to_string(v);
+                out.push_str(Self::close_on(a, it.iterator, piece)?.name());
+            }
+            let fits = a.fits(out.len() / 4);
+            Self::close_on(a, it.iterator, fits)?;
+        }
+        Ok(a.built_name(&out)?.into())
+    }
+
+    fn includes<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let this = Self::this_object(a, this, "includes")?;
+        let mut skipped = match args.at(1).kind() {
+            ValueKind::Undefined => 0.0,
+            ValueKind::Number(n) if n.is_infinite() || j8framework::rounding::trunc(n) == n => n,
+            _ => return Err(Self::reject(a, this, ErrorKind::Type, "skippedElements argument must be undefined or an integer")),
+        };
+        if skipped < 0.0 || (skipped.is_finite() && skipped > MAX_SAFE_INTEGER) {
+            let what = a.describe(args.at(1));
+            return Err(Self::reject(a, this, ErrorKind::Range, &alloc::format!("{what} must be positive")));
+        }
+        let it = Self::direct(a, this)?;
+        while let Some(v) = a.iterator_step(it)? {
+            if skipped > 0.0 {
+                skipped -= 1.0;
+            } else if v == args.at(0) || v.same_value(args.at(0)) {
+                a.iterator_close(it.iterator)?;
+                return Ok(true.into());
+            }
+        }
+        Ok(false.into())
+    }
+
     fn to_array<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let this = Self::this_object(a, this)?;
+        let this = Self::this_object(a, this, "toArray")?;
         let it = Self::direct(a, this)?;
         let mut out = Vec::new();
         while let Some(v) = a.iterator_step(it)? {
@@ -271,7 +339,7 @@ impl Helpers {
 
     fn for_each<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
-        let it = Self::consumer(a, this, f)?;
+        let it = Self::consumer(a, this, f, "forEach")?;
         let mut counter = 0.0;
         while let Some(v) = a.iterator_step(it)? {
             let r = a.call(f, Value::Undefined, &[v, Value::from(counter)]);
@@ -283,7 +351,7 @@ impl Helpers {
 
     fn probe<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Probe) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
-        let it = Self::consumer(a, this, f)?;
+        let it = Self::consumer(a, this, f, how.name())?;
         let mut counter = 0.0;
         while let Some(v) = a.iterator_step(it)? {
             let r = a.call(f, Value::Undefined, &[v, Value::from(counter)]);
@@ -411,7 +479,10 @@ impl Installer<'_, '_> {
         ctor.borrow_mut(self.mc).define("prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(r.global, "Iterator", ctor.into());
         self.method(ctor, "from", Helpers::from, 1);
-        let methods: [(&str, j8framework::NativeFn, u32); 11] = [
+        self.method(ctor, "concat", Joints::concat, 0);
+        self.method(ctor, "zip", Joints::zip, 1);
+        self.method(ctor, "zipKeyed", Joints::zip_keyed, 1);
+        let methods: [(&str, j8framework::NativeFn, u32); 13] = [
             ("map", Helpers::map, 1),
             ("filter", Helpers::filter, 1),
             ("take", Helpers::take, 1),
@@ -423,6 +494,8 @@ impl Installer<'_, '_> {
             ("some", Helpers::some, 1),
             ("every", Helpers::every, 1),
             ("find", Helpers::find, 1),
+            ("join", Helpers::join, 1),
+            ("includes", Helpers::includes, 1),
         ];
         for (name, f, n) in methods {
             self.method(proto, name, f, n);

@@ -1,0 +1,34 @@
+(() => {
+const o=[];const t=f=>{try{o.push(f+' '+JSON.stringify(f()))}catch(e){o.push(f+' '+e)}};
+t(()=>[].values().take(-1));
+t(()=>[].values().take(NaN));
+t(()=>[].values().drop('x'));
+t(()=>[1,2,3].values().take(2.9).toArray());
+t(()=>Iterator.concat(1));
+t(()=>Iterator.concat({}));
+t(()=>Iterator.zip(1));
+t(()=>Iterator.zip([[1]],1));
+t(()=>Iterator.zip([[1]],{mode:'x'}));
+t(()=>Iterator.zip([[1]],{mode:'longest',padding:1}));
+t(()=>Iterator.zipKeyed(1));
+t(()=>Iterator.zip([1]));
+t(()=>[...Iterator.zip([[1],[1,2]],{mode:'strict'})]);
+t(()=>[...Iterator.zip([[1,2],[1]],{mode:'strict'})]);
+t(()=>[].values().includes(1,-1));
+t(()=>[].values().includes(1,'1'));
+t(()=>[].values().includes(1,1.5));
+t(()=>[].values().includes(1,2**53));
+t(()=>Iterator.prototype.join.call(1));
+t(()=>Iterator.prototype.includes.call(1));
+t(()=>[1,null,'a'].values().join('-'));
+t(()=>[...Iterator.zipKeyed({a:[1,2],b:[3]},{mode:'longest',padding:{b:9}})]);
+t(()=>[...Iterator.zip([[1,2],'ab'.split('').values()])]);
+t(()=>Object.getPrototypeOf(Iterator.concat())===Object.getPrototypeOf([].values().map(x=>x)));
+t(()=>[1,2,3].values().includes(2,1));
+t(()=>[NaN].values().includes(NaN));
+t(()=>[0].values().includes(-0));
+for (const name of ['map', 'take', 'reduce', 'some', 'every', 'find', 'forEach', 'toArray', 'join', 'includes']) t(() => Iterator.prototype[name].call(1));
+t(() => { const log = []; const it = n => ({ next() { log.push('next' + n); return { value: n, done: n > 1 }; }, return() { log.push('return' + n); return {}; } }); const z = Iterator.zip([it(0), it(1), it(2)]); z.next(); const y = Iterator.zip([it(0), it(1)]); y.next(); y.return(); Iterator.zip([it(0), it(1)]).return(); return log; });
+t(() => { const g = Iterator.concat({ *[Symbol.iterator]() { yield g.next(); } }); return g.next(); });
+return o.join('\n');
+})()
