@@ -278,7 +278,7 @@ impl<'scope> Scope<'scope, '_> {
         let value = held[2];
         if !self.to_boolean(r) {
             // The name the caller has may have moved
-            return if put.safe && put.strict { Err(self.read_only(&self.key_text(key.key()))) } else { Ok(false) };
+            return if put.safe && put.strict { Err(self.trap_refused("set", &self.key_text(key.key()))) } else { Ok(false) };
         }
         if let Some(td) = self.get_own_property(target, key.key())?
             && !td.configurable

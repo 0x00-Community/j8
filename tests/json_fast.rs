@@ -144,66 +144,72 @@ const CASES: &[Case] = &[
     Case { script: "JSON.parse('true')", expect: "true" },
     Case { script: "JSON.parse('false')", expect: "false" },
     Case { script: "JSON.parse('null')", expect: "null" },
-    Case {
-        script: "(() => { try { JSON.parse(''); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 0 (expected a value)",
-    },
+    Case { script: "(() => { try { JSON.parse(''); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input" },
     Case {
         script: "(() => { try { JSON.parse('1 2'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token '2' in JSON at position 2 (unexpected trailing input)",
+        expect: "SyntaxError: Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)",
     },
-    Case { script: "(() => { try { JSON.parse('[1,]'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token ']' in JSON at position 3 (expected a value)" },
+    Case { script: "(() => { try { JSON.parse('[1,]'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token ']', \"[1,]\" is not valid JSON" },
     Case {
         script: "(() => { try { JSON.parse('{\"a\":1,}'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token '}' in JSON at position 7 (expected a property name)",
+        expect: "SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)",
     },
-    Case { script: "(() => { try { JSON.parse('{\"a\" 1}'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token '1' in JSON at position 5 (expected ':')" },
+    Case {
+        script: "(() => { try { JSON.parse('{\"a\" 1}'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)",
+    },
     Case {
         script: "(() => { try { JSON.parse('{a:1}'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token 'a' in JSON at position 1 (expected a property name)",
+        expect: "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)",
     },
-    Case { script: "(() => { try { JSON.parse('-'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input in JSON at position 1 (bad number)" },
     Case {
-        script: "(() => { try { JSON.parse('01'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token '1' in JSON at position 1 (unexpected trailing input)",
+        script: "(() => { try { JSON.parse('-'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)",
     },
-    Case { script: "(() => { try { JSON.parse('1.'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input in JSON at position 2 (bad number)" },
-    Case { script: "(() => { try { JSON.parse('1e'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input in JSON at position 2 (bad number)" },
-    Case { script: "(() => { try { JSON.parse('1e+'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input in JSON at position 3 (bad number)" },
+    Case { script: "(() => { try { JSON.parse('01'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)" },
     Case {
-        script: "(() => { try { JSON.parse('\"hi'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 3 (unterminated string)",
+        script: "(() => { try { JSON.parse('1.'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)",
     },
+    Case {
+        script: "(() => { try { JSON.parse('1e'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)",
+    },
+    Case {
+        script: "(() => { try { JSON.parse('1e+'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: Exponent part is missing a number in JSON at position 3 (line 1 column 4)",
+    },
+    Case { script: "(() => { try { JSON.parse('\"hi'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unterminated string in JSON at position 3 (line 1 column 4)" },
     Case {
         script: "(() => { try { JSON.parse('\"' + '\\u0001' + '\"'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token '\u{1}' in JSON at position 1 (bad control character in string)",
+        expect: "SyntaxError: Bad control character in string literal in JSON at position 1 (line 1 column 2)",
     },
-    Case { script: "(() => { try { JSON.parse('\"\\\\q\"'); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token 'q' in JSON at position 2 (bad escape)" },
+    Case {
+        script: "(() => { try { JSON.parse('\"\\\\q\"'); } catch (e) { return e.name + ': ' + e.message; } })()",
+        expect: "SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)",
+    },
     Case {
         script: "(() => { try { JSON.parse('\"\\\\u12\"'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token '1' in JSON at position 3 (bad \\u escape)",
+        expect: "SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)",
     },
     Case {
         script: "(() => { try { JSON.parse('\"\\\\uXXXX\"'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected token 'X' in JSON at position 3 (bad \\u escape)",
+        expect: "SyntaxError: Bad Unicode escape in JSON at position 3 (line 1 column 4)",
     },
-    Case {
-        script: "(() => { try { JSON.parse('['); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 1 (expected a value)",
-    },
+    Case { script: "(() => { try { JSON.parse('['); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected end of JSON input" },
     Case {
         script: "(() => { try { JSON.parse('{'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 1 (expected a property name)",
+        expect: "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)",
     },
     Case {
         script: "(() => { try { JSON.parse('[1,2'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 4 (expected ',' or ']')",
+        expect: "SyntaxError: Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)",
     },
     Case {
         script: "(() => { try { JSON.parse('{\"a\":1'); } catch (e) { return e.name + ': ' + e.message; } })()",
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 6 (expected ',' or '}')",
+        expect: "SyntaxError: Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)",
     },
-    Case { script: "(() => { try { JSON.parse(\"'\"); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token ''' in JSON at position 0 (expected a value)" },
+    Case { script: "(() => { try { JSON.parse(\"'\"); } catch (e) { return e.name + ': ' + e.message; } })()", expect: "SyntaxError: Unexpected token ''', \"'\" is not valid JSON" },
     Case {
         script: r#"(() => { const vs = ['plain', 'a\nb', 'long run before the escape é 🙂 here\t and after it "quoted" \\ done', 'x', '\n', '\u2028\u0000\u001f', 'é\nü\n漢字\n🙂', '"', 'tail\\']; const s = JSON.stringify(vs); const back = JSON.parse(s); return back.length === vs.length && back.every((v, i) => v === vs[i]) ? 'escaped-runs' : 'bad:' + JSON.stringify(back); })()"#,
         expect: "escaped-runs",
@@ -218,15 +224,15 @@ const CASES: &[Case] = &[
     },
     Case {
         script: r#"(() => { try { JSON.parse('"abc\\ndef' + '\u0001' + '"'); } catch (e) { return e.name + ': ' + e.message; } })()"#,
-        expect: "SyntaxError: Unexpected token '\u{1}' in JSON at position 9 (bad control character in string)",
+        expect: "SyntaxError: Bad control character in string literal in JSON at position 9 (line 1 column 10)",
     },
     Case {
         script: r#"(() => { try { JSON.parse('"abc\\ndef'); } catch (e) { return e.name + ': ' + e.message; } })()"#,
-        expect: "SyntaxError: Unexpected end of JSON input in JSON at position 9 (unterminated string)",
+        expect: "SyntaxError: Unterminated string in JSON at position 9 (line 1 column 10)",
     },
     Case {
         script: "(() => { const r = []; for (const s of ['tru', 'nul', 'fals', 'True', 'nulll']) { try { JSON.parse(s); r.push('ok'); } catch (e) { r.push(e.message); } } return r.join('|'); })()",
-        expect: "Unexpected token 't' in JSON at position 0 (expected a value)|Unexpected token 'n' in JSON at position 0 (expected a value)|Unexpected token 'f' in JSON at position 0 (expected a value)|Unexpected token 'T' in JSON at position 0 (expected a value)|Unexpected token 'l' in JSON at position 4 (unexpected trailing input)",
+        expect: "Unexpected end of JSON input|Unexpected end of JSON input|Unexpected end of JSON input|Unexpected token 'T', \"True\" is not valid JSON|Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)",
     },
     Case {
         script: "(() => { const xs = ['0.1', '1.25', '-1.25', '0.0', '-0.0', '0e5', '-0e-5', '1e22', '1e23', '-1e-22', '1e-23', '123456789012345.6', '12345678901234.56', '1234567890123456.7', '0.000001', '0.1e1', '1.5e300', '1.7976931348623157e308', '1.8e308', '-1.8e308', '5e-324', '2e-324', '2.2250738585072014e-308', '1e-400', '9007199254740993', '9007199254740993.0', '123456789012345678901234567890', '0.30000000000000004', '428.42857142857144', '-428.42857142857144', '3.141592653589793', '100E-2', '1E+2', '1e0', '1e-0', '999999999999999.9', '99999999999999.99', '4.35', '0.000123456789012345', '1e00000000000000000022', '1.0000000000000000000000001', '00.5'.slice(1)]; for (let i = 0; i < 3000; i++) { xs.push(String(i * 1.25), String(i / 7), String(-i / 9), (i % 997) + '.' + (i * 7919 % 100000) + 'e' + ((i % 61) - 30)); } const bad = xs.filter(s => { const a = JSON.parse(s), b = Number(s); return !(Object.is(a, b)); }); return bad.length ? 'mismatch:' + bad.slice(0, 5).join(',') : 'numbers-agree'; })()",

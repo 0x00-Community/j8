@@ -362,12 +362,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn define_property_or_throw(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>) -> Result<(), Error> {
-        if self.define_own_property(o, key, desc)? {
-            Ok(())
-        } else {
-            let k = self.key_text(key);
-            Err(self.throw(ErrorKind::Type, &format!("Cannot redefine property: {k}")))
-        }
+        if self.define_own_property(o, key, desc)? { Ok(()) } else { Err(self.define_failure(o, key)) }
     }
 
     pub fn create_data_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, v: Value<'scope>) -> Result<bool, Error> {

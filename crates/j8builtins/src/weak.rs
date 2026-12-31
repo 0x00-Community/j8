@@ -13,7 +13,7 @@ impl Weaks {
         }
         let target = args.at(0);
         if !a.can_be_held_weakly(target) {
-            return Err(a.throw(ErrorKind::Type, "WeakRef: target must be an object or a non-registered symbol"));
+            return Err(a.throw(ErrorKind::Type, "WeakRef: invalid target"));
         }
         let Some(weak) = WeakTarget::new(a.mc, target) else { unreachable!("checked to be held weakly") };
         let o = a.create_from_ctor(new_target, a.context.weak_ref_proto, ObjectKind::WeakRef(weak))?;

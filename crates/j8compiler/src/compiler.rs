@@ -450,7 +450,7 @@ pub fn compile_direct_with_caller(src: &Source<'_>, strict: bool, hidden: bool, 
 }
 
 /// Code that nests no deeper is compiled on the stack of the caller.
-const LEVELS_HERE: usize = 100;
+pub(crate) const LEVELS_HERE: usize = 100;
 
 /// Code that nests deeper is refused.
 pub(crate) const MAX_LEVELS: usize = 20_000;
@@ -1605,8 +1605,8 @@ impl<'a> Compiler<'a, '_> {
             }
             BindingPattern::ObjectPattern(o) => {
                 let n = u32::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
-                if o.properties.is_empty() {
-                    self.require_object(value);
+                if o.properties.first().is_none_or(|p| p.computed) {
+                    self.require_object(value, o.span.start);
                 }
                 let list = o.rest.as_ref().map(|_| {
                     let l = self.b().new_register_list(n + 1);
@@ -1616,11 +1616,19 @@ impl<'a> Compiler<'a, '_> {
                 for (i, b) in (0u32..).zip(&o.properties) {
                     let t = self.temp();
                     match (self.static_name(&b.key, b.computed), list) {
-                        (Some(name), None) => self.b().get_named(value, name),
+                        (Some(name), None) => {
+                            if i == 0 {
+                                self.b().at_pattern(b.key.span().start);
+                            }
+                            self.b().get_named(value, name);
+                        }
                         (_, l) => {
                             let k = l.map_or_else(|| self.temp(), |l| l.at(i + 1));
                             self.property_key_into(&b.key, b.computed, k)?;
                             self.b().ldar(k);
+                            if i == 0 {
+                                self.b().at_pattern(b.key.span().start);
+                            }
                             self.b().get_keyed(value);
                             if l.is_none() {
                                 self.release(k);
@@ -1641,7 +1649,7 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                let iter = self.iterate(value);
+                let iter = self.iterate(value, a.span.start);
                 self.close_iterator_on_abrupt(iter, |c| {
                     for e in &a.elements {
                         c.iterator_next(iter);
@@ -1714,8 +1722,10 @@ impl<'a> Compiler<'a, '_> {
         })
     }
 
-    pub fn iterate(&mut self, value: Register) -> Register {
+    /// `at` is the position of the expression that is iterated, or of the pattern that iterates.
+    pub fn iterate(&mut self, value: Register, at: u32) -> Register {
         let rec = self.temps(3);
+        self.b().at(at);
         self.b().get_iterator(value);
         self.b().star(rec);
         self.b().get_named(rec, "next");
@@ -1863,7 +1873,7 @@ impl<'a> Compiler<'a, '_> {
         self.expr(&f.right)?;
         let src = self.temp();
         self.b().star(src);
-        let iter = self.iterate(src);
+        let iter = self.iterate(src, f.right.span().start);
         self.frame().controls.push(Control::Iterator(iter));
         let v = self.temp();
         let header = self.b().loop_header();
@@ -1899,7 +1909,7 @@ impl<'a> Compiler<'a, '_> {
         self.expr(&f.right)?;
         let src = self.temp();
         self.b().star(src);
-        let rec = self.async_iterate(src);
+        let rec = self.async_iterate(src, f.right.span().start);
         let done = Register(rec.0 + 2);
         let next_result = self.temp();
         self.b().load_bool(false);
@@ -1949,7 +1959,7 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
-    fn async_iterate(&mut self, src: Register) -> Register {
+    fn async_iterate(&mut self, src: Register, at: u32) -> Register {
         let rec = self.temps(3);
         let mut sync = Label::default();
         let mut got = Label::default();
@@ -1963,6 +1973,7 @@ impl<'a> Compiler<'a, '_> {
         self.b().jump(Bytecode::JumpIfJSReceiver, &mut got);
         self.b().call_runtime(Runtime::ThrowSymbolAsyncIteratorInvalid, RegisterList::EMPTY);
         self.b().bind(&mut sync);
+        self.b().at(at);
         self.b().get_iterator(src);
         self.b().star(rec);
         self.b().call_runtime(Runtime::InlineCreateAsyncFromSyncIterator, RegisterList { first: rec, count: 1 });
@@ -2081,14 +2092,16 @@ impl<'a> Compiler<'a, '_> {
         let iterator_and_input = self.b().new_register_list(2);
         let (iterator, input) = (iterator_and_input.first, iterator_and_input.at(1));
         self.expr(operand)?;
+        let at = operand.span().start;
         let next = self.temp();
         self.b().star(iterator);
         if asynchronous {
-            let rec = self.async_iterate(iterator);
+            let rec = self.async_iterate(iterator, at);
             self.b().mov(rec, iterator);
             self.b().mov(Register(rec.0 + 1), next);
             self.release(rec);
         } else {
+            self.b().at(at);
             self.b().get_iterator(iterator);
             self.b().star(iterator);
             self.b().get_named(iterator, "next");
@@ -2272,13 +2285,15 @@ impl<'a> Compiler<'a, '_> {
         Ok(t)
     }
 
-    pub fn require_object(&mut self, value: Register) {
+    /// `pattern` is where the pattern is that takes it apart.
+    pub fn require_object(&mut self, value: Register, pattern: u32) {
         let mut ok = Label::default();
         self.b().ldar(value);
         self.b().jump(Bytecode::JumpIfUndefinedOrNull, &mut ok);
         let mut done = Label::default();
         self.b().jump(Bytecode::Jump, &mut done);
         self.b().bind(&mut ok);
+        self.b().at_pattern(pattern);
         self.b().call_runtime(Runtime::ThrowPatternAssignmentNonCoercible, RegisterList { first: value, count: 1 });
         self.b().bind(&mut done);
     }
@@ -2428,23 +2443,6 @@ impl<'a> Compiler<'a, '_> {
                 c.find("*/").map_or("", |i| &c[i + 2..])
             } else {
                 break Span::new(m.span.end - u32::try_from(trimmed.len()).unwrap_or(0), m.span.end);
-            };
-        }
-    }
-
-    pub(crate) fn arguments_start(&self, from: u32) -> u32 {
-        let mut rest = self.src.text.get(from as usize..).unwrap_or_default();
-        loop {
-            let trimmed = rest.trim_start();
-            rest = if let Some(c) = trimmed.strip_prefix("//") {
-                c.find(['\n', '\r', '\u{2028}', '\u{2029}']).map_or("", |i| &c[i..])
-            } else if let Some(c) = trimmed.strip_prefix("/*") {
-                c.find("*/").map_or("", |i| &c[i + 2..])
-            } else if let Some(c) = trimmed.strip_prefix("?.") {
-                c
-            } else {
-                let at = self.src.text.len() - trimmed.len();
-                return if trimmed.starts_with('(') { u32::try_from(at).unwrap_or(from) } else { from };
             };
         }
     }

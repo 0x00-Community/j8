@@ -10,6 +10,7 @@ use oxc_span::{GetSpan, Span};
 use crate::builder::{Label, RegisterList};
 use crate::compiler::{Body, Compiler, Flavor, Kind, Place, Private};
 use crate::scope::{Hidden, THIS};
+use crate::wording::call_position;
 use j8bytecode::{
     ArrayBoilerplate, Bytecode, Constant, CreateArrayLiteralFlags, CreateObjectLiteralFlags, LiteralFlags, LiteralValue, NativeContextIndex, ObjectBoilerplate, Register, Runtime, TemplateObject,
     TypeOfLiteral,
@@ -423,6 +424,8 @@ impl<'a> Compiler<'a, '_> {
             self.expr(e)?;
             self.b().star(args.at(i));
         }
+        let at = call_position(self.source_text(), &t.tag);
+        self.b().at(at);
         match receiver {
             Some(r) => self.b().call_property(callee, RegisterList { first: r, count: argc + 1 }),
             None => self.b().call_undefined_receiver(callee, args),
@@ -579,8 +582,10 @@ impl<'a> Compiler<'a, '_> {
                 self.release(v);
             }
             Target::SuperNamed { receiver, name } => {
-                let args = self.b().new_register_list(4);
+                let args = self.b().new_register_list(5);
                 self.b().star(args.at(3));
+                self.b().load_bool(strict);
+                self.b().star(args.at(4));
                 self.b().mov(receiver, args.first);
                 self.load_home();
                 self.b().star(args.at(1));
@@ -590,8 +595,10 @@ impl<'a> Compiler<'a, '_> {
                 self.release(args.first);
             }
             Target::SuperKeyed { receiver, key } => {
-                let args = self.b().new_register_list(4);
+                let args = self.b().new_register_list(5);
                 self.b().star(args.at(3));
+                self.b().load_bool(strict);
+                self.b().star(args.at(4));
                 self.b().mov(receiver, args.first);
                 self.load_home();
                 self.b().star(args.at(1));
@@ -970,7 +977,7 @@ impl<'a> Compiler<'a, '_> {
         if eval {
             self.resolve_possibly_direct_eval(callee, args, c.span);
         }
-        let at = self.call_position(&c.callee);
+        let at = call_position(self.source_text(), &c.callee);
         self.b().at(at);
         match (receiver, spread) {
             (_, Spread::Array) => {
@@ -997,15 +1004,6 @@ impl<'a> Compiler<'a, '_> {
         }
         self.release(callee);
         Ok(())
-    }
-
-    fn call_position(&self, callee: &Expression<'_>) -> u32 {
-        match callee {
-            Expression::Identifier(id) => id.span.start,
-            Expression::StaticMemberExpression(m) => m.property.span.start,
-            Expression::PrivateFieldExpression(p) => p.field.span.start,
-            e => self.arguments_start(e.span().end),
-        }
     }
 
     fn reflect(&mut self, f: NativeContextIndex, operands: &[Register]) {
@@ -1163,7 +1161,7 @@ impl<'a> Compiler<'a, '_> {
                     self.expr(v)?;
                     let src = self.temp();
                     self.b().star(src);
-                    let iter = self.iterate(src);
+                    let iter = self.iterate(src, v.span().start);
                     let header = self.b().loop_header();
                     let mut done = Label::default();
                     self.iterator_next(iter);
@@ -1202,8 +1200,9 @@ impl<'a> Compiler<'a, '_> {
         match t {
             AssignmentTarget::ArrayAssignmentTarget(a) => self.assign_array(a, value)?,
             AssignmentTarget::ObjectAssignmentTarget(o) => {
-                if o.properties.is_empty() {
-                    self.require_object(value);
+                let computed = |p: &AssignmentTargetProperty<'_>| matches!(p, AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) if p.computed);
+                if o.properties.first().is_none_or(computed) {
+                    self.require_object(value, o.span.start);
                 }
                 let n = u32::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
                 let list = o.rest.as_ref().map(|_| {
@@ -1218,6 +1217,9 @@ impl<'a> Compiler<'a, '_> {
                             if let Some(l) = list {
                                 self.b().load_string(name);
                                 self.b().star(l.at(i + 1));
+                            }
+                            if i == 0 {
+                                self.b().at_pattern(id.binding.span.start);
                             }
                             self.b().get_named(value, name);
                             let v = self.temp();
@@ -1234,6 +1236,9 @@ impl<'a> Compiler<'a, '_> {
                             let k = list.map_or_else(|| self.temp(), |l| l.at(i + 1));
                             self.property_key_into(&pp.name, pp.computed, k)?;
                             self.b().ldar(k);
+                            if i == 0 {
+                                self.b().at_pattern(pp.name.span().start);
+                            }
                             self.b().get_keyed(value);
                             let v = self.temp();
                             self.b().star(v);
@@ -1266,7 +1271,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn assign_array(&mut self, a: &'a ArrayAssignmentTarget<'a>, value: Register) -> Result<(), Error> {
-        let iter = self.iterate(value);
+        let iter = self.iterate(value, a.span.start);
         self.close_iterator_on_abrupt(iter, |c| {
             for e in &a.elements {
                 let Some(e) = e else {

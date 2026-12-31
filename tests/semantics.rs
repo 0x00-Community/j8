@@ -636,6 +636,12 @@ fn long_strings_as_in_v8() {
     as_in_v8(include_str!("string_limit.js"), include_str!("string_limit.expected"));
 }
 
+/// What an error says: which expression of the source could not be called, iterated, taken apart or changed.
+#[test]
+fn messages_as_in_v8() {
+    as_in_v8(include_str!("messages.js"), include_str!("messages.expected"));
+}
+
 #[test]
 fn switches_over_integers() {
     as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));

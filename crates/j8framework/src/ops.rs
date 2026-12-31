@@ -807,7 +807,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    fn proto_of(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
+    pub(crate) fn proto_of(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
         match v.kind() {
             ValueKind::String(_) => Some(self.context.string_proto),
             ValueKind::Number(_) => Some(self.context.number_proto),
@@ -819,11 +819,6 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    fn nullish_error(&self, target: Value<'scope>, verb: &str, key: &str) -> Error {
-        let what = if target == Value::Undefined { "undefined" } else { "null" };
-        self.throw(ErrorKind::Type, &format!("Cannot {verb} properties of {what} (reading '{key}')"))
-    }
-
     pub fn get_key(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.get_key_in(holder, key, receiver, false)
     }
@@ -832,8 +827,7 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     fn get_key_in(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if holder.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(holder, "read", &k));
+            return Err(self.cannot_read(holder, self.key_value(key)));
         }
         if let (ValueKind::String(s), Key::Str(k)) = (holder.kind(), key) {
             if k == "length" {
@@ -940,10 +934,6 @@ impl<'scope> Scope<'scope, '_> {
         self.get_key_in(target, Key::Str(key), target, true)
     }
 
-    pub fn property_key(&mut self, key: Value<'scope>) -> Result<JsString<'scope>, Error> {
-        self.to_string(key)
-    }
-
     pub fn get_symbol(&mut self, holder: Value<'scope>, key: JsSymbol<'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.get_key(holder, Key::Sym(key), receiver)
     }
@@ -955,8 +945,7 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     fn set_key_in(&mut self, target: Value<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>, put: Put) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(target, "set", &k));
+            return Err(self.cannot_set(target, self.key_value(key)));
         }
         match self.proto_of(target) {
             Some(o) => self.object_set_in(o, key, value, receiver, put),
@@ -1032,31 +1021,12 @@ impl<'scope> Scope<'scope, '_> {
         self.set_key(target, Key::Sym(key), value, target)
     }
 
-    fn set_failure(&self, target: Value<'scope>, key: &str) -> Error {
-        if let Some(o) = target.as_object() {
-            let d = o.borrow();
-            if d.non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
-                return self.throw(ErrorKind::Type, &format!("Cannot add property {}, object is not extensible", HiddenSurrogates::shown(key)));
-            }
-        }
-        self.read_only(key)
-    }
-
-    pub(crate) fn read_only(&self, key: &str) -> Error {
-        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{}'", HiddenSurrogates::shown(key)))
-    }
-
     pub fn has_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
         if let Some(k) = Self::private_key(key) {
             return self.private_has(target, k);
         }
         let Some(o) = target.as_object() else {
-            let what = match key.kind() {
-                ValueKind::Symbol(_) => String::from("a symbol"),
-                k => format!("'{}'", &**self.to_string(k.into())?),
-            };
-            let t = self.to_string(target)?;
-            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for {what} in {}", &**t)));
+            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{}' in {}", self.describe(key), self.describe(target))));
         };
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.has_key(o, Key::Sym(k)),
@@ -1089,8 +1059,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn delete_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "delete", &k));
+            return Err(self.throw(ErrorKind::Type, "Cannot convert undefined or null to object"));
         }
         match self.to_property_key(key)? {
             PropertyKey::Symbol(k) => self.delete_key(target, Key::Sym(k)),
@@ -1100,8 +1069,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(target, "delete", &k));
+            return Err(self.throw(ErrorKind::Type, "Cannot convert undefined or null to object"));
         }
         let o = self.to_object(target)?;
         self.delete_property(o, key)
@@ -1168,8 +1136,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(self.unit_string(u).into());
         }
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "read", &k));
+            return Err(self.cannot_read(target, key));
         }
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -1201,7 +1168,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn set_named_in(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, put: Put) -> Result<(), Error> {
-        if self.try_set_named_in(target, key, value, put)? { Ok(()) } else { Err(self.set_failure(target, key)) }
+        if self.try_set_named_in(target, key, value, put)? { Ok(()) } else { Err(self.set_failure(target, Key::Str(key))) }
     }
 
     pub fn try_set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<bool, Error> {
@@ -1234,8 +1201,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(true);
         }
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "set", &k));
+            return Err(self.cannot_set(target, key));
         }
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -1254,15 +1220,9 @@ impl<'scope> Scope<'scope, '_> {
 
     #[inline]
     fn set_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, put: Put) -> Result<(), Error> {
-        if self.try_set_keyed_in(target, key, value, put)? {
-            Ok(())
-        } else {
-            let k = match key.kind() {
-                ValueKind::Symbol(s) => self.symbol_descriptive(s),
-                k => self.to_string(k.into())?,
-            };
-            Err(self.read_only(&k))
-        }
+        // Only once, although a message needs it too
+        let key = if key.as_object().is_some() && !target.is_nullish() { self.to_property_key(key)?.into() } else { key };
+        if self.try_set_keyed_in(target, key, value, put)? { Ok(()) } else { Err(self.set_keyed_failure(target, key)) }
     }
 
     pub fn put_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, strict: bool) -> Result<(), Error> {
@@ -1296,12 +1256,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn define_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, prop: Property<'scope>) -> Result<(), Error> {
-        if self.define_own_property(o, key, prop.into())? {
-            Ok(())
-        } else {
-            let k = self.key_text(key);
-            Err(self.throw(ErrorKind::Type, &format!("Cannot define property {k}, object is not extensible")))
-        }
+        if self.define_own_property(o, key, prop.into())? { Ok(()) } else { Err(self.define_failure(o, key)) }
     }
 
     fn define_accessor_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, f: JsObject<'scope>, setter: bool, enumerable: bool) {
@@ -1337,35 +1292,9 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn describe(&self, v: Value<'scope>) -> String {
-        match v.kind() {
-            ValueKind::Undefined | ValueKind::Uninit => String::from("undefined"),
-            ValueKind::Null => String::from("null"),
-            ValueKind::Bool(b) => String::from(if b { "true" } else { "false" }),
-            ValueKind::Number(x) => String::from(&*number_text(x)),
-            ValueKind::String(s) => format!("\"{}\"", &**s),
-            ValueKind::Symbol(s) => String::from(&**self.symbol_descriptive(s)),
-            ValueKind::BigInt(b) => format!("{}n", b.0),
-            ValueKind::Object(o) => {
-                let d = o.borrow();
-                if d.kind.is_callable() {
-                    match d.get_own(self.mc, "name").and_then(|p| p.value()).map(Value::kind) {
-                        Some(ValueKind::String(n)) if !n.is_empty() => String::from(&**n),
-                        _ => String::from("function"),
-                    }
-                } else if matches!(d.kind, ObjectKind::Array) {
-                    String::from("[object Array]")
-                } else {
-                    String::from("#<Object>")
-                }
-            }
-        }
-    }
-
     pub fn instance_of(&mut self, v: Value<'scope>, f: Value<'scope>) -> Result<bool, Error> {
         if f.as_object().is_none() {
-            let what = self.describe(f);
-            return Err(self.throw(ErrorKind::Type, &format!("Right-hand side of 'instanceof' is not an object: {what}")));
+            return Err(self.throw(ErrorKind::Type, "Right-hand side of 'instanceof' is not an object"));
         }
         let h = self.get_symbol(f, self.context.symbols.has_instance, f)?;
         if !h.is_nullish() {
@@ -1481,7 +1410,14 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn delete_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<(), Error> {
         let k = Self::index_key(i);
-        if self.delete_property(o, Key::Str(&k))? { Ok(()) } else { Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{k}' of {}", "[object Array]"))) }
+        if self.delete_property(o, Key::Str(&k))? {
+            Ok(())
+        } else {
+            {
+                let k = self.string(&k);
+                Err(self.delete_failure(o.into(), k.into()))
+            }
+        }
     }
 
     pub fn create_index(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
@@ -1532,6 +1468,13 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.iterator_or(v, |a, v| {
+            let invoke = a.invoke;
+            invoke.iterated(a, v).map_or_else(|| a.not_iterable(v), |message| a.throw(ErrorKind::Type, &message))
+        })
+    }
+
+    fn iterator_or(&mut self, v: Value<'scope>, failure: impl FnOnce(&Self, Value<'scope>) -> Error) -> Result<Value<'scope>, Error> {
         let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
         if let (Some(m), Some(values)) = (method.as_object(), *self.context.array_values.get())
             && ScopeLocal::ptr_eq(m, values)
@@ -1540,11 +1483,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(self.array_iterator(v, IterKind::Values).into());
         }
         if !self.is_callable(method) {
-            let what = match v.kind() {
-                ValueKind::Symbol(s) => self.symbol_descriptive(s),
-                _ => self.to_string(v)?,
-            };
-            return Err(self.throw(ErrorKind::Type, &format!("{} is not iterable", &**what)));
+            return Err(failure(self, v));
         }
         let iterator = self.call(method, v, &[])?;
         if iterator.as_object().is_none() {
@@ -1715,8 +1654,19 @@ impl<'scope> Scope<'scope, '_> {
         self.builtin_iterator(IteratorState::Array { target: Some(target), index: 0, kind })
     }
 
+    /// The arguments that `...v` stands for.
+    pub fn spread(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        let iterator = self.iterator_or(v, |a, v| if v.is_nullish() { a.not_iterable(v) } else { a.throw(ErrorKind::Type, "Spread syntax requires ...iterable[Symbol.iterator] to be a function") })?;
+        let next = self.get_named(iterator, "next")?;
+        self.drain(IterRecord { iterator, next })
+    }
+
     pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
         let it = self.get_iterator(v)?;
+        self.drain(it)
+    }
+
+    fn drain(&mut self, it: IterRecord<'scope>) -> Result<Vec<Value<'scope>>, Error> {
         let mut out = Vec::new();
         while let Some(x) = self.iterator_step(it)? {
             out.push(x);
@@ -1724,18 +1674,16 @@ impl<'scope> Scope<'scope, '_> {
         Ok(out)
     }
 
-    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[JsString<'scope>]) -> Result<(), Error> {
+    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[PropertyKey<'scope>]) -> Result<(), Error> {
         if src.is_nullish() {
             return Ok(());
         }
         let from = self.to_object(src)?;
         for k in self.own_property_keys(from)? {
-            if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| **e == *s)
-            {
+            let key = k.key();
+            if exclude.iter().any(|&e| Value::from(e) == Value::from(k)) {
                 continue;
             }
-            let key = k.key();
             if self.get_own_property(from, key)?.is_some_and(|p| p.enumerable) {
                 let v = self.get_key(from.into(), key, from.into())?;
                 self.create_data_property_or_throw(target, key, v)?;

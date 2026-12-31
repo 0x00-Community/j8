@@ -27116,6 +27116,7 @@ language/expressions/class/elements/class-name-static-initializer-default-export
 language/expressions/class/elements/class-name-static-initializer-expr.js
 language/expressions/class/elements/comp-name-init-err-contains-arguments.js
 language/expressions/class/elements/comp-name-init-err-contains-super.js
+language/expressions/class/elements/computed-name-toprimitive-symbol.js
 language/expressions/class/elements/computed-name-toprimitive.js
 language/expressions/class/elements/ctor-called-after-fields-init.js
 language/expressions/class/elements/derived-cls-direct-eval-contains-superproperty-1.js
@@ -28665,16 +28666,38 @@ language/expressions/compound-assignment/S11.13.2_A4.9_T2.6.js
 language/expressions/compound-assignment/S11.13.2_A4.9_T2.7.js
 language/expressions/compound-assignment/S11.13.2_A4.9_T2.8.js
 language/expressions/compound-assignment/S11.13.2_A4.9_T2.9.js
+language/expressions/compound-assignment/S11.13.2_A7.10_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.10_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.10_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.11_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.11_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.11_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.1_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.1_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.1_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.2_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.2_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.2_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.3_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.3_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.3_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.4_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.4_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.4_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.5_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.5_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.5_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.6_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.6_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.6_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.7_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.7_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.7_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.8_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.8_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.8_T3.js
+language/expressions/compound-assignment/S11.13.2_A7.9_T1.js
+language/expressions/compound-assignment/S11.13.2_A7.9_T2.js
 language/expressions/compound-assignment/S11.13.2_A7.9_T3.js
 language/expressions/compound-assignment/add-arguments-strict.js
 language/expressions/compound-assignment/add-eval-strict.js
@@ -30960,6 +30983,7 @@ language/expressions/logical-assignment/left-hand-side-private-reference-readonl
 language/expressions/logical-assignment/left-hand-side-private-reference-readonly-accessor-property-short-circuit-or.js
 language/expressions/logical-assignment/lgcl-and-arguments-strict.js
 language/expressions/logical-assignment/lgcl-and-assignment-operator-bigint.js
+language/expressions/logical-assignment/lgcl-and-assignment-operator-lhs-before-rhs.js
 language/expressions/logical-assignment/lgcl-and-assignment-operator-namedevaluation-arrow-function.js
 language/expressions/logical-assignment/lgcl-and-assignment-operator-namedevaluation-class-expression.js
 language/expressions/logical-assignment/lgcl-and-assignment-operator-namedevaluation-function.js
@@ -30978,6 +31002,7 @@ language/expressions/logical-assignment/lgcl-and-non-simple.js
 language/expressions/logical-assignment/lgcl-and-whitespace.js
 language/expressions/logical-assignment/lgcl-nullish-arguments-strict.js
 language/expressions/logical-assignment/lgcl-nullish-assignment-operator-bigint.js
+language/expressions/logical-assignment/lgcl-nullish-assignment-operator-lhs-before-rhs.js
 language/expressions/logical-assignment/lgcl-nullish-assignment-operator-namedevaluation-arrow-function.js
 language/expressions/logical-assignment/lgcl-nullish-assignment-operator-namedevaluation-class-expression.js
 language/expressions/logical-assignment/lgcl-nullish-assignment-operator-namedevaluation-function.js
@@ -30996,6 +31021,7 @@ language/expressions/logical-assignment/lgcl-nullish-non-simple.js
 language/expressions/logical-assignment/lgcl-nullish-whitespace.js
 language/expressions/logical-assignment/lgcl-or-arguments-strict.js
 language/expressions/logical-assignment/lgcl-or-assignment-operator-bigint.js
+language/expressions/logical-assignment/lgcl-or-assignment-operator-lhs-before-rhs.js
 language/expressions/logical-assignment/lgcl-or-assignment-operator-namedevaluation-arrow-function.js
 language/expressions/logical-assignment/lgcl-or-assignment-operator-namedevaluation-class-expression.js
 language/expressions/logical-assignment/lgcl-or-assignment-operator-namedevaluation-function.js
@@ -31048,6 +31074,7 @@ language/expressions/logical-or/S11.11.2_A4_T2.js
 language/expressions/logical-or/S11.11.2_A4_T3.js
 language/expressions/logical-or/S11.11.2_A4_T4.js
 language/expressions/logical-or/symbol-logical-or-evaluation.js
+language/expressions/member-expression/computed-reference-null-or-undefined.js
 language/expressions/modulus/S11.5.3_A1.js
 language/expressions/modulus/S11.5.3_A2.1_T1.js
 language/expressions/modulus/S11.5.3_A2.1_T2.js
@@ -31895,6 +31922,7 @@ language/expressions/object/dstr/meth-obj-ptrn-rest-getter.js
 language/expressions/object/dstr/meth-obj-ptrn-rest-skip-non-enumerable.js
 language/expressions/object/dstr/meth-obj-ptrn-rest-val-obj.js
 language/expressions/object/dstr/object-rest-proxy-get-not-called-on-dontenum-keys.js
+language/expressions/object/dstr/object-rest-proxy-gopd-not-called-on-excluded-keys.js
 language/expressions/object/dstr/object-rest-proxy-ownkeys-returned-keys-order.js
 language/expressions/object/fn-name-accessor-get.js
 language/expressions/object/fn-name-accessor-set.js
@@ -32421,6 +32449,8 @@ language/expressions/postfix-decrement/S11.3.2_A4_T2.js
 language/expressions/postfix-decrement/S11.3.2_A4_T3.js
 language/expressions/postfix-decrement/S11.3.2_A4_T4.js
 language/expressions/postfix-decrement/S11.3.2_A4_T5.js
+language/expressions/postfix-decrement/S11.3.2_A6_T1.js
+language/expressions/postfix-decrement/S11.3.2_A6_T2.js
 language/expressions/postfix-decrement/arguments-nostrict.js
 language/expressions/postfix-decrement/arguments.js
 language/expressions/postfix-decrement/bigint.js
@@ -32453,6 +32483,8 @@ language/expressions/postfix-increment/S11.3.1_A4_T2.js
 language/expressions/postfix-increment/S11.3.1_A4_T3.js
 language/expressions/postfix-increment/S11.3.1_A4_T4.js
 language/expressions/postfix-increment/S11.3.1_A4_T5.js
+language/expressions/postfix-increment/S11.3.1_A6_T1.js
+language/expressions/postfix-increment/S11.3.1_A6_T2.js
 language/expressions/postfix-increment/arguments-nostrict.js
 language/expressions/postfix-increment/arguments.js
 language/expressions/postfix-increment/bigint.js
@@ -32485,6 +32517,8 @@ language/expressions/prefix-decrement/S11.4.5_A4_T2.js
 language/expressions/prefix-decrement/S11.4.5_A4_T3.js
 language/expressions/prefix-decrement/S11.4.5_A4_T4.js
 language/expressions/prefix-decrement/S11.4.5_A4_T5.js
+language/expressions/prefix-decrement/S11.4.5_A6_T1.js
+language/expressions/prefix-decrement/S11.4.5_A6_T2.js
 language/expressions/prefix-decrement/arguments-nostrict.js
 language/expressions/prefix-decrement/arguments.js
 language/expressions/prefix-decrement/bigint.js
@@ -32512,6 +32546,8 @@ language/expressions/prefix-increment/S11.4.4_A4_T2.js
 language/expressions/prefix-increment/S11.4.4_A4_T3.js
 language/expressions/prefix-increment/S11.4.4_A4_T4.js
 language/expressions/prefix-increment/S11.4.4_A4_T5.js
+language/expressions/prefix-increment/S11.4.4_A6_T1.js
+language/expressions/prefix-increment/S11.4.4_A6_T2.js
 language/expressions/prefix-increment/arguments-nostrict.js
 language/expressions/prefix-increment/arguments.js
 language/expressions/prefix-increment/bigint.js
@@ -32739,6 +32775,7 @@ language/expressions/super/prop-dot-cls-val-from-arrow.js
 language/expressions/super/prop-dot-cls-val-from-eval.js
 language/expressions/super/prop-dot-cls-val.js
 language/expressions/super/prop-dot-obj-null-proto.js
+language/expressions/super/prop-dot-obj-ref-non-strict.js
 language/expressions/super/prop-dot-obj-ref-strict.js
 language/expressions/super/prop-dot-obj-ref-this.js
 language/expressions/super/prop-dot-obj-val-from-arrow.js
@@ -32761,6 +32798,7 @@ language/expressions/super/prop-expr-getsuperbase-before-topropertykey-putvalue.
 language/expressions/super/prop-expr-obj-err.js
 language/expressions/super/prop-expr-obj-key-err.js
 language/expressions/super/prop-expr-obj-null-proto.js
+language/expressions/super/prop-expr-obj-ref-non-strict.js
 language/expressions/super/prop-expr-obj-ref-strict.js
 language/expressions/super/prop-expr-obj-ref-this.js
 language/expressions/super/prop-expr-obj-unresolvable.js
@@ -38315,6 +38353,7 @@ language/statements/class/elements/class-field-is-observable-by-proxy.js
 language/statements/class/elements/class-field-on-frozen-objects.js
 language/statements/class/elements/comp-name-init-err-contains-arguments.js
 language/statements/class/elements/comp-name-init-err-contains-super.js
+language/statements/class/elements/computed-name-toprimitive-symbol.js
 language/statements/class/elements/computed-name-toprimitive.js
 language/statements/class/elements/computed-property-abrupt-completition.js
 language/statements/class/elements/ctor-called-after-fields-init.js
@@ -45243,6 +45282,7 @@ staging/sm/class/superPropNoOverwriting.js
 staging/sm/class/superPropProtoChanges.js
 staging/sm/class/superPropSkips.js
 staging/sm/class/superPropStatics.js
+staging/sm/class/superPropStrictAssign.js
 staging/sm/class/superThisStrictNoBoxing.js
 staging/sm/class/uninitializedThisError.js
 staging/sm/destructuring/array-default-class.js
@@ -45271,6 +45311,7 @@ staging/sm/eval/redeclared-arguments-in-param-expression-eval.js
 staging/sm/eval/regress-531682.js
 staging/sm/eval/undeclared-name-in-nested-strict-eval.js
 staging/sm/expressions/11.1.5-01.js
+staging/sm/expressions/ToPropertyKey-symbols.js
 staging/sm/expressions/binary-literals.js
 staging/sm/expressions/computed-property-side-effects.js
 staging/sm/expressions/constant-folded-labeled-statement.js

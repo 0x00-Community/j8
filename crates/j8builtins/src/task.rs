@@ -133,7 +133,7 @@ impl FromAsync {
     fn start<'scope>(a: &mut Scope<'scope, '_>, t: Task<'scope>) -> Result<Flow<'scope>, Error> {
         let (items, mapper, this) = (t.get(at::ITEMS), t.get(at::MAPPER), t.get(at::TARGET));
         if mapper != Value::Undefined && !a.is_callable(mapper) {
-            return Err(a.throw(j8framework::ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(mapper))));
+            return Err(a.not_callable(mapper));
         }
         let symbols = a.context.symbols;
         let of_items = |a: &mut Scope<'scope, '_>, symbol| if items.is_nullish() { Ok(Value::Undefined) } else { a.method_of(items, symbol) };

@@ -2046,8 +2046,7 @@ impl Regexps {
             return Ok(None);
         }
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.not_callable(f));
         }
         Ok(Some(f))
     }

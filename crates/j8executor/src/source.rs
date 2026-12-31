@@ -24,6 +24,10 @@ impl Script {
         self.text.get(range.start as usize..range.end as usize)
     }
 
+    pub(crate) fn whole(&self) -> &str {
+        &self.text
+    }
+
     fn lines(&self) -> &Lines {
         self.lines.get_or_init(|| Lines::of(&self.text))
     }

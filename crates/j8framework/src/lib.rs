@@ -30,6 +30,7 @@ mod proxy;
 pub mod rounding;
 mod scope;
 mod shape;
+mod shown;
 mod stack;
 mod store;
 mod terminate;
