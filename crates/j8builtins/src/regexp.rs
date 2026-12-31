@@ -283,8 +283,8 @@ impl Regexps {
                 continue;
             }
             out.extend_from_slice(&points[copied..at]);
-            let all: String = sharing().map(|(i, _)| alloc::format!("\\{i}")).collect();
-            out.extend(alloc::format!("(?:{all})").chars().map(u32::from));
+            let all: Vec<String> = sharing().map(|(i, _)| alloc::format!("\\{i}")).collect();
+            out.extend(alloc::format!("(?:{})", all.concat()).chars().map(u32::from));
             copied = at + 4 + n.len();
         }
         if copied == 0 {

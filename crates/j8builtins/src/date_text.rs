@@ -115,7 +115,7 @@ impl<'s> Tokens<'s> {
 
     fn parenthesis(&mut self) {
         let mut open = 0usize;
-        while let Some(c) = self.text.next() {
+        for c in self.text.by_ref() {
             match c {
                 '(' => open += 1,
                 ')' => open -= 1,
