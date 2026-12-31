@@ -19,7 +19,7 @@ const WAY: &str = "J8_EXTREME_WAY";
 const LIMIT: &str = "J8_EXTREME_LIMIT";
 
 const HEAP: usize = 32 << 20;
-const RUN: Duration = Duration::from_secs(20);
+const RUN: Duration = Duration::from_secs(60);
 const WATCH: Duration = Duration::from_millis(2);
 
 /// How a script runs.

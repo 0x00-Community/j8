@@ -386,6 +386,8 @@ fn wasm_memory_stops_at_the_limit(text: &str, refused: fn(&Result<(), Error>) ->
             let r = run(js, text, ScriptKind::Module);
             assert!(refused(&r), "jit {jit}: {:?}", r.as_ref().err());
             assert!((LIMIT / 8 * 7..=LIMIT).contains(&js.external_memory()), "jit {jit}: the memory grew up to the limit and no further: {}", js.external_memory());
+            // less than a page is left, which may be too little for one more script
+            js.set_heap_limit(NonZeroUsize::new(LIMIT * 2), None);
             assert!(run(js, "globalThis.after = 1", ScriptKind::Classic).is_ok(), "jit {jit}: the isolate goes on");
         });
         assert_eq!(calls.lock().unwrap().first(), Some(&(LIMIT, LIMIT)), "jit {jit}: the callback heard of it");
