@@ -97,9 +97,11 @@ impl Insn {
         }
     }
 
+    /// (written out: `array::map` stays a call at each instruction in a build of many codegen units)
     #[inline]
     fn operands(&self) -> [OperandValue; Self::OPERANDS] {
-        self.operands.map(OperandValue::from)
+        let [a, b, c, d, e] = self.operands;
+        [a.into(), b.into(), c.into(), d.into(), e.into()]
     }
 
     /// Whether the debugger stops here.
