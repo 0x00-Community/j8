@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Callback, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Property, Scope, Slot, Value, ValueBits};
+use j8framework::{Callback, Error, ErrorKind, JsObject, ObjectData, ObjectKind, Property, Scope, Slot, Units, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -1345,23 +1345,18 @@ impl Arrays {
         let numbers: Vec<f64> = rest.iter().filter_map(|v| v.as_number()).collect();
         let texts: Vec<String> = a.par().map(&numbers, &|&x| String::from(&*j8framework::number_text(x)));
         let mut next = texts.iter();
-        let keys: Vec<&str> = rest
+        let keys: Vec<Units<'_>> = rest
             .iter()
             .map(|v| match v.kind() {
-                ValueKind::Number(_) => next.next().map_or("", String::as_str),
-                ValueKind::String(s) => j8framework::ScopeLocal::get(s).name(),
-                ValueKind::Bool(true) => "true",
-                ValueKind::Bool(false) => "false",
-                _ => "null",
+                ValueKind::Number(_) => Units::Ascii(next.next().map_or(&[], |t| t.as_bytes())),
+                ValueKind::String(s) => j8framework::ScopeLocal::get(s).units(),
+                ValueKind::Bool(true) => Units::Ascii(b"true"),
+                ValueKind::Bool(false) => Units::Ascii(b"false"),
+                _ => Units::Ascii(b"null"),
             })
             .collect();
-        let bytewise = keys.iter().all(|k| !k.chars().any(|c| c >= '\u{E000}'));
-        let units: Vec<Vec<u16>> = if bytewise { Vec::new() } else { keys.iter().map(|k| j8framework::HiddenSurrogates::units(k)).collect() };
         let mut order: Vec<u32> = (0..u32::try_from(keys.len()).ok()?).collect();
-        let cmp = |&i: &u32, &j: &u32| {
-            let (i, j) = (i as usize, j as usize);
-            if bytewise { keys[i].cmp(keys[j]) } else { units[i].cmp(&units[j]) }
-        };
+        let cmp = |&i: &u32, &j: &u32| keys[i as usize].compare(keys[j as usize]);
         a.par().sort_by(&mut order, &cmp);
         Some(order.iter().map(|&i| rest[i as usize]).chain(undef).collect())
     }

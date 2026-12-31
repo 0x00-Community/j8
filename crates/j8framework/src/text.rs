@@ -828,6 +828,19 @@ pub enum Units<'a> {
 }
 
 impl Units<'_> {
+    /// The order of two strings, unit by unit.
+    pub fn compare(self, other: Units<'_>) -> core::cmp::Ordering {
+        match (self, other) {
+            (Units::Ascii(a), Units::Ascii(b)) => a.cmp(b),
+            (Units::Wide(a), Units::Wide(b)) => {
+                let same = a.chunks(8).zip(b.chunks(8)).take_while(|(x, y)| x == y).count() * 8;
+                a.get(same..).unwrap_or_default().cmp(b.get(same..).unwrap_or_default())
+            }
+            (Units::Ascii(a), Units::Wide(b)) => a.iter().map(|&c| u16::from(c)).cmp(b.iter().copied()),
+            (Units::Wide(a), Units::Ascii(b)) => a.iter().copied().cmp(b.iter().map(|&c| u16::from(c))),
+        }
+    }
+
     pub fn len(self) -> usize {
         match self {
             Units::Ascii(b) => b.len(),

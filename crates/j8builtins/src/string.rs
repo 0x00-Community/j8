@@ -345,21 +345,16 @@ impl Strings {
     }
 
     fn split_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, sep: JsString<'scope>, limit: usize) -> Vec<Value<'scope>> {
-        let (text, sep): (Vec<u16>, Vec<u16>) = (s.encode_utf16().collect(), sep.encode_utf16().collect());
+        let sep: Vec<u16> = sep.encode_utf16().collect();
         let mut items = Vec::new();
         let mut from = 0;
-        let mut at = 0;
-        while at + sep.len() <= text.len() && items.len() < limit {
-            if text[at..].starts_with(&sep) {
-                items.push(a.slice_units(s, from..at).into());
-                at += sep.len();
-                from = at;
-            } else {
-                at += 1;
-            }
-        }
-        if items.len() < limit {
-            items.push(a.slice_units(s, from..text.len()).into());
+        while items.len() < limit {
+            let Some(at) = s.wide().and_then(|text| Self::find(text, &sep, from)) else {
+                items.push(a.slice_units(s, from..s.utf16_len()).into());
+                break;
+            };
+            items.push(a.slice_units(s, from..at).into());
+            from = at + sep.len();
         }
         items
     }
