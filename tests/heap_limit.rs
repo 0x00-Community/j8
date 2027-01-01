@@ -735,6 +735,8 @@ const REFERENCES: &str = r#"(module
 #[test]
 fn what_a_wasm_call_holds_survives_a_collection_under_it() {
     let module = wasm(REFERENCES);
+    // A build without optimizations has frames so large that the stack has no room for more.
+    let levels = if cfg!(debug_assertions) { 3 } else { 60 };
     let text = format!(
         "globalThis.out = 'nothing'; try {{ const module = new WebAssembly.Module({module}); const told = {{ name: 'x' }}; let made = [], turns = 0;
         const churn = v => {{ made = []; for (let i = 0; i < 400; i++) made.push({{ i, s: 'n' + i }}); turns++; return v }};
@@ -747,7 +749,7 @@ fn what_a_wasm_call_holds_survives_a_collection_under_it() {
         out.push(e.mixed(told, 2000).toString());
         out.push(e.table(1000));
         for (const n of [1, 40]) {{ try {{ e.rethrows(told, n) }} catch (x) {{ out.push(x.name + ':' + x.message) }} }}
-        out.push(e.deep(60, told));
+        out.push(e.deep({levels}, told));
         for (thrower of [0, 1]) try {{ out.push(e.catches(told, 30)) }} catch (x) {{ out.push(x.is !== undefined && x.constructor === WebAssembly.Exception) }}
         out.push(turns > 5000);
         globalThis.out = out.join() }} catch (e) {{ globalThis.out = e + e.stack }}"
@@ -763,7 +765,8 @@ fn what_a_wasm_call_holds_survives_a_collection_under_it() {
             assert!(collections(&js) > before + 20, "{threshold}: {}", collections(&js) - before);
             let out = js.eval(&Source { text: "out", file: "out.js" }, ScriptKind::Classic).expect("a string");
             let out = js.enter(|a| a.local(&out).as_string().map(|s| s.as_str().to_owned()));
-            assert_eq!(out.as_deref(), Some("2001000,-3902025052144997184,1501500,RangeError:from the host 5,RangeError:from the host 5,60,3,true,true"), "{threshold}");
+            let want = format!("2001000,-3902025052144997184,1501500,RangeError:from the host 5,RangeError:from the host 5,{levels},3,true,true");
+            assert_eq!(out, Some(want), "{threshold}");
         });
     }
 }
