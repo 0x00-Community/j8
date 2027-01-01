@@ -243,6 +243,8 @@ pub struct Jit {
     epoch: Cell<u64>,
     /// How often native code was installed or given up.
     installs: Cell<u64>,
+    /// No machine code is to be entered ([`Tier::stand_by`]).
+    standing_by: Cell<bool>,
     st: RefCell<State>,
     /// Compiles on this thread, while the script waits.
     here: RefCell<Worker>,
@@ -280,6 +282,7 @@ impl From<u32> for Jit {
             ctxs: RefCell::new(Vec::new()),
             epoch: Cell::new(1),
             installs: Cell::new(0),
+            standing_by: Cell::new(false),
             st: RefCell::new(State::default()),
             here: RefCell::default(),
             background: None,
@@ -391,7 +394,7 @@ impl Jit {
     }
 
     pub(crate) fn native_code(&self, f: FuncId) -> Option<Target> {
-        self.st.borrow().entries.get(f)
+        if self.standing_by.get() { None } else { self.st.borrow().entries.get(f) }
     }
 
     pub(crate) fn may_be_native(&self, f: FuncId) -> bool {
@@ -518,7 +521,7 @@ impl Jit {
 
     pub(crate) fn native_hot(&self, exe: &j8executor::Executor, a: &mut Scope<'_, '_>, f: FuncId) {
         // Its first call makes its bytecode
-        if exe.jit_function(f).is_empty() {
+        if self.standing_by.get() || exe.jit_function(f).is_empty() {
             return;
         }
         {
@@ -810,6 +813,17 @@ impl Tier for Jit {
     fn frames<'scope>(&self, a: &mut j8framework::Scope<'scope, '_>, context: NonNull<()>) -> Vec<Vec<DeoptFrame<'scope>>> {
         // SAFETY: as above
         unsafe { context.cast::<Ctx>().as_ref() }.written(self, a)
+    }
+
+    fn stand_by(&self, on: bool) {
+        self.standing_by.set(on);
+        self.installs.set(self.installs.get() + 1);
+        let st = self.st.borrow();
+        for (&f, func) in &st.funcs {
+            if let Some(cell) = &func.cell {
+                cell.set(st.entries.get(FuncId(f)).filter(|_| !on).map_or_else(Self::interpreter, |t| t.code as u64));
+            }
+        }
     }
 
     fn running(&self, context: NonNull<()>, see: &mut dyn FnMut(WaitsAt) -> ControlFlow<()>) -> ControlFlow<()> {

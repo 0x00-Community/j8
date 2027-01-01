@@ -866,6 +866,8 @@ struct RunsAt<'e> {
     loaded: &'e Loaded,
     at: usize,
     construct: bool,
+    /// That of the interpreter.
+    frame: Option<NonNull<Frame>>,
 }
 
 /// The frames of each piece of machine code that one context runs, innermost last.
@@ -999,7 +1001,7 @@ impl Executor<'_> {
     }
 
     pub(crate) fn tier(&self) -> Option<&dyn Tier> {
-        self.tier.as_deref().filter(|_| self.tiering.get()).map(|t| t as &dyn Tier)
+        self.tier.as_deref().filter(|_| self.tiering.get() && !self.watched()).map(|t| t as &dyn Tier)
     }
 
     /// The tier for WebAssembly, whose machine code has nothing of a realm in it.
@@ -2913,9 +2915,9 @@ impl Executor<'_> {
             while let Some(m) = machine.map(|m| unsafe { m.as_ref() }).filter(|m| m.caller == active) {
                 machine = m.outer;
                 let mut outermost = None;
-                if let Some(tier) = self.tier() {
+                if let Some(tier) = self.tier.as_deref() {
                     tier.running(m.context, &mut |w| {
-                        let w = RunsAt { loaded: self.function(w.func), at: w.pc, construct: w.construct };
+                        let w = RunsAt { loaded: self.function(w.func), at: w.pc, construct: w.construct, frame: None };
                         outermost.replace(w).map_or(ControlFlow::Continue(()), &mut see)
                     })?;
                 }
@@ -2925,7 +2927,7 @@ impl Executor<'_> {
                 }
             }
             let Some(running) = running else { return ControlFlow::Continue(()) };
-            frames.iter().rev().skip(entered.into()).try_for_each(|f| see(RunsAt { loaded: unsafe { f.loaded.get() }, at: f.insn, construct: f.construct }))?;
+            frames.iter().rev().skip(entered.into()).try_for_each(|f| see(RunsAt { loaded: unsafe { f.loaded.get() }, at: f.insn, construct: f.construct, frame: Some(NonNull::from(f)) }))?;
             active = running.outer;
         }
     }
@@ -3040,9 +3042,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
-        // A debugger looks at frames of the interpreter, and machine code runs in the realm it is called in
+        // Machine code runs in the realm it is called in
         let here = |c: Closure<'scope>| self.code(&c).realm == a.realm() && self.ready(a, self.code(&c)).is_ok();
-        let tier = self.tier().filter(|_| self.debug.is_none() && callee.as_object().and_then(|o| o.closure()).is_some_and(here));
+        let tier = self.tier().filter(|_| callee.as_object().and_then(|o| o.closure()).is_some_and(here));
         tier.and_then(|t| t.callback(self, a, callee, this)).unwrap_or_else(|| j8framework::Callback::from((callee, this)))
     }
 

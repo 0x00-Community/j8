@@ -265,6 +265,11 @@ path = "tests/jit_traces.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_debugger"
+path = "tests/jit_debugger.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_stack"
 path = "tests/jit_stack.rs"
 required-features = ["jit"]
