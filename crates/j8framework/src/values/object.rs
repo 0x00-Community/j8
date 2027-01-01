@@ -1177,7 +1177,11 @@ impl<'scope> Object<'scope> {
             && let Some(i) = crate::index_of_str(k)
             && (i as usize) < self.elements.len()
         {
-            self.spill(mc, i as usize);
+            let (at, n) = (i as usize, self.elements.len());
+            // Those behind it become properties. It does not: a property that goes makes a dictionary of them
+            self.spill(mc, at + 1);
+            self.elements.truncate(mc, at);
+            self.raise_sparse_length(mc, u32::try_from(n).unwrap_or(u32::MAX));
         }
         if let Some(i) = self.position(k) {
             self.props().remove(mc, i);
