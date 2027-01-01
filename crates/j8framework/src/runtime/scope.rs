@@ -324,16 +324,16 @@ impl<'scope> Scope<'scope, '_> {
     /// collection do not make this one fail. Every other value the caller kept is stale once this returns. Where no collection can run (the native was
     /// called by other Rust code, or compiled code is on the stack) it refuses as [`Scope::charge_external`] does.
     pub fn charge_external_holding(&mut self, bytes: usize, held: &mut [Value<'scope>]) -> Result<crate::ExternalCharge, Error> {
+        self.try_charge_external_holding(bytes, held).ok_or_else(|| self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+    }
+
+    /// As [`Scope::charge_external_holding`], refusing with None (and no exception).
+    pub fn try_charge_external_holding(&mut self, bytes: usize, held: &mut [Value<'scope>]) -> Option<crate::ExternalCharge> {
         if let Some(charge) = self.try_charge_external(bytes) {
-            return Ok(charge);
+            return Some(charge);
         }
         let invoke = self.invoke;
-        if invoke.collect(self, held)
-            && let Some(charge) = self.charge_or_refuse(bytes, false)
-        {
-            return Ok(charge);
-        }
-        Err(self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
+        if invoke.collect(self, held) { self.charge_or_refuse(bytes, false) } else { None }
     }
 
     fn charge_or_refuse(&self, bytes: usize, collect_if_refused: bool) -> Option<crate::ExternalCharge> {
