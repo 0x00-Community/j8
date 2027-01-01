@@ -485,6 +485,8 @@ unsafe impl<'scope, T: Trace + 'scope> Trace for Cow<'scope, T> {
 
 struct QNode<'scope, T> {
     value: Option<T>,
+    /// The node behind this one; the node itself once it was taken out. It must not lead on then: a node that has grown old before it was taken out counts as alive until it is found
+    /// dead, and would keep everything that went through the queue after it.
     next: Slot<'scope, QNode<'scope, T>>,
 }
 
@@ -521,6 +523,8 @@ impl<'scope, T: Trace + Clone + 'scope> GcQueue<'scope, T> {
         loop {
             let last = Self::node(&self.tail);
             match last.get().next.get() {
+                // It was taken out since the tail was read, which has moved on
+                Some(n) if ScopeLocal::ptr_eq(n, last) => {}
                 None => {
                     if last.get().next.compare_exchange(m, None, Some(node)).is_ok() {
                         let _ = self.tail.compare_exchange(m, Some(last), Some(node));
@@ -540,12 +544,17 @@ impl<'scope, T: Trace + Clone + 'scope> GcQueue<'scope, T> {
             let first = Self::node(&self.head);
             let last = Self::node(&self.tail);
             let next = first.get().next.get()?;
+            if ScopeLocal::ptr_eq(first, next) {
+                // Somebody else took it out since the head was read
+                continue;
+            }
             if ScopeLocal::ptr_eq(first, last) {
                 let _ = self.tail.compare_exchange(m, Some(last), Some(next));
                 continue;
             }
             let value = next.get().value.clone();
             if self.head.compare_exchange(m, Some(first), Some(next)).is_ok() {
+                first.get().next.set(m, Some(first));
                 return value;
             }
         }
