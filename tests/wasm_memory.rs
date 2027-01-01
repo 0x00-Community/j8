@@ -116,6 +116,33 @@ fn a_memory_is_imported_as_shared_or_not() {
     both(&format!("WebAssembly.validate({})", wasm("(module (memory 1 1 shared))")), "true");
 }
 
+/// Data of programs lies at fixed addresses, most of them further away than an instruction holds.
+#[test]
+fn accesses_far_from_their_index_are_checked_and_reach_their_place() {
+    for (ty, far, index) in [("", 4_294_967_292_u64, "Number"), ("i64", 1 << 40, "BigInt")] {
+        let t = if ty.is_empty() { "i32" } else { ty };
+        let module = wasm(&format!(
+            r#"(module
+            (memory (export "m") {ty} 4)
+            (func (export "put") (param {t} i32) (i32.store offset=100000 (local.get 0) (local.get 1)))
+            (func (export "get") (param {t}) (result i32) (i32.load offset=100000 (local.get 0)))
+            (func (export "byte") (param {t}) (result i32) (i32.load8_s offset=100003 (local.get 0)))
+            (func (export "real") (param {t} f64) (result f64) (f64.store offset=70000 (local.get 0) (local.get 1)) (f64.load offset=70000 (local.get 0)))
+            (func (export "far") (param {t}) (result i32) (i32.load offset={far} (local.get 0))))"#
+        ));
+        let text = format!(
+            "const {{ m, put, get, byte, real, far }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports, i = {index}; \
+             const trap = f => {{ try {{ return f() }} catch (e) {{ return e.message }} }}; const out = []; \
+             put(i(4), -5); new Int32Array(m.buffer)[25002] = 0x80000001 | 0; \
+             out.push(new Int32Array(m.buffer)[25001], get(i(4)), get(i(8)), byte(i(8)), real(i(1), -1.5), new Uint8Array(m.buffer)[70008]); \
+             out.push(trap(() => get(i(262144 - 100004))), trap(() => get(i(262144 - 100003))), trap(() => far(i(0))), trap(() => far(i(262144))), trap(() => get(i(-1)))); \
+             m.grow(i(1)); out.push(get(i(262144 - 100003))); out.join()"
+        );
+        let out = "out of bounds memory access";
+        both(&text, &format!("-5,-5,-2147483647,-128,-1.5,191,0,{out},{out},{out},{out},0"));
+    }
+}
+
 /// Each may grow to 4 GiB, and the addresses for that are limited for an isolate: others still get theirs when one has taken all it can.
 #[test]
 fn shared_memories_do_not_take_all_addresses() {

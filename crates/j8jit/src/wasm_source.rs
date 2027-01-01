@@ -377,9 +377,14 @@ impl<'e> WasmSource<'e> {
         Some((base..base + n, !matches!(does.op, WasmAtomicOp::Fence | WasmAtomicOp::Store)))
     }
 
-    /// The access of a load or a store machine code does itself (memory 0, a known index width).
-    fn access(&self, op: Bc) -> Option<(Access, Rep, bool)> {
-        self.f.memory64.and_then(|_| access(op))
+    /// The access of a load or a store machine code does itself (memory 0, a known index width), and its offset.
+    fn access(&self, op: Bc, w: Insn) -> Option<(Access, Rep, bool, u64)> {
+        self.f.memory64?;
+        let (op, offset) = match (op, self.f.code.constants.get(usize::from(w.b()))) {
+            (Bc::MemLoad | Bc::MemStore, Some(Constant::MemArg(m))) if m.memory == 0 => (m.op, m.offset),
+            _ => (op, w.b().into()),
+        };
+        access(op).map(|(access, rep, store)| (access, rep, store, offset))
     }
 
     // ---- values ----
@@ -763,14 +768,14 @@ impl<'e> WasmSource<'e> {
     }
 
     /// The base and offset of an access of `size` bytes at `[a + offset]`, bounds checked.
-    fn address(&self, h: &mut At<'_, 'e>, a: usize, offset: u16, size: u8) -> R<(V, i32)> {
+    fn address(&self, h: &mut At<'_, 'e>, a: usize, offset: u64, size: u8) -> R<(V, i32)> {
         let base = h.get(self.mem_base());
         if self.f.memory64 == Some(true) {
             // The sums may overflow.
             let i = Self::read(h, a, Rep::I64);
             let mut end = i;
             let mut at = i;
-            for n in [u64::from(offset), u64::from(size)] {
+            for n in [offset, u64::from(size)] {
                 at = end;
                 let n = Self::bits(h, Rep::I64, n);
                 end = Self::binary(h, Binary::Add, at, n);
@@ -785,7 +790,7 @@ impl<'e> WasmSource<'e> {
         let index = h.get(a);
         let i = Self::cast(h, index, Rep::I32);
         let i = Self::cast(h, i, Rep::I64);
-        let reach = u64::from(offset) + u64::from(size);
+        let reach = offset + u64::from(size);
         if !h.facts().iter().any(|k| k.0 == index && k.1 >= reach) {
             let k = Self::bits(h, Rep::I64, reach);
             self.within(h, i, [Compare::Lt, Compare::Le], |h, len| Self::binary(h, Binary::Sub, len, k))?;
@@ -793,7 +798,12 @@ impl<'e> WasmSource<'e> {
             h.forget(|k| k.0 != index && Some(*k) != oldest);
             h.learn(Within(index, reach));
         }
-        Ok((Self::binary(h, Binary::Add, base, i), offset.into()))
+        let at = Self::binary(h, Binary::Add, base, i);
+        if let Ok(offset) = offset.try_into() {
+            return Ok((at, offset));
+        }
+        let offset = Self::bits(h, Rep::I64, offset);
+        Ok((Self::binary(h, Binary::Add, at, offset), 0))
     }
 
     fn global_get(&self, h: &mut At<'_, 'e>, d: usize, g: u32) -> R<()> {
@@ -908,7 +918,7 @@ impl<'e> Source for WasmSource<'e> {
                 if let Some((words, result)) = self.atomic(op, w) {
                     s.writes.extend(result.then_some(words.start));
                     s.reads.extend(words);
-                } else if let Some((_, _, store)) = self.access(op) {
+                } else if let Some((_, _, store, _)) = self.access(op, w) {
                     s.reads.extend([a, self.mem_base(), self.mem_len()]);
                     if self.f.shared {
                         s.writes.push(self.mem_len());
@@ -1055,9 +1065,9 @@ impl<'e> Source for WasmSource<'e> {
                     self.spill(h, words.clone())?;
                     self.interpret(h)?;
                     self.unspill(h, words.take(result.into()))?;
-                } else if let Some((access, rep, store)) = self.access(op) {
+                } else if let Some((access, rep, store, offset)) = self.access(op, w) {
                     let v = store.then(|| Self::read(h, d, rep));
-                    let (p, off) = self.address(h, a, w.b(), access.bytes)?;
+                    let (p, off) = self.address(h, a, offset, access.bytes)?;
                     if let Some(v) = v {
                         h.push(Op::Store(access, p, off, v), Rep::None);
                     } else {
