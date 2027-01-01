@@ -661,25 +661,20 @@ impl Executor<'_> {
     }
 
     /// Runs `f`, which the machine code in `context` waits for, and lets it be collected in when nothing but that machine code is raw: the tier then gives its
-    /// frames (`Tier::frames`), with which it goes on instead. They are returned, `frames` when there were some before; none when nothing was collected.
-    pub fn jit_waits<'scope, 'x, R>(
-        &self,
-        a: &mut Scope<'scope, 'x>,
-        context: NonNull<()>,
-        frames: Vec<Vec<DeoptFrame<'scope>>>,
-        f: impl FnOnce(&mut Scope<'scope, 'x>) -> R,
-    ) -> (R, Vec<Vec<DeoptFrame<'scope>>>) {
+    /// frames (`Tier::frames`), with which it goes on instead. They are in `frames` then, where those of an earlier collection may be.
+    #[inline]
+    pub fn jit_waits<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, context: NonNull<()>, frames: &mut Vec<Vec<DeoptFrame<'scope>>>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
         if self.raw.get() != 1 {
-            return (f(a), frames);
+            return f(a);
         }
         let outer = self.waits.0.get();
-        let mut waiting = Waiting { context, frames, outer: outer.map(NonNull::cast) };
-        self.waits.0.set(Some(NonNull::from(&mut waiting).cast()));
+        let waiting = Waiting { context, frames: NonNull::from(frames), outer };
+        self.waits.0.set(Some(NonNull::from(&waiting).cast()));
         self.raw.set(0);
         let r = f(a);
         self.raw.set(1);
         self.waits.0.set(outer);
-        (r, waiting.frames)
+        r
     }
 
     /// Runs `f` as a raw frame: machine code may hold values a collection would not see while a native it calls

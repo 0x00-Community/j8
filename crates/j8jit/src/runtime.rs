@@ -223,10 +223,8 @@ impl Ctx {
         let exe = unsafe { self.parts() }.0;
         let context = NonNull::from(&mut *self).cast();
         // SAFETY: the values are this scope's, and nothing but the machine code of this context, which runs in it, takes them
-        let collected = unsafe { core::mem::transmute::<Vec<Vec<DeoptFrame<'static>>>, Vec<Vec<DeoptFrame<'scope>>>>(core::mem::take(&mut self.collected)) };
-        let (r, collected) = exe.jit_waits(a, context, collected, |a| f(a, true));
-        // SAFETY: as above
-        self.collected = unsafe { core::mem::transmute::<Vec<Vec<DeoptFrame<'scope>>>, Vec<Vec<DeoptFrame<'static>>>>(collected) };
+        let collected = unsafe { &mut *(&raw mut self.collected).cast::<Vec<Vec<DeoptFrame<'scope>>>>() };
+        let r = exe.jit_waits(a, context, collected, |a| f(a, true));
         if !self.collected.is_empty() {
             self.refresh_ptrs(a);
         }
@@ -424,7 +422,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ctx = unsafe { &mut *at };
     let jit = ctx.jit();
     let HelperCall { helper: h, operands: n, waits } = jit.call(id);
-    if h == Helper::CallSpread {
+    if matches!(h, Helper::CallSpread) {
         jit.reach(ctx.epoch);
         let words: Vec<u64> = if n > 4 { ctx.args[..n].to_vec() } else { [a, b, c, d][..n].to_vec() };
         let (&last, given) = words.split_last().expect("what is spread");
@@ -442,11 +440,11 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         let [a, b, c, d] = core::array::from_fn(|i| if i < n { ctx.args[i] } else { ValueBits::UNDEFINED });
         return call(at, n, [a, b, c, d], waits);
     }
-    if h == Helper::Call {
+    if matches!(h, Helper::Call) {
         return call(at, n, [a, b, c, d], waits);
     }
     jit.reach(ctx.epoch);
-    if h == Helper::Rest {
+    if matches!(h, Helper::Rest) {
         // Only code that was entered with the frame asks
         let rest = unsafe { ctx.entry() }.rest();
         return Value::Object(unsafe { ctx.parts() }.1.array(rest)).bits();

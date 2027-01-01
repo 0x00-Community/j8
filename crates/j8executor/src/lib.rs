@@ -839,8 +839,8 @@ unsafe impl Send for Active {}
 struct Waiting<'scope> {
     context: NonNull<()>,
     /// The frames to go on with once a collection ran, as for [`jit::DeoptFrame`]s of each piece of machine code, innermost last.
-    frames: Vec<Vec<jit::DeoptFrame<'scope>>>,
-    outer: Option<NonNull<Waiting<'scope>>>,
+    frames: NonNull<Vec<Vec<jit::DeoptFrame<'scope>>>>,
+    outer: Option<NonNull<()>>,
 }
 
 /// The innermost [`Waiting`].
@@ -2038,27 +2038,29 @@ impl Executor<'_> {
 
     /// Has the tier give the frames of the machine code that waits, which is not gone on with then. False when it does not know them all: nothing is
     /// to be collected.
-    fn takes_frames<'scope>(&self, a: &mut Scope<'scope, '_>) -> bool {
+    fn takes_frames(&self, a: &mut Scope<'_, '_>) -> bool {
         let Some(tier) = self.tier() else { return true };
-        let mut waiting = self.waiting(a);
-        if !waiting.iter().all(|w| !w.frames.is_empty() || tier.knows(w.context)) {
+        let waiting = self.waiting(a);
+        // SAFETY: what waits looks at its frames again only when what it runs is over
+        let taken = |frames: NonNull<Vec<_>>| unsafe { !frames.as_ref().is_empty() };
+        if !waiting.iter().all(|&(context, frames)| taken(frames) || tier.knows(context)) {
             return false;
         }
-        for w in waiting.iter_mut().filter(|w| w.frames.is_empty()) {
-            w.frames = tier.frames(a, w.context);
+        for (context, mut frames) in waiting.into_iter().filter(|w| !taken(w.1)) {
+            unsafe { *frames.as_mut() = tier.frames(a, context) };
         }
         true
     }
 
-    /// The machine code that waits, innermost first.
-    fn waiting<'scope>(&self, _a: &Scope<'scope, '_>) -> Vec<&mut Waiting<'scope>> {
+    /// The machine code that waits, innermost first: its context and its frames.
+    fn waiting<'scope>(&self, _a: &Scope<'scope, '_>) -> Vec<(NonNull<()>, NonNull<Vec<Vec<jit::DeoptFrame<'scope>>>>)> {
         let mut all = Vec::new();
-        let mut at = self.waits.0.get().map(NonNull::cast::<Waiting<'scope>>);
-        while let Some(mut w) = at {
-            // SAFETY: `jit_waits` has it on its stack for as long as it is found here, and looks at it again only when what it runs is over
-            let w = unsafe { w.as_mut() };
+        let mut at = self.waits.0.get();
+        while let Some(w) = at {
+            // SAFETY: `jit_waits` has it on its stack for as long as it is found here
+            let w = unsafe { w.cast::<Waiting<'scope>>().as_ref() };
             at = w.outer;
-            all.push(w);
+            all.push((w.context, w.frames));
         }
         all
     }
@@ -2082,7 +2084,7 @@ impl Executor<'_> {
             values.push(st.message);
         }
         let mut waiting = self.waiting(a);
-        for v in waiting.iter_mut().flat_map(|w| w.frames.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
+        for v in waiting.iter_mut().flat_map(|(_, frames)| unsafe { frames.as_mut() }.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
             values.push(*v);
         }
         values.extend_from_slice(&a.handles);
@@ -2113,7 +2115,7 @@ impl Executor<'_> {
             }
             st.message = back.next().unwrap_or_default();
         }
-        for v in waiting.iter_mut().flat_map(|w| w.frames.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
+        for v in waiting.iter_mut().flat_map(|(_, frames)| unsafe { frames.as_mut() }.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
             *v = back.next().unwrap_or_default();
         }
         for h in &mut a.handles {

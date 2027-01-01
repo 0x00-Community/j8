@@ -1,5 +1,6 @@
 //! WebAssembly loads and stores with static offsets of every size, in every kind of memory: interpreted and in machine code they reach the same bytes, and trap at the same address.
 
+use std::fmt::Write;
 use std::num::NonZeroUsize;
 
 use j8builtins::Builtins;
@@ -105,13 +106,13 @@ fn all(what: &str, memories: &str, memory: u32, index: &str, offsets: &[u64]) {
     for &offset in offsets {
         for (name, method) in LOADS {
             let result = &name[..3];
-            functions += &format!("(func (export \"{name}{offset}\") (param {index}) (result {result}) ({name} {memory} offset={offset} (local.get 0)))");
-            calls += &format!("check('{name}', '{method}', {offset}n);");
+            write!(functions, "(func (export \"{name}{offset}\") (param {index}) (result {result}) ({name} {memory} offset={offset} (local.get 0)))").expect("a string takes it");
+            write!(calls, "check('{name}', '{method}', {offset}n);").expect("a string takes it");
         }
         for (name, method) in STORES {
             let value = &name[..3];
-            functions += &format!("(func (export \"{name}{offset}\") (param {index} {value}) ({name} {memory} offset={offset} (local.get 0) (local.get 1)))");
-            calls += &format!("check('{name}', '{method}', {offset}n);");
+            write!(functions, "(func (export \"{name}{offset}\") (param {index} {value}) ({name} {memory} offset={offset} (local.get 0) (local.get 1)))").expect("a string takes it");
+            write!(calls, "check('{name}', '{method}', {offset}n);").expect("a string takes it");
         }
     }
     let wat = format!("(module {memories} {functions})");
