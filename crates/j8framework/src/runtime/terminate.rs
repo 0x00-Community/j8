@@ -57,6 +57,8 @@ const INTERRUPT: u8 = 4;
 const COLLECT: u8 = 8;
 const RECLAIM: u8 = 16;
 const EXIT: u8 = 32;
+/// With [`INTERRUPT`]: the interrupt is not to wait for the steps left in a slice (see [`Termination::interrupt_pressing`]).
+const PRESSING: u8 = 64;
 
 /// The state once a termination is over: none is asked for, unless the agent has exited, which asks for the next one at once.
 fn rearmed(s: u8) -> u8 {
@@ -144,8 +146,8 @@ impl Termination {
         self.state.load(Ordering::Relaxed) & Self::HALTS != 0
     }
 
-    /// A collection or a termination is waiting: what a native call may have made due. An interrupt is not: it is
-    /// served at the next back edge or call, as it would be without the native call.
+    /// A collection, a termination or a pressing interrupt is waiting: what a native call may have made due. Another
+    /// interrupt is not: it is served at the next back edge or call, as it would be without the native call.
     pub fn is_urgent(&self) -> bool {
         self.state.load(Ordering::Relaxed) & !(RECLAIM | INTERRUPT) != 0
     }
@@ -166,12 +168,19 @@ impl Termination {
         self.state.fetch_or(INTERRUPT, Ordering::SeqCst);
     }
 
+    /// An interrupt that code returning from a native call serves at once ([`Termination::is_urgent`]), instead of after
+    /// the steps left in its slice. What a heap past its limit asks for is one: an execution that natives call, which is
+    /// given thousands of steps at a time, would otherwise let the natives it calls allocate without bound first.
+    pub fn interrupt_pressing(&self) {
+        self.state.fetch_or(INTERRUPT | PRESSING, Ordering::SeqCst);
+    }
+
     pub fn has_interrupt(&self) -> bool {
         self.state.load(Ordering::Relaxed) & INTERRUPT != 0
     }
 
     pub fn take_interrupt(&self) -> bool {
-        self.state.fetch_and(!INTERRUPT, Ordering::SeqCst) & INTERRUPT != 0
+        self.state.fetch_and(!(INTERRUPT | PRESSING), Ordering::SeqCst) & INTERRUPT != 0
     }
 
     pub fn request_collect(&self) {
