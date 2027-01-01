@@ -372,6 +372,7 @@ impl<'scope> Scope<'scope, '_> {
 #[cfg(test)]
 mod tests {
     use super::{ESCAPE, unescaped_prefix};
+    use alloc::vec;
 
     #[test]
     fn word_scan_matches_byte_scan_across_boundaries() {

@@ -1,4 +1,5 @@
 #![expect(clippy::unnecessary_wraps, reason = "host functions all share the NativeFn signature; Result can't be dropped just because one cannot fail")]
+#![no_std]
 extern crate alloc;
 
 macro_rules! locale_method {
