@@ -354,13 +354,13 @@ impl Executor<'_> {
                 Self::define_literal(a, st.regs[x], st.regs[y], st.regs[d], matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed))?;
             }
             Op::DeleteStrict | Op::DeleteSloppy => {
-                let ok = a.delete_keyed(st.regs[x], st.regs[y])?;
+                let ok = a.delete_keyed_safe(st.regs[x], st.regs[y])?;
                 if op == Op::DeleteStrict && !ok {
                     return Err(a.delete_failure(st.regs[x], st.regs[y]));
                 }
                 st.regs[d] = Value::Bool(ok);
             }
-            Op::In => st.regs[d] = Value::Bool(a.has_keyed(st.regs[y], st.regs[x])?),
+            Op::In => st.regs[d] = Value::Bool(a.has_keyed_safe(st.regs[y], st.regs[x])?),
             Op::InstanceOf => st.regs[d] = Value::Bool(a.instance_of_safe(st.regs[x], st.regs[y])?),
             _ => return Ok(None),
         }
@@ -544,9 +544,9 @@ impl Executor<'_> {
                 let receiver = st.regs[x];
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an index")]
                 let i = st.regs[y + 3].as_number().unwrap_or(0.0) as usize;
-                let key = st.regs[y + 1].as_object().and_then(|keys| keys.elements().get(i)).unwrap_or_default();
-                let still = a.has_keyed(receiver, key)?;
-                st.regs[d] = if still { key } else { Value::Undefined };
+                let key = |st: &State<'scope>| st.regs[y + 1].as_object().and_then(|keys| keys.elements().get(i)).unwrap_or_default();
+                let still = a.has_keyed_safe(receiver, key(st))?;
+                st.regs[d] = if still { key(st) } else { Value::Undefined };
             }
             Op::JumpIfForInDone => {
                 let (i, n) = (st.regs[x].as_number().unwrap_or(0.0), st.regs[y].as_number().unwrap_or(0.0));

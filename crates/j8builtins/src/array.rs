@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Callback, Error, ErrorKind, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, StringTooLong, TextBuilder, Units, Value, ValueBits};
+use j8framework::{Callback, Error, ErrorKind, Hint, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, StringTooLong, TextBuilder, Units, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -167,7 +167,7 @@ impl Arrays {
             let next = a.get_named(iterator, "next")?;
             let mut held = [arr.into(), mapper, this_arg, iterator, next];
             let mut k = 0.0;
-            while let Some(v) = a.iterator_step(j8framework::IterRecord { iterator: held[3], next: held[4] })? {
+            while let Some(v) = a.iterator_step_held(&mut held, 3)? {
                 let r = (|| {
                     if k >= MAX_LENGTH {
                         return Err(a.throw(ErrorKind::Type, "Array.from: too many elements"));
@@ -214,12 +214,13 @@ impl Arrays {
 
     fn at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
-        let rel = a.to_integer_or_infinity(args.at(0))?;
+        let primed = a.primed(o.into(), args, None, &[Hint::Number])?;
+        let rel = a.to_integer_or_infinity(primed.args.at(0))?;
         let k = if rel >= 0.0 { rel } else { len + rel };
         if k < 0.0 || k >= len {
             return Ok(Value::Undefined);
         }
-        a.get_index(o.into(), k)
+        a.get_index(primed.this, k)
     }
 
     fn push<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -362,6 +363,8 @@ impl Arrays {
 
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        let primed = a.primed(o.into(), args, None, &[Hint::Number; 2])?;
+        let (o, args) = (Self::object(primed.this), &*primed.args);
         let mut k = Self::relative(a, args.at(0), len, 0.0)?;
         let end = Self::relative(a, args.at(1), len, len)?;
         let count = (end - k).max(0.0);
@@ -380,6 +383,8 @@ impl Arrays {
 
     fn splice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        let primed = a.primed(o.into(), args, None, &[Hint::Number; 2])?;
+        let (o, args) = (Self::object(primed.this), &*primed.args);
         let start = Self::relative(a, args.at(0), len, 0.0)?;
         let items = args.get(2..).unwrap_or(&[]);
         #[expect(clippy::cast_precision_loss, reason = "argument count is far below 2^53")]
@@ -638,13 +643,14 @@ impl Arrays {
         if len == 0.0 {
             return Ok((-1.0).into());
         }
-        let n = a.to_integer_or_infinity(args.at(1))?;
+        let mut held = [o.into(), args.at(0)];
+        let n = a.keeping(&mut held, |a| a.to_integer_or_infinity_safe(args.at(1)))?;
+        let (o, want) = (Self::object(held[0]), held[1]);
         if n == f64::INFINITY {
             return Ok((-1.0).into());
         }
         Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
-        let want = args.at(0);
         while k < len {
             if a.has_index(o, k)? && a.get_index(o.into(), k)? == want {
                 return Ok(k.into());
@@ -691,13 +697,14 @@ impl Arrays {
         if len == 0.0 {
             return Ok(false.into());
         }
-        let n = a.to_integer_or_infinity(args.at(1))?;
+        let mut held = [o.into(), args.at(0)];
+        let n = a.keeping(&mut held, |a| a.to_integer_or_infinity_safe(args.at(1)))?;
+        let (o, want) = (Self::object(held[0]), held[1]);
         if n == f64::INFINITY {
             return Ok(false.into());
         }
         Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
-        let want = args.at(0);
         while k < len {
             if Self::same_value_zero(a.get_index(o.into(), k)?, want) {
                 return Ok(true.into());
@@ -1285,14 +1292,20 @@ impl Arrays {
     fn fill<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         Self::pay(a, o)?;
-        let mut k = Self::relative(a, args.at(1), len, 0.0)?;
-        let end = Self::relative(a, args.at(2), len, len)?;
+        // The value is not converted, the ends are
+        let value = args.at(0);
+        let mut held = [o.into(), value];
+        let ends = args.get(1..).unwrap_or(&[]);
+        let ends = a.keeping(&mut held, |a| a.primed(Value::Undefined, ends, None, &[Hint::Number; 2]))?;
+        let (o, value) = (Self::object(held[0]), held[1]);
+        let mut k = Self::relative(a, ends.args.at(0), len, 0.0)?;
+        let end = Self::relative(a, ends.args.at(1), len, len)?;
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "integers in [0, len], checked against u32 first")]
-        if k < end && end < f64::from(u32::MAX) && o.fill_index(a.mc, k as u32, end as u32, args.at(0)) {
+        if k < end && end < f64::from(u32::MAX) && o.fill_index(a.mc, k as u32, end as u32, value) {
             return Ok(o.into());
         }
         while k < end {
-            a.set_index(o.into(), k, args.at(0))?;
+            a.set_index(o.into(), k, value)?;
             k += 1.0;
         }
         Ok(o.into())
@@ -1300,6 +1313,8 @@ impl Arrays {
 
     fn copy_within<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        let primed = a.primed(o.into(), args, None, &[Hint::Number; 3])?;
+        let (o, args) = (Self::object(primed.this), &*primed.args);
         let to = Self::relative(a, args.at(0), len, 0.0)?;
         let from = Self::relative(a, args.at(1), len, 0.0)?;
         let end = Self::relative(a, args.at(2), len, len)?;
@@ -1563,6 +1578,8 @@ impl Arrays {
 
     fn to_spliced<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        let primed = a.primed(o.into(), args, None, &[Hint::Number; 2])?;
+        let (o, args) = (Self::object(primed.this), &*primed.args);
         let start = Self::relative(a, args.at(0), len, 0.0)?;
         let items = args.get(2..).unwrap_or(&[]);
         #[expect(clippy::cast_precision_loss, reason = "argument count is far below 2^53")]

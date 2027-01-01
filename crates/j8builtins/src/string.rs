@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsString, Scope, Units, Value};
+use j8framework::{Error, ErrorKind, Hint, JsString, Scope, Units, Value};
 use memchr::memmem;
 
 use crate::charged::{Charged, Refused};
@@ -207,16 +207,22 @@ impl Strings {
     }
 
     fn char_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         Ok(Self::unit_at(a, s, args.at(0))?.map_or_else(|| a.string("").into(), |u| a.unit_string(u).into()))
     }
 
     fn char_code_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         Ok(Self::unit_at(a, s, args.at(0))?.map_or(f64::NAN, f64::from).into())
     }
 
     fn index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::String, Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         let n = a.to_string(args.at(0))?;
         let from = Self::clamp(a, args.at(1), s.utf16_len(), 0)?;
@@ -225,6 +231,8 @@ impl Strings {
     }
 
     fn last_index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::String, Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         let n = a.to_string(args.at(0))?;
         let len = s.utf16_len();
@@ -250,27 +258,33 @@ impl Strings {
         Ok(found.map_or(Value::Number(-1.0), Self::count))
     }
 
-    fn needle<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<(JsString<'scope>, JsString<'scope>), Error> {
-        let s = Self::this(a, this)?;
-        if crate::regexp::Regexps::is_regexp(a, args.at(0))? {
+    /// The receiver, the text looked for and the position, which is no object any more.
+    fn needle<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<(JsString<'scope>, JsString<'scope>, Value<'scope>), Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[])?;
+        let s = Self::this(a, primed.this)?;
+        let (what, position) = (primed.args.at(0), primed.args.at(1));
+        if crate::regexp::Regexps::is_regexp(a, what)? {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("First argument to String.prototype.{method} must not be a regular expression")));
         }
-        let n = a.to_string(args.at(0))?;
-        Ok((s, n))
+        let mut held = [s.into(), position];
+        let n = a.keeping(&mut held, |a| a.to_string_safe(what))?;
+        let mut kept = [held[0], n.into()];
+        let position = a.keeping(&mut kept, |a| if held[1].as_object().is_some() { a.to_number_safe(held[1]).map(Value::from) } else { Ok(held[1]) })?;
+        Ok((a.to_string(kept[0])?, a.to_string(kept[1])?, position))
     }
 
     fn includes<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (s, n) = Self::needle(a, this, args, "includes")?;
+        let (s, n, position) = Self::needle(a, this, args, "includes")?;
         let len = s.utf16_len();
-        let from = Self::clamp(a, args.at(1), len, 0)?;
+        let from = Self::clamp(a, position, len, 0)?;
         a.work_on(s.len())?;
         Ok(Self::search(a, s, n, from).is_some().into())
     }
 
     fn starts_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (s, n) = Self::needle(a, this, args, "startsWith")?;
+        let (s, n, position) = Self::needle(a, this, args, "startsWith")?;
         let len = s.utf16_len();
-        let from = Self::clamp(a, args.at(1), len, 0)?;
+        let from = Self::clamp(a, position, len, 0)?;
         if s.unit_ascii() {
             return Ok(s[from..].starts_with(&**n).into());
         }
@@ -280,9 +294,9 @@ impl Strings {
     }
 
     fn ends_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (s, n) = Self::needle(a, this, args, "endsWith")?;
+        let (s, n, position) = Self::needle(a, this, args, "endsWith")?;
         let len = s.utf16_len();
-        let end = Self::clamp(a, args.at(1), len, len)?;
+        let end = Self::clamp(a, position, len, len)?;
         if s.unit_ascii() {
             return Ok(s[..end].ends_with(&**n).into());
         }
@@ -292,6 +306,8 @@ impl Strings {
     }
 
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number, Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         let len = s.utf16_len();
         let start = Self::relative(a, args.at(0), len, 0)?;
@@ -300,6 +316,8 @@ impl Strings {
     }
 
     fn substring<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number, Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let st = Self::this(a, this)?;
         let len = st.utf16_len();
         let s = Self::clamp(a, args.at(0), len, 0)?;
@@ -308,6 +326,8 @@ impl Strings {
     }
 
     fn at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         let x = a.to_integer_or_infinity(args.at(0))?;
         let len = f64::from(u32::try_from(s.utf16_len()).unwrap_or(u32::MAX));
@@ -322,16 +342,22 @@ impl Strings {
     locale_method!(to_locale_lower_case, crate::intl::Cases::to_lower, Self::to_lower_case);
 
     fn to_upper_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, &[], Some(Hint::String), &[])?;
+        let this = primed.this;
         let s = Self::this(a, this)?;
         Self::case(a, s, true)
     }
 
     fn to_lower_case<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, &[], Some(Hint::String), &[])?;
+        let this = primed.this;
         let s = Self::this(a, this)?;
         Self::case(a, s, false)
     }
 
     fn trim<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, &[], Some(Hint::String), &[])?;
+        let this = primed.this;
         let s = Self::this(a, this)?;
         if s.lone_surrogates() {
             return Ok(Self::trim_units(a, s, true, true));
@@ -340,6 +366,8 @@ impl Strings {
     }
 
     fn trim_start<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, &[], Some(Hint::String), &[])?;
+        let this = primed.this;
         let s = Self::this(a, this)?;
         if s.lone_surrogates() {
             return Ok(Self::trim_units(a, s, true, false));
@@ -348,6 +376,8 @@ impl Strings {
     }
 
     fn trim_end<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, &[], Some(Hint::String), &[])?;
+        let this = primed.this;
         let s = Self::this(a, this)?;
         if s.lone_surrogates() {
             return Ok(Self::trim_units(a, s, false, true));
@@ -434,6 +464,8 @@ impl Strings {
     }
 
     fn repeat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this(a, this)?;
         let n = a.to_number(args.at(0))?;
         if n < 0.0 || n.is_infinite() {
@@ -453,6 +485,9 @@ impl Strings {
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
+        // What it is filled with is converted only when there is room for it
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let u = Self::units(a, this)?;
         let target = libm::trunc(a.to_number(args.at(0))?);
         let fill: Vec<u16> = match args.at(1).kind() {
@@ -483,6 +518,8 @@ impl Strings {
     }
 
     fn concat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed_all(this, args, Some(Hint::String), Hint::String)?;
+        let (this, args) = (primed.this, &*primed.args);
         let mut s = Self::this(a, this)?;
         for &v in args {
             let next = a.to_string(v)?;

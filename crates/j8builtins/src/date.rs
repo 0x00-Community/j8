@@ -334,18 +334,20 @@ impl Dates {
                 };
                 match existing {
                     Some(t) => t,
-                    None => match (a.to_primitive(*v, Hint::Default)?).kind() {
+                    None => match (a.to_primitive_safe(*v, Hint::Default)?).kind() {
                         ValueKind::String(s) => Self::parse(a, &s),
                         p => Self::time_clip(a.to_number(Value::from(p))?),
                     },
                 }
             }
             _ => {
-                let local = Self::from_parts(a, args)?;
+                let primed = a.primed(Value::Undefined, args, None, &[Hint::Number; 7])?;
+                let local = Self::from_parts(a, &primed.args)?;
                 Self::time_clip(Self::utc(a, local))
             }
         };
-        Ok(a.create_from_ctor(new_target, |c| c.date_proto, ObjectKind::Date(tv))?.into())
+        // What was converted may have moved it
+        Ok(a.create_from_ctor(a.new_target, |c| c.date_proto, ObjectKind::Date(tv))?.into())
     }
 
     fn from_parts<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>]) -> Result<f64, Error> {

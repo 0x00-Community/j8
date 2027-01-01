@@ -19,8 +19,9 @@ mod shown;
 mod strings;
 mod typed;
 
+pub use access::Enumerable;
 pub use bigint::Numeric;
-pub use convert::Hint;
+pub use convert::{Hint, Primed};
 pub use errors::ErrorKind;
 pub use evaluation::Evaluating;
 pub use iterate::IterRecord;

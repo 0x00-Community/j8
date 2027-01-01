@@ -28,6 +28,15 @@ pub enum PropertyKey<'scope> {
 }
 
 impl<'scope> PropertyKey<'scope> {
+    /// The key that was held as a value.
+    pub fn held(v: Value<'scope>) -> Self {
+        match v.kind() {
+            ValueKind::Symbol(s) => Self::Symbol(s),
+            ValueKind::String(s) => Self::String(s),
+            _ => unreachable!("a property key"),
+        }
+    }
+
     pub fn key(&self) -> Key<'_, 'scope> {
         match self {
             PropertyKey::String(s) => Key::Str(s.name()),
@@ -168,8 +177,17 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn get_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<Option<Property<'scope>>, Error> {
+        self.get_own_property_in(o, key, false)
+    }
+
+    /// [`Self::get_own_property`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn get_own_property_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<Option<Property<'scope>>, Error> {
+        self.get_own_property_in(o, key, true)
+    }
+
+    pub(super) fn get_own_property_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, safe: bool) -> Result<Option<Property<'scope>>, Error> {
         match self.exotic(o, key)? {
-            Exotic::Proxy(t, h) => self.proxy_get_own_property(t, h, key),
+            Exotic::Proxy(t, h) => self.proxy_get_own_property(t, h, key, safe),
             Exotic::Export(name, b) => self.namespace_own(b, name),
             Exotic::Element(kind, view, i) => Ok(self.typed_load(kind, &view, i).map(|value| {
                 let mutable = !Self::buffer_is_immutable(view.buffer);
@@ -212,8 +230,17 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn define_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>) -> Result<bool, Error> {
+        self.define_own_property_in(o, key, desc, false)
+    }
+
+    /// [`Self::define_own_property`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn define_own_property_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>) -> Result<bool, Error> {
+        self.define_own_property_in(o, key, desc, true)
+    }
+
+    pub(super) fn define_own_property_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, desc: Descriptor<'scope>, safe: bool) -> Result<bool, Error> {
         match self.exotic(o, key)? {
-            Exotic::Proxy(t, h) => return self.proxy_define_own_property(t, h, key, desc),
+            Exotic::Proxy(t, h) => return self.proxy_define_own_property(t, h, key, desc, safe),
             Exotic::Export(name, b) => {
                 let Some(cur) = self.namespace_own(b, name)? else { return Ok(false) };
                 if desc.configurable == Some(true) || desc.enumerable == Some(false) || desc.is_accessor() || desc.writable == Some(false) {
@@ -383,8 +410,17 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn delete_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
+        self.delete_property_in(o, key, false)
+    }
+
+    /// [`Self::delete_property`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn delete_property_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
+        self.delete_property_in(o, key, true)
+    }
+
+    pub(super) fn delete_property_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, safe: bool) -> Result<bool, Error> {
         match self.exotic(o, key)? {
-            Exotic::Proxy(t, h) => return self.proxy_delete(t, h, key),
+            Exotic::Proxy(t, h) => return self.proxy_delete(t, h, key, safe),
             Exotic::Export(_, b) => return Ok(b.is_none()),
             Exotic::Element(kind, view, i) => return Ok(!Self::view_has(kind, &view, i)),
             Exotic::No | Exotic::NamespaceSymbol => {}
@@ -401,9 +437,18 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn own_property_keys(&mut self, o: JsObject<'scope>) -> Result<Vec<PropertyKey<'scope>>, Error> {
+        self.own_property_keys_in(o, false)
+    }
+
+    /// [`Self::own_property_keys`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn own_property_keys_safe(&mut self, o: JsObject<'scope>) -> Result<Vec<PropertyKey<'scope>>, Error> {
+        self.own_property_keys_in(o, true)
+    }
+
+    pub(super) fn own_property_keys_in(&mut self, o: JsObject<'scope>, safe: bool) -> Result<Vec<PropertyKey<'scope>>, Error> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
-            return self.proxy_own_keys(t, h);
+            return self.proxy_own_keys(t, h, safe);
         }
         if let Some(keys) = Self::namespace_keys(o) {
             return Ok(keys);
@@ -440,34 +485,70 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn is_extensible(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {
+        self.is_extensible_in(o, false)
+    }
+
+    /// [`Self::is_extensible`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn is_extensible_safe(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {
+        self.is_extensible_in(o, true)
+    }
+
+    pub(super) fn is_extensible_in(&mut self, o: JsObject<'scope>, safe: bool) -> Result<bool, Error> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
-            return self.proxy_is_extensible(t, h);
+            return self.proxy_is_extensible(t, h, safe);
         }
         Ok(!o.non_extensible())
     }
 
     pub fn prevent_extensions(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {
+        self.prevent_extensions_in(o, false)
+    }
+
+    /// [`Self::prevent_extensions`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn prevent_extensions_safe(&mut self, o: JsObject<'scope>) -> Result<bool, Error> {
+        self.prevent_extensions_in(o, true)
+    }
+
+    pub(super) fn prevent_extensions_in(&mut self, o: JsObject<'scope>, safe: bool) -> Result<bool, Error> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
-            return self.proxy_prevent_extensions(t, h);
+            return self.proxy_prevent_extensions(t, h, safe);
         }
         o.set_non_extensible(true);
         Ok(true)
     }
 
     pub fn get_prototype_of(&mut self, o: JsObject<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        self.get_prototype_of_in(o, false)
+    }
+
+    /// [`Self::get_prototype_of`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn get_prototype_of_safe(&mut self, o: JsObject<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        self.get_prototype_of_in(o, true)
+    }
+
+    pub(super) fn get_prototype_of_in(&mut self, o: JsObject<'scope>, safe: bool) -> Result<Option<JsObject<'scope>>, Error> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
-            return self.proxy_get_prototype_of(t, h);
+            return self.proxy_get_prototype_of(t, h, safe);
         }
         Ok(o.proto())
     }
 
     pub fn set_prototype_of(&mut self, o: JsObject<'scope>, proto: Option<JsObject<'scope>>) -> Result<bool, Error> {
+        self.set_prototype_of_in(o, proto, false)
+    }
+
+    /// [`Self::set_prototype_of`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn set_prototype_of_safe(&mut self, o: JsObject<'scope>, proto: Option<JsObject<'scope>>) -> Result<bool, Error> {
+        self.set_prototype_of_in(o, proto, true)
+    }
+
+    pub(super) fn set_prototype_of_in(&mut self, o: JsObject<'scope>, proto: Option<JsObject<'scope>>, safe: bool) -> Result<bool, Error> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
-            return self.proxy_set_prototype_of(t, h, proto);
+            return self.proxy_set_prototype_of(t, h, proto, safe);
         }
         if matches!(o.borrow().kind, ObjectKind::ModuleNamespace(_)) {
             return Ok(proto.is_none());

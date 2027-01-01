@@ -81,61 +81,61 @@ impl Reflects {
         let o = Self::target(a, args.at(0), "defineProperty")?;
         let key = a.to_property_key(args.at(1))?;
         let desc = a.to_property_descriptor(args.at(2))?;
-        Ok(a.define_own_property(o, key.key(), desc)?.into())
+        Ok(a.define_own_property_safe(o, key.key(), desc)?.into())
     }
 
     fn delete_property<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "deleteProperty")?;
         let key = a.to_property_key(args.at(1))?;
-        Ok(a.delete_property(o, key.key())?.into())
+        Ok(a.delete_property_safe(o, key.key())?.into())
     }
 
     fn get<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "get")?;
         let key = a.to_property_key(args.at(1))?;
         let receiver = if args.len() > 2 { args[2] } else { o.into() };
-        a.object_get(o, key.key(), receiver)
+        a.object_get_safe(o, key.key(), receiver)
     }
 
     fn get_own_property_descriptor<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "getOwnPropertyDescriptor")?;
         let key = a.to_property_key(args.at(1))?;
-        let p = a.get_own_property(o, key.key())?;
+        let p = a.get_own_property_safe(o, key.key())?;
         Ok(a.from_property_descriptor(p))
     }
 
     fn get_prototype_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "getPrototypeOf")?;
-        Ok(Value::from_proto(a.get_prototype_of(o)?))
+        Ok(Value::from_proto(a.get_prototype_of_safe(o)?))
     }
 
     fn has<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "has")?;
         let key = a.to_property_key(args.at(1))?;
-        Ok(a.has_key(o, key.key())?.into())
+        Ok(a.has_key_safe(o, key.key())?.into())
     }
 
     fn is_extensible<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "isExtensible")?;
-        Ok(a.is_extensible(o)?.into())
+        Ok(a.is_extensible_safe(o)?.into())
     }
 
     fn own_keys<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "ownKeys")?;
-        let keys = a.own_property_keys(o)?.into_iter().map(Value::from).collect();
+        let keys = a.own_property_keys_safe(o)?.into_iter().map(Value::from).collect();
         Ok(a.array(keys).into())
     }
 
     fn prevent_extensions<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "preventExtensions")?;
-        Ok(a.prevent_extensions(o)?.into())
+        Ok(a.prevent_extensions_safe(o)?.into())
     }
 
     fn set<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "set")?;
         let key = a.to_property_key(args.at(1))?;
         let receiver = if args.len() > 3 { args[3] } else { o.into() };
-        Ok(a.object_set(o, key.key(), args.at(2), receiver)?.into())
+        Ok(a.object_set_safe(o, key.key(), args.at(2), receiver)?.into())
     }
 
     fn set_prototype_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -145,7 +145,7 @@ impl Reflects {
             ValueKind::Null => None,
             _ => return Err(a.throw(ErrorKind::Type, "Object prototype may only be an Object or null")),
         };
-        Ok(a.set_prototype_of(o, proto)?.into())
+        Ok(a.set_prototype_of_safe(o, proto)?.into())
     }
 }
 

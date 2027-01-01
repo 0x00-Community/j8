@@ -244,7 +244,7 @@ impl<'scope> Scope<'scope, '_> {
     /// Why a property could not be defined.
     #[cold]
     #[inline(never)]
-    pub(crate) fn define_failure(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Error {
+    pub fn define_failure(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Error {
         let name = self.key_text(key);
         if matches!(o.borrow().kind, ObjectKind::Proxy(_)) {
             return self.trap_refused("defineProperty", &name);

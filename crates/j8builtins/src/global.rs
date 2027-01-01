@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, Scope, Value};
+use j8framework::{Error, Hint, Scope, Value};
 
 use crate::string::Strings;
 use crate::{Args, Installer};
@@ -25,6 +25,8 @@ impl Global {
     }
 
     fn parse_int<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(Value::Undefined, args, None, &[Hint::String, Hint::Number])?;
+        let args = &*primed.args;
         const DECIMAL: u32 = 10;
         const HEX: u32 = 16;
         let s = a.to_string(args.at(0))?;
@@ -86,7 +88,7 @@ impl Global {
     }
 
     fn parse_float<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let s = a.to_string(args.at(0))?;
+        let s = a.to_string_safe(args.at(0))?;
         let t = s.trim_start_matches(Strings::is_space);
         for (inf, x) in [("Infinity", f64::INFINITY), ("+Infinity", f64::INFINITY), ("-Infinity", f64::NEG_INFINITY)] {
             if t.starts_with(inf) {
