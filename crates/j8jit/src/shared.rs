@@ -45,26 +45,26 @@ pub struct Shared {
     /// Not 0 when a global was not the function it was taken for.
     pub miss: u64,
     pub stack_floor: u64,
-    /// The address of what the innermost machine code that waits for a call has written down of its frames: [`Record`]. 0 when none does, [`Self::UNKNOWN`]
-    /// when one waits that has not.
+    /// The address of the [`Record`] of the innermost machine code that has one; 0 when none does. Who calls machine code sets it again afterwards.
     pub held: u64,
     pub args: [u64; ARGS_WORDS],
 }
 
-/// What machine code writes on its stack before a call in which the heap may be collected, in words: what `Shared::held` was, the number of the place, and
-/// from there on the values the frame state there reads.
+/// What machine code that calls anything has on its stack, in words: what `Shared::held` was when it was entered, the number of the place of the call it waits
+/// for, and when the heap may be collected in that, the values the frame state there reads.
 pub struct Record;
 
 impl Record {
     pub const OUTER: i32 = 0;
     pub const PLACE: i32 = 8;
+    /// Of the number of a place: the values are written down.
+    pub const KNOWN: u64 = 1 << 63;
     pub const VALUES: i32 = 16;
     /// A state that reads more is not written down.
     pub const MOST: usize = 64;
 }
 
 impl Shared {
-    pub const UNKNOWN: u64 = 1;
     pub const HELD: i32 = Self::at(offset_of!(Context<Self>, own.held));
     pub const PENDING: i32 = Self::at(offset_of!(Context<Self>, own.pending));
     pub const GLOBAL: i32 = Self::at(offset_of!(Context<Self>, own.global));

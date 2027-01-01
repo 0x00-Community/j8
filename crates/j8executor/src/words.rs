@@ -6,10 +6,10 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use j8bytecode::SourcePosition;
-use j8framework::{Error, ErrorKind, ModuleKind, Scope, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, ModuleKind, Scope, Value};
 
 use crate::compiler::{Wanted, Worded, wording};
-use crate::{Executor, FuncId, Loaded};
+use crate::{Executor, FuncId, Loaded, RunsAt};
 
 /// The stack that reading code again can take.
 const ROOM: usize = 512 << 10;
@@ -37,9 +37,8 @@ impl Executor<'_> {
 
     /// How the code that runs words what its instruction is about.
     fn worded(&self, a: &Scope<'_, '_>, wanted: Wanted) -> Option<Worded> {
-        let (_, frame) = self.frames().next()?;
-        let loaded: &Loaded = unsafe { frame.loaded.0.get() };
-        let at = u32::try_from(frame.insn).ok()?;
+        let RunsAt { loaded, at, .. } = self.runs(0)?;
+        let at = u32::try_from(at).ok()?;
         let SourcePosition { offset, source } = loaded.body().code.position_at(at)?;
         let pattern = source & SourcePosition::PATTERN != 0;
         if pattern != (wanted == Wanted::TakenApart) || (pattern && offset != at) || self.keeps_source(a, loaded) || !a.has_stack(ROOM) {
@@ -62,6 +61,11 @@ impl Executor<'_> {
         words
     }
 
+    /// The error of machine code that calls `callee`, or constructs with it, which cannot be.
+    pub fn jit_not_called<'scope>(&self, a: &Scope<'scope, '_>, callee: Value<'scope>, constructs: bool) -> Error {
+        if constructs { self.not_constructed(a, callee, true) } else { self.not_called(a, callee, true) }
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn not_called<'scope>(&self, a: &Scope<'scope, '_>, callee: Value<'scope>, here: bool) -> Error {
@@ -78,6 +82,22 @@ impl Executor<'_> {
         a.throw(ErrorKind::Type, &format!("{text} is not a constructor"))
     }
 
+    /// The error of `super(…)` in `class` when the class extends `base`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn not_super<'scope>(&self, a: &Scope<'scope, '_>, base: Value<'scope>, class: &Loaded) -> Error {
+        let base = match base.as_object().filter(|o| o.is_callable()) {
+            Some(f) => f.get_own(a.mc, "name").and_then(|p| p.value()).and_then(Value::as_string).map_or_else(String::new, |s| String::from(&**s)),
+            None => a.describe(base),
+        };
+        let of = match HiddenSurrogates::shown(&class.func.name) {
+            name if name.is_empty() => "anonymous class".into(),
+            name => name,
+        };
+        let base = if base.is_empty() { "null" } else { &base };
+        a.throw(ErrorKind::Type, &format!("Super constructor {base} of {of} is not a constructor"))
+    }
+
     pub(crate) fn not_iterated(&self, a: &Scope<'_, '_>) -> Option<String> {
         let Worded { text, returned, .. } = self.worded(a, Wanted::Iterated)?;
         let text = text?;
@@ -87,7 +107,7 @@ impl Executor<'_> {
     /// The error of a call with `...v` last, `v` being null or undefined.
     #[cold]
     #[inline(never)]
-    pub(crate) fn not_spread<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>) -> Error {
+    pub fn not_spread<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>) -> Error {
         let what = a.describe(v);
         let text = self.worded(a, Wanted::Spread).and_then(|w| w.text).unwrap_or_else(|| what.clone());
         a.throw(ErrorKind::Type, &format!("{text} is not iterable (cannot read property {what})"))

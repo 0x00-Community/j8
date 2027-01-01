@@ -8,9 +8,10 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
-use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
+use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WaitsAt, WasmJitFunction, WasmMachine};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
 
@@ -20,7 +21,7 @@ use crate::entries::{Entries, Installed, Target};
 use crate::js_nodes::{Expanded, Expansion, Global, Helper, HelperCall, Host, Js, JsNode, Keeping, Place};
 use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, NATIVE_ARGS, Realm, Unit};
 use crate::runtime::{self, Ctx};
-use crate::shared::{Kind, Reason, Shared};
+use crate::shared::{Kind, Reason, Record, Shared};
 use crate::sysv::sysv;
 use crate::wasm;
 
@@ -29,9 +30,9 @@ struct Meta {
     states: Vec<FrameState<Js>>,
     root: FuncId,
     kind: Kind,
-    /// Of the function of native code.
-    quiet: bool,
     places: Vec<Place>,
+    /// Whether it has a [`Record`](crate::shared::Record).
+    linked: bool,
 }
 
 /// Machine code has left.
@@ -63,9 +64,9 @@ impl Exit {
         matches!(self.meta.kind, Kind::Native(_))
     }
 
-    /// Whether machine code that called this may have written down nothing of it.
-    pub fn is_quiet(&self) -> bool {
-        self.meta.quiet
+    /// Whether the code has a [`Record`](crate::shared::Record).
+    pub fn is_linked(&self) -> bool {
+        self.meta.linked
     }
 }
 
@@ -419,8 +420,7 @@ impl Jit {
 
     /// The frames that the machine code of `place` wrote down, as if it had left; `word` gives the words.
     pub(crate) fn written(&self, place: u64, word: impl Fn(usize) -> u64) -> Exit {
-        let (code, i) = Self::numbered(place);
-        let meta = self.st.borrow().codes[code].meta.clone().expect("the code that runs is installed");
+        let (meta, i) = self.code_of(place);
         let place = &meta.places[i];
         let mut read = Vec::new();
         meta.states[place.state as usize].values(|v| read.push(v));
@@ -431,9 +431,18 @@ impl Jit {
         Exit { meta, state, reason: Reason::Collected, owed: 0, inst: 0, was: None, words }
     }
 
-    /// Whether `f` is known to be quiet: who calls it may have written down nothing.
-    pub(crate) fn is_quiet(&self, f: FuncId) -> bool {
-        self.st.borrow().funcs.get(&f.0).is_some_and(|f| f.quiet == Some(true))
+    /// The code a place is in, by its number in a [`Record`], and its number there.
+    fn code_of(&self, place: u64) -> (Rc<Meta>, usize) {
+        let (code, i) = Self::numbered(place & !Record::KNOWN);
+        (self.st.borrow().codes[code].meta.clone().expect("the code that runs is installed"), i)
+    }
+
+    /// The functions that wait at a place, innermost first, and where.
+    pub(crate) fn waiting(&self, place: u64, mut see: impl FnMut(WaitsAt) -> ControlFlow<()>) -> ControlFlow<()> {
+        let (meta, i) = self.code_of(place);
+        let frames = &meta.states[meta.places[i].state as usize].frames;
+        // A frame whose callee was inlined goes on behind the call; whether the function the interpreter entered constructs, that knows
+        frames.iter().rev().enumerate().try_for_each(|(i, f)| see(WaitsAt { func: f.func.id, pc: f.pc as usize - usize::from(i > 0), construct: f.func.construct && f.func.argc.is_some() }))
     }
 
     fn func(st: &mut State, f: FuncId) -> &mut Func {
@@ -705,7 +714,7 @@ impl Jit {
 
     /// Puts compiled code where it can run.
     fn install(&self, f: FuncId, kind: Kind, draft: &Draft, made: Made) -> Result<usize, String> {
-        let Made { code, states, expanded: Expanded { calls, places } } = made;
+        let Made { code, states, expanded: Expanded { calls, places, linked } } = made;
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} bytes, build {:?} total {:?}", code.bytes().len(), draft.built, draft.start.elapsed());
         }
@@ -714,9 +723,8 @@ impl Jit {
         }
         let mut st = self.st.borrow_mut();
         let entry = st.installed.place(code)?;
-        let quiet = matches!(kind, Kind::Native(_)) && Self::func(&mut st, f).quiet == Some(true);
         let addr = st.installed.start(u64::from(draft.code) << u32::BITS).unwrap_or(entry);
-        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind, quiet, places })), calls };
+        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind, places, linked })), calls };
         usize::try_from(addr).map_err(|e| format!("{e}"))
     }
 
@@ -755,7 +763,8 @@ impl Jit {
     fn within(&self, e: &mut Entry<'_, '_, '_, '_, '_>, code: impl FnOnce(&mut Ctx) -> u64) -> (Tiered, u64) {
         let depth = e.executor().at_depth(e.depth());
         let mut ctx = Ctx::new(e, self);
-        let r = code(&mut ctx);
+        let context = NonNull::from(&mut *ctx).cast();
+        let r = e.executor().jit_running(context, true, || code(&mut ctx));
         drop(depth);
         ctx.settle(e.executor());
         self.reach(ctx.epoch);
@@ -801,6 +810,11 @@ impl Tier for Jit {
     fn frames<'scope>(&self, a: &mut j8framework::Scope<'scope, '_>, context: NonNull<()>) -> Vec<Vec<DeoptFrame<'scope>>> {
         // SAFETY: as above
         unsafe { context.cast::<Ctx>().as_ref() }.written(self, a)
+    }
+
+    fn running(&self, context: NonNull<()>, see: &mut dyn FnMut(WaitsAt) -> ControlFlow<()>) -> ControlFlow<()> {
+        // SAFETY: it is the context that runs the code `jit_running` was given
+        unsafe { context.cast::<Ctx>().as_ref() }.places().try_for_each(|place| self.waiting(place, &mut *see))
     }
 
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {

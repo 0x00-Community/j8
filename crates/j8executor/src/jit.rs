@@ -6,6 +6,7 @@
 
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use j8bytecode::{Code, Constant, Insn, Op};
@@ -13,7 +14,7 @@ use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Machine, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -46,11 +47,24 @@ pub trait Tier {
         Vec::new()
     }
 
+    /// Where the functions are that machine code runs in `context` and that wait for a call, innermost first, until `see` has enough.
+    fn running(&self, _context: NonNull<()>, _see: &mut dyn FnMut(WaitsAt) -> ControlFlow<()>) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
     /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
     /// be.
     fn wasm(&self, _f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
         Compiled::Never
     }
+}
+
+/// A function that waits for a call it makes at `pc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitsAt {
+    pub func: FuncId,
+    pub pc: usize,
+    pub construct: bool,
 }
 
 /// What there is of a piece of machine code.
@@ -714,6 +728,18 @@ impl Executor<'_> {
         let r = f(a);
         self.raw.set(1);
         self.waits.0.set(outer);
+        r
+    }
+
+    /// Runs `f`, which is machine code in `context`, so that a stack trace finds what it calls from (`Tier::running`). When it was `entered` by the
+    /// interpreter, the outermost function of it is that of the running frame.
+    #[inline]
+    pub fn jit_running<R>(&self, context: NonNull<()>, entered: bool, f: impl FnOnce() -> R) -> R {
+        let outer = self.machines.0.get();
+        let machine = Machine { context, entered, caller: self.active.0.get(), outer };
+        self.machines.0.set(Some(NonNull::from(&machine)));
+        let r = f();
+        self.machines.0.set(outer);
         r
     }
 

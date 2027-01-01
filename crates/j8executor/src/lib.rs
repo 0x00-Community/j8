@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::any::TypeId;
 
 use core::cell::{Cell, OnceCell, RefCell};
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use crate::compiler::{Deferred, Program};
@@ -38,7 +39,7 @@ pub use compiler::{Compile, CompileWasm, DebugInfo, WasmError, WasmErrorKind};
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
+pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory, WaitsAt};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
@@ -843,6 +844,30 @@ struct Active(Cell<Option<NonNull<Running>>>);
 
 unsafe impl Send for Active {}
 
+/// Machine code that runs ([`Executor::jit_running`]).
+struct Machine {
+    context: NonNull<()>,
+    /// Whether its outermost function is that of the innermost frame of `caller`.
+    entered: bool,
+    /// The innermost interpreter that runs around it.
+    caller: Option<NonNull<Running>>,
+    outer: Option<NonNull<Machine>>,
+}
+
+/// The innermost [`Machine`].
+#[derive(Default)]
+struct Machines(Cell<Option<NonNull<Machine>>>);
+
+unsafe impl Send for Machines {}
+
+/// A function that runs, and the instruction it is at.
+#[derive(Clone, Copy)]
+struct RunsAt<'e> {
+    loaded: &'e Loaded,
+    at: usize,
+    construct: bool,
+}
+
 /// The frames of each piece of machine code that one context runs, innermost last.
 type Pieces<'scope> = Vec<Vec<jit::DeoptFrame<'scope>>>;
 
@@ -880,6 +905,7 @@ pub struct Executor<'p> {
     with_shape: Cell<Option<ShapeId>>,
     spare_frames: RefCell<Vec<Vec<Frame>>>,
     active: Active,
+    machines: Machines,
     interrupts: interrupt::Interrupts<'p>,
     debug: Option<Box<debug::Debug<'p>>>,
     /// How many pieces of Rust or machine code may hold values a collection would not see.
@@ -2877,6 +2903,47 @@ impl Executor<'_> {
         states.flat_map(|st| st.frames.iter().rev().map(move |f| (st, f)))
     }
 
+    /// The functions that run, in the interpreter or as machine code, innermost first, until `see` has enough.
+    fn each_running<'s>(&'s self, mut see: impl FnMut(RunsAt<'s>) -> ControlFlow<()>) -> ControlFlow<()> {
+        let (mut active, mut machine) = (self.active.0.get(), self.machines.0.get());
+        loop {
+            // SAFETY: who runs them has them on its stack, and takes them out of the list before it returns
+            let (running, mut entered) = (active.map(|r| unsafe { r.as_ref() }), false);
+            let frames = running.map_or(&[][..], |r| unsafe { r.state.cast::<State<'_>>().as_ref() }.frames.as_slice());
+            while let Some(m) = machine.map(|m| unsafe { m.as_ref() }).filter(|m| m.caller == active) {
+                machine = m.outer;
+                let mut outermost = None;
+                if let Some(tier) = self.tier() {
+                    tier.running(m.context, &mut |w| {
+                        let w = RunsAt { loaded: self.function(w.func), at: w.pc, construct: w.construct };
+                        outermost.replace(w).map_or(ControlFlow::Continue(()), &mut see)
+                    })?;
+                }
+                if let Some(w) = outermost {
+                    entered = m.entered;
+                    see(RunsAt { construct: w.construct || entered && frames.last().is_some_and(|f| f.construct), ..w })?;
+                }
+            }
+            let Some(running) = running else { return ControlFlow::Continue(()) };
+            frames.iter().rev().skip(entered.into()).try_for_each(|f| see(RunsAt { loaded: unsafe { f.loaded.get() }, at: f.insn, construct: f.construct }))?;
+            active = running.outer;
+        }
+    }
+
+    /// The function that runs `depth` calls around the innermost.
+    fn runs(&self, depth: usize) -> Option<RunsAt<'_>> {
+        let (mut left, mut found) = (depth, None);
+        let _ = self.each_running(|r| {
+            if left > 0 {
+                left -= 1;
+                return ControlFlow::Continue(());
+            }
+            found = Some(r);
+            ControlFlow::Break(())
+        });
+        found
+    }
+
     fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, level: usize) -> Result<Value<'scope>, Error> {
         self.deep(level, || self.execute(a, st, &mut None).map(Outcome::returned))
     }
@@ -2980,13 +3047,16 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {
-        let captured = |(i, (_, f)): (usize, (&State<'_>, &Frame))| j8framework::Captured {
-            code: f.loaded.0,
-            at: u32::try_from(f.insn).unwrap_or(u32::MAX),
-            constructor: f.construct,
-            reading: i == 0 && self.reading.get(),
-        };
-        self.frames().take(limit).enumerate().map(captured).collect()
+        let mut frames = Vec::new();
+        let _ = self.each_running(|r| {
+            if frames.len() == limit {
+                return ControlFlow::Break(());
+            }
+            let reading = frames.is_empty() && self.reading.get();
+            frames.push(j8framework::Captured { code: r.loaded.code(), at: u32::try_from(r.at).unwrap_or(u32::MAX), constructor: r.construct, reading });
+            ControlFlow::Continue(())
+        });
+        frames
     }
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
@@ -3023,7 +3093,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn frame_realm(&self, depth: usize) -> Option<u32> {
-        self.frames().nth(depth).map(|(_, f)| unsafe { f.loaded.get() }.realm)
+        self.runs(depth).map(|r| r.loaded.realm)
     }
 
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
@@ -3053,8 +3123,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<JsObject<'scope>, Error> {
-        let code = self.frames().next().map(|(_, f)| unsafe { f.loaded.get() });
-        let referrer = code.map_or_default(|code| self.referrer(a, code));
+        let referrer = self.runs(0).map_or_default(|r| self.referrer(a, r.loaded));
         self.dynamic_import(a, &referrer, specifier, Value::Undefined)
     }
 

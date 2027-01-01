@@ -1909,6 +1909,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
         self.u.seen.borrow_mut().bindings.clear();
         let cx = h.push(Op::Param(0), Rep::I64);
         self.u.context.set(cx);
+        Self::js(h, JsNode::Link, Rep::None);
         let n = self.f.registers();
         if let Kind::Native(args) = self.u.kind {
             let callee = h.push(Op::Param(1), Rep::Word);

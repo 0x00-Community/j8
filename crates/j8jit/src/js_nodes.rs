@@ -205,6 +205,8 @@ pub struct Global {
 
 #[derive(Clone, Debug)]
 pub enum JsNode {
+    /// Has the runtime find the code by what it writes down of its calls ([`Record`]).
+    Link,
     /// Whether the stack has room for the function.
     Enter(Fs),
     /// Where the context of the realm has something that stays the same while machine code runs.
@@ -256,7 +258,7 @@ pub enum JsNode {
 macro_rules! operands {
     ($node:expr, $f:ident) => {
         match $node {
-            JsNode::Enter(_) | JsNode::Global(..) | JsNode::GlobalStored => {}
+            JsNode::Link | JsNode::Enter(_) | JsNode::Global(..) | JsNode::GlobalStored => {}
             JsNode::Realm(a, _)
             | JsNode::Plain(a)
             | JsNode::Pass(a)
@@ -361,6 +363,7 @@ impl Node for JsNode {
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
             Self::StoreCell(.., memory) => Effect::Write(*memory),
             Self::GlobalStored => Effect::Write(GLOBALS),
+            Self::Link => Effect::Write(Memory::NONE),
             Self::Enter(_) | Self::Call(..) | Self::CallJit(..) => Effect::Write(Memory::ALL),
         }
     }
@@ -376,14 +379,13 @@ pub struct Host {
     pub enter: u64,
 }
 
-/// For which calls machine code writes down its frames ([`Record`]), so that the heap can be collected in them.
+/// For which calls machine code writes down what its frames hold ([`Record`]), so that the heap can be collected in them.
 ///
 /// Writing costs a call as much as some instructions, which a small function that calls itself would notice. So a function is quiet when neither it nor what it
-/// calls has such a call: nobody writes anything down to call it, and while it runs nothing is collected. It stays quiet whatever its code is later; where
-/// that calls one that is not, it says that the frames are not known.
+/// calls has such a call: to call it only the place is written down, and while it runs nothing is collected. It stays quiet whatever its code is later.
 #[derive(Default)]
 pub struct Keeping {
-    /// The code is of a quiet function, and its callers may have written nothing down.
+    /// The code is of a quiet function.
     pub quiet: bool,
     /// The quiet functions it calls.
     pub callees: BTreeSet<FuncId>,
@@ -391,10 +393,10 @@ pub struct Keeping {
     pub calls: BTreeSet<(FuncId, u32)>,
 }
 
-/// A call before which machine code has written down what its frame state reads.
+/// A call that machine code makes.
 pub struct Place {
     pub state: Fs,
-    /// Each value the state reads, in the order of `FrameState::values`.
+    /// Each value the state reads, in the order of `FrameState::values`; empty when they are not written down ([`Record::KNOWN`]).
     words: Vec<(Kept, Rep)>,
 }
 
@@ -432,6 +434,8 @@ pub struct Expanded {
     /// By their number after the first.
     pub calls: Vec<HelperCall>,
     pub places: Vec<Place>,
+    /// Whether it has a [`Record`].
+    pub linked: bool,
 }
 
 /// Has the engine's operations stand for the nodes of JavaScript.
@@ -782,8 +786,9 @@ impl Expansion {
 
     /// Replaces the nodes of JavaScript in `g`.
     pub fn run(mut self, g: &mut Graph<Js>) -> Expanded {
-        let most = g.blocks().flat_map(|(_, b)| b.insts()).filter_map(|&v| self.keeps(g, v)).max();
-        if let Some(most) = most {
+        let calls = g.blocks().flat_map(|(_, b)| b.insts()).filter(|&&v| matches!(g.inst(v).op, Op::Language(JsNode::Call(.., Some(_)) | JsNode::CallJit(..))));
+        if let Some(most) = calls.map(|&v| self.keeps(g, v).unwrap_or(0)).max() {
+            self.made.linked = true;
             g.reserve(u32::try_from(most).expect("a few") + Record::VALUES.cast_unsigned() / 8);
         }
         g.expand(|n, c| self.node(n, c));
@@ -811,10 +816,12 @@ impl Expansion {
         (read.len() <= Record::MOST).then_some(read.len())
     }
 
-    /// Writes down the frames `fs` for the call that comes next.
-    fn write_down(&mut self, c: Cursor, fs: Fs) {
+    /// Writes down that the call that comes next is at `fs`, and with `values` what is in its frames.
+    fn write_down(&mut self, c: Cursor, fs: Fs, values: bool) {
         let mut read = Vec::new();
-        c.graph().state(fs).values(|v| read.push(v));
+        if values {
+            c.graph().state(fs).values(|v| read.push(v));
+        }
         let at = c.push(Op::Reserved(0), Rep::I64);
         let mut slots: Vec<V> = Vec::new();
         let mut words = Vec::with_capacity(read.len());
@@ -841,23 +848,22 @@ impl Expansion {
             };
             words.push((kept, rep));
         }
-        let place = Ops::bits(c, self.first + self.made.places.len() as u64, Rep::I64);
+        let place = self.first + self.made.places.len() as u64;
+        let place = Ops::bits(c, if values { place | Record::KNOWN } else { place }, Rep::I64);
         self.made.places.push(Place { state: fs, words });
         c.push(Op::Store(Access::WORD, at, Record::PLACE, place), Rep::None);
-        let outer = Ops::shared(c, Shared::HELD);
-        c.push(Op::Store(Access::WORD, at, Record::OUTER, outer), Rep::None);
-        Ops::set_shared(c, Shared::HELD, at);
-    }
-
-    /// The call is over.
-    fn strike_out(c: Cursor) {
-        let at = c.push(Op::Reserved(0), Rep::I64);
-        let outer = c.push(Op::Load(Access::WORD, at, Record::OUTER), Rep::I64);
-        Ops::set_shared(c, Shared::HELD, outer);
     }
 
     fn node(&mut self, n: &JsNode, c: Cursor) -> Option<V> {
         match *n {
+            JsNode::Link if self.made.linked => {
+                let at = c.push(Op::Reserved(0), Rep::I64);
+                let outer = Ops::shared(c, Shared::HELD);
+                c.push(Op::Store(Access::WORD, at, Record::OUTER, outer), Rep::None);
+                Ops::set_shared(c, Shared::HELD, at);
+                None
+            }
+            JsNode::Link => None,
             JsNode::Enter(fs) => {
                 let floor = Ops::shared(c, Shared::STACK_FLOOR);
                 let frame = c.push(Op::Reserved(0), Rep::I64);
@@ -984,22 +990,12 @@ impl Expansion {
                 }
                 let at = Ops::bits(c, at, Rep::I64);
                 let code = Ops::load(c, at, 0);
-                let call = |c: Cursor| c.push(Op::Call(code, words, Memory::ALL), Rep::Word);
-                let w = if self.keeping.callees.contains(&f) {
-                    call(c)
-                } else if self.fits(c.graph(), fs).is_some() {
-                    self.write_down(c, fs);
-                    let w = call(c);
-                    Self::strike_out(c);
-                    w
-                } else {
-                    let outer = Ops::shared(c, Shared::HELD);
-                    let unknown = Ops::bits(c, Shared::UNKNOWN, Rep::I64);
-                    Ops::set_shared(c, Shared::HELD, unknown);
-                    let w = call(c);
-                    Ops::set_shared(c, Shared::HELD, outer);
-                    w
-                };
+                let values = !self.keeping.callees.contains(&f) && self.fits(c.graph(), fs).is_some();
+                self.write_down(c, fs, values);
+                let w = c.push(Op::Call(code, words, Memory::ALL), Rep::Word);
+                // Who is called leaves its own there
+                let at = c.push(Op::Reserved(0), Rep::I64);
+                Ops::set_shared(c, Shared::HELD, at);
                 Self::pending(c, fs);
                 Some(w)
             }
@@ -1087,14 +1083,17 @@ impl Expansion {
     /// A call that may be waited for, in which the heap can be collected if the frames can be written down.
     fn waited(&mut self, c: Cursor, h: Helper, words: Vec<V>, fs: Fs) -> V {
         let waits = self.fits(c.graph(), fs).is_some();
-        if waits {
-            self.write_down(c, fs);
-        }
+        self.write_down(c, fs, waits);
         let w = self.call(c, h, words);
-        if waits {
-            self.made.calls.last_mut().expect("the call").waits = true;
-            Self::strike_out(c);
-        }
+        self.made.calls.last_mut().expect("the call").waits = waits;
+        Self::pending(c, fs);
+        w
+    }
+
+    /// A call that may throw.
+    fn threw(&mut self, c: Cursor, h: Helper, words: Vec<V>, fs: Fs) -> V {
+        self.write_down(c, fs, false);
+        let w = self.call(c, h, words);
         Self::pending(c, fs);
         w
     }
@@ -1110,9 +1109,7 @@ impl Expansion {
                 },
                 |c| {
                     let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
-                    let w = self.call(c, h, words);
-                    Self::pending(c, fs);
-                    Some(w)
+                    Some(self.threw(c, h, words, fs))
                 },
             ),
             (Helper::GetKeyed(.., Element::Typed(kind)), &[o, k], Some(fs)) => c.attempt(
@@ -1120,9 +1117,7 @@ impl Expansion {
                 |c, miss| Some(Ops::typed_get(c, o, k, kind, miss)),
                 |c| {
                     let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
-                    let w = self.call(c, h, words);
-                    Self::pending(c, fs);
-                    Some(w)
+                    Some(self.threw(c, h, words, fs))
                 },
             ),
             (Helper::SetKeyed(.., Element::Typed(kind)), &[o, k, x], Some(fs)) => c.attempt(
@@ -1133,8 +1128,7 @@ impl Expansion {
                 },
                 |c| {
                     let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
-                    self.call(c, h, words);
-                    Self::pending(c, fs);
+                    self.threw(c, h, words, fs);
                     None
                 },
             ),
@@ -1150,8 +1144,7 @@ impl Expansion {
                     },
                     |c| {
                         let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
-                        self.call(c, h, words);
-                        Self::pending(c, fs);
+                        self.threw(c, h, words, fs);
                         None
                     },
                 )
@@ -1168,7 +1161,12 @@ impl Expansion {
                 }
                 let w = match fs.filter(|_| h.may_wait()) {
                     Some(fs) => return Some(self.waited(c, h, words, fs)),
-                    None => self.call(c, h, words),
+                    None => {
+                        if let Some(fs) = fs {
+                            self.write_down(c, fs, false);
+                        }
+                        self.call(c, h, words)
+                    }
                 };
                 if let Some(fs) = fs {
                     if matches!(h, Helper::PeekNamed(..)) {

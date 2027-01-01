@@ -260,6 +260,11 @@ path = "tests/jit_lazy.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_traces"
+path = "tests/jit_traces.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_stack"
 path = "tests/jit_stack.rs"
 required-features = ["jit"]

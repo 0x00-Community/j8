@@ -38,13 +38,15 @@ impl CallSite {
 
 impl fmt::Display for CallSite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.function.is_empty() {
-            return self.write_location(f);
-        }
+        let name = match &*self.function {
+            "" if self.constructor => "<anonymous>",
+            "" => return self.write_location(f),
+            name => name,
+        };
         if self.constructor {
             f.write_str("new ")?;
         }
-        write!(f, "{} (", self.function)?;
+        write!(f, "{name} (")?;
         self.write_location(f)?;
         f.write_str(")")
     }
@@ -61,6 +63,14 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn capture(&self) -> Vec<Captured> {
         self.invoke.capture(self, self.stack_trace_limit())
+    }
+
+    /// As [`Self::capture`], but of who called the innermost running call of `function`; none when it does not run.
+    pub fn capture_above(&self, function: Value<'scope>) -> Vec<Captured> {
+        let code = function.as_object().and_then(|o| o.closure()).and_then(|c| c.code);
+        let frames = self.invoke.capture(self, usize::MAX);
+        let called = frames.iter().position(|f| Some(f.code) == code);
+        called.map_or_else(Vec::new, |i| frames[i + 1..].iter().take(self.stack_trace_limit()).copied().collect())
     }
 
     pub(crate) fn stack_trace_limit(&self) -> usize {

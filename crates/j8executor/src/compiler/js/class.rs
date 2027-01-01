@@ -218,7 +218,7 @@ impl<'a> Compiler<'a, '_> {
                 self.next_home = Some(Hidden::HOME);
                 self.next_source = Some(c.span);
                 let this = Decls::this_key(Span::new(c.body.span.end.saturating_sub(1), c.body.span.end));
-                self.function(name, kind.into(), Some(this), None, None, Body::DefaultConstructor { derived })?
+                self.function(name, kind.into(), Some(this), None, None, Body::DefaultConstructor { derived, class: c.span.start })?
             }
         };
         self.closure(ctor, f);
