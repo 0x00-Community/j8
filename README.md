@@ -68,7 +68,6 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 
 ## Known issues in 0.8.0-stage.1
 
-- On x86-64, compiling a very large function can take 10 seconds and more, as the time grows with the square of its stack slots. Compiled in the background (`Jit::in_background`) it holds up no script; otherwise the script waits.
 - In compiled code, garbage made in a callback of `map`, `forEach`, `replace` and many other built-in functions is collected only after the call ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.
 - What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
