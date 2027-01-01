@@ -78,6 +78,36 @@ const SHARED: [(&str, &str); 7] = [
     ),
 ];
 
+/// The store behind the global object gets levels once it has more than 132 properties, which a page's has, and keeps them
+/// when some are removed.
+const GLOBAL: [(&str, &str); 1] = [(
+    "a global object of many properties is read and written as an object and by its names",
+    "const N = 200
+         for (let i = 0; i < N; i++) Object.defineProperty(globalThis, 'p' + i, { value: i, writable: true, configurable: true, enumerable: i % 2 === 0 })
+         const g = globalThis
+         function read() { return g.p3 + g.p199 }
+         function write(v) { g.p3 = v; g.p199 = v + 1 }
+         function mixed(v) { p3 = v; const a = g.p3; g.p3 = v + 1; const b = p3; p199 = v + 2; const c = g.p199; g.p199 = v + 3; return a + b * 10 + c * 100 + p199 * 1000 }
+         function loop(n) { let t = 0; for (let i = 0; i < n; i++) { g.p3 = i; t += p3; p3 = i + 1; t += g.p3 } return t }
+         class P { get up() { return g.p150 } }
+         const child = Object.create(globalThis)
+         function inherited() { return child.p150 + child.p2 }
+         let bad = {}
+         function is(k, a, b) { if (a !== b && !(k in bad)) bad[k] = String(a) + ' for ' + String(b) }
+         for (let i = 0; i < 1200; i++) {
+           write(i); is('read', read(), 2 * i + 1)
+           is('mixed', mixed(i), i + (i + 1) * 10 + (i + 2) * 100 + (i + 3) * 1000)
+           is('loop', loop(3), 0 + 1 + 1 + 2 + 2 + 3)
+           is('getter', new P().up, 150)
+           is('inherited', inherited(), 152)
+           if (i === 600) { g.extra = 1 }
+           if (i === 750) { for (let k = 5; k < 140; k++) delete g['p' + k] }
+           if (i === 900) { for (let k = 5; k < 140; k++) g['p' + k] = k }
+           if (i === 1050) { Object.defineProperty(g, 'p150', { get() { return 150 } }) }
+         }
+         if (Object.keys(bad).length) throw new Error(JSON.stringify(bad));",
+)];
+
 #[test]
 fn contexts_survive_a_collection_that_stops_a_loop() {
     all_run(&CASES);
@@ -86,6 +116,11 @@ fn contexts_survive_a_collection_that_stops_a_loop() {
 #[test]
 fn closures_see_each_others_writes_where_they_share_a_context_only() {
     all_run(&SHARED);
+}
+
+#[test]
+fn a_global_object_of_many_properties_is_an_object_like_others() {
+    all_run(&GLOBAL);
 }
 
 fn all_run(cases: &[(&str, &str)]) {

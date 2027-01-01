@@ -18,6 +18,9 @@ impl Layout {
     pub const OBJECT_DICT_BIT: u8 = Object::FLAG_DICT;
     pub const OBJECT_INLINE: usize = Object::PROPS_OFFSET + Cells::INLINE_OFFSET;
     pub const INLINE_PROPS: usize = Cells::INLINE;
+    /// The most properties an object that is not wide has in a shape. The store behind them is one leaf; a wide object's can be
+    /// more, and stays so when properties are removed.
+    pub const FLAT_PROPS: usize = crate::storage::shape::MAX_FAST;
     pub const CELL: usize = core::mem::size_of::<ValueCell<'static>>();
     pub const STORE_CELLS: usize = core::mem::size_of::<usize>();
     /// How many cells a leaf of an array's elements has at most, and how many leaves the node above; each takes a `CELL`.

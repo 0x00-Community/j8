@@ -857,7 +857,45 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Self::js(h, JsNode::CheckShape(p, shape, fs), Rep::None);
     }
 
-    /// Where property `slot` of the object is: an address and an offset, and how the cell there is read.
+    /// Whether property `slot` of an object of the shape is in the object itself or in the one leaf behind it.
+    fn is_flat(shape: Option<ShapeKey>, slot: usize) -> bool {
+        slot < Layout::INLINE_PROPS || shape.is_none_or(|s| unsafe { s.shape() }.len() <= Layout::FLAT_PROPS)
+    }
+
+    /// The path to property `slot` of the global object in its store, when the shape is the one it has now.
+    fn global_path(&self, shape: Option<ShapeKey>, slot: usize) -> Option<StorePath> {
+        if shape == self.u.realm.global { (self.u.realm.paths)(true, slot) } else { None }
+    }
+
+    /// Whether it can be told where the property lies that `fb` tells of. The store of the global object has as many levels as
+    /// its properties once took, which no shape tells.
+    fn is_placed(&self, fb: &PropertyFeedback) -> bool {
+        let shape = if fb.depth == 0 { fb.shape } else { fb.chain.last().copied() };
+        Self::is_flat(shape, fb.slot) || self.global_path(shape, fb.slot).is_some()
+    }
+
+    /// Where property `slot` of the object of the shape is, which `is_placed` was asked of.
+    fn place(&self, h: &mut At<'_, 'e, 'p>, p: V, slot: usize, shape: Option<ShapeKey>) -> (V, i32, Access) {
+        if Self::is_flat(shape, slot) {
+            return Self::cell(h, p, slot);
+        }
+        let path = self.global_path(shape, slot).expect("a property that is placed");
+        let fs = h.state();
+        Self::stored(h, p, &path, fs)
+    }
+
+    /// Where the path leads in the store of the object, which goes back when the store has other levels by now.
+    fn stored(h: &mut At<'_, 'e, 'p>, p: V, path: &StorePath, fs: Fs) -> (V, i32, Access) {
+        let store = Self::address(h, FIELD, p, Layout::OBJECT_STORE);
+        let head = h.push(Op::Load(FIELD, store, 0), Rep::I64);
+        let want = h.push(Op::Bits(path.head as u64), Rep::I64);
+        let same = Self::is(h, Compare::Eq, head, want);
+        Self::check(h, same, true, fs, Reason::Shape);
+        let p = path.kids.iter().fold(store, |p, &kid| Self::address(h, Access::WORD, p, kid));
+        (p, Self::off(path.cell), Access { memory: PROPERTIES, ..Access::WORD })
+    }
+
+    /// Where property `slot` of the object is when its store is one leaf: an address and an offset, and how the cell there is read.
     fn cell(h: &mut At<'_, 'e, 'p>, p: V, slot: usize) -> (V, i32, Access) {
         match slot.checked_sub(Layout::INLINE_PROPS) {
             None => (p, Self::off(Layout::OBJECT_INLINE + slot * Layout::CELL), Access { memory: PROPERTIES, ..FIELD }),
@@ -866,11 +904,11 @@ impl<'e, 'p> JsSource<'e, 'p> {
     }
 
     /// Property `slot` of the object, whose shape is checked.
-    fn property(h: &mut At<'_, 'e, 'p>, p: V, slot: usize, name: &str) -> V {
+    fn property(&self, h: &mut At<'_, 'e, 'p>, p: V, slot: usize, shape: Option<ShapeKey>, name: &str) -> V {
         let off = Self::off(slot);
         let known = h.facts().iter().find_map(|f| if let Fact::Property(x, o, v) = f { ((*x, *o) == (p, off)).then_some(*v) } else { None });
         let v = known.unwrap_or_else(|| {
-            let (base, at, access) = Self::cell(h, p, slot);
+            let (base, at, access) = self.place(h, p, slot, shape);
             let v = h.push(Op::Load(access, base, at), Rep::Word);
             h.learn(Fact::Property(p, off, v));
             v
@@ -911,7 +949,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 p = Self::proto(h, p);
             }
         }
-        Self::property(h, p, fb.slot, name)
+        self.property(h, p, fb.slot, fb.chain.last().copied(), name)
     }
 
     fn generic_get(&self, h: &mut At<'_, 'e, 'p>, obj: V, name: usize) -> R<V> {
@@ -947,12 +985,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 return Ok(fields[1 + i]);
             }
             let proto = fields[0];
-            return match fb.filter(|fb| fb.depth >= 1 && fb.shape == shape) {
+            return match fb.filter(|fb| fb.depth >= 1 && fb.shape == shape && self.is_placed(fb)) {
                 Some(fb) => Ok(self.proto_load(h, proto, &fb, key)),
                 None => self.generic_get(h, obj, name),
             };
         }
-        let usable = |fb: &PropertyFeedback| fb.to.is_none() && (fb.shape.is_some() || fb.depth >= 1);
+        let usable = |fb: &PropertyFeedback| fb.to.is_none() && (fb.shape.is_some() || fb.depth >= 1) && self.is_placed(fb);
         match self.f.string_property(pc) {
             Some(StringFeedback::Length) => return Ok(Self::string_length(h, obj)),
             Some(StringFeedback::Proto(fb)) if usable(&fb) => return Ok(self.string_proto_load(h, obj, &fb, key)),
@@ -963,7 +1001,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let p = Self::object(h, obj);
         self.check_shape(h, p, fb.shape);
         if fb.depth == 0 {
-            return Ok(Self::property(h, p, fb.slot, key));
+            return Ok(self.property(h, p, fb.slot, fb.shape, key));
         }
         let proto = Self::proto(h, p);
         if fb.shape.is_none() {
@@ -991,7 +1029,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let proto = self.realm(h, Shared::STRING_PROTO);
         self.check_shape(h, proto, fb.shape);
         if fb.depth == 0 {
-            return Self::property(h, proto, fb.slot, name);
+            return self.property(h, proto, fb.slot, fb.shape, name);
         }
         let next = Self::proto(h, proto);
         Self::not_null(h, next);
@@ -1023,11 +1061,11 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 }
                 self.generic_set(h, obj, name, v, store)
             }
-            (None, Some(fb)) if fb.to.is_none() && fb.shape.is_some() => {
+            (None, Some(fb)) if fb.to.is_none() && fb.shape.is_some() && self.is_placed(fb) => {
                 let p = Self::object(h, obj);
                 self.check_shape(h, p, fb.shape);
                 let v = h.real(v)?;
-                let (base, at, _) = Self::cell(h, p, fb.slot);
+                let (base, at, _) = self.place(h, p, fb.slot, fb.shape);
                 Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
                 h.forget(|f| !matches!(f, Fact::Property(..)));
                 if fb.shape == self.u.realm.global {
@@ -1372,7 +1410,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             && let Some(tf) = self.known_target(h.pc())
         {
             self.u.seen.borrow_mut().codes.push(tf.id());
-            let prototype = tf.prototype().filter(|fb| fb.depth == 0 && fb.to.is_none() && fb.shape.is_some());
+            let prototype = tf.prototype().filter(|fb| fb.depth == 0 && fb.to.is_none() && fb.shape.is_some() && self.is_placed(fb));
             if (tf.constructs() || tf.class_constructor())
                 && !tf.derived()
                 && (tf.registers_only() || tf.takes_rest())
@@ -1381,7 +1419,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             {
                 let p = Self::checked_callee(h, callee, tf.id());
                 self.check_shape(h, p, fb.shape);
-                let proto = Self::property(h, p, fb.slot, "prototype");
+                let proto = self.property(h, p, fb.slot, fb.shape, "prototype");
                 let proto = Self::object(h, proto);
                 let this = h.create(Made::Shape(None), vec![proto]);
                 let given = (0..args).map(|i| h.get(base + 2 + i));
@@ -1440,14 +1478,10 @@ impl<'e, 'p> JsSource<'e, 'p> {
             holder = self.realm(h, Shared::GLOBAL);
             self.shape_at(h, holder, fb.global, fs);
         }
-        let Some(path) = path else { return Some(Self::cell(h, holder, fb.slot)) };
-        let store = Self::address(h, FIELD, holder, Layout::OBJECT_STORE);
-        let head = h.push(Op::Load(FIELD, store, 0), Rep::I64);
-        let want = h.push(Op::Bits(path.head as u64), Rep::I64);
-        let same = Self::is(h, Compare::Eq, head, want);
-        Self::check(h, same, true, fs, Reason::Shape);
-        let p = path.kids.iter().fold(store, |p, &kid| Self::address(h, Access::WORD, p, kid));
-        Some((p, Self::off(path.cell), Access { memory: PROPERTIES, ..Access::WORD }))
+        Some(match path {
+            Some(path) => Self::stored(h, holder, &path, fs),
+            None => Self::cell(h, holder, fb.slot),
+        })
     }
 
     fn global_stored(h: &mut At<'_, 'e, 'p>) {
