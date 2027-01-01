@@ -63,6 +63,9 @@ pub trait Invoke<'scope> {
 
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
 
+    /// Whether it is a plain function of code that is not strict.
+    fn is_sloppy_function(&self, closure: &crate::Closure<'scope>) -> bool;
+
     /// The realm the code of `closure` was loaded in.
     fn closure_realm(&self, _closure: &crate::Closure<'scope>) -> u32 {
         crate::NO_REALM
@@ -520,6 +523,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn callback(&mut self, callee: Value<'scope>, this: Value<'scope>) -> Callback<'scope> {
         let invoke = self.invoke;
         invoke.callback(self, callee, this)
+    }
+
+    /// Whether `v` is a plain function of code that is not strict.
+    pub fn is_sloppy_function(&self, v: Value<'scope>) -> bool {
+        v.as_object().is_some_and(|o| o.closure().is_some_and(|c| self.invoke.is_sloppy_function(&c)))
     }
 
     pub fn is_constructor(&self, v: Value<'scope>) -> bool {

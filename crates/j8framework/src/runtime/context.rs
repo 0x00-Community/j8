@@ -168,6 +168,8 @@ pub struct Context<'scope> {
     pub regexp_proto: JsObject<'scope>,
     pub regexp_ctor: JsObject<'scope>,
     pub eval: JsObject<'scope>,
+    /// `%ThrowTypeError%`: what reads and writes `caller` and `arguments` of a function and `callee` of strict arguments.
+    pub throw_type_error: JsObject<'scope>,
     pub bigint_proto: JsObject<'scope>,
     pub map_proto: JsObject<'scope>,
     pub set_proto: JsObject<'scope>,
@@ -401,6 +403,7 @@ impl<'scope> Context<'scope> {
             regexp_proto: derived(object_proto),
             regexp_ctor: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp).of_realm(realm)), ..ObjectData::default() }.alloc(mc),
             eval: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_eval).of_realm(realm)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
+            throw_type_error: ObjectData { kind: ObjectKind::Native(Native::function(Self::restricted).of_realm(realm)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
             bigint_proto: derived(object_proto),
             map_proto: derived(object_proto),
             set_proto: derived(object_proto),
@@ -452,6 +455,15 @@ impl<'scope> Context<'scope> {
 
     fn no_regexp<'g>(a: &mut crate::Scope<'g, '_>, _: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
         Err(a.throw(ErrorKind::Syntax, "regular expressions are not available in this realm"))
+    }
+
+    /// A function that is not strict has neither a `caller` nor `arguments`, as in an engine without this extension; for
+    /// all else this throws.
+    fn restricted<'g>(a: &mut crate::Scope<'g, '_>, this: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
+        if a.is_sloppy_function(this) {
+            return Ok(Value::Undefined);
+        }
+        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn no_eval<'g>(a: &mut crate::Scope<'g, '_>, _: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {

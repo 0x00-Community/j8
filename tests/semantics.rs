@@ -178,6 +178,21 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          const d = Object.getOwnPropertyDescriptor(Symbol, 'for'); return [names.length, kept, names.every((k, i) => Symbol[k] === before[i]), d.writable, d.configurable, d.enumerable].join(); })()",
         "15,true,true,true,true,false",
     ),
+    // `caller` and `arguments` are of `Function.prototype`, by the one function of the realm that throws
+    (
+        "(() => { const t = Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get, name = (f) => { try { return f(); } catch (e) { return e.name; } }; \
+         const callee = Object.getOwnPropertyDescriptor((function () { 'use strict'; return arguments; })(), 'callee'); class C {} \
+         return [t === callee.get, t === callee.set, t === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').set, Object.isFrozen(t), t.length, t.name === '', \
+         ...[function () {}, function () { 'use strict'; }, () => {}, C, Math.max, C.bind()].map((f) => name(() => f.caller)), name(() => { C.arguments = 1; }), \
+         Object.hasOwn(C, 'caller')].join(); })()",
+        "true,true,true,true,0,true,,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,false",
+    ),
+    // What a tag gets is frozen; `BigInt` can be extended but not constructed
+    (
+        "(() => { const t = ((s) => s)`a${1}b`, name = (f) => { try { return f(); } catch (e) { return e.message; } }; \
+         return [Object.isFrozen(t), Object.isFrozen(t.raw), name(() => new BigInt(1)), name(() => { class B extends BigInt {} return 'ok'; })].join(); })()",
+        "true,true,BigInt is not a constructor,ok",
+    ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
     (

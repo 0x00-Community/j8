@@ -2190,7 +2190,7 @@ impl Executor<'_> {
         let mut dd = o.borrow_mut(a.mc);
         o.define(a.mc, "length", hidden(len.into()));
         if strict {
-            let thrower = a.context.named_native(a.mc, Self::throw_type_error, "", 0);
+            let thrower = a.context.throw_type_error;
             o.define(a.mc, "callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
         } else {
             o.define(a.mc, "callee", hidden(callee));
@@ -2215,10 +2215,6 @@ impl Executor<'_> {
             }
         }
         slots.iter().any(Option::is_some).then_some(j8framework::ArgumentsMap { env, slots })
-    }
-
-    fn throw_type_error<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn define_class<'scope>(a: &mut Scope<'scope, '_>, b: &j8bytecode::ClassBoilerplate, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -2821,6 +2817,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
+    }
+
+    fn is_sloppy_function(&self, closure: &Closure<'scope>) -> bool {
+        let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
+        loaded.constructs && loaded.wraps_this
     }
 
     fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
