@@ -270,9 +270,9 @@ impl<'e> Function<'e> {
         !(l.generator || l.asynchronous || l.body().extension)
     }
 
-    /// Where what the instruction `pc` throws is caught.
-    pub fn handler(self, pc: u32) -> Option<u32> {
-        self.0.body().code.handler_at(pc).map(|h| h.handler)
+    /// Where what the instruction `pc` throws is caught, and the register that has it there.
+    pub fn handler(self, pc: u32) -> Option<(u32, usize)> {
+        self.0.body().code.handler_at(pc).map(|h| (h.handler, usize::try_from(h.context).unwrap_or(0)))
     }
 
     pub fn extension(self) -> bool {
@@ -560,7 +560,7 @@ impl Executor<'_> {
         let caller = *st.f();
         let call = unsafe { caller.loaded.get() }.body().code.insns[caller.pc - 1];
         let (base, ret) = match call.op() {
-            Some(Op::Call | Op::Construct) => (usize::from(call.b()), usize::from(call.d())),
+            Some(Op::Call | Op::CallSpread | Op::Construct) => (usize::from(call.b()), usize::from(call.d())),
             _ => (usize::from(call.b()), usize::from(call.b())),
         };
         self.push_frame(a, st, caller.base + base, caller.base + ret, d);

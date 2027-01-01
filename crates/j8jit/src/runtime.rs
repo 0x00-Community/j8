@@ -7,7 +7,7 @@ use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 use jellygas::{Context, Frame, Language, Rep, Slot};
 
 use crate::js::{Exit, Jit};
-use crate::js_nodes::{Element, Helper, Js, Store};
+use crate::js_nodes::{Element, Helper, Js, Store, Made};
 use crate::shared::{ARGS_WORDS, INT_TAG, OBJECT_TAG, Reason, Shared};
 use crate::sysv::sysv;
 
@@ -300,28 +300,52 @@ fn compiled(ctx: &Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64;
     Some((target.code, [callee, this, args[0], args[1], args[2]]))
 }
 
+/// Calls what the first word is: in its machine code when it has some for that, or else in the interpreter. From five words on, they are in the context.
+fn call(at: *mut Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> u64 {
+    let ctx = unsafe { &mut *at };
+    if let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d]) {
+        // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
+        return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
+    }
+    ctx.jit().reach(ctx.epoch);
+    let (few, many);
+    let words = if n > 4 {
+        many = ctx.args;
+        &many[..n]
+    } else {
+        few = [a, b, c, d];
+        &few[..n]
+    };
+    // What a call takes are values: a value is its word
+    let values = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<Value<'_>>(), n) };
+    ctx.call(values[0], values[1], &values[2..])
+}
+
 fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let at = ctx;
     let ctx = unsafe { &mut *at };
     let jit = ctx.jit();
     let (h, n) = jit.call(id);
-    if h == Helper::Call {
-        if let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d]) {
-            // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
-            return unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
-        }
+    if h == Helper::CallSpread {
         jit.reach(ctx.epoch);
-        let (few, many);
-        let words = if n > 4 {
-            many = ctx.args;
-            &many[..n]
-        } else {
-            few = [a, b, c, d];
-            &few[..n]
+        let words: Vec<u64> = if n > 4 { ctx.args[..n].to_vec() } else { [a, b, c, d][..n].to_vec() };
+        let (&last, given) = words.split_last().expect("what is spread");
+        let more = match unsafe { ctx.parts() }.1.to_list(unsafe { passed(last) }) {
+            Ok(more) => more,
+            Err(err) => return ctx.fail(err),
         };
-        // What a call takes are values: a value is its word
-        let values = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<Value<'_>>(), n) };
-        return ctx.call(values[0], values[1], &values[2..]);
+        let n = given.len() + more.len();
+        if n > ARGS_WORDS {
+            let values: Vec<Value<'_>> = given.iter().map(|&w| unsafe { passed(w) }).chain(more).collect();
+            return ctx.call(values[0], values[1], &values[2..]);
+        }
+        ctx.args[..given.len()].copy_from_slice(given);
+        ctx.args[given.len()..n].iter_mut().zip(more).for_each(|(to, v)| *to = v.bits());
+        let [a, b, c, d] = core::array::from_fn(|i| if i < n { ctx.args[i] } else { ValueBits::UNDEFINED });
+        return call(at, n, [a, b, c, d]);
+    }
+    if h == Helper::Call {
+        return call(at, n, [a, b, c, d]);
     }
     jit.reach(ctx.epoch);
     if h == Helper::Rest {
@@ -336,15 +360,6 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         buf[..4].copy_from_slice(&[a, b, c, d]);
     }
     let ops = &buf[..n.min(ARGS_WORDS)];
-    if h == Helper::CallSpread {
-        let values: Vec<Value<'_>> = ops.iter().map(|&w| unsafe { val(w) }).collect();
-        let (last, given) = values[2..].split_last().expect("what is spread");
-        let more = unsafe { ctx.parts() }.1.to_list(*last);
-        return match more {
-            Ok(more) => ctx.call(values[0], values[1], &[given, &more].concat()),
-            Err(err) => ctx.fail(err),
-        };
-    }
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = helper(jit, exe, a, h, ops, ctx.epoch, &mut keep);
@@ -430,6 +445,18 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::EmptyArray => Value::Object(a.array(Vec::new())).bits(),
         Helper::Array => Value::Object(a.array((0..ops.len()).map(v).collect())).bits(),
         Helper::Iterator => a.iterator_object(v(0))?.bits(),
+        Helper::PlainArrays => a.iterates_arrays()?.into(),
+        Helper::PlainArray => a.iterates_as_array(v(0))?.into(),
+        Helper::ArrayIterator => iterator(a, v(0), v(1)).bits(),
+        Helper::ArrayNext => next(a).bits(),
+        Helper::Step => {
+            if v(1).as_number().unwrap_or(0.0) < a.length_of_array_like(v(0))? { a.get_keyed(v(0), v(1))?.bits() } else { ValueBits::UNINIT }
+        }
+        Helper::Next(string) => {
+            let o = v(0).as_object().expect("the receiver is checked");
+            let next = if string { a.string_iter_step(o)? } else { a.array_iter_step(o)? };
+            next.map_or(ValueBits::UNINIT, Value::bits)
+        }
         Helper::Throw(again) => return Err(if again { a.rethrow(v(0)) } else { a.throw_value(v(0)) }),
         Helper::DefineKeyed(named) => {
             Executor::jit_define_keyed(a, v(0), v(1), v(2), named)?;
@@ -603,6 +630,18 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     }
 }
 
+/// The iterator of an array that machine code went through up to `index`.
+fn iterator<'scope>(a: &Scope<'scope, '_>, array: Value<'scope>, index: Value<'scope>) -> Value<'scope> {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an index")]
+    let index = index.as_number().unwrap_or(0.0) as usize;
+    let state = j8framework::IteratorState::Array { target: Some(array), index, kind: j8framework::IterKind::Values };
+    Value::Object(a.builtin_iterator(state))
+}
+
+fn next<'scope>(a: &Scope<'scope, '_>) -> Value<'scope> {
+    a.context.builtin_nexts.get()[0].map_or(Value::Undefined, Value::Object)
+}
+
 /// The frames to go on with, after making the objects and doing the stores that machine code put off.
 fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>> {
     let st = d.state();
@@ -620,9 +659,20 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>
     let mut objects: Vec<Value<'scope>> = Vec::with_capacity(st.objects.len());
     for o in &st.objects {
         let mut fields: Vec<Value<'scope>> = o.fields.iter().map(|s| slot(&objects, s)).collect();
+        let shape = match &o.kind {
+            Made::Shape(shape) => shape,
+            other => {
+                objects.push(match other {
+                    Made::Iterator => iterator(a, fields[0], fields[1]),
+                    Made::Next => next(a),
+                    _ => Value::Object(a.array(fields)),
+                });
+                continue;
+            }
+        };
         let proto = fields.remove(0).as_object();
         let made = ObjectData::ordinary(a.mc, proto, fields.len());
-        if let Some(s) = &o.kind {
+        if let Some(s) = shape {
             made.fill(a.mc, unsafe { s.handle() }, fields.into_iter().map(PropSlot::Data));
         }
         objects.push(Value::Object(made));

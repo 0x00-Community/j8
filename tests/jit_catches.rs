@@ -207,6 +207,121 @@ const CASES: &[Case] = &[
         text: "function f(m) { let n = 0; for (let i = 0; i < m; i++) { let q = i; try { q *= 2; if ((i & 63) === 63) null.x; } catch { q = -1; continue; } finally { n += q; } n += 1; } return n; } f(30000)",
         want: "885952512",
     },
+    Case {
+        what: "a script goes through arrays in its own way from some time on: spread",
+        text: "const g = (...z) => z.length * 10 + (z[0] ?? 0); const s = (...z) => g(...z); let n = 0; const old = Array.prototype[Symbol.iterator]; for (let i = 0; i < 4000; i++) { if (i === 3000) Array.prototype[Symbol.iterator] = function* () { yield 7; }; n += s(i, 2); } Array.prototype[Symbol.iterator] = old; n",
+        want: "4575500",
+    },
+    Case {
+        what: "a script goes through arrays in its own way from some time on: next",
+        text: "const g = (...z) => z.length * 10 + (z[0] ?? 0); const s = (...z) => g(...z); const f = (a) => { let k = 0; for (const x of a) k += x; return k; }; const P = Object.getPrototypeOf([][Symbol.iterator]()); const old = P.next; let n = 0; for (let i = 0; i < 4000; i++) { if (i === 3000) P.next = function () { const r = old.call(this); if (!r.done) r.value += 1; return r; }; n += s(i, 2) + f([i, 1]); } P.next = old; n",
+        want: "16083000",
+    },
+    Case {
+        what: "an array with an iterator of its own, holes, and one of another class",
+        text: "class A extends Array {} const g = (...z) => z.length * 100 + (z[1] === undefined ? 5 : z[1]); const own = [1, 2, 3]; own[Symbol.iterator] = function* () { yield 4; yield 6; }; const holes = [1, , 3]; const a = A.from([7, 8]); function f(x) { let k = 0; for (const v of x) k += v ?? 1000; return k + g(...x); } let n = 0; for (let i = 0; i < 4000; i++) n += f([own, holes, a, [i, 2]][i % 4]); n",
+        want: "3953000",
+    },
+    Case {
+        what: "the array grows while it is gone through",
+        text: "function f(i) { const a = [i, 1]; let n = 0; for (const x of a) { n += x; if (a.length < 6) a.push(x + 1); } return n; } let n = 0; for (let i = 0; i < 4000; i++) n += f(i); n",
+        want: "24030000",
+    },
+    Case {
+        what: "a rest parameter that is read past its end, cut and changed",
+        text: "const g = (a, ...z) => { const k = z[4] === undefined ? 1 : 100; const l = z.length; z.length = 1; z[0] += a; return k + l * 10 + z.length + z[0]; }; let n = 0; for (let i = 0; i < 4000; i++) n += g(i, 1, 2, 3); n",
+        want: "8130000",
+    },
+    Case {
+        what: "a rest parameter that a closure keeps",
+        text: "const g = (...z) => { const h = () => z.length + z[1]; z = z.concat([5]); return h; }; let n = 0; for (let i = 0; i < 4000; i++) n += g(i, i, 3)(); n",
+        want: "8014000",
+    },
+    Case {
+        what: "one array or another goes on from a branch",
+        text: "const g = (c, ...z) => { let y = z; if (c & 1) y = [9, 8]; return y.length * 10 + y[0]; }; let n = 0; for (let i = 0; i < 4000; i++) n += g(i, i, 2, 3); n",
+        want: "4116000",
+    },
+    Case {
+        what: "a guard fails where there is only an array not made yet",
+        text: "const g = (o, ...z) => { const t = z[0] + o.v; z[1].q = t; return z.length + z[1].q + t; }; let n = 0; for (let i = 0; i < 4000; i++) n += g(i % 900 === 899 ? { u: 0, v: \"x\".length } : { v: 2 }, i, {}); n",
+        want: "16019992",
+    },
+    Case {
+        what: "what is called with a spread array changes",
+        text: "const fs = [(...z) => z.length, (a, b) => a * 2 + (b ?? 0), Math.max, class K {}]; function f(i, ...z) { try { return fs[i](...z); } catch (e) { return e instanceof TypeError ? -5 : 1e9; } } let n = 0; for (let i = 0; i < 6000; i++) n += f(i < 3000 ? 0 : i % 4, i, 3); n",
+        want: "10129500",
+    },
+    Case {
+        what: "the caught value has the register of something of before",
+        text: "function f(i) { let a = { v: i }, b = a.v + 1; try { const t = { w: b }; if (i % 9 === 4) throw t; b += t.w; } catch ({ w }) { return w * 1000 + a.v; } finally { a.v++; } return b + a.v; } let n = 0; for (let i = 0; i < 4000; i++) n += f(i); n",
+        want: "909564888",
+    },
+    Case {
+        what: "strings and other things are gone through",
+        text: "function f(x) { let s = \"\"; for (const c of x) s += c + \".\"; return s.length; } const xs = [\"aé😀b\", new Set([1, 2]), new Map([[1, 2]]), [1, \"zz\"], new Uint8Array([5, 6])]; let n = 0; for (let i = 0; i < 5000; i++) n += f(xs[i < 2500 ? 0 : i % 5]); n",
+        want: "35500",
+    },
+    Case {
+        what: "an iterator taken apart by hand",
+        text: "function f(i) { const a = [i, 2, 3]; const it = a[Symbol.iterator](); let n = it.next().value; a.push(4); for (const x of it) n += x; a.push(9); return n * 10 + (it.next().done ? 1 : 0); } let n = 0; for (let i = 0; i < 4000; i++) n += f(i); n",
+        want: "80344000",
+    },
+    Case {
+        what: "leaves the loop with the iterator half way, and somebody gave it a return",
+        text: "const P = Object.getPrototypeOf([][Symbol.iterator]()); let c = 0; function f(a, i) { let n = 0; for (const x of a) { if (x === i) break; n += x; } return n; } let n = 0; const a = [1, 2, 3, 4, 5]; for (let i = 0; i < 4000; i++) { if (i === 3000) P.return = function () { c += this.next().value ?? 100; return {}; }; n += f(a, i % 7); } delete P.return; n + \":\" + c",
+        want: "28566:16298",
+    },
+    Case {
+        what: "a guard fails in the middle of an array",
+        text: "function f(a) { let n = 0; for (const x of a) { n += x.v; } return n; } const xs = [{ v: 1 }, { v: 2 }, { v: 3 }]; const ys = [{ v: 1 }, { w: 0, v: 2.5 }, { v: \"3\" }, { v: 4 }]; let n = \"\"; let k = 0; for (let i = 0; i < 4000; i++) { const r = f(i % 1000 === 999 ? ys : xs); if (typeof r === \"string\") n += r; else k += r; } n + k",
+        want: "3.5343.5343.5343.53423976",
+    },
+    Case {
+        what: "throws in the middle of an array, which is read on by nobody",
+        text: "function f(a, i) { let n = 0; try { for (const x of a) { if (x === 3 && i % 5 === 0) throw n; n += x; } } catch (e) { return e * 100; } return n; } let n = 0; for (let i = 0; i < 4000; i++) n += f([1, 2, 3, 4], i); n",
+        want: "272000",
+    },
+    Case {
+        what: "an array with holes, one that is cut, one that loses its elements to getters",
+        text: "Object.defineProperty(Array.prototype, 1, { get() { return 50; }, configurable: true }); function f(a) { let n = 0; for (const x of a) { n += x ?? 7; if (x === 9) a.length = 2; } return n; } let n = 0; for (let i = 0; i < 4000; i++) n += f(i % 2 ? [1, , 3] : [9, 4, 5, 6]); delete Array.prototype[1]; n",
+        want: "134000",
+    },
+    Case {
+        what: "loops in loops, and labels",
+        text: "function f(a) { let n = 0; outer: for (const x of a) { for (const y of a) { if (y > x) continue outer; if (x + y === 7) break outer; n += x * y; } } return n; } let n = 0; for (let i = 0; i < 4000; i++) n += f([1, 2, i % 6, 4, 5]); n",
+        want: "198654",
+    },
+    Case {
+        what: "destructuring of short and long arrays, with defaults and holes",
+        text: "function f(a) { const [x, , y = 5, ...z] = a; let p, q; [p, q = x] = z; return x + y * 10 + z.length * 100 + (p ?? 1000) + (q ?? 2000); } let n = 0; for (let i = 0; i < 4000; i++) n += f([[i], [i, 1], [i, 1, 2], [i, 1, 2, 3], [i, 1, undefined, 3, 4, 5]][i % 5]); n",
+        want: "17274800",
+    },
+    Case {
+        what: "two swapped in an array pattern",
+        text: "function f(i) { let a = i, b = 1; [a, b] = [b, a]; return a * 2 + b; } let n = 0; for (let i = 0; i < 4000; i++) n += f(i); n",
+        want: "8006000",
+    },
+    Case {
+        what: "a loop over a rest parameter and over keys of a map",
+        text: "const g = (...z) => { let s = 0; for (const x of z) s += x; return s; }; const m = new Map([[1, 2], [3, 4]]); let n = 0; for (let i = 0; i < 4000; i++) { n += g(i, 1, 2); for (const [k, v] of m) n += k * v; } n",
+        want: "8066000",
+    },
+    Case {
+        what: "a call that is the last instruction that the handler is for",
+        text: "function f(g, i) { let r = 0; try { g(i); } catch { r = 10; } return r + i; } const g = (i) => { if (i % 9 === 0) throw 1; }; let n = 0; for (let i = 0; i < 4000; i++) n += f(g, i); n",
+        want: "8002450",
+    },
+    Case {
+        what: "a call that is the last instruction before another handler begins",
+        text: "function f(g, i) { let r = 0; try { try { g(i); } catch (e) { r = 10 + e; } try { g(i + 1); } catch (e) { r += 100 + e; } } finally { r *= 2; } return r; } const g = (i) => { if (i % 9 === 0) throw i % 4; }; let n = 0; for (let i = 0; i < 4000; i++) n += f(g, i); n",
+        want: "100364",
+    },
+    Case {
+        what: "a guard fails before the array of a rest parameter is made",
+        text: "const g = (o, b = o.v + 1, ...z) => b + z.length * 10 + (z[2] ?? 1); let n = 0; for (let i = 0; i < 4000; i++) n += g(i % 600 === 599 ? { w: 1, v: 0.5 } : { v: i }, undefined, 4, 5, i); n",
+        want: "16107409",
+    },
 ];
 
 fn completion(text: &str, tier: Tier) -> String {

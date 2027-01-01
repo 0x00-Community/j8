@@ -631,6 +631,7 @@ impl Executor<'_> {
             Op::CallSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                Self::record_call(prepared, f.insn, callee);
                 let args = Self::spread_args(a, st, win + 2, argc)?;
                 Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d))
             }

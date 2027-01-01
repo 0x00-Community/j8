@@ -120,7 +120,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn iterator_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Value<'scope>>, Error> {
         if let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) {
-            let [array, string] = *self.context.builtin_nexts.get();
+            let [array, string, _] = *self.context.builtin_nexts.get();
             let (is_array, is_string) = match &o.borrow().kind {
                 ObjectKind::Iterator(IteratorState::Array { .. }) => (true, false),
                 ObjectKind::Iterator(IteratorState::String { .. }) => (false, true),
@@ -192,7 +192,41 @@ impl<'scope> Scope<'scope, '_> {
         self.builtin_iterator(IteratorState::Array { target: Some(target), index: 0, kind })
     }
 
+    /// Whether going through an array that has no iterator of its own gives its elements, as no script has changed how that is done.
+    pub fn iterates_arrays(&mut self) -> Result<bool, Error> {
+        let [next, _, values] = *self.context.builtin_nexts.get();
+        let (array, iterator) = (self.context.array_proto, self.context.array_iterator_proto);
+        let found = [(iterator, Key::Str("next"), next), (array, Key::Sym(self.context.symbols.iterator), values)];
+        for (o, key, want) in found {
+            let has = self.get_own_property(o, key)?.and_then(|p| p.value()).and_then(|v| v.as_object());
+            if !matches!((has, want), (Some(a), Some(b)) if ScopeLocal::ptr_eq(a, b)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether it is an array that going through gives the elements of.
+    pub fn iterates_as_array(&mut self, v: Value<'scope>) -> Result<bool, Error> {
+        let Some(o) = v.as_object().filter(|o| o.is_array()) else { return Ok(false) };
+        let plain = o.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, self.context.array_proto));
+        Ok(plain && self.get_own_property(o, Key::Sym(self.context.symbols.iterator))?.is_none() && self.iterates_arrays()?)
+    }
+
+    /// The elements of an ordinary array without holes, when going through it gives just those.
+    fn elements_of(&mut self, v: Value<'scope>) -> Result<Option<Vec<Value<'scope>>>, Error> {
+        let Some(o) = v.as_object().filter(|o| o.is_array()) else { return Ok(None) };
+        if !self.iterates_as_array(v)? {
+            return Ok(None);
+        }
+        let n = o.array_length().unwrap_or(0) as usize;
+        Ok(if n > o.elements().len() { None } else { (0..n).map(|i| o.elements().get(i)).collect() })
+    }
+
     pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        if let Some(elements) = self.elements_of(v)? {
+            return Ok(elements);
+        }
         let it = self.get_iterator(v)?;
         let mut out = Vec::new();
         while let Some(x) = self.iterator_step(it)? {

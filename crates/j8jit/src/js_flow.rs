@@ -1,6 +1,6 @@
 //! What the instructions of a JavaScript function read, write and lead to.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,11 +19,13 @@ pub struct About {
     pub stores: BTreeSet<String>,
     /// It constructs what is not one function of a script.
     pub constructs: bool,
+    /// By instruction that is only come to after something thrown was caught, the registers that got what was: what was in them before is not read.
+    caught: BTreeMap<u32, BTreeSet<usize>>,
 }
 
 impl From<JitFunction<'_>> for About {
     fn from(f: JitFunction<'_>) -> Self {
-        let mut about = Self { ok: true, loops: Vec::new(), stores: BTreeSet::new(), constructs: false };
+        let mut about = Self { ok: true, loops: Vec::new(), stores: BTreeSet::new(), constructs: false, caught: BTreeMap::new() };
         for (pc, i) in (0..).zip(0..f.len()) {
             let w = f.insn(i);
             match w.op() {
@@ -36,11 +38,49 @@ impl From<JitFunction<'_>> for About {
             about.ok &= targets.iter().all(|&t| (t as usize) < f.len());
             about.loops.extend(targets.into_iter().filter(|&t| t <= pc).map(|t| (t, pc)));
         }
+        if about.ok {
+            about.caught = Self::caught(f);
+        }
         about
     }
 }
 
 impl About {
+    /// Where control goes from `pc` when nothing is thrown.
+    fn successors(f: JitFunction<'_>, pc: u32) -> Vec<u32> {
+        let mut to = Self::targets(f, pc);
+        to.extend(f.insn(pc as usize).op().is_some_and(Self::falls).then_some(pc + 1));
+        to.retain(|&t| (t as usize) < f.len());
+        to
+    }
+
+    /// [`About::caught`]: what is so on every way to the instruction.
+    fn caught(f: JitFunction<'_>) -> BTreeMap<u32, BTreeSet<usize>> {
+        let mut normal = BTreeSet::new();
+        let mut open = vec![0];
+        while let Some(pc) = open.pop() {
+            if normal.insert(pc) {
+                open.extend(Self::successors(f, pc));
+            }
+        }
+        let thrown = |pc: u32, had: &BTreeSet<usize>| f.handler(pc).map(|(to, register)| (to, had.iter().copied().chain([register]).collect::<BTreeSet<usize>>()));
+        let mut caught: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut open: Vec<(u32, BTreeSet<usize>)> = normal.iter().filter_map(|&pc| thrown(pc, &BTreeSet::new())).collect();
+        while let Some((pc, had)) = open.pop() {
+            if normal.contains(&pc) {
+                continue;
+            }
+            let had = match caught.get(&pc) {
+                Some(old) if old.is_subset(&had) => continue,
+                Some(old) => old & &had,
+                None => had,
+            };
+            open.extend(Self::successors(f, pc).into_iter().map(|to| (to, had.clone())).chain(thrown(pc, &had)));
+            caught.insert(pc, had);
+        }
+        caught
+    }
+
     /// The loops the instruction is in.
     pub fn around(&self, pc: u32) -> impl Iterator<Item = (u32, u32)> {
         self.loops.iter().copied().filter(move |&(head, end)| (head..=end).contains(&pc))
@@ -71,7 +111,7 @@ impl About {
         }
     }
 
-    pub fn step(f: JitFunction<'_>, pc: u32) -> Step {
+    pub fn step(&self, f: JitFunction<'_>, pc: u32) -> Step {
         let registers = f.registers();
         let w = f.insn(pc as usize);
         let (mut reads, mut writes) = Self::uses(w).unwrap_or_else(|| ((0..registers).collect(), Vec::new()));
@@ -79,9 +119,12 @@ impl About {
         reads.extend([0, 1]);
         reads.retain(|&x| x < registers);
         writes.retain(|&x| x < registers);
+        if let Some(caught) = self.caught.get(&pc) {
+            reads.retain(|r| !caught.contains(r));
+        }
         reads.sort_unstable();
         reads.dedup();
-        Step { reads, writes, targets: Self::targets(f, pc), seldom: f.handler(pc).into_iter().collect(), next: w.op().is_some_and(Self::falls) }
+        Step { reads, writes, targets: Self::targets(f, pc), seldom: f.handler(pc).map(|h| h.0).into_iter().collect(), next: w.op().is_some_and(Self::falls) }
     }
 
     /// The registers an instruction reads and writes; `None` when it may read any.

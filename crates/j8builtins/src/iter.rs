@@ -137,7 +137,7 @@ impl Installer<'_, '_> {
             Some(ValueKind::Object(f)) => Some(f),
             _ => None,
         });
-        r.builtin_nexts.set(self.mc, nexts);
+        r.builtin_nexts.set(self.mc, [nexts[0], nexts[1], Some(values)]);
         self.method(r.generator_proto, "next", Iters::generator_next, 1);
         self.method(r.generator_proto, "return", Iters::generator_return, 1);
         self.method(r.generator_proto, "throw", Iters::generator_throw, 1);
