@@ -722,7 +722,7 @@ a.set_named(a.context.global.into(), "frame", frame.global.into())?;
   built-in function (`frame.Array`, or a native of yours) is all that is left of a forgotten realm, the realm goes, and
   the function runs in its caller's realm: its errors and results are of that one. Hold a function of the realm's code
   as long as that would matter.
-- **Speed**: machine code is of one realm, so the JIT stops for the executor once a second realm made this way runs code.
+- **Speed**: machine code is of one realm, so JavaScript is no longer compiled once a second realm made this way runs code. WebAssembly still is.
 
 **Passing a compiled `WebAssembly.Module`** to another realm, of this isolate or of one on another thread (what
 structured cloning does in a browser):

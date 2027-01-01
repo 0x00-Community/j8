@@ -34,17 +34,17 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 | vs V8 jitless | **2.4×** the time, without the JIT |
 | vs V8 (with JIT) | **3.0×** the time |
 
-The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23.
+The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23. They have not been measured again for 0.8.0-stage.1.
 
 ## Install
 
-j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop.
+j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop. 0.8.0-stage.1 is a pre-release, which Cargo takes only when it is named; without the version it adds the last 0.6.
 
 ```sh
-cargo add j8                                    # executor + builtins + standard platform
-cargo add j8 --features jit                     # plus the JIT, for the architecture you build for
-cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
-cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only
+cargo add j8@=0.8.0-stage.1                                    # executor + builtins + standard platform
+cargo add j8@=0.8.0-stage.1 --features jit                     # plus the JIT, for the architecture you build for
+cargo add j8@=0.8.0-stage.1 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
+cargo add j8@=0.8.0-stage.1 --no-default-features --features executor   # only the executor: no built-ins, no platform
 ```
 
 ```rust
@@ -74,7 +74,7 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 - What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.
 - A panic that leaves a callback of the host aborts the process when compiled code called it ([EMBEDDING.md](EMBEDDING.md), 5.9).
-- Once a second realm of an agent loads code, the JIT is off for that isolate.
+- Once a second realm of an agent loads code, the JIT is off for the JavaScript of that isolate; WebAssembly is still compiled.
 - `arch-riscv` compiles, but has never been run.
 
 ## Quick start

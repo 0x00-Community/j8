@@ -4,8 +4,8 @@
 
 ```sh
 cargo add j8                                              # 缺省 feature `runtime`：执行器 + 内建对象 + 标准平台
-cargo add j8 --features jit                               # 再加 x86-64 JIT（x86-64 Unix 和 Windows）
-cargo add j8 --no-default-features --features compiler    # 只要 JS ⇒ 字节码
+cargo add j8 --features jit                               # 再加 JIT，自动认目标架构
+cargo add j8 --no-default-features --features executor    # 只要执行器
 ```
 
 最小的求值：

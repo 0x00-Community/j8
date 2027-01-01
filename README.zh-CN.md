@@ -34,17 +34,17 @@
 | 对 V8 jitless | 不开 JIT, 耗时 **2.4×** |
 | 对 V8 (带 JIT) | 耗时 **3.0×** |
 
-耗时是 [samples/benchv8](samples/benchv8/benchmark.md) 里 11 个基准的几何平均, 每个取十次里最短的一次: j8 0.7.3 对 V8 152.2, x86-64 (Xeon Platinum 8269CY), 2026-12-23.
+耗时是 [samples/benchv8](samples/benchv8/benchmark.md) 里 11 个基准的几何平均, 每个取十次里最短的一次: j8 0.7.3 对 V8 152.2, x86-64 (Xeon Platinum 8269CY), 2026-12-23. 0.8.0-stage.1 尚未重测.
 
 ## 安装
 
-j8 0.8 用 stable Rust 即可编译；仓库自身用 1.101.0。在 nightly 上解释器用尾调用逐条往下跳，在 stable 上用循环。
+j8 0.8 用 stable Rust 即可编译；仓库自身用 1.101.0。在 nightly 上解释器用尾调用逐条往下跳，在 stable 上用循环。0.8.0-stage.1 是预发布版, 写明版本 Cargo 才会用它; 不写版本, 装到的是最后一个 0.6。
 
 ```sh
-cargo add j8                                    # 执行器 + 内建对象 + 标准平台
-cargo add j8 --features jit                     # 加 JIT, 自动认目标架构
-cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
-cargo add j8 --no-default-features --features compiler   # 只要 JS ⇒ 字节码
+cargo add j8@=0.8.0-stage.1                                    # 执行器 + 内建对象 + 标准平台
+cargo add j8@=0.8.0-stage.1 --features jit                     # 加 JIT, 自动认目标架构
+cargo add j8@=0.8.0-stage.1 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
+cargo add j8@=0.8.0-stage.1 --no-default-features --features executor   # 只要执行器, 不带内建对象和平台
 ```
 
 ```rust
@@ -74,7 +74,7 @@ isolate.enter(&cx, &executor, |scope| {
 - 抛出时会离开机器码: 大多数圈都抛出的循环, 速度和解释执行一样.
 - 反复中途退出机器码的函数, 可能比解释器还慢.
 - 宿主回调里的 panic 若从编译后的代码调用, 会中止整个进程 ([EMBEDDING.md](EMBEDDING.md) 5.9).
-- 同一 agent 的第二个 realm 载入代码后, 该 isolate 的 JIT 关闭.
+- 同一 agent 的第二个 realm 载入代码后, 该 isolate 的 JavaScript 不再编译; WebAssembly 照常编译.
 - `arch-riscv` 能编译, 但从没运行过.
 
 ## 快速开始
