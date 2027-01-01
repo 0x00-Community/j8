@@ -138,7 +138,7 @@ impl ExecutionData {
             .insns
             .iter()
             .enumerate()
-            .filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)))
+            .filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::CallSpread | Op::Construct)))
             .map(|(pc, _)| (u32::try_from(pc).unwrap_or(u32::MAX), ic::CallIc::default()))
             .collect();
         let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));

@@ -13,8 +13,8 @@ use j8framework::{BinaryOp, CompareOp, FastInline, FastOut, FuncId, Layout, Lazy
 use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
 use crate::js_flow::About;
-use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, PROPERTIES, Store, VARIABLES};
-use crate::shared::{ARGS_WORDS, Kind, Reason, STRING_TAG, Shared};
+use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, Made, PROPERTIES, Store, VARIABLES};
+use crate::shared::{ARGS_WORDS, Kind, OBJECT_TAG, Reason, STRING_TAG, Shared};
 
 /// What leaving machine code has taught, by function and instruction.
 pub type Hints = BTreeMap<(u32, u32), u8>;
@@ -49,9 +49,18 @@ pub struct Realm<'e> {
     pub global: Option<ShapeKey>,
     /// The shape of the script scope.
     pub scope: Option<ShapeKey>,
+    /// The `next` of the iterators of arrays and of strings.
+    pub nexts: [Option<u64>; 2],
+    /// The shape of what they give: `value` and `done`.
+    pub result: Option<ShapeKey>,
 }
 
 impl Realm<'_> {
+    pub fn nexts(a: &j8framework::Scope<'_, '_>) -> [Option<u64>; 2] {
+        let [array, string, _] = *a.context.builtin_nexts.get();
+        [array, string].map(|o| Some(o?.native()?.f as usize as u64))
+    }
+
     pub fn directs(a: &j8framework::Scope<'_, '_>) -> Vec<Direct> {
         a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline: e.inline }).collect()
     }
@@ -92,7 +101,7 @@ impl<'e, 'p> Unit<'e, 'p> {
             Kind::Native(n) => (Some(n.try_into().ok()?), false),
             _ => (None, f.constructs() || f.class_constructor()),
         };
-        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, within: None, entered: Cell::new(false) };
+        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, rest: 0, within: None, entered: Cell::new(false) };
         let start = match self.kind {
             Kind::Osr(at) => {
                 let &(head, _) = s.about.loops.iter().find(|x| x.1 as usize == at)?;
@@ -180,6 +189,8 @@ pub struct JsSource<'e, 'p> {
     /// How many arguments it is called with, when that is known.
     argc: Option<u32>,
     construct: bool,
+    /// How many arguments behind the parameters it is given, when it makes an array of them.
+    rest: usize,
     /// The first and the last instruction that is compiled, when not all are. What comes after the loops that are entered is left to the interpreter: it
     /// runs once, and a function it calls that is not compiled would run in an execution inside this code, which can neither pause nor collect.
     within: Option<(u32, u32)>,
@@ -380,6 +391,16 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Self::is(h, Compare::Eq, v, w)
     }
 
+    fn is_object(h: &mut At<'_, 'e, 'p>, v: V) -> V {
+        if Self::is_virtual(h, v) || Self::rep(h, v) != Rep::Word {
+            return Self::flag(h, Self::is_virtual(h, v) || Self::rep(h, v) == Rep::I64);
+        }
+        let word = h.push(Op::Convert(Convert::Bits, v), Rep::I64);
+        let mask = h.push(Op::Bits(!ValueBits::PAYLOAD), Rep::I64);
+        let (tag, object) = (Self::binary(h, Binary::And, word, mask), h.push(Op::Bits(OBJECT_TAG), Rep::I64));
+        Self::is(h, Compare::Eq, tag, object)
+    }
+
     fn nullish(h: &mut At<'_, 'e, 'p>, v: V) -> V {
         let undefined = Self::is_word(h, v, ValueBits::UNDEFINED);
         let null = Self::is_word(h, v, ValueBits::NULL);
@@ -458,6 +479,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
 }
 
 impl<'e, 'p> JsSource<'e, 'p> {
+    /// The registers of the arguments behind the parameters, behind all others.
+    fn given_rest(&self) -> core::ops::Range<usize> {
+        let end = self.registers();
+        end - self.rest..end
+    }
+
     /// The registers of `new.target` and the constructed `this`, behind the function's own.
     fn constructed(&self) -> Option<(usize, usize)> {
         let n = self.f.registers();
@@ -772,7 +799,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let pc = h.pc();
         for &(head, end) in self.about.loops.iter().filter(|l| l.0 == pc + 1) {
             let insns = || (head..=end).map(|pc| self.f.insn(pc as usize));
-            let written: BTreeSet<usize> = (pc..=end).flat_map(|pc| About::step(self.f, pc).writes).collect();
+            let written: BTreeSet<usize> = (pc..=end).flat_map(|pc| self.about.step(self.f, pc).writes).collect();
             for w in insns().filter(|w| w.op() == Some(Bc::StoreContext) && !written.contains(&w.a().into())) {
                 self.load_slot(h, h.get(w.a().into()), Self::slot(w.b()))?;
             }
@@ -898,14 +925,24 @@ impl<'e, 'p> JsSource<'e, 'p> {
         u32::try_from(i).map_err(|_| Stop::Unsupported)
     }
 
-    fn get_named(&self, h: &mut At<'_, 'e, 'p>, obj: V, name: usize) -> R<V> {
+    fn get_named(&self, h: &mut At<'_, 'e, 'p>, mut obj: V, name: usize) -> R<V> {
         let pc = h.pc() as usize;
         let key = self.f.name(name);
         let fb = self.f.property(pc);
         if self.is_generic(h) {
             return self.generic_get(h, obj, name);
         }
-        if let Some((&shape, fields)) = h.object(obj) {
+        match h.object(obj) {
+            Some((Made::Array, elements)) if key == "length" => {
+                let n = i32::try_from(elements.len()).map_err(|_| Stop::Unsupported)?;
+                return Ok(Self::int(h, n));
+            }
+            // It is looked up right after the iterator was made
+            Some((Made::Iterator, _)) if key == "next" => return Ok(h.create(Made::Next, vec![])),
+            Some((Made::Array | Made::Iterator | Made::Next, _)) => obj = h.real(obj)?,
+            _ => {}
+        }
+        if let Some((&Made::Shape(shape), fields)) = h.object(obj) {
             if let Some(i) = shape.and_then(|s| unsafe { s.shape() }.find(key)) {
                 return Ok(fields[1 + i]);
             }
@@ -961,10 +998,13 @@ impl<'e, 'p> JsSource<'e, 'p> {
         self.proto_load(h, next, fb, name)
     }
 
-    fn set_named(&self, h: &mut At<'_, 'e, 'p>, obj: V, name: usize, v: V, store: Store) -> R<()> {
+    fn set_named(&self, h: &mut At<'_, 'e, 'p>, mut obj: V, name: usize, v: V, store: Store) -> R<()> {
+        if let Some((Made::Array | Made::Iterator | Made::Next, _)) = h.object(obj) {
+            obj = h.real(obj)?;
+        }
         let fb = self.f.property(h.pc() as usize).filter(|_| !self.is_generic(h));
         match (h.object(obj), &fb) {
-            (Some((&shape, fields)), Some(fb)) if shape == fb.shape => {
+            (Some((&Made::Shape(shape), fields)), Some(fb)) if shape == fb.shape => {
                 let mut fields = fields.to_vec();
                 let known = match fb.to {
                     Some(to) if 1 + fb.slot == fields.len() && (store == Store::Define || self.is_unknown_to(h, fields[0], fb)) => {
@@ -978,7 +1018,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                     }
                     _ => return self.generic_set(h, obj, name, v, store),
                 };
-                if h.change(obj, known, fields)? {
+                if h.change(obj, Made::Shape(known), fields)? {
                     return Ok(());
                 }
                 self.generic_set(h, obj, name, v, store)
@@ -1039,7 +1079,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 _ => Self::undefined(h),
             });
         }
-        Ok(h.create(shape, fields))
+        Ok(h.create(Made::Shape(shape), fields))
     }
 
     /// The constant `k` as a value: numbers as such, short strings from the context's tables.
@@ -1068,9 +1108,73 @@ impl<'e, 'p> JsSource<'e, 'p> {
 
     // ---- calls ----
 
+    /// What `next` of a built-in iterator gives, in an object that is not made unless somebody keeps it.
+    fn next(&self, h: &mut At<'_, 'e, 'p>, base: usize, native: u64, string: bool) -> R<V> {
+        let callee = Self::object(h, h.get(base));
+        let fs = h.state();
+        Self::js(h, JsNode::CheckNative(callee, native, fs), Rep::None);
+        Self::object(h, h.get(base + 1));
+        let next = Self::helper(h, Helper::Next(string), &[h.get(base + 1)])?;
+        Ok(self.result(h, next))
+    }
+
+    /// The object for what `next` came to, `UNINIT` at the end.
+    fn result(&self, h: &mut At<'_, 'e, 'p>, next: V) -> V {
+        let done = Self::is_word(h, next, ValueBits::UNINIT);
+        let none = Self::undefined(h);
+        let value = h.push(Op::Select(done, none, next), Rep::Word);
+        let proto = self.realm(h, Shared::OBJECT_PROTO);
+        self.u.keep(self.u.realm.result);
+        h.create(Made::Shape(self.u.realm.result), vec![proto, value, done])
+    }
+
+    /// The iterator of `v`: of an ordinary array, one that is not made.
+    fn iterator(&self, h: &mut At<'_, 'e, 'p>, v: V) -> R<V> {
+        if self.is_generic(h) || self.u.realm.result.is_none() {
+            return Self::helper(h, Helper::Iterator, &[v]);
+        }
+        let v = h.real(v)?;
+        let fs = h.state();
+        let plain = Self::js(h, JsNode::Call(Helper::PlainArray, vec![v], Some(fs)), Rep::Bool);
+        Self::check(h, plain, true, fs, Reason::Shape);
+        let start = Self::int(h, 0);
+        Ok(h.create(Made::Iterator, vec![v, start]))
+    }
+
+    /// The next step of an iterator that is not made; `None` when it is, or what is called is something else.
+    fn step_array(&self, h: &mut At<'_, 'e, 'p>, callee: V, iterator: V) -> R<Option<V>> {
+        let (Some((Made::Next, _)), Some((Made::Iterator, fields))) = (h.object(callee), h.object(iterator)) else { return Ok(None) };
+        let (array, index) = (fields[0], fields[1]);
+        let next = Self::helper(h, Helper::Step, &[array, index])?;
+        let result = self.result(h, next);
+        let one = Self::int(h, 1);
+        // Nobody asks again behind the end
+        let index = Self::binary(h, Binary::Add, index, one);
+        h.set_field(iterator, 1, index)?;
+        Ok(Some(result))
+    }
+
     fn call(&self, h: &mut At<'_, 'e, 'p>, base: usize, args: usize, dest: usize) -> R<Flow<'e, 'p>> {
         let pc = h.pc();
+        if args == 0
+            && let Some(v) = self.step_array(h, h.get(base), h.get(base + 1))?
+        {
+            h.set(dest, v);
+            return Ok(Flow::Next);
+        }
+        if let Some((Made::Next, _)) = h.object(h.get(base)) {
+            h.real(h.get(base))?;
+        }
         if !self.is_generic(h) {
+            if args == 0
+                && self.u.realm.result.is_some()
+                && let CallSeen::Native(native) = self.f.call(pc as usize)
+                && let Some(i) = self.u.realm.nexts.iter().position(|&n| n == Some(native as u64))
+            {
+                let v = self.next(h, base, native as u64, i == 1)?;
+                h.set(dest, v);
+                return Ok(Flow::Next);
+            }
             if let Some(d) = self.known_direct(pc, args) {
                 let native = Self::object(h, h.get(base));
                 let fs = h.state();
@@ -1088,24 +1192,58 @@ impl<'e, 'p> JsSource<'e, 'p> {
             }
             if let Some(tf) = self.known_target(pc) {
                 self.u.seen.borrow_mut().codes.push(tf.id());
-                if tf.plain()
-                    && !tf.class_constructor()
-                    && let Some(this) = self.receiver(h, tf, h.get(base + 1))
-                {
-                    let p = Self::checked_callee(h, h.get(base), tf.id());
-                    let given = (0..args).map(|i| h.get(base + 2 + i));
-                    let words: Vec<V> = [p, this].into_iter().chain(given).collect();
-                    if let Some(callee) = self.inlined(h, tf, args, false) {
-                        return Ok(Flow::Inline { callee, args: words, ret: dest });
-                    }
-                    if args <= NATIVE_ARGS {
-                        self.call_jit(h, tf.id(), &words, dest)?;
-                        return Ok(Flow::Next);
-                    }
+                let words = (base..base + 2 + args).map(|r| h.get(r)).collect();
+                if let Some(flow) = self.call_known(h, tf, words, dest)? {
+                    return Ok(flow);
                 }
             }
         }
         Self::call_helper(h, Helper::Call, base, args, dest)
+    }
+
+    /// Calls `tf`, which the first of `words` is taken for: goes into it, or to its machine code. `None` when neither can be.
+    fn call_known(&self, h: &mut At<'_, 'e, 'p>, tf: JitFunction<'e>, mut words: Vec<V>, dest: usize) -> R<Option<Flow<'e, 'p>>> {
+        let args = words.len() - 2;
+        let inner = if tf.plain() || tf.takes_rest() { self.inlined(h, tf, args, false) } else { None };
+        if !(tf.plain() || inner.is_some()) || tf.class_constructor() {
+            return Ok(None);
+        }
+        let Some(this) = self.receiver(h, tf, words[1]) else { return Ok(None) };
+        words[0] = Self::checked_callee(h, words[0], tf.id());
+        words[1] = this;
+        if let Some(callee) = inner {
+            return Ok(Some(Flow::Inline { callee, args: words, ret: dest }));
+        }
+        if args > NATIVE_ARGS {
+            return Ok(None);
+        }
+        self.call_jit(h, tf.id(), &words, dest)?;
+        Ok(Some(Flow::Next))
+    }
+
+    /// The element of an array that is not made.
+    fn element_of(h: &At<'_, 'e, 'p>, array: V, index: V) -> Option<V> {
+        let Some((Made::Array, elements)) = h.object(array) else { return None };
+        elements.get(usize::try_from(Self::const_int(h, index)?).ok()?).copied()
+    }
+
+    /// A call with an array spread behind the other arguments: of one that is not made, its elements are the arguments.
+    fn call_spread(&self, h: &mut At<'_, 'e, 'p>, base: usize, args: usize, dest: usize) -> R<Flow<'e, 'p>> {
+        if !self.is_generic(h)
+            && let Some((Made::Array, elements)) = h.object(h.get(base + 1 + args))
+            && let Some(tf) = self.known_target(h.pc())
+        {
+            let elements = elements.to_vec();
+            let fs = h.state();
+            let plain = Self::js(h, JsNode::Call(Helper::PlainArrays, vec![], Some(fs)), Rep::Bool);
+            Self::check(h, plain, true, fs, Reason::Shape);
+            self.u.seen.borrow_mut().codes.push(tf.id());
+            let words = (base..base + 1 + args).map(|r| h.get(r)).chain(elements).collect();
+            if let Some(flow) = self.call_known(h, tf, words, dest)? {
+                return Ok(flow);
+            }
+        }
+        Self::call_helper(h, Helper::CallSpread, base, args, dest)
     }
 
     /// Has the runtime call what is in the registers from `base` on.
@@ -1221,7 +1359,8 @@ impl<'e, 'p> JsSource<'e, 'p> {
         /// The size of a graph past which no more is built into it: compiling takes longer than in proportion to the size, and is done again after every
         /// wrong guess.
         const TOTAL: usize = 500;
-        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, within: None, entered: Cell::new(false) };
+        let rest = if tf.takes_rest() { args.saturating_sub(tf.params()) } else { 0 };
+        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, rest, within: None, entered: Cell::new(false) };
         let size: usize = h.graph().blocks().map(|(_, b)| b.insts().len()).sum();
         (size <= TOTAL && self.hint(h.pc()) & HINT_NO_INLINE == 0 && callee.about.ok && h.may_inline(&callee)).then_some(callee)
     }
@@ -1236,7 +1375,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             let prototype = tf.prototype().filter(|fb| fb.depth == 0 && fb.to.is_none() && fb.shape.is_some());
             if (tf.constructs() || tf.class_constructor())
                 && !tf.derived()
-                && tf.registers_only()
+                && (tf.registers_only() || tf.takes_rest())
                 && let Some(fb) = prototype
                 && let Some(inner) = self.inlined(h, tf, args, true)
             {
@@ -1244,7 +1383,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 self.check_shape(h, p, fb.shape);
                 let proto = Self::property(h, p, fb.slot, "prototype");
                 let proto = Self::object(h, proto);
-                let this = h.create(None, vec![proto]);
+                let this = h.create(Made::Shape(None), vec![proto]);
                 let given = (0..args).map(|i| h.get(base + 2 + i));
                 let words = [p, this].into_iter().chain(given).chain([p, this]).collect();
                 return Ok(Flow::Inline { callee: inner, args: words, ret: dest });
@@ -1490,6 +1629,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             },
             Bc::TypeOf => Self::helper(h, Helper::Unary(UnaryOp::Typeof), &[h.get(a)])?,
             Bc::InstanceOf => Self::helper(h, Helper::InstanceOf, &[h.get(a), h.get(b)])?,
+            Bc::GetKeyed if let Some(v) = Self::element_of(h, h.get(a), h.get(b)) => v,
             Bc::GetKeyed => Self::helper(h, Helper::GetKeyed(self.f.id(), pc, self.element(pc)), &[h.get(a), h.get(b)])?,
             Bc::SetKeyed | Bc::SetKeyedSloppy => {
                 Self::helper(h, Helper::SetKeyed(self.f.id(), pc, op == Bc::SetKeyed, self.element(pc)), &[h.get(a), h.get(b), h.get(d)])?;
@@ -1542,7 +1682,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             Bc::NewObject => self.object_literal(h, w.imm32() as usize)?,
             Bc::NewObjectEmpty => {
                 let proto = self.realm(h, Shared::OBJECT_PROTO);
-                h.create(None, vec![proto])
+                h.create(Made::Shape(None), vec![proto])
             }
             Bc::NewArray | Bc::NewRegExp => {
                 let what = if op == Bc::NewArray { Helper::ArrayLiteral(self.f.id(), w.imm32()) } else { Helper::RegExpLiteral(self.f.id(), w.b().into(), w.a().into()) };
@@ -1550,6 +1690,24 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 Self::js(h, JsNode::Call(what, vec![], Some(fs)), Rep::Word)
             }
             Bc::NewArrayEmpty => Self::quiet(h, Helper::EmptyArray, vec![]),
+            Bc::NewRestParameter if h.level() == 0 => Self::quiet(h, Helper::Rest, vec![]),
+            Bc::NewRestParameter if self.rest > ARGS_WORDS => return Err(Stop::Unsupported),
+            Bc::NewRestParameter => {
+                let values = self.given_rest().map(|r| h.get(r)).collect();
+                h.create(Made::Array, values)
+            }
+            Bc::GetIterator => self.iterator(h, h.get(a))?,
+            Bc::Throw | Bc::ReThrow => {
+                Self::helper(h, Helper::Throw(op == Bc::ReThrow), &[h.get(a)])?;
+                // It never comes here
+                let fs = h.state();
+                h.push(Op::Deopt(fs), Rep::None);
+                return Ok(Flow::End);
+            }
+            Bc::JumpIfReceiver => {
+                let flag = Self::is_object(h, h.get(a));
+                return Ok(branch(flag, true));
+            }
             Bc::DefineKeyed | Bc::DefineInLiteral | Bc::SetInArrayLiteral | Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed => {
                 Self::helper(h, Helper::DefineKeyed(matches!(op, Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed)), &[h.get(a), h.get(b), h.get(d)])?;
                 return Ok(Flow::Next);
@@ -1575,6 +1733,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             }
             Bc::Call => return self.call(h, b, a, d),
             Bc::Construct => return self.construct(h, b, a, d),
+            Bc::CallSpread => return self.call_spread(h, b, a, d),
             Bc::CallNamed => {
                 let callee = self.get_named(h, h.get(b + 1), d)?;
                 let callee = h.real(callee)?;
@@ -1616,7 +1775,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     const DISTINCT: bool = true;
 
     fn func(&self) -> Func {
-        Func { id: self.f.id(), argc: self.argc, construct: self.construct }
+        Func { id: self.f.id(), argc: self.argc, construct: self.construct, rest: self.rest }
     }
 
     fn instructions(&self) -> usize {
@@ -1624,12 +1783,15 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     }
 
     fn registers(&self) -> usize {
-        self.f.registers() + if self.construct { 2 } else { 0 }
+        self.f.registers() + if self.construct { 2 } else { 0 } + self.rest
     }
 
     fn step(&self, pc: u32) -> Step {
-        let mut step = About::step(self.f, pc);
+        let mut step = self.about.step(self.f, pc);
         step.reads.extend(self.constructed().into_iter().flat_map(|(target, this)| [target, this]));
+        if self.f.insn(pc as usize).op() == Some(Bc::NewRestParameter) {
+            step.reads.extend(self.given_rest());
+        }
         step
     }
 
@@ -1678,6 +1840,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
             h.set(r, v);
         }
         (n..).zip(&args[given..]).for_each(|(r, &v)| h.set(r, v));
+        self.given_rest().zip(&args[given - self.rest..]).for_each(|(r, &v)| h.set(r, v));
         Ok(())
     }
 
@@ -1726,7 +1889,14 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
         }
     }
 
-    fn make(&self, h: &mut At<'_, 'e, 'p>, shape: &Option<ShapeKey>, fields: &[V]) -> Result<V, String> {
+    fn make(&self, h: &mut At<'_, 'e, 'p>, made: &Made, fields: &[V]) -> Result<V, String> {
+        let shape = match made {
+            Made::Shape(shape) => shape,
+            Made::Array if fields.is_empty() => return Ok(Self::quiet(h, Helper::EmptyArray, vec![])),
+            Made::Array => return Ok(Self::quiet(h, Helper::Array, fields.to_vec())),
+            Made::Iterator => return Ok(Self::quiet(h, Helper::ArrayIterator, fields.to_vec())),
+            Made::Next => return Ok(Self::quiet(h, Helper::ArrayNext, vec![])),
+        };
         let (passed, more) = fields.split_at(fields.len().min(ARGS_WORDS));
         let o = Self::quiet(h, Helper::Alloc(*shape), passed.to_vec());
         for (slot, &v) in (passed.len() - 1..).zip(more) {

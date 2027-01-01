@@ -68,7 +68,8 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 
 ## Known issues in 0.8.0-stage.1
 
-- A function with a rest parameter (`...rest`), or one that uses `arguments`, is not compiled as a whole, and is much slower than one without.
+- A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.
+- What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.
 - A panic that leaves a callback of the host aborts the process when compiled code called it ([EMBEDDING.md](EMBEDDING.md), 5.9).
 - Once a second realm of an agent loads code, the JIT is off for that isolate.

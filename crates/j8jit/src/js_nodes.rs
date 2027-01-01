@@ -20,18 +20,33 @@ pub struct Js;
 impl Language for Js {
     type Node = JsNode;
     type Func = Func;
-    /// The shape; the first field is the prototype.
-    type Object = Option<ShapeKey>;
+    type Object = Made;
     type Assumption = Infallible;
 }
 
-/// A function as a frame has it. Behind its registers a frame has `new.target` and the constructed `this`.
+/// What an object is that is not made yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// An ordinary object of a shape: its prototype and its properties.
+    Shape(Option<ShapeKey>),
+    /// An array of these elements.
+    Array,
+    /// An iterator of the first, an array, at the index that is the second.
+    Iterator,
+    /// The `next` of such.
+    Next,
+}
+
+/// A function as a frame has it. Behind its registers a frame has `new.target` and the constructed `this`, and then the arguments behind the parameters, when
+/// it makes an array of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Func {
     pub id: FuncId,
     /// How many arguments it was called with; `None` when the frame of the interpreter knows.
     pub argc: Option<u32>,
     pub construct: bool,
+    /// How many arguments behind the parameters the frame has.
+    pub rest: usize,
 }
 
 /// However it was called.
@@ -103,6 +118,26 @@ pub enum Helper {
     ToNumeric,
     LooseEquals,
     InstanceOf,
+    /// An array of these values.
+    Array,
+    /// An array of the arguments behind the parameters that the frame of the interpreter has.
+    Rest,
+    /// As `Call`, with what the last argument gives one after the other in its place.
+    CallSpread,
+    Iterator,
+    /// The next value of a built-in iterator, of a string or else of an array; `UNINIT` when there is none.
+    Next(bool),
+    /// Whether going through an array gives its elements, as no script has changed that.
+    PlainArrays,
+    /// The same of a value, which is an array.
+    PlainArray,
+    /// The element of an array at an index, `UNINIT` past the end.
+    Step,
+    /// Makes a `Made::Iterator`, and a `Made::Next`.
+    ArrayIterator,
+    ArrayNext,
+    /// Throws the value, again or for the first time.
+    Throw(bool),
 }
 
 impl Helper {
@@ -110,16 +145,28 @@ impl Helper {
     pub fn is_quiet(self) -> bool {
         matches!(
             self,
-            Self::ModF | Self::ToBoolean | Self::StrictEquals | Self::Alloc(_) | Self::CreateClosure(..) | Self::CreateContext(..) | Self::ObjectLiteral(..) | Self::Constant(..) | Self::EmptyArray
+            Self::ModF
+                | Self::ToBoolean
+                | Self::StrictEquals
+                | Self::Alloc(_)
+                | Self::CreateClosure(..)
+                | Self::CreateContext(..)
+                | Self::ObjectLiteral(..)
+                | Self::Constant(..)
+                | Self::EmptyArray
+                | Self::Array
+                | Self::Rest
+                | Self::ArrayIterator
+                | Self::ArrayNext
         )
     }
 
     pub fn rep(self) -> Rep {
         match self {
             Self::ModF | Self::Direct(_, FastOut::Number) | Self::InlinePush(_) => Rep::F64,
-            Self::ToBoolean | Self::Compare(_) | Self::StrictEquals | Self::LooseEquals | Self::InstanceOf | Self::Direct(_, FastOut::Bool) => Rep::Bool,
+            Self::ToBoolean | Self::Compare(_) | Self::StrictEquals | Self::LooseEquals | Self::InstanceOf | Self::PlainArrays | Self::PlainArray | Self::Direct(_, FastOut::Bool) => Rep::Bool,
             Self::Alloc(_) => Rep::I64,
-            Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) => Rep::None,
+            Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) | Self::Throw(_) => Rep::None,
             _ => Rep::Word,
         }
     }
@@ -813,7 +860,7 @@ impl Expansion {
     fn helper(&mut self, c: Cursor, h: Helper, args: &[V], fs: Option<Fs>) -> Option<V> {
         match (h, args, fs) {
             (Helper::ModF, &[x, y], _) => Some(self.remainder(c, x, y)),
-            (Helper::GetKeyed(.., Element::Unknown | Element::Seen), &[o, k], Some(fs)) => c.attempt(
+            (Helper::GetKeyed(.., Element::Unknown | Element::Seen) | Helper::Step, &[o, k], Some(fs)) => c.attempt(
                 Rep::Word,
                 |c, miss| {
                     let cell = Ops::element(c, o, k, miss);

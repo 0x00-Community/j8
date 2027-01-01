@@ -208,7 +208,8 @@ pub struct Context<'scope> {
     /// The time zones the builtins have read.
     pub zones: Cow<'scope, crate::Static<Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
-    pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 2]>,
+    /// `next` of the iterators of arrays and of strings, and `values` of arrays.
+    pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 3]>,
     /// The constructors of `Intl`: the first slot of each is its prototype.
     pub services: Cow<'scope, Vec<JsObject<'scope>>>,
     /// What the interfaces of `WebAssembly` share in this realm, once they are installed.
@@ -456,7 +457,7 @@ impl<'scope> Context<'scope> {
             regexp_last: RegExpLast::default(),
             zones: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
-            builtin_nexts: Cow::new(mc, [None, None]),
+            builtin_nexts: Cow::new(mc, [None; 3]),
             services: Cow::new(mc, Vec::new()),
             web_assembly: Cow::new(mc, None),
             host: Cow::new(mc, None),
