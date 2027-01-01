@@ -18,4 +18,5 @@ mod sysv;
 mod wasm;
 mod wasm_source;
 
+pub use background::Machine;
 pub use js::Jit;
