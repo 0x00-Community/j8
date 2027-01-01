@@ -138,3 +138,19 @@ fn jobs_a_native_drains_safely_keep_their_values_through_collections() {
         }
     }
 }
+
+/// The queue a job came from does not lead from it to those that came after: they are garbage once they ran, also when the job is old by then.
+#[test]
+fn jobs_that_ran_are_garbage() {
+    const THRESHOLD: usize = 4 << 20;
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let rt = spawn(set, false, CreateParams { collect_threshold: NonZeroUsize::new(THRESHOLD), ..CreateParams::default() });
+        eval(&rt, "(async () => { for (let i = 0; i < 60000; i++) await { at: [i, i + 1, i + 2, i + 3] } })()").expect("runs");
+        rt.run().expect("idle");
+        let stats = rt.enter(|a| a.mc.gc_scope().stats());
+        assert!(stats.young_collections > 5, "{stats:?}");
+        // What the last collection kept, in place or moved
+        assert!(stats.live + stats.evacuated_bytes < THRESHOLD / 10, "{stats:?}");
+    });
+}
