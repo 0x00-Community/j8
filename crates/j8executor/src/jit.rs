@@ -157,6 +157,7 @@ impl<'e> Function<'e> {
     /// Loads the name constant `k` of `obj` as the instruction `pc` does, through its cache.
     pub fn get_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize) -> Result<Value<'scope>, Error> {
         match self.property_ic(pc) {
+            Some(ic) if let Some(getter) = obj.as_object().and_then(|o| ic.getter(o)) => a.call(getter.into(), obj, &[]),
             Some(ic) => Executor::get_named(a, ic, obj, self.name(k)),
             None => a.get_named(obj, self.name(k)),
         }
@@ -165,6 +166,7 @@ impl<'e> Function<'e> {
     /// Assigns the name constant `k` of `obj` as the instruction `pc` does, through its cache.
     pub fn set_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize, v: Value<'scope>, strict: bool) -> Result<(), Error> {
         match self.property_ic(pc) {
+            Some(ic) if let Some(setter) = obj.as_object().and_then(|o| ic.setter(o)) => a.call(setter.into(), obj, &[v]).map(drop),
             Some(ic) => Executor::set_named(a, ic, obj, self.name(k), v, strict),
             None => a.put_named(obj, self.name(k), v, strict),
         }
@@ -286,10 +288,10 @@ impl<'e> Function<'e> {
         !(l.generator || l.asynchronous || l.body().extension)
     }
 
-    /// The instruction at `pc` when it is a call, whose result [`DeoptFrame::returned`] can take.
+    /// The instruction at `pc` when it is a call or may call an accessor, whose result [`DeoptFrame::returned`] can take.
     pub fn call_at(self, pc: usize) -> Option<Op> {
         let w = *self.0.body().code.insns.get(pc)?;
-        DeoptFrame::result(w).and(w.op())
+        Called::by(w).and(w.op())
     }
 
     /// Where what the instruction `pc` throws is caught, and the register that has it there.
@@ -352,19 +354,43 @@ impl<'scope> DeoptFrame<'scope> {
         self.regs.iter_mut().chain(self.construct.iter_mut().flat_map(|(target, this)| [target, this])).chain(&mut self.rest)
     }
 
-    /// The register that what the call `w` gives goes to; `None` for another instruction.
-    fn result(w: Insn) -> Option<usize> {
-        match w.op()? {
-            Op::Call | Op::CallSpread | Op::Construct => Some(w.d().into()),
-            Op::CallNamed | Op::CallGlobal => Some(w.b().into()),
-            _ => None,
-        }
-    }
-
     /// The call it is at gave `v`: it goes on behind that.
     pub fn returned(&mut self, f: Function<'_>, v: Value<'scope>) {
-        self.regs[Self::result(f.insn(self.pc)).expect("only a call waits")] = v;
+        if let Some(r) = Called::by(f.insn(self.pc)).expect("only a call waits").ret.and_then(|r| self.regs.get_mut(r)) {
+            *r = v;
+        }
         self.pc += 1;
+    }
+}
+
+/// What an instruction that calls does with the registers of its frame.
+struct Called {
+    /// Where the window of what is called starts; `None`: behind the registers, for an accessor.
+    window: Option<usize>,
+    /// Where the result goes; `None`: nowhere, for a setter.
+    ret: Option<usize>,
+}
+
+impl Called {
+    /// `None` for an instruction that calls nothing.
+    fn by(w: Insn) -> Option<Self> {
+        let (d, b) = (usize::from(w.d()), usize::from(w.b()));
+        let (window, ret) = match w.op()? {
+            Op::Call | Op::CallSpread | Op::Construct => (Some(b), Some(d)),
+            Op::CallNamed | Op::CallGlobal => (Some(b), Some(b)),
+            Op::GetNamed => (None, Some(d)),
+            Op::SetNamed | Op::SetNamedSloppy => (None, None),
+            _ => return None,
+        };
+        Some(Self { window, ret })
+    }
+
+    /// Where the window of what the instruction `pc` of the frame `f` calls starts and its result goes, among all registers.
+    fn places(f: &Frame, pc: usize) -> (usize, usize) {
+        // SAFETY: a waiting frame's code is alive
+        let w = unsafe { f.loaded.get() }.body().code.insns[pc];
+        let Self { window, ret } = Self::by(w).expect("only a call has frames on top");
+        (window.map_or(f.top, |w| f.base + w), ret.map_or(NO_RESULT, |r| f.base + r))
     }
 }
 
@@ -576,13 +602,8 @@ impl Executor<'_> {
     /// Puts `frames` on top of `st`, whose running frame made the call.
     fn put_on<'scope>(st: &mut State<'scope>, regs: &[Value<'scope>], sides: &[Value<'scope>], frames: &[Frame]) {
         let f = *st.f();
-        let call = unsafe { f.loaded.get() }.body().code.insns[f.pc];
-        let (base, ret) = match call.op() {
-            Some(Op::Call | Op::CallSpread) => (call.b(), call.d()),
-            Some(Op::CallNamed | Op::CallGlobal) => (call.b(), call.b()),
-            op => unreachable!("{op:?} hands nothing over"),
-        };
-        let (base, side) = (f.base + usize::from(base), st.side.len());
+        let (base, first) = Called::places(&f, f.pc);
+        let side = st.side.len();
         let top = st.f_mut();
         (top.insn, top.pc) = (f.pc, f.pc + 1);
         st.regs.resize(base, Value::Undefined);
@@ -591,7 +612,11 @@ impl Executor<'_> {
         st.frames.extend(frames.iter().enumerate().map(|(i, &c)| Frame {
             base: c.base + base,
             top: c.top + base,
-            ret: if i == 0 { f.base + usize::from(ret) } else { c.ret + base },
+            ret: match (i, c.ret) {
+                (0, _) => first,
+                (_, NO_RESULT) => NO_RESULT,
+                (_, ret) => ret + base,
+            },
             side: c.side + side,
             ..c
         }));
@@ -603,12 +628,8 @@ impl Executor<'_> {
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
         st.f_mut().insn = st.f().pc - 1;
         let caller = *st.f();
-        let call = unsafe { caller.loaded.get() }.body().code.insns[caller.pc - 1];
-        let (base, ret) = match call.op() {
-            Some(Op::Call | Op::CallSpread | Op::Construct) => (usize::from(call.b()), usize::from(call.d())),
-            _ => (usize::from(call.b()), usize::from(call.b())),
-        };
-        self.push_frame(a, st, caller.base + base, caller.base + ret, d);
+        let (base, ret) = Called::places(&caller, caller.pc - 1);
+        self.push_frame(a, st, base, ret, d);
     }
 
     /// Pushes a frame of `d.func` with its window at `base` (`r0` need not hold the closure any more: the function

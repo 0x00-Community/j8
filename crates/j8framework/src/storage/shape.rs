@@ -432,6 +432,11 @@ impl<'a, 'scope> Props<'a, 'scope> {
     }
 
     #[inline]
+    pub fn read_accessor(self, i: usize) -> Option<crate::Accessor<'scope>> {
+        self.cell(i)?.get().as_accessor().map(|a| *a.get())
+    }
+
+    #[inline]
     pub fn write_data(self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
         let Some(c) = self.cell(i) else { return false };
         if c.get().as_accessor().is_some() {

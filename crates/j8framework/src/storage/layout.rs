@@ -1,4 +1,4 @@
-use crate::values::{TypedView, Window};
+use crate::values::{Accessor, TypedView, Window};
 use crate::{Cells, Closure, Env, Object, ValueArray, ValueCell};
 
 pub struct Layout;
@@ -37,9 +37,14 @@ impl Layout {
     pub const FAST_CLOSURE: usize = 8;
     pub const FAST_NATIVE_TAG: u8 = Object::FAST_NATIVE_TAG;
     pub const FAST_NATIVE_FN: usize = Object::FAST_NATIVE_FN;
+    pub const ACCESSOR_GET: usize = core::mem::offset_of!(Accessor<'static>, get);
+    pub const ACCESSOR_SET: usize = core::mem::offset_of!(Accessor<'static>, set);
     pub const FAST_TYPED_TAG: u8 = Object::FAST_TYPED_TAG;
     /// Of a typed array: the kind of its elements, the window of its buffer, where it starts there in bytes and how many elements it has.
     pub const TYPED_KIND: usize = 8 + TypedView::KIND;
+    /// Its elements are two to the power of this bytes, and whether it is as long as its buffer.
+    pub const TYPED_SHIFT: usize = 8 + TypedView::SHIFT;
+    pub const TYPED_TRACKS: usize = 8 + TypedView::TRACKS;
     pub const TYPED_WINDOW: usize = 8 + TypedView::WINDOW;
     pub const TYPED_OFFSET: usize = 8 + TypedView::OFFSET;
     pub const TYPED_LENGTH: usize = 8 + TypedView::LENGTH;

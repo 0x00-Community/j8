@@ -446,7 +446,7 @@ struct Frame {
     insn: usize,
     base: usize,
     top: usize,
-    /// The caller's register the result goes to, `NO_RESULT` for the bottom frame.
+    /// The caller's register the result goes to, `NO_RESULT` for the bottom frame and for a setter.
     ret: usize,
     /// The frame's header in `State::side`: new.target (the generator object when resumed), the constructed `this`
     /// (the hole when not constructing), then the arguments when the function keeps them.
@@ -625,10 +625,18 @@ impl<'scope> State<'scope> {
         Some(done)
     }
 
+    /// What a call came to goes to `ret`, and for a setter, whose result nobody asks for, nowhere.
+    #[inline]
+    fn put(&mut self, ret: usize, v: Value<'scope>) {
+        if let Some(r) = self.regs.get_mut(ret) {
+            *r = v;
+        }
+    }
+
     fn returned(&mut self, v: Value<'scope>) -> Flow<'scope> {
         match self.pop_frame() {
             Some(done) => {
-                self.regs[done.ret] = v;
+                self.put(done.ret, v);
                 Flow::Switched
             }
             None => Flow::Done(Outcome::Return(v)),
@@ -2218,7 +2226,7 @@ impl Executor<'_> {
     fn native_from<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, n: j8framework::Native, this: Value<'scope>, args: Args<'_, 'scope>, ret: usize) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
         let v = self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(&st.regs)))?;
-        st.regs[ret] = v;
+        st.put(ret, v);
         Ok(Flow::Next)
     }
 
@@ -2243,7 +2251,7 @@ impl Executor<'_> {
                 Ok(Flow::Switched)
             }
             Callee::Done(v) => {
-                st.regs[ret] = v;
+                st.put(ret, v);
                 Ok(Flow::Next)
             }
         }

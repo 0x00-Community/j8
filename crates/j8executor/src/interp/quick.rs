@@ -254,7 +254,7 @@ unsafe fn returned<'e, 'scope>(exe: &Executor<'_>, a: &Scope<'scope, '_>, st: &m
     }
     let v = unsafe { *at.regs.add(usize::from((*at.pc).insn.a())) };
     let done = st.pop_frame()?;
-    st.regs[done.ret] = v;
+    st.put(done.ret, v);
     Some(At { loaded, prepared, pc: prepared.step(next), regs: st.window() })
 }
 
