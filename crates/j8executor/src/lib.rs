@@ -1824,6 +1824,7 @@ impl Executor<'_> {
         let _raw = (budget.is_none() && !self.safe_next.take()).then(|| self.raw_frame(a.stop));
         let running = Running { state: NonNull::from(&*st).cast(), realm: a.context.handle(), number: a.realm(), outer: self.active.0.get() };
         self.active.0.set(Some(NonNull::from(&running)));
+        self.debug_entered();
         let mut b = Budget { lent, ..Budget::new(a.stop, *budget) };
         // What the code around a nested execution owes is for that code to pay: each callback of a sort would count it again
         let around = if budget.is_none() { self.owed.take() } else { 0 };
