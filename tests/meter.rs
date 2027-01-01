@@ -249,6 +249,23 @@ fn every_way_to_run_uses_the_same_units_and_a_callback_is_paid_for_once() {
     }
 }
 
+/// The message of an error quotes the expression that failed, for which the code of the function is read again.
+#[test]
+fn reading_code_again_for_a_message_is_paid_for() {
+    let used = |comment: usize| {
+        with_loop(Way::Interpreted, |rt| {
+            rt.set_meter(Some(Box::new(Host { asked: Asked::default(), say: |_: &Usage| Verdict::Terminate })));
+            rt.purse().add(1000);
+            let calls = "try { x(); } catch { n++; }".repeat(100);
+            let n = eval(rt, &format!("(() => {{ /*{}*/ let n = 0, x; for (let k = 0; k < 10; k++) {{ {calls} }} return n; }})()", "-".repeat(comment)));
+            assert_eq!(n.expect("enough units"), 1000.0);
+            1000 - rt.purse().left()
+        })
+    };
+    let (short, long) = (used(0), used(50_000));
+    assert!(long > short + 10, "{short} and {long}");
+}
+
 /// Machine code that goes from one function straight into another charges for both, and the callee's own loop too.
 #[test]
 fn functions_called_in_turn_use_the_same_units_however_they_run() {

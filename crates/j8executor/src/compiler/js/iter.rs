@@ -12,9 +12,11 @@ use crate::compiler::emit::{Label, Reg};
 use crate::compiler::scope::{Decls, Disposes};
 
 impl<'a> Compiler<'a, '_> {
-    /// The iterator record of `value[Symbol.iterator]()`.
-    pub(super) fn iterate(&mut self, value: Reg) -> Reg {
+    /// The iterator record of `value[Symbol.iterator]()`; `at` is the position of the expression that is iterated, or of the
+    /// pattern that iterates.
+    pub(super) fn iterate(&mut self, value: Reg, at: u32) -> Reg {
         let rec = self.temps(3);
+        self.at(at);
         self.op(Op::GetIterator, rec, value, Reg(0));
         self.get_named(rec.offset(1), rec, "next");
         self.boolean(rec.offset(2), false);
@@ -164,7 +166,7 @@ impl<'a> Compiler<'a, '_> {
         let label = self.take_label();
         let src = self.temp();
         self.for_right(&f.left, &f.right, src)?;
-        let iter = self.iterate(src);
+        let iter = self.iterate(src, f.right.span().start);
         self.frame().controls.push(Control::Iterator(iter));
         let v = self.temp();
         let header = self.e().loop_header();
@@ -194,7 +196,7 @@ impl<'a> Compiler<'a, '_> {
         let label = self.take_label();
         let src = self.temp();
         self.for_right(&f.left, &f.right, src)?;
-        let rec = self.async_iterate(src);
+        let rec = self.async_iterate(src, f.right.span().start);
         let done = rec.offset(2);
         let next_result = self.temp();
         self.boolean(done, false);
@@ -239,7 +241,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The record of `src[Symbol.asyncIterator]()`, or of an async-from-sync wrapper of its sync iterator.
-    pub(super) fn async_iterate(&mut self, src: Reg) -> Reg {
+    pub(super) fn async_iterate(&mut self, src: Reg, at: u32) -> Reg {
         let rec = self.temps(3);
         let method = rec.offset(1);
         let mut sync = Label::default();
@@ -252,6 +254,7 @@ impl<'a> Compiler<'a, '_> {
         self.branch_if(Op::JumpIfReceiver, rec, &mut got);
         self.runtime0(Runtime::ThrowSymbolAsyncIteratorInvalid);
         self.bind(&mut sync);
+        self.at(at);
         self.op(Op::GetIterator, rec, src, Reg(0));
         self.runtime_with(Runtime::InlineCreateAsyncFromSyncIterator, &[rec], rec);
         self.bind(&mut got);

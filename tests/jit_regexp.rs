@@ -127,7 +127,7 @@ const CASES: &[Case] = &[
     Case {
         what: "lastIndex that is not a number or not writable stays off the fast path",
         text: "function f() { const r = /a/g; let n = 0; let t = false; let order = ''; for (let i = 0; i < 80; i++) { const arg = { toString() { order = 's'; return 'aba'; } }; r.lastIndex = { valueOf() { order += ',li'; n++; return 1; } }; t = r.test(arg); } const frozen = /a/g; Object.freeze(frozen); let msg = ''; for (let i = 0; i < 40; i++) { try { frozen.test('a'); msg = 'no'; } catch (e) { msg = e.name + ':' + e.message; } } let rep = ''; try { rep = 'a'.replace(frozen, 'b'); } catch (e) { rep = e.name + ':' + e.message; } const plain = /a/; Object.freeze(plain); return [t, n, order, r.lastIndex, msg, rep, plain.test('a')].join('|'); } f()",
-        want: "true|80|s,li|3|TypeError:Cannot assign to read only property 'lastIndex'|TypeError:Cannot assign to read only property 'lastIndex'|true",
+        want: "true|80|s,li|3|TypeError:Cannot assign to read only property 'lastIndex' of object '[object RegExp]'|TypeError:Cannot assign to read only property 'lastIndex' of object '[object RegExp]'|true",
     },
     Case {
         what: "an own exec and a replaced exec are not the fast path",

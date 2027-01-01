@@ -37,8 +37,8 @@ impl<'a> Compiler<'a, '_> {
             }
             BindingPattern::ObjectPattern(o) => {
                 let n = u16::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
-                if o.properties.is_empty() {
-                    self.require_object(value);
+                if o.properties.first().is_none_or(|p| p.key.is_computed()) {
+                    self.require_object(value, o.span.start);
                 }
                 // With a rest element: the source and the keys taken, for CopyDataPropertiesWithExcludedProperties.
                 let list = o.rest.as_ref().map(|_| {
@@ -49,10 +49,18 @@ impl<'a> Compiler<'a, '_> {
                 for (i, b) in (0u16..).zip(&o.properties) {
                     let t = self.temp();
                     match (self.static_name(&b.key), list) {
-                        (Some(name), None) => self.get_named(t, value, name),
+                        (Some(name), None) => {
+                            if i == 0 {
+                                self.e().at_pattern(b.key.span().start);
+                            }
+                            self.get_named(t, value, name);
+                        }
                         (_, l) => {
                             let k = l.map_or_else(|| self.temp(), |l| l.offset(i + 1));
                             self.property_key_into(&b.key, k)?;
+                            if i == 0 {
+                                self.e().at_pattern(b.key.span().start);
+                            }
                             self.op(Op::GetKeyed, t, value, k);
                         }
                     }
@@ -66,7 +74,7 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                let iter = self.iterate(value);
+                let iter = self.iterate(value, a.span.start);
                 self.close_iterator_on_abrupt(iter, |c| {
                     let t = c.temp();
                     for e in &a.elements {
@@ -105,12 +113,14 @@ impl<'a> Compiler<'a, '_> {
         Ok(t)
     }
 
-    /// `{} = value` throws for `undefined` and `null`.
-    pub(super) fn require_object(&mut self, value: Reg) {
+    /// `{} = value` throws for `undefined` and `null`; `pattern` is where the pattern is.
+    pub(super) fn require_object(&mut self, value: Reg, pattern: u32) {
         let mut ok = Label::default();
         self.branch_if(Op::JumpIfNotNullish, value, &mut ok);
         let t = self.temp();
-        self.runtime_with(Runtime::ThrowPatternAssignmentNonCoercible, &[value], t);
+        self.mov(t, value);
+        self.e().at_pattern(pattern);
+        self.runtime(Runtime::ThrowPatternAssignmentNonCoercible, t, 1);
         self.release(t);
         self.bind(&mut ok);
     }
@@ -189,21 +199,25 @@ impl<'a> Compiler<'a, '_> {
             Target::Keyed { obj, key } => self.set_keyed(v, obj, key),
             Target::Private { obj, name } => self.private_set(obj, name, v),
             Target::SuperNamed { receiver, name } => {
-                let args = self.temps(4);
+                let args = self.temps(5);
                 self.mov(args, receiver);
                 self.load_home(args.offset(1));
                 self.string(args.offset(2), name);
                 self.mov(args.offset(3), v);
-                self.runtime(Runtime::StoreToSuper, args, 4);
+                let strict = self.strict_here();
+                self.boolean(args.offset(4), strict);
+                self.runtime(Runtime::StoreToSuper, args, 5);
                 self.release(args);
             }
             Target::SuperKeyed { receiver, key } => {
-                let args = self.temps(4);
+                let args = self.temps(5);
                 self.mov(args, receiver);
                 self.load_home(args.offset(1));
                 self.mov(args.offset(2), key);
                 self.mov(args.offset(3), v);
-                self.runtime(Runtime::StoreKeyedToSuper, args, 4);
+                let strict = self.strict_here();
+                self.boolean(args.offset(4), strict);
+                self.runtime(Runtime::StoreKeyedToSuper, args, 5);
                 self.release(args);
             }
         }
@@ -222,8 +236,9 @@ impl<'a> Compiler<'a, '_> {
         match t {
             AssignmentTarget::ArrayAssignmentTarget(a) => self.assign_array(a, value)?,
             AssignmentTarget::ObjectAssignmentTarget(o) => {
-                if o.properties.is_empty() {
-                    self.require_object(value);
+                let computed = |p: &AssignmentTargetProperty<'_>| matches!(p, AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) if p.name.is_computed());
+                if o.properties.first().is_none_or(computed) {
+                    self.require_object(value, o.span.start);
                 }
                 let n = u16::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
                 let list = o.rest.as_ref().map(|_| {
@@ -239,6 +254,9 @@ impl<'a> Compiler<'a, '_> {
                                 self.string(l.offset(i + 1), name);
                             }
                             let v = self.temp();
+                            if i == 0 {
+                                self.e().at_pattern(id.binding.span.start);
+                            }
                             self.get_named(v, value, name);
                             let v2 = match &id.init {
                                 Some(d) => self.with_default(v, d, Some(name))?,
@@ -251,6 +269,9 @@ impl<'a> Compiler<'a, '_> {
                             let k = list.map_or_else(|| self.temp(), |l| l.offset(i + 1));
                             self.property_key_into(&pp.name, k)?;
                             let v = self.temp();
+                            if i == 0 {
+                                self.e().at_pattern(pp.name.span().start);
+                            }
                             self.op(Op::GetKeyed, v, value, k);
                             self.assign_maybe_default(&pp.binding, v)?;
                             if list.is_none() {
@@ -278,7 +299,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn assign_array(&mut self, a: &'a ArrayAssignmentTarget<'a>, value: Reg) -> Result<(), Error> {
-        let iter = self.iterate(value);
+        let iter = self.iterate(value, a.span.start);
         self.close_iterator_on_abrupt(iter, |c| {
             for e in &a.elements {
                 let Some(e) = e.as_assignment_target_maybe_default() else {

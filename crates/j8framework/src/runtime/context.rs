@@ -168,6 +168,8 @@ pub struct Context<'scope> {
     pub regexp_proto: JsObject<'scope>,
     pub regexp_ctor: JsObject<'scope>,
     pub eval: JsObject<'scope>,
+    /// `%ThrowTypeError%`: what reads and writes `caller` and `arguments` of a function and `callee` of strict arguments.
+    pub throw_type_error: JsObject<'scope>,
     pub bigint_proto: JsObject<'scope>,
     pub map_proto: JsObject<'scope>,
     pub set_proto: JsObject<'scope>,
@@ -202,6 +204,7 @@ pub struct Context<'scope> {
     pub regexp_literals: [Slot<'scope, RegExpLiteralEntry<'scope>>; RegExpCompiled::BUCKETS],
     pub regexp_pristine: Cow<'scope, Option<RegExpPristine<'scope>>>,
     pub regexp_literal: Cow<'scope, crate::Static<Option<RegExpLiteral>>>,
+    pub regexp_last: RegExpLast<'scope>,
     /// The time zones the builtins have read.
     pub zones: Cow<'scope, crate::Static<Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>>,
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
@@ -343,6 +346,34 @@ impl RegExpCompiled<'_> {
     }
 }
 
+/// The last match of this realm's regular expressions, which `RegExp.$1`, `RegExp.lastMatch` and the like tell. Only what is needed
+/// to find it again is kept, so that a match costs next to nothing more: hardly any script asks.
+#[derive(Default, Collect)]
+#[collect(no_drop)]
+pub struct RegExpLast<'scope> {
+    pub compiled: Slot<'scope, crate::Static<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>,
+    pub subject: Slot<'scope, crate::JsStr<'scope>>,
+    /// What a script set `RegExp.input` to, in force while [`RegExpLast::INPUT`] is on.
+    pub input: Slot<'scope, crate::JsStr<'scope>>,
+    /// Where to look for the match from, with the two flags.
+    pub at: AtomicU64,
+}
+
+impl<'scope> RegExpLast<'scope> {
+    /// The match is the last of all those from the place on, not the first.
+    pub const FINAL: u64 = 1 << 63;
+    pub const INPUT: u64 = 1 << 62;
+
+    #[inline]
+    pub fn record(&self, mc: &Mutation<'scope>, compiled: ScopeLocal<'scope, crate::Static<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>>, subject: JsString<'scope>, at: u64) {
+        if !self.compiled.get().is_some_and(|c| ScopeLocal::ptr_eq(c, compiled)) {
+            self.compiled.set(mc.gc_scope(), Some(compiled));
+        }
+        self.subject.set(mc.gc_scope(), Some(subject));
+        self.at.store(at, Ordering::Relaxed);
+    }
+}
+
 impl fmt::Debug for Context<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Context")
@@ -399,8 +430,9 @@ impl<'scope> Context<'scope> {
             promise_ctor: placeholder(function_proto),
             error_ctor: placeholder(function_proto),
             regexp_proto: derived(object_proto),
-            regexp_ctor: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_regexp).of_realm(realm)), ..ObjectData::default() }.alloc(mc),
+            regexp_ctor: placeholder(function_proto),
             eval: ObjectData { kind: ObjectKind::Native(Native::function(Self::no_eval).of_realm(realm)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
+            throw_type_error: ObjectData { kind: ObjectKind::Native(Native::function(Self::restricted).of_realm(realm)), proto: Some(function_proto), ..ObjectData::default() }.alloc(mc),
             bigint_proto: derived(object_proto),
             map_proto: derived(object_proto),
             set_proto: derived(object_proto),
@@ -419,6 +451,7 @@ impl<'scope> Context<'scope> {
             regexp_literals: core::array::from_fn(|_| Slot::default()),
             regexp_pristine: Cow::new(mc, None),
             regexp_literal: Cow::new(mc, crate::Static(None)),
+            regexp_last: RegExpLast::default(),
             zones: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             builtin_nexts: Cow::new(mc, [None, None]),
@@ -452,6 +485,15 @@ impl<'scope> Context<'scope> {
 
     fn no_regexp<'g>(a: &mut crate::Scope<'g, '_>, _: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
         Err(a.throw(ErrorKind::Syntax, "regular expressions are not available in this realm"))
+    }
+
+    /// A function that is not strict has neither a `caller` nor `arguments`, as in an engine without this extension; for
+    /// all else this throws.
+    fn restricted<'g>(a: &mut crate::Scope<'g, '_>, this: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
+        if a.is_sloppy_function(this) {
+            return Ok(Value::Undefined);
+        }
+        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn no_eval<'g>(a: &mut crate::Scope<'g, '_>, _: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {

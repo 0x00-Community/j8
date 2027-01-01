@@ -400,7 +400,7 @@ impl Buffers {
         let offset = a.to_index(args.at(1))?;
         let (Some(len), max) = Self::info(buffer) else { return Err(a.throw(ErrorKind::Type, "Cannot construct a DataView on a detached ArrayBuffer")) };
         if offset > len {
-            return Err(a.throw(ErrorKind::Range, "Start offset is outside the bounds of the buffer"));
+            return Err(a.throw(ErrorKind::Range, &alloc::format!("Start offset {offset} is outside the bounds of the buffer")));
         }
         let length = match args.at(2).kind() {
             ValueKind::Undefined if max.is_some() => None,

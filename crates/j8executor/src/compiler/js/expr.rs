@@ -818,7 +818,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 Element::Spread(e) => {
                     self.expr(e, v)?;
-                    let iter = self.iterate(v);
+                    let iter = self.iterate(v, e.span().start);
                     let header = self.e().loop_header();
                     let mut done = Label::default();
                     self.iterator_next(iter, v);
