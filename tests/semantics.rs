@@ -539,6 +539,16 @@ fn typed_arrays_observe_failures_and_resize_at_the_right_time() {
 
 /// `Iterator.concat`, `zip`, `zipKeyed`, `join` and `includes`; expected as Chrome 159 gives it.
 #[test]
+fn errors_are_placed_as_in_v8() {
+    as_in_v8(include_str!("positions.js"), include_str!("positions.expected"));
+}
+
+#[test]
+fn private_names_as_in_v8() {
+    as_in_v8(include_str!("private_names.js"), include_str!("private_names.expected"));
+}
+
+#[test]
 fn iterators_over_several_as_in_v8() {
     as_in_v8(include_str!("iterators.js"), include_str!("iterators.expected"));
 }

@@ -889,6 +889,8 @@ pub struct Executor<'p> {
     safe_next: Cell<bool>,
     collectible: Cell<bool>,
     resolving: Cell<bool>,
+    /// Whether an error is made for a call that cannot read what it calls.
+    reading: Cell<bool>,
     kept_words: words::Kept,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
@@ -1489,6 +1491,20 @@ impl Executor<'_> {
         Some((env, i, Mutability::from(n)))
     }
 
+    /// An error of the call that runs, made by `f`, which cannot read what it calls: it is placed where that is read.
+    #[cold]
+    fn unread<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.reading.set(true);
+        let made = f();
+        self.reading.set(false);
+        made
+    }
+
+    /// `obj.name` of a call.
+    fn called_named<'scope>(&self, a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
+        if obj.is_nullish() { self.unread(|| a.get_named(obj, name)) } else { Self::get_named(a, ic, obj, name) }
+    }
+
     #[cold]
     fn uninitialized(a: &Scope<'_, '_>, name: &str) -> Error {
         a.throw(ErrorKind::Reference, &alloc::format!("Cannot access '{name}' before initialization"))
@@ -1505,7 +1521,7 @@ impl Executor<'_> {
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
             let v = e.load(i);
             if matches!(v.kind(), ValueKind::Uninit) {
-                return Err(Self::uninitialized(a, name));
+                return Err(self.unread(|| Self::uninitialized(a, name)));
             }
             cache.fill(a.mc, scope, global, name, Some((i, mutability == Mutability::Mutable)));
             return Ok(v);
@@ -1518,7 +1534,7 @@ impl Executor<'_> {
             if inside_typeof {
                 return Ok(Value::Undefined);
             }
-            return Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined")));
+            return Err(self.unread(|| a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))));
         }
         let v = a.get_named(g, name)?;
         cache.fill(a.mc, scope, global, name, None);
@@ -2596,9 +2612,14 @@ impl Executor<'_> {
                 let Some(Constant::Class(b)) = loaded.body().code.constants.get(k) else { unreachable!("a class boilerplate") };
                 Self::define_class(a, b, args)
             }
-            Runtime::CreatePrivateNameSymbol | Runtime::CreatePrivateBrandSymbol => {
+            Runtime::CreatePrivateNameSymbol => {
                 let desc = text(a, arg(0))?;
                 Ok(Value::Symbol(a.private_name(&desc)))
+            }
+            Runtime::CreatePrivateBrandSymbol => {
+                let class = text(a, arg(0))?;
+                let of_instances = a.to_boolean(arg(1));
+                Ok(Value::Symbol(a.private_brand(&class, of_instances)))
             }
             Runtime::CreatePrivateAccessors => Ok(ObjectData { kind: ObjectKind::AccessorPair { get: arg(0).as_object(), set: arg(1).as_object() }, ..ObjectData::default() }.alloc(a.mc).into()),
             Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(
@@ -2959,13 +2980,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn capture(&self, _: &Scope<'scope, '_>, limit: usize) -> Vec<j8framework::Captured> {
-        let captured = |(_, f): (&State<'_>, &Frame)| j8framework::Captured { code: f.loaded.0, at: u32::try_from(f.insn).unwrap_or(u32::MAX), constructor: f.construct };
-        self.frames().take(limit).map(captured).collect()
+        let captured = |(i, (_, f)): (usize, (&State<'_>, &Frame))| j8framework::Captured {
+            code: f.loaded.0,
+            at: u32::try_from(f.insn).unwrap_or(u32::MAX),
+            constructor: f.construct,
+            reading: i == 0 && self.reading.get(),
+        };
+        self.frames().take(limit).enumerate().map(captured).collect()
     }
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
-        let (line, column) = loaded.body().code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.place()));
+        let code = &loaded.body().code;
+        let position = if frame.reading { code.read_position_at(frame.at) } else { code.position_at(frame.at) };
+        let (line, column) = position.zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.place()));
         j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded).into(), line, column, constructor: frame.constructor }
     }
 

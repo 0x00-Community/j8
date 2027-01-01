@@ -11,6 +11,8 @@ pub struct Captured {
     pub code: Code,
     pub at: u32,
     pub constructor: bool,
+    /// Whether the call at `at` had not read yet what it calls.
+    pub reading: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

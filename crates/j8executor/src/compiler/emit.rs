@@ -479,10 +479,36 @@ impl Emitter {
         self.handlers[handler].handler = self.pc();
     }
 
+    /// The position of the next instruction.
     pub fn at(&mut self, pos: u32) {
-        if !self.latent_is_statement {
-            self.latent = Some(pos);
+        self.latent = Some(pos);
+        self.latent_is_statement = false;
+    }
+
+    /// The position of an instruction that reads a name: of the statement when it does nothing before that.
+    pub fn at_name(&mut self, pos: u32) {
+        self.latent = Some(self.name_position(pos));
+        self.latent_is_statement = false;
+    }
+
+    /// What `at_name(pos)` would place the next instruction at.
+    pub fn name_position(&self, pos: u32) -> u32 {
+        self.latent.filter(|_| self.latent_is_statement).unwrap_or(pos)
+    }
+
+    /// The position `pos` of a call that first reads what it calls: of that reading, `read`.
+    pub fn at_call(&mut self, read: u32, pos: u32) {
+        self.latent = Some(pos);
+        self.latent_is_statement = false;
+        if !self.dead && read != pos {
+            let offset = self.pc();
+            self.positions.push(SourcePosition { offset, source: read });
         }
+    }
+
+    /// An operand that no instruction has to fetch was read: the names after it have positions of their own.
+    pub fn operand(&mut self) {
+        self.latent_is_statement = false;
     }
 
     /// The position of an instruction that takes a value apart for a pattern: of the property it reads first, or of the pattern.

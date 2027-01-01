@@ -3,11 +3,12 @@
 use j8bytecode::{Op, Runtime};
 use j8framework::Error;
 use oxc_ast::ast::{
-    ArrayAssignmentTarget, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget,
+    ArrayAssignmentTarget, ArrayPattern, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget,
 };
 use oxc_span::GetSpan;
 
 use super::Compiler;
+use crate::compiler::class_info::Private;
 use crate::compiler::emit::{Label, Reg};
 use crate::compiler::scope::{Hidden, THIS};
 
@@ -16,7 +17,7 @@ pub(super) enum Target<'a> {
     Name(&'a str, u32),
     Named { obj: Reg, name: &'a str },
     Keyed { obj: Reg, key: Reg },
-    Private { obj: Reg, name: &'a str },
+    Private { obj: Reg, name: &'a str, dot: u32, field: u32 },
     SuperNamed { receiver: Reg, name: &'a str },
     SuperKeyed { receiver: Reg, key: Reg },
 }
@@ -38,7 +39,7 @@ impl<'a> Compiler<'a, '_> {
             BindingPattern::ObjectPattern(o) => {
                 let n = u16::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
                 if o.properties.first().is_none_or(|p| p.key.is_computed()) {
-                    self.require_object(value, o.span.start);
+                    self.require_object(value, o.rest.as_ref().filter(|_| o.properties.is_empty()).map_or(o.span.start, |r| r.argument.span().start));
                 }
                 // With a rest element: the source and the keys taken, for CopyDataPropertiesWithExcludedProperties.
                 let list = o.rest.as_ref().map(|_| {
@@ -51,7 +52,7 @@ impl<'a> Compiler<'a, '_> {
                     match (self.static_name(&b.key), list) {
                         (Some(name), None) => {
                             if i == 0 {
-                                self.e().at_pattern(b.key.span().start);
+                                self.at_first(b.value.span().start, !matches!(b.value, BindingPattern::AssignmentPattern(_)));
                             }
                             self.get_named(t, value, name);
                         }
@@ -59,7 +60,7 @@ impl<'a> Compiler<'a, '_> {
                             let k = l.map_or_else(|| self.temp(), |l| l.offset(i + 1));
                             self.property_key_into(&b.key, k)?;
                             if i == 0 {
-                                self.e().at_pattern(b.key.span().start);
+                                self.at_first(b.value.span().start, !matches!(b.value, BindingPattern::AssignmentPattern(_)));
                             }
                             self.op(Op::GetKeyed, t, value, k);
                         }
@@ -73,29 +74,45 @@ impl<'a> Compiler<'a, '_> {
                     self.release(l);
                 }
             }
-            BindingPattern::ArrayPattern(a) => {
-                let iter = self.iterate(value, a.span.start);
-                self.close_iterator_on_abrupt(iter, |c| {
-                    let t = c.temp();
-                    for e in &a.elements {
-                        c.iterator_next(iter, t);
-                        if let Some(e) = e.as_binding_pattern() {
-                            c.bind_pattern(e, t, init)?;
-                        }
-                    }
-                    match &a.rest {
-                        Some(r) => {
-                            c.iterator_rest(iter, t);
-                            c.bind_pattern(&r.argument, t, init)?;
-                        }
-                        None => c.iterator_close(iter),
-                    }
-                    c.release(t);
-                    Ok(())
-                })?;
-                self.release(iter);
-            }
+            BindingPattern::ArrayPattern(a) => self.bind_array(a, a.span.start, value, init)?,
         }
+        Ok(())
+    }
+
+    /// Places the first property a pattern takes: what the pattern names after it is at `target`, `plain` when that is all there is.
+    fn at_first(&mut self, target: u32, plain: bool) {
+        if plain { self.e().at_pattern(target) } else { self.at(target) }
+    }
+
+    /// Binds the pattern of a declaration or parameter to `value`, whose iteration is placed at `from`.
+    pub(super) fn bind_declared(&mut self, p: &'a BindingPattern<'a>, from: u32, value: Reg) -> Result<(), Error> {
+        match p {
+            BindingPattern::ArrayPattern(a) => self.bind_array(a, from, value, true),
+            p => self.bind_pattern(p, value, true),
+        }
+    }
+
+    fn bind_array(&mut self, a: &'a ArrayPattern<'a>, at: u32, value: Reg, init: bool) -> Result<(), Error> {
+        let iter = self.iterate(value, at);
+        self.close_iterator_on_abrupt(iter, |c| {
+            let t = c.temp();
+            for e in &a.elements {
+                c.iterator_next(iter, t);
+                if let Some(e) = e.as_binding_pattern() {
+                    c.bind_pattern(e, t, init)?;
+                }
+            }
+            match &a.rest {
+                Some(r) => {
+                    c.iterator_rest(iter, t);
+                    c.bind_pattern(&r.argument, t, init)?;
+                }
+                None => c.iterator_close(iter),
+            }
+            c.release(t);
+            Ok(())
+        })?;
+        self.release(iter);
         Ok(())
     }
 
@@ -173,31 +190,42 @@ impl<'a> Compiler<'a, '_> {
             Some(MemberExpression::PrivateFieldExpression(p)) => {
                 let obj = self.temp();
                 self.expr(&p.object, obj)?;
-                Ok(Target::Private { obj, name: Hidden::private(self.alloc, &p.field) })
+                Ok(Target::Private { obj, name: Hidden::private(self.alloc, &p.field), dot: self.operator(p.object.span().end), field: p.field.span.start })
             }
             _ => Err(self.unsupported(t.span(), "assignment target")),
         }
     }
 
-    /// `d = ` the target's current value.
+    /// `d = ` the target's current value, which is placed where the target was evaluated.
     pub(super) fn target_load(&mut self, t: &Target<'a>, d: Reg) {
         match *t {
             Target::Name(n, pos) => self.load_at(n, pos, d),
             Target::Named { obj, name } => self.get_named(d, obj, name),
             Target::Keyed { obj, key } => self.op(Op::GetKeyed, d, obj, key),
-            Target::Private { obj, name } => self.private_get(obj, name, d),
+            Target::Private { obj, name, dot, .. } => {
+                self.at(dot);
+                self.private_get(obj, name, d);
+            }
             Target::SuperNamed { receiver, name } => self.super_named_get(receiver, name, d),
             Target::SuperKeyed { receiver, key } => self.super_keyed_get(receiver, key, d),
         }
     }
 
-    /// The target `= v`.
-    pub(super) fn target_store(&mut self, t: &Target<'a>, v: Reg) {
+    /// The target `= v`, by what is written at `at`.
+    pub(super) fn target_store(&mut self, t: &Target<'a>, at: u32, v: Reg) {
+        if !matches!(t, Target::Name(..)) {
+            self.at(at);
+        }
         match *t {
-            Target::Name(n, pos) => self.store_at(n, false, pos, v),
+            Target::Name(n, pos) => self.store_at(n, false, pos, Some(at), v),
             Target::Named { obj, name } => self.set_named(v, obj, name),
             Target::Keyed { obj, key } => self.set_keyed(v, obj, key),
-            Target::Private { obj, name } => self.private_set(obj, name, v),
+            Target::Private { obj, name, field, .. } => {
+                if matches!(self.private_kind(name), Some(Private::Method { .. } | Private::Accessor { .. })) {
+                    self.at(field);
+                }
+                self.private_set(obj, name, v);
+            }
             Target::SuperNamed { receiver, name } => {
                 let args = self.temps(5);
                 self.mov(args, receiver);
@@ -233,12 +261,17 @@ impl<'a> Compiler<'a, '_> {
 
     /// Destructuring assignment: the target `= value`.
     pub(super) fn assign_target(&mut self, t: &'a AssignmentTarget<'a>, value: Reg) -> Result<(), Error> {
+        self.assign_target_at(t, t.span().start, value)
+    }
+
+    /// `assign_target`, where an array pattern takes its iterator at `at`.
+    pub(super) fn assign_target_at(&mut self, t: &'a AssignmentTarget<'a>, at: u32, value: Reg) -> Result<(), Error> {
         match t {
-            AssignmentTarget::ArrayAssignmentTarget(a) => self.assign_array(a, value)?,
+            AssignmentTarget::ArrayAssignmentTarget(a) => self.assign_array(a, at, value)?,
             AssignmentTarget::ObjectAssignmentTarget(o) => {
                 let computed = |p: &AssignmentTargetProperty<'_>| matches!(p, AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) if p.name.is_computed());
                 if o.properties.first().is_none_or(computed) {
-                    self.require_object(value, o.span.start);
+                    self.require_object(value, o.rest.as_ref().filter(|_| o.properties.is_empty()).map_or(o.span.start, |r| r.target.span().start));
                 }
                 let n = u16::try_from(o.properties.len()).map_err(|_| self.unsupported(o.span, "too many properties"))?;
                 let list = o.rest.as_ref().map(|_| {
@@ -255,14 +288,14 @@ impl<'a> Compiler<'a, '_> {
                             }
                             let v = self.temp();
                             if i == 0 {
-                                self.e().at_pattern(id.binding.span.start);
+                                self.at_first(id.binding.span.start, id.init.is_none());
                             }
                             self.get_named(v, value, name);
                             let v2 = match &id.init {
                                 Some(d) => self.with_default(v, d, Some(name))?,
                                 None => v,
                             };
-                            self.store(name, false, v2);
+                            self.store_at(name, false, id.binding.span.start, Some(id.binding.span.start), v2);
                             self.release(v);
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
@@ -270,7 +303,8 @@ impl<'a> Compiler<'a, '_> {
                             self.property_key_into(&pp.name, k)?;
                             let v = self.temp();
                             if i == 0 {
-                                self.e().at_pattern(pp.name.span().start);
+                                let plain = pp.binding.as_assignment_target().is_some_and(|t| t.as_member_expression().is_none());
+                                self.at_first(pp.binding.span().start, plain);
                             }
                             self.op(Op::GetKeyed, v, value, k);
                             self.assign_maybe_default(&pp.binding, v)?;
@@ -291,15 +325,15 @@ impl<'a> Compiler<'a, '_> {
             t => {
                 let s = t.as_simple_assignment_target().ok_or_else(|| self.unsupported(t.span(), "assignment target"))?;
                 let target = self.target(s)?;
-                self.target_store(&target, value);
+                self.target_store(&target, s.span().start, value);
                 self.target_release(&target);
             }
         }
         Ok(())
     }
 
-    fn assign_array(&mut self, a: &'a ArrayAssignmentTarget<'a>, value: Reg) -> Result<(), Error> {
-        let iter = self.iterate(value, a.span.start);
+    fn assign_array(&mut self, a: &'a ArrayAssignmentTarget<'a>, at: u32, value: Reg) -> Result<(), Error> {
+        let iter = self.iterate(value, at);
         self.close_iterator_on_abrupt(iter, |c| {
             for e in &a.elements {
                 let Some(e) = e.as_assignment_target_maybe_default() else {
@@ -351,7 +385,7 @@ impl<'a> Compiler<'a, '_> {
     fn put_target(&mut self, pre: Option<&Target<'a>>, t: &'a AssignmentTarget<'a>, v: Reg) -> Result<(), Error> {
         match pre {
             Some(target) => {
-                self.target_store(target, v);
+                self.target_store(target, t.span().start, v);
                 Ok(())
             }
             None => self.assign_target(t, v),

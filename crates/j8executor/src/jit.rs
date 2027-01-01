@@ -779,6 +779,12 @@ impl Executor<'_> {
         Self::pool_value(a, self.function(f), k)
     }
 
+    /// Loads the name constant `k` of `obj` as the instruction at `pc` does, through its cache.
+    pub fn jit_named_load<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, obj: Value<'scope>, k: usize) -> Result<Value<'scope>, Error> {
+        let f = self.jit_function(f);
+        if obj.is_nullish() { self.unread(|| f.get_named(a, pc, obj, k)) } else { f.get_named(a, pc, obj, k) }
+    }
+
     /// Loads global `#k` through the global feedback of the instruction at `pc`.
     pub fn jit_global_load<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         let l = self.function(f);

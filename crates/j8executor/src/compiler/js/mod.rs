@@ -40,6 +40,7 @@ use crate::compiler::names::{Named, Names};
 use crate::compiler::nesting::Nesting;
 use crate::compiler::redeclare::Redeclarations;
 use crate::compiler::scope::{Decls, Disposes, Key, Resolver};
+use crate::compiler::wording::token_after;
 
 /// Whether to keep what a debugger needs: statement positions and local names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -783,6 +784,17 @@ impl<'a> Compiler<'a, '_> {
 
     fn at(&mut self, pos: u32) {
         self.e().at(pos);
+    }
+
+    /// Where the operator behind an operand that ends at `end` is.
+    fn operator(&self, end: u32) -> u32 {
+        token_after(self.src.text, end, false)
+    }
+
+    /// The next instruction applies the operator behind an operand that ends at `end`.
+    fn at_operator(&mut self, end: u32) {
+        let at = self.operator(end);
+        self.at(at);
     }
 
     fn throw_type_error(&mut self, message: &str) {

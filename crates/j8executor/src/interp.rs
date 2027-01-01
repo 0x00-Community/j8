@@ -643,7 +643,7 @@ impl Executor<'_> {
             Op::CallNamed => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = Self::get_named(a, prepared.property_ic(f.insn), st.regs[win + 1], name)?;
+                let callee = self.called_named(a, prepared.property_ic(f.insn), st.regs[win + 1], name)?;
                 st.regs[win] = callee;
                 // A getter can have been collected in, which moves the receiver and this code
                 let receiver = st.regs[win + 1];
@@ -668,7 +668,7 @@ impl Executor<'_> {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
                 Self::record_call(prepared, f.insn, callee);
-                let args = Self::spread_args(a, st, win + 2, argc)?;
+                let args = self.spread_args(a, st, win + 2, argc)?;
                 Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d))
             }
             _ => unreachable!("a call"),
@@ -696,7 +696,7 @@ impl Executor<'_> {
                 if op == Op::Construct {
                     Self::record_call(prepared, f.insn, callee);
                 }
-                let spread = if op == Op::ConstructSpread { Some(Self::spread_args(a, st, win + 2, argc)?) } else { None };
+                let spread = if op == Op::ConstructSpread { Some(self.spread_args(a, st, win + 2, argc)?) } else { None };
                 let args = spread.as_deref().map_or(Args::Regs { first: win + 2, count: argc }, Args::Values);
                 Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
             }
@@ -903,9 +903,12 @@ impl Executor<'_> {
     }
 
     /// The arguments `first…first + argc`, the last one spread.
-    fn spread_args<'scope>(a: &mut Scope<'scope, '_>, st: &State<'scope>, first: usize, argc: usize) -> Result<Vec<Value<'scope>>, Error> {
+    fn spread_args<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, first: usize, argc: usize) -> Result<Vec<Value<'scope>>, Error> {
         let mut args = st.regs[first..first + argc].to_vec();
         let last = args.pop().unwrap_or_default();
+        if last.is_nullish() {
+            return Err(self.not_spread(a, last));
+        }
         args.extend(Self::spread(a, last)?);
         Ok(args)
     }

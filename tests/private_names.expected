@@ -1,0 +1,108 @@
+r [object Object] | TypeError: Cannot read private member #p from an object whose class did not declare it
+r 5 | TypeError: Cannot read private member #p from an object whose class did not declare it
+r null | TypeError: Cannot read properties of null (reading '#p')
+r undefined | TypeError: Cannot read properties of undefined (reading '#p')
+r s | TypeError: Cannot read private member #p from an object whose class did not declare it
+r inst | ok
+r A | TypeError: Cannot read private member #p from an object whose class did not declare it
+w [object Object] | TypeError: Cannot write private member #p to an object whose class did not declare it
+w 5 | TypeError: Cannot write private member #p to an object whose class did not declare it
+w null | TypeError: Cannot set properties of null (setting '#p')
+w undefined | TypeError: Cannot set properties of undefined (setting '#p')
+w s | TypeError: Cannot write private member #p to an object whose class did not declare it
+w inst | ok
+w A | TypeError: Cannot write private member #p to an object whose class did not declare it
+m [object Object] | TypeError: Receiver must be an instance of class A
+m 5 | TypeError: Receiver must be an instance of class A
+m null | TypeError: Cannot read properties of null (reading 'A')
+m undefined | TypeError: Cannot read properties of undefined (reading 'A')
+m s | TypeError: Receiver must be an instance of class A
+m inst | ok
+m A | TypeError: Receiver must be an instance of class A
+g [object Object] | TypeError: Receiver must be an instance of class A
+g 5 | TypeError: Receiver must be an instance of class A
+g null | TypeError: Cannot read properties of null (reading 'A')
+g undefined | TypeError: Cannot read properties of undefined (reading 'A')
+g s | TypeError: Receiver must be an instance of class A
+g inst | ok
+g A | TypeError: Receiver must be an instance of class A
+s [object Object] | TypeError: Receiver must be an instance of class A
+s 5 | TypeError: Receiver must be an instance of class A
+s null | TypeError: Cannot read properties of null (reading 'A')
+s undefined | TypeError: Cannot read properties of undefined (reading 'A')
+s s | TypeError: Receiver must be an instance of class A
+s inst | ok
+s A | TypeError: Receiver must be an instance of class A
+sm [object Object] | TypeError: Receiver must be class A
+sm 5 | TypeError: Receiver must be class A
+sm null | TypeError: Receiver must be class A
+sm undefined | TypeError: Receiver must be class A
+sm s | TypeError: Receiver must be class A
+sm inst | TypeError: Receiver must be class A
+sm A | ok
+sg [object Object] | TypeError: Receiver must be class A
+sg 5 | TypeError: Receiver must be class A
+sg null | TypeError: Receiver must be class A
+sg undefined | TypeError: Receiver must be class A
+sg s | TypeError: Receiver must be class A
+sg inst | TypeError: Receiver must be class A
+sg A | ok
+sp [object Object] | TypeError: Cannot read private member #sp from an object whose class did not declare it
+sp 5 | TypeError: Cannot read private member #sp from an object whose class did not declare it
+sp null | TypeError: Cannot read properties of null (reading '#sp')
+sp undefined | TypeError: Cannot read properties of undefined (reading '#sp')
+sp s | TypeError: Cannot read private member #sp from an object whose class did not declare it
+sp inst | TypeError: Cannot read private member #sp from an object whose class did not declare it
+sp A | ok
+i [object Object] | ok
+i 5 | TypeError: Cannot use 'in' operator to search for '#p' in 5
+i null | TypeError: Cannot use 'in' operator to search for '#p' in null
+i undefined | TypeError: Cannot use 'in' operator to search for '#p' in undefined
+i s | TypeError: Cannot use 'in' operator to search for '#p' in s
+i inst | ok
+i A | ok
+im [object Object] | ok
+im 5 | TypeError: Cannot use 'in' operator to search for 'A' in 5
+im null | TypeError: Cannot use 'in' operator to search for 'A' in null
+im undefined | TypeError: Cannot use 'in' operator to search for 'A' in undefined
+im s | TypeError: Cannot use 'in' operator to search for 'A' in s
+im inst | ok
+im A | ok
+mw [object Object] | TypeError: Receiver must be an instance of class A
+mw 5 | TypeError: Receiver must be an instance of class A
+mw null | TypeError: Cannot read properties of null (reading 'A')
+mw undefined | TypeError: Cannot read properties of undefined (reading 'A')
+mw s | TypeError: Receiver must be an instance of class A
+mw inst | TypeError: Private method '#m' is not writable
+mw A | TypeError: Receiver must be an instance of class A
+gw [object Object] | TypeError: Receiver must be an instance of class A
+gw 5 | TypeError: Receiver must be an instance of class A
+gw null | TypeError: Cannot read properties of null (reading 'A')
+gw undefined | TypeError: Cannot read properties of undefined (reading 'A')
+gw s | TypeError: Receiver must be an instance of class A
+gw inst | TypeError: '#g' was defined without a setter
+gw A | TypeError: Receiver must be an instance of class A
+sr [object Object] | TypeError: Receiver must be an instance of class A
+sr 5 | TypeError: Receiver must be an instance of class A
+sr null | TypeError: Cannot read properties of null (reading 'A')
+sr undefined | TypeError: Cannot read properties of undefined (reading 'A')
+sr s | TypeError: Receiver must be an instance of class A
+sr inst | TypeError: '#s' was defined without a getter
+sr A | TypeError: Receiver must be an instance of class A
+c [object Object] | TypeError: Cannot read private member #p from an object whose class did not declare it
+c 5 | TypeError: Cannot read private member #p from an object whose class did not declare it
+c null | TypeError: Cannot read properties of null (reading '#p')
+c undefined | TypeError: Cannot read properties of undefined (reading '#p')
+c s | TypeError: Cannot read private member #p from an object whose class did not declare it
+c inst | TypeError: o[#p] is not a function
+c A | TypeError: Cannot read private member #p from an object whose class did not declare it
+smw [object Object] | TypeError: Receiver must be class A
+smw 5 | TypeError: Receiver must be class A
+smw null | TypeError: Receiver must be class A
+smw undefined | TypeError: Receiver must be class A
+smw s | TypeError: Receiver must be class A
+smw inst | TypeError: Receiver must be class A
+smw A | TypeError: Private method '#sm' is not writable
+TypeError: Cannot initialize #a twice on the same object
+TypeError: Cannot initialize private methods of class G twice on the same object
+TypeError: Cannot initialize private methods of class H twice on the same object

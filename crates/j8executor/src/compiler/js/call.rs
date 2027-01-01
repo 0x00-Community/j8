@@ -12,7 +12,7 @@ use super::expr::Element;
 use super::{Compiler, Place};
 use crate::compiler::emit::{Label, Reg};
 use crate::compiler::scope::{Hidden, THIS};
-use crate::compiler::wording::call_position;
+use crate::compiler::wording::{call_position, key_position, name_position};
 
 /// How the arguments were laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,22 +80,23 @@ impl<'a> Compiler<'a, '_> {
         let w = self.temps(n + 2);
         let receiver = w.offset(1);
         let mut fused = Fused::None;
+        let mut read = None;
         let callee = c.callee.without_parentheses();
         let fusible = !c.optional && !spread && self.inert_arguments(&c.arguments);
         match callee {
             Expression::StaticMemberExpression(m) if fusible && !matches!(m.object, Expression::Super(_)) => {
                 self.expr(&m.object, receiver)?;
                 self.optional(m.optional, m.span, receiver)?;
+                read = Some(name_position(self.src.text, &m.object, m.optional, m.property.span.start));
                 fused = Fused::Named(m.property.name.as_str());
             }
             Expression::Identifier(id)
-                // The first instruction of a statement is placed at the statement, which is where only a bare name is called
                 if fusible
-                    && matches!(c.callee, Expression::Identifier(_))
                     && id.name != "eval"
                     && let Place::Global(g) = self.resolve_place(id.name.as_str())
                     && !matches!(g, "undefined" | "NaN" | "Infinity") =>
             {
+                read = Some(self.e().name_position(id.span.start));
                 fused = Fused::Global(g);
             }
             callee => self.callee(callee, w)?,
@@ -107,8 +108,11 @@ impl<'a> Compiler<'a, '_> {
         if !c.optional && laid == Spread::None && callee.is_specific_id("eval") {
             self.resolve_possibly_direct_eval(w, n, c.span);
         }
-        let at = call_position(self.src.text, &c.callee);
-        self.at(at);
+        let at = call_position(self.src.text, &c.callee, c.optional);
+        match read {
+            Some(read) => self.e().at_call(read, at),
+            None => self.at(at),
+        }
         match (fused, laid) {
             (Fused::Named(name), _) => {
                 let k = self.name(name);
@@ -177,19 +181,21 @@ impl<'a> Compiler<'a, '_> {
         match m {
             MemberExpression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 self.load(THIS, receiver);
+                self.at(m.property.span.start);
                 self.super_named_get(receiver, m.property.name.as_str(), w);
             }
             MemberExpression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 self.load(THIS, receiver);
                 let key = self.temp();
                 self.expr(&m.expression, key)?;
+                self.at(key_position(self.src.text, &m.object));
                 self.super_keyed_get(receiver, key, w);
                 self.release(key);
             }
             MemberExpression::StaticMemberExpression(m) => {
                 self.expr(&m.object, receiver)?;
                 self.optional(m.optional, m.span, receiver)?;
-                self.at(m.property.span.start);
+                self.at(name_position(self.src.text, &m.object, m.optional, m.property.span.start));
                 self.get_named(w, receiver, m.property.name.as_str());
             }
             MemberExpression::ComputedMemberExpression(m) => {
@@ -197,13 +203,14 @@ impl<'a> Compiler<'a, '_> {
                 self.optional(m.optional, m.span, receiver)?;
                 let mark = self.mark();
                 let key = self.value(&m.expression)?;
-                self.at(m.expression.span().start);
+                self.at(key_position(self.src.text, &m.object));
                 self.op(Op::GetKeyed, w, receiver, key);
                 self.release_to(mark);
             }
             MemberExpression::PrivateFieldExpression(p) => {
                 self.expr(&p.object, receiver)?;
                 self.optional(p.optional, p.span, receiver)?;
+                self.at(name_position(self.src.text, &p.object, p.optional, p.field.span.start));
                 self.private_get(receiver, Hidden::private(self.alloc, &p.field), w);
             }
         }

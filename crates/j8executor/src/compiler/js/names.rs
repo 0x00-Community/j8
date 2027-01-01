@@ -254,14 +254,14 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `d = ` the name, `undefined` when it is a missing global (inside `typeof`).
-    pub(super) fn load_typeof(&mut self, name: &'a str, d: Reg) {
+    pub(super) fn load_typeof(&mut self, name: &'a str, pos: u32, d: Reg) {
         match self.resolve(name).place {
             Place::Global(g) if !matches!(g, "undefined" | "NaN" | "Infinity") => {
                 let k = self.name(g);
                 self.op_k(Op::LoadGlobalTypeof, d, k);
             }
             Place::Lookup(g) => self.lookup_op(Op::LoadLookupTypeof, d, g),
-            _ => self.load_at(name, 0, d),
+            _ => self.load_at(name, pos, d),
         }
     }
 
@@ -271,7 +271,7 @@ impl<'a> Compiler<'a, '_> {
             let current = self.frame().param_dead_zone;
             let later = self.frame().param_names.iter().any(|&(n, index)| n == name && index >= current);
             if later {
-                self.at(pos);
+                self.e().at_name(pos);
                 self.hole(d);
                 let k = self.name(name);
                 self.op_k(Op::CheckHole, d, k);
@@ -280,7 +280,7 @@ impl<'a> Compiler<'a, '_> {
         }
         let r = self.resolve(name);
         if matches!(r.place, Place::Global(_) | Place::Lookup(_)) || r.needs_check(pos) {
-            self.at(pos);
+            self.e().at_name(pos);
         }
         self.load_place(r.place, d);
         if r.needs_check(pos) {
@@ -321,7 +321,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn store(&mut self, name: &'a str, init: bool, v: Reg) {
-        self.store_at(name, init, 0, v);
+        self.store_at(name, init, 0, None, v);
     }
 
     pub(super) fn is_self_name(&self, name: &str) -> bool {
@@ -330,7 +330,7 @@ impl<'a> Compiler<'a, '_> {
 
     /// `store_at` for a `v` that is dead afterwards: a variable in a register is written by the instruction that
     /// computed `v` when it can be.
-    pub(super) fn store_dead(&mut self, name: &'a str, init: bool, pos: u32, v: Reg) {
+    pub(super) fn store_dead(&mut self, name: &'a str, init: bool, pos: u32, at: Option<u32>, v: Reg) {
         let r = self.resolve(name);
         if let Place::Reg(reg) = r.place
             && (init || (!r.needs_check(pos) && !r.constant && !self.is_self_name(name)))
@@ -338,21 +338,30 @@ impl<'a> Compiler<'a, '_> {
         {
             return;
         }
-        self.store_at(name, init, pos, v);
+        self.store_at(name, init, pos, at, v);
     }
 
-    /// The name `= v` at source position `pos`; `init` initializes a declaration (no hole or const check).
-    pub(super) fn store_at(&mut self, name: &'a str, init: bool, pos: u32, v: Reg) {
+    /// The name at source position `pos` `= v`; `init` initializes a declaration (no hole or const check). What can fail is placed at `at`.
+    pub(super) fn store_at(&mut self, name: &'a str, init: bool, pos: u32, at: Option<u32>, v: Reg) {
         if !init && self.is_self_name(name) {
             if self.strict_here() {
+                if let Some(at) = at {
+                    self.at(at);
+                }
                 self.throw_const_assign();
             }
             return;
         }
         let r = self.resolve(name);
+        if let Some(at) = at
+            && !init
+            && (r.constant || r.needs_check(pos) || !matches!(r.place, Place::Reg(_) | Place::Context { .. }))
+        {
+            self.at(at);
+        }
         if !init && r.needs_check(pos) {
             let t = self.temp();
-            self.load_at(name, 0, t);
+            self.load_at(name, at.unwrap_or(pos), t);
             self.release(t);
         }
         if r.constant && !init {

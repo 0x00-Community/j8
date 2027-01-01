@@ -84,6 +84,15 @@ impl Executor<'_> {
         Some(if returned { format!("{text} is not a function or its return value is not iterable") } else { format!("{text} is not iterable") })
     }
 
+    /// The error of a call with `...v` last, `v` being null or undefined.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn not_spread<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>) -> Error {
+        let what = a.describe(v);
+        let text = self.worded(a, Wanted::Spread).and_then(|w| w.text).unwrap_or_else(|| what.clone());
+        a.throw(ErrorKind::Type, &format!("{text} is not iterable (cannot read property {what})"))
+    }
+
     pub(crate) fn taken_apart_text<'scope>(&self, a: &Scope<'scope, '_>, value: Value<'scope>) -> String {
         self.not_taken_apart(a, value).unwrap_or_else(|| {
             let what = a.describe(value);
@@ -94,7 +103,7 @@ impl Executor<'_> {
     pub(crate) fn not_taken_apart<'scope>(&self, a: &Scope<'scope, '_>, value: Value<'scope>) -> Option<String> {
         let Worded { text, key, .. } = self.worded(a, Wanted::TakenApart)?;
         let what = a.describe(value);
-        let text = text.unwrap_or_else(|| what.clone());
+        let text = text.unwrap_or_else(|| a.describe_typed(value));
         Some(match key {
             Some(key) => format!("Cannot destructure property '{key}' of '{text}' as it is {what}."),
             None => format!("Cannot destructure '{text}' as it is {what}."),

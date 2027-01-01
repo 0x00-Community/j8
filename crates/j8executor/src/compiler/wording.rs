@@ -8,7 +8,7 @@ use core::ops::Range;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrayExpressionElement, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty, BindingPattern, CallExpression, CatchParameter, ChainElement, Expression, ForOfStatement,
+    Argument, ArrayExpressionElement, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty, BindingPattern, CallExpression, CatchParameter, ChainElement, Expression, ForOfStatement,
     ForStatementLeft, FormalParameter, LogicalExpression, NewExpression, ObjectAssignmentTarget, ObjectPattern, PropertyKey, SpreadElement, TaggedTemplateExpression, UnaryExpression,
     UpdateExpression, VariableDeclarator, YieldExpression,
 };
@@ -31,6 +31,8 @@ pub enum Wanted {
     Called,
     Constructed,
     Iterated,
+    /// The last argument of a call, a spread one
+    Spread,
     /// The value an object pattern takes apart
     TakenApart,
 }
@@ -71,29 +73,96 @@ pub fn wording(script: &str, function: Option<Range<u32>>, at: u32, wanted: Want
     })
 }
 
+/// Property names that are words of the language: a call is not placed at them.
+const KEYWORDS: [&str; 35] = [
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+];
+
 /// The position a call is given: of the name that is called, or of what is called with.
-pub(crate) fn call_position(text: &str, callee: &Expression<'_>) -> u32 {
+pub(crate) fn call_position(text: &str, callee: &Expression<'_>, optional: bool) -> u32 {
     match callee {
-        Expression::Identifier(id) => id.span.start,
-        Expression::StaticMemberExpression(m) => m.property.span.start,
-        Expression::PrivateFieldExpression(p) => p.field.span.start,
-        e => arguments_start(text, e.span().end),
+        Expression::Identifier(id) if !optional => id.span.start,
+        Expression::StaticMemberExpression(m) if !optional && !KEYWORDS.contains(&m.property.name.as_str()) => m.property.span.start,
+        e => token_after(text, e.span().end, true),
     }
 }
 
-pub(crate) fn arguments_start(text: &str, from: u32) -> u32 {
+/// The position reading the property named at `name` is given: that, or of the dot when a call or `?.` comes earlier in the chain.
+pub(crate) fn name_position(text: &str, object: &Expression<'_>, optional: bool, name: u32) -> u32 {
+    if optional || in_chain(object) { token_after(text, object.span().end, false) } else { name }
+}
+
+/// The position reading a property by a key is given: of the bracket.
+pub(crate) fn key_position(text: &str, object: &Expression<'_>) -> u32 {
+    token_after(text, object.span().end, true)
+}
+
+fn in_chain(mut e: &Expression<'_>) -> bool {
+    for _ in 0..LEVELS_HERE {
+        e = match e {
+            Expression::CallExpression(_) => return true,
+            Expression::TaggedTemplateExpression(t) => &t.tag,
+            e => match e.as_member_expression() {
+                Some(m) if m.optional() => return true,
+                Some(m) => m.object(),
+                None => return false,
+            },
+        };
+    }
+    false
+}
+
+/// Where the next token is behind `from`, past the parentheses that close there and, with `past_chain`, past a `?.`.
+pub(crate) fn token_after(text: &str, from: u32, past_chain: bool) -> u32 {
     let mut rest = text.get(from as usize..).unwrap_or_default();
     loop {
-        let trimmed = rest.trim_start();
+        let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         rest = if let Some(c) = trimmed.strip_prefix("//") {
             c.find(['\n', '\r', '\u{2028}', '\u{2029}']).map_or("", |i| &c[i..])
         } else if let Some(c) = trimmed.strip_prefix("/*") {
             c.find("*/").map_or("", |i| &c[i + 2..])
-        } else if let Some(c) = trimmed.strip_prefix("?.") {
+        } else if let Some(c) = trimmed.strip_prefix(')') {
             c
+        } else if let Some(c) = trimmed.strip_prefix("?.").filter(|_| past_chain) {
+            c
+        } else if trimmed.is_empty() {
+            return from;
         } else {
-            let at = text.len() - trimmed.len();
-            return if trimmed.starts_with('(') { u32::try_from(at).unwrap_or(from) } else { from };
+            return u32::try_from(text.len() - trimmed.len()).unwrap_or(from);
         };
     }
 }
@@ -129,6 +198,14 @@ impl Finder<'_> {
         }
     }
 
+    fn spread(&mut self, arguments: &[Argument<'_>], at: u32) {
+        if self.is(Wanted::Spread, at)
+            && let Some(Argument::SpreadElement(s)) = arguments.last()
+        {
+            self.found = Some(Worded { text: Self::words(&s.argument), ..Worded::default() });
+        }
+    }
+
     /// `key` is the first property a pattern takes, by its name if it has one.
     fn taken_apart(&mut self, pattern: u32, key: Option<(u32, Option<String>)>, from: Option<&Expression<'_>>) {
         let text = |from: Option<&Expression<'_>>| from.and_then(Self::words);
@@ -141,20 +218,23 @@ impl Finder<'_> {
         }
     }
 
-    fn key(key: &PropertyKey<'_>) -> (u32, Option<String>) {
-        (key.span().start, key.literal_name().map(|n| n.display().to_string()))
+    fn name(key: &PropertyKey<'_>) -> Option<String> {
+        key.literal_name().map(|n| n.display().to_string())
     }
 
     fn object_pattern(&mut self, p: &ObjectPattern<'_>, from: Option<&Expression<'_>>) {
-        self.taken_apart(p.span.start, p.properties.first().map(|p| Self::key(&p.key)), from);
+        let key = p.properties.first().map(|p| (p.value.span().start, Self::name(&p.key)));
+        let rest = p.rest.as_ref().filter(|_| key.is_none()).map(|r| r.argument.span().start);
+        self.taken_apart(rest.unwrap_or(p.span.start), key, from);
     }
 
+    /// What a pattern of a declaration iterates is placed at the initializer.
     fn pattern(&mut self, p: &BindingPattern<'_>, from: Option<&Expression<'_>>) {
         match p {
             BindingPattern::ObjectPattern(p) => self.object_pattern(p, from),
-            BindingPattern::ArrayPattern(p) => {
+            BindingPattern::ArrayPattern(_) => {
                 if let Some(e) = from {
-                    self.iterated(e, p.span.start);
+                    self.iterated(e, e.span().start);
                 }
             }
             _ => {}
@@ -164,27 +244,23 @@ impl Finder<'_> {
     fn object_target(&mut self, t: &ObjectAssignmentTarget<'_>, from: Option<&Expression<'_>>) {
         let key = t.properties.first().map(|p| match p {
             AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id) => (id.binding.span.start, Some(id.binding.name.to_string())),
-            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => Self::key(&p.name),
+            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => (p.binding.span().start, Self::name(&p.name)),
         });
-        self.taken_apart(t.span.start, key, from);
+        let rest = t.rest.as_ref().filter(|_| key.is_none()).map(|r| r.target.span().start);
+        self.taken_apart(rest.unwrap_or(t.span.start), key, from);
     }
 
     fn target(&mut self, t: &AssignmentTarget<'_>, from: Option<&Expression<'_>>) {
-        match t {
-            AssignmentTarget::ObjectAssignmentTarget(t) => self.object_target(t, from),
-            AssignmentTarget::ArrayAssignmentTarget(t) => {
-                if let Some(e) = from {
-                    self.iterated(e, t.span.start);
-                }
-            }
-            _ => {}
+        if let AssignmentTarget::ObjectAssignmentTarget(t) = t {
+            self.object_target(t, from);
         }
     }
 }
 
 impl<'a> Visit<'a> for Finder<'_> {
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
-        if self.is(Wanted::Called, call_position(self.text, &c.callee)) {
+        self.spread(&c.arguments, call_position(self.text, &c.callee, c.optional));
+        if self.is(Wanted::Called, call_position(self.text, &c.callee, c.optional)) {
             self.found = Some(Worded { text: Self::words(&c.callee), ..Worded::default() });
         }
         walk::walk_call_expression(self, c);
@@ -198,6 +274,7 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        self.spread(&n.arguments, n.span.start);
         if self.is(Wanted::Constructed, n.span.start) {
             self.found = Some(Worded { text: Self::words(&n.callee), ..Worded::default() });
         }
@@ -322,9 +399,12 @@ impl Words {
                 self.push(&m.property.name);
             }
             M::PrivateFieldExpression(p) => {
-                self.push(dot);
-                self.push("#");
+                if p.optional {
+                    self.push(dot);
+                }
+                self.push("[#");
                 self.push(&p.field.name);
+                self.push("]");
             }
             M::ComputedMemberExpression(c) => {
                 if let Expression::StringLiteral(s) = &c.expression {
@@ -442,7 +522,8 @@ mod tests {
             ("a[b.c + 'x']()", "()", "a[(b.c + \"x\")]"),
             ("(0, o.f)()", "()", "(0 , o.f)"),
             ("f()()", ")(", "f"),
-            ("a?.b?.()", "b", "a?.b"),
+            ("a?.b?.()", "()", "a?.b"),
+            ("a.delete()", "()", "a.delete"),
             ("(x => 1)(2)(3)", "(3", "(intermediate value)(...)"),
             ("o.f /* c */ `a${1}`", "`a", "o.f"),
         ] {
@@ -457,6 +538,6 @@ mod tests {
         let from = u32::try_from(code.find("static").expect("there")).expect("short");
         let at = u32::try_from(code.find("q()").expect("there")).expect("short");
         let w = wording(code, Some(from..u32::try_from(code.len() - 2).expect("short")), at, Wanted::Called, false);
-        assert_eq!(w.and_then(|w| w.text).as_deref(), Some("this.#p.q"));
+        assert_eq!(w.and_then(|w| w.text).as_deref(), Some("this[#p].q"));
     }
 }

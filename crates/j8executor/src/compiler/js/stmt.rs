@@ -344,6 +344,7 @@ impl<'a> Compiler<'a, '_> {
                 let header = self.e().loop_header();
                 self.push_jump(label, true, true);
                 let mut exit = Label::default();
+                self.at_statement(w.test.span().start);
                 self.test(&w.test, false, &mut exit)?;
                 self.statement(&w.body)?;
                 self.loop_back(header);
@@ -357,6 +358,7 @@ impl<'a> Compiler<'a, '_> {
                 self.statement(&w.body)?;
                 self.bind_continues();
                 let mut exit = Label::default();
+                self.at_statement(w.test.span().start);
                 self.test(&w.test, false, &mut exit)?;
                 self.e().branch_back(Op::JumpLoop, 0, 0, header);
                 self.bind(&mut exit);
@@ -432,19 +434,23 @@ impl<'a> Compiler<'a, '_> {
         for decl in &d.declarations {
             let BindingPattern::BindingIdentifier(id) = &decl.id else {
                 let init = decl.init.as_ref().ok_or_else(|| self.unsupported(decl.span, "a destructuring declaration without an initializer"))?;
+                self.at_statement(init.span().start);
                 self.expr(init, v)?;
-                self.bind_pattern(&decl.id, v, true)?;
+                self.bind_declared(&decl.id, init.span().start, v)?;
                 continue;
             };
             match (&decl.init, d.kind) {
-                (Some(e), _) => self.expr_named(e, id.name.as_str(), v)?,
+                (Some(e), _) => {
+                    self.at_statement(e.span().start);
+                    self.expr_named(e, id.name.as_str(), v)?;
+                }
                 (None, VariableDeclarationKind::Let) => self.undefined(v),
                 (None, _) => continue,
             }
             if let Some(how) = Disposes::of_declaration(d) {
                 self.add_disposable(v, how);
             }
-            self.store_dead(id.name.as_str(), true, 0, v);
+            self.store_dead(id.name.as_str(), true, 0, None, v);
         }
         self.release(v);
         Ok(())
@@ -497,7 +503,10 @@ impl<'a> Compiler<'a, '_> {
     fn for_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, label: Option<&'a str>) -> Result<(), Error> {
         match &f.init {
             Some(ForStatementInit::VariableDeclaration(d)) => self.declaration(d)?,
-            Some(init) => self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?,
+            Some(init) => {
+                self.at_statement(init.span().start);
+                self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?;
+            }
             None => {}
         }
         if let Some((i, limit)) = self.counter(f) {
@@ -510,12 +519,14 @@ impl<'a> Compiler<'a, '_> {
         self.push_jump(label, true, true);
         let mut exit = Label::default();
         if let Some(t) = &f.test {
+            self.at_statement(t.span().start);
             self.test(t, false, &mut exit)?;
         }
         self.statement(&f.body)?;
         self.bind_continues();
         self.renew_context();
         if let Some(u) = &f.update {
+            self.at_statement(u.span().start);
             self.effect(u)?;
         }
         self.e().branch_back(Op::JumpLoop, 0, 0, header);
@@ -584,12 +595,13 @@ impl<'a> Compiler<'a, '_> {
             }
         };
         let mut exit = Label::default();
-        self.at(b.span.start);
+        self.at_statement(b.span.start);
+        self.at_operator(b.left.span().end);
         self.e().branch(Op::JumpIfNotLt, i.0, n.0, &mut exit);
         let header = self.e().loop_header();
         self.statement(&f.body)?;
         self.bind_continues();
-        self.at(u.span().start);
+        self.at_statement(u.span().start);
         self.e().branch_back(Op::LoopInc, i.0, n.0, header);
         self.bind(&mut exit);
         if limit.is_none() {

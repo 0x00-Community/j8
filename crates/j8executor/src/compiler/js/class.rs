@@ -134,12 +134,22 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    fn private_symbol(&mut self, create: Runtime, text: &str, binding: &'a str) {
+    fn private_symbol(&mut self, text: &str, binding: &'a str) {
         let t = self.temp();
         self.string(t, text);
-        self.runtime(create, t, 1);
+        self.runtime(Runtime::CreatePrivateNameSymbol, t, 1);
         self.store(binding, true, t);
         self.release(t);
+    }
+
+    /// Makes what the instances of the class `name` have, or the class itself when it is for its static methods.
+    fn brand_symbol(&mut self, name: &str, statik: bool, binding: &'a str) {
+        let args = self.temps(2);
+        self.string(args, name);
+        self.boolean(args.offset(1), !statik);
+        self.runtime(Runtime::CreatePrivateBrandSymbol, args, 2);
+        self.store(binding, true, args);
+        self.release(args);
     }
 
     fn static_prototype_check(&mut self, key: Reg) {
@@ -159,17 +169,17 @@ impl<'a> Compiler<'a, '_> {
         let [brand_binding, static_brand_binding] = [false, true].map(|statik| Hidden::brand(self.alloc, info.start, statik));
         let static_brand = info.privates.iter().any(|(_, p)| matches!(p, Private::Method { statik: true } | Private::Accessor { statik: true, .. }));
         if info.brand {
-            self.private_symbol(Runtime::CreatePrivateBrandSymbol, name, brand_binding);
+            self.brand_symbol(name, false, brand_binding);
         }
         if static_brand {
-            self.private_symbol(Runtime::CreatePrivateBrandSymbol, name, static_brand_binding);
+            self.brand_symbol(name, true, static_brand_binding);
         }
         for e in &c.body.body {
             match e {
                 ClassElement::PropertyDefinition(p) => {
                     if let PropertyKey::PrivateIdentifier(id) = &p.key {
                         let n = Hidden::private(self.alloc, id);
-                        self.private_symbol(Runtime::CreatePrivateNameSymbol, n, n);
+                        self.private_symbol(n, n);
                     }
                 }
                 ClassElement::MethodDefinition(m) if matches!(m.kind, MethodDefinitionKind::Method) => {
@@ -259,6 +269,9 @@ impl<'a> Compiler<'a, '_> {
         let k = self.constant(Constant::Class(ClassBoilerplate { members }));
         self.load_const(boilerplate, k);
         let count = u16::try_from(self.mark() - u32::from(boilerplate.0)).map_err(|_| self.unsupported(c.span, "too many class members"))?;
+        if let Some(h) = &c.heritage {
+            self.at(h.expression.span().start);
+        }
         self.runtime(Runtime::DefineClass, boilerplate, count);
         self.store(Hidden::HOME, true, boilerplate);
         self.release(boilerplate);

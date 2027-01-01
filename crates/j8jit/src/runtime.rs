@@ -562,7 +562,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
     Ok(match h {
         Helper::Call | Helper::CallSpread | Helper::Rest | Helper::Construct | Helper::Direct(..) | Helper::Fast(..) | Helper::InlinePush(_) => unreachable!("`dispatch` has the context they need"),
         Helper::PeekNamed(f, k, pc) => exe.jit_function(f).peek_named(a, pc as usize, v(0), k as usize).map_or(MISS, Value::bits),
-        Helper::GetNamed(f, k, pc) => exe.jit_function(f).get_named(a, pc as usize, v(0), k as usize)?.bits(),
+        Helper::GetNamed(f, k, pc) => exe.jit_named_load(a, f, pc as usize, v(0), k as usize)?.bits(),
         Helper::SetNamed(f, k, pc, store) => {
             let f = exe.jit_function(f);
             match (store, v(0).as_object()) {
