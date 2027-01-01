@@ -114,7 +114,7 @@ impl<'scope> WasmStore<'_, 'scope> {
     fn patience(&self, code: &Code) -> u32 {
         /// While it is being compiled.
         const LATER: u32 = 64;
-        let Some(tier) = self.tier.filter(|_| code.handlers.is_empty() && !self.ctx.deep()) else { return u32::MAX };
+        let Some(tier) = self.tier.filter(|_| !self.ctx.deep()) else { return u32::MAX };
         match code.machine.get() {
             Some(m) if m.osr == 0 => u32::MAX,
             Some(_) => 0,
@@ -124,7 +124,7 @@ impl<'scope> WasmStore<'_, 'scope> {
 
     /// Whether a call of `code` is for the interpreter; counts it when the tier may be asked for its machine code once there were more.
     fn stays(&self, code: &Code) -> bool {
-        let Some(tier) = self.tier.filter(|_| code.handlers.is_empty() && !self.ctx.deep()) else { return true };
+        let Some(tier) = self.tier.filter(|_| !self.ctx.deep()) else { return true };
         match code.machine.get() {
             Some(m) => m.call == 0,
             None => code.calls.load(Ordering::Relaxed) < tier.threshold() && code.calls.fetch_add(1, Ordering::Relaxed) < tier.threshold(),

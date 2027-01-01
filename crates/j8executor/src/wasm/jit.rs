@@ -248,6 +248,7 @@ pub struct WasmJitFunction<'a> {
     pub entries: u64,
     /// The type of each global of the module.
     pub globals: &'a [j8bytecode::WasmValType],
+    pub handlers: &'a [j8bytecode::WasmHandler],
     /// The function's `Code`, which `step` takes.
     pub this: u64,
     pub step: u64,
@@ -257,6 +258,7 @@ pub struct WasmJitFunction<'a> {
     pub call_ref: u64,
     pub poll: u64,
     pub length: u64,
+    pub caught: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -319,6 +321,20 @@ impl WasmJit {
             let ctx = unsafe { &mut *ctx };
             ctx.refresh();
             ctx.mem_len
+        }
+    }
+
+    native! {
+        /// What was thrown at instruction `pc` of `code`: the instruction that catches it, and one more, with what that gets in the registers at `regs`; 0 when
+        /// none does.
+        fn caught<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            let (store, instance, code) = unsafe { (ctx.store(), ctx.instance(), &*code) };
+            let Some(c) = store.landing(instance, code, u32::try_from(pc).unwrap_or(u32::MAX)) else { return 0 };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, code.registers as usize) };
+            let (land, words) = (c.land as usize, store.landed(c));
+            regs[land..land + words.len()].copy_from_slice(&words);
+            u64::from(c.target) + 1
         }
     }
 
@@ -467,7 +483,7 @@ impl WasmJit {
 
     fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
-        if !code.handlers.is_empty() || store.ctx.deep() {
+        if store.ctx.deep() {
             return None;
         }
         if let Some(&m) = code.machine.get() {
@@ -487,6 +503,7 @@ impl WasmJit {
             imports: code.imports,
             entries: code.entries,
             globals: &code.globals,
+            handlers: &code.handlers,
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
             call: Self::call as *const () as usize as u64,
@@ -495,6 +512,7 @@ impl WasmJit {
             call_ref: Self::call_ref as *const () as usize as u64,
             poll: Self::poll as *const () as usize as u64,
             length: Self::length as *const () as usize as u64,
+            caught: Self::caught as *const () as usize as u64,
         };
         let m = match tier.wasm(&f) {
             Compiled::Ready(m) => m,
@@ -523,9 +541,10 @@ impl WasmJit {
         let (instance, fp, n, results) = (f.instance, f.fp, f.code.registers as usize, f.code.outputs as usize);
         store.ctx.osr = u64::try_from(f.pc).unwrap_or(u64::MAX);
         store.reserve(fp + results);
-        Self::run(store, m.osr, instance, fp, [n, results])?;
+        let r = Self::run(store, m.osr, instance, fp, [n, results]);
+        // Its handlers were asked there already
         frames.pop();
-        Ok(())
+        r
     }
 
     fn run<'scope>(store: &mut WasmStore<'_, 'scope>, entry: u64, instance: &'scope WasmInstance<'scope>, fp: usize, [inputs, outputs]: [usize; 2]) -> Result<(), WasmTrap> {

@@ -19,8 +19,8 @@ pub use entity::{
 use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
-    Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
-    WasmTableType, WasmValType,
+    Constant, Insn, Op, WasmCatch, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode,
+    WasmStorageType, WasmTableType, WasmValType,
 };
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
@@ -835,40 +835,54 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
     }
 
+    /// Where what is thrown at instruction `at` of `code` is caught, if it is there.
+    fn landing(&self, instance: &WasmInstance<'scope>, code: &Code, at: u32) -> Option<WasmCatch> {
+        let tag = WasmObject::get(self.thrown)?.aux();
+        let mut deepest = u32::MAX;
+        // Handlers are listed inner first: a `try_table` ends before the ones around it.
+        let around = code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
+            let asked = h.depth <= deepest;
+            if asked && let Some(to) = h.delegate {
+                deepest = to;
+            }
+            asked
+        });
+        let catches = |c: &&WasmCatch| match c.kind {
+            WasmCatchKind::Catch | WasmCatchKind::CatchRef => instance.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
+            WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
+        };
+        around.flat_map(|h| h.catches.iter()).find(catches).copied()
+    }
+
+    /// What `c` gets of what was thrown, as the registers from `c.land` on have it.
+    fn landed(&self, c: WasmCatch) -> Vec<u64> {
+        let mut words = Vec::new();
+        if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
+            && let Some(t) = WasmObject::get(self.thrown).and_then(|x| Ptr::get::<WasmTag<'_>>(x.aux()))
+        {
+            let layout = self.tag_layout(t);
+            for (&field, (low, wide)) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
+                if field.is_vector() {
+                    words.extend([wide & u128::from(u64::MAX), wide >> u64::BITS].map(|half| u64::try_from(half).unwrap_or(0)));
+                } else {
+                    words.push(low);
+                }
+            }
+        }
+        if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
+            words.push(self.thrown);
+        }
+        words
+    }
+
     fn catch(&mut self, frames: &mut Vec<Activation<'scope>>) -> bool {
-        let Some(exn) = WasmObject::get(self.thrown) else { return false };
-        let tag = exn.aux();
         while let Some(f) = frames.last_mut() {
             let at = u32::try_from(f.pc.saturating_sub(1)).unwrap_or(u32::MAX);
-            let inst = f.instance;
-            let mut deepest = u32::MAX;
-            // Handlers are listed inner first: a `try_table` ends before the ones around it.
-            let around = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
-                let asked = h.depth <= deepest;
-                if asked && let Some(to) = h.delegate {
-                    deepest = to;
-                }
-                asked
-            });
-            let found = around.flat_map(|h| h.catches.iter()).find(|c| match c.kind {
-                WasmCatchKind::Catch | WasmCatchKind::CatchRef => inst.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
-                WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
-            });
-            if let Some(&c) = found {
+            if let Some(c) = self.landing(f.instance, &f.code, at) {
                 f.pc = c.target as usize;
-                let mut land = f.fp + c.land as usize;
-                if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
-                    && let Some(t) = Ptr::get::<WasmTag<'_>>(exn.aux())
-                {
-                    let layout = self.tag_layout(t);
-                    for (&field, v) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
-                        let ty = if field.is_vector() { WasmValType::V128 } else { WasmValType::I64 };
-                        land += self.put(land, ty, v);
-                    }
-                }
-                if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
-                    self.put(land, WasmValType::I64, (self.thrown, 0));
-                }
+                let (land, words) = (f.fp + c.land as usize, self.landed(c));
+                self.reserve(land + words.len());
+                self.stack[land..land + words.len()].copy_from_slice(&words);
                 return true;
             }
             frames.pop();
@@ -881,9 +895,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let start = act.pc;
         // Machine code charges it
         self.ctx.refund();
+        let throws = matches!(act.code.code.insns.get(start).and_then(|w| w.op()), Some(Op::ThrowTag | Op::ThrowRef));
         let mut frames: Vec<Activation<'scope>> = vec![act];
         loop {
             match self.run(&mut frames, Some(start)) {
+                // Machine code asks itself where that is caught
+                r if throws => return r,
                 Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
                 r => return r,
             }

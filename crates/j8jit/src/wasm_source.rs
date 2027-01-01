@@ -300,11 +300,24 @@ impl<'e> WasmSource<'e> {
         let w = self.insn(pc);
         let Some(op) = w.op() else { return Vec::new() };
         match op {
+            _ if Self::throws(op) => self.landings(pc).0,
             Bc::JumpLong => vec![Self::at(pc, w.imm32().cast_signed())],
             Bc::JumpTable32 => self.cases(w).iter().filter(|&&o| o != u32::MAX).map(|o| Self::at(pc, o.cast_signed())).collect(),
             _ if op.spec().fmt() == Fmt::B && op.spec().args()[2] == Arg::Off => vec![Self::at(pc, i32::from(w.off()))],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether something may be thrown at the instruction that its own function catches.
+    fn throws(op: Bc) -> bool {
+        matches!(op, Bc::CallFunction | Bc::CallIndirect | Bc::CallRef | Bc::ThrowTag | Bc::ThrowRef)
+    }
+
+    /// Where what is thrown at `pc` may be caught, in order, and the first register that may get something of it.
+    fn landings(&self, pc: u32) -> (Vec<u32>, usize) {
+        let catches = || self.f.handlers.iter().filter(|h| h.start <= pc && pc < h.end).flat_map(|h| h.catches.iter());
+        let targets: BTreeSet<_> = catches().map(|c| c.target).collect();
+        (targets.into_iter().collect(), catches().map(|c| c.land as usize).min().unwrap_or(self.n).min(self.n))
     }
 
     /// Whether the next instruction can come after this one.
@@ -569,11 +582,16 @@ impl<'e> WasmSource<'e> {
 
     /// The interpreter runs the instruction over the register file.
     fn interpret(&self, h: &mut At<'_, 'e>) -> R<()> {
+        let s = self.stepped(h)?;
+        Self::check(h, s)
+    }
+
+    /// The same; the status.
+    fn stepped(&self, h: &mut At<'_, 'e>) -> R<V> {
         let pc = Self::bits(h, Rep::I64, h.pc().into());
         let regs = self.file(h, 0)?;
         let code = Self::bits(h, Rep::I64, self.f.this);
-        let s = Self::callback(h, self.f.step, &[pc, regs, code]);
-        Self::check(h, s)
+        Ok(Self::callback(h, self.f.step, &[pc, regs, code]))
     }
 
     /// Hands the instruction to the interpreter with all registers.
@@ -593,7 +611,7 @@ impl<'e> WasmSource<'e> {
         Ok(())
     }
 
-    fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<()> {
+    fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<Flow<Self>> {
         let window = Self::window(op, w).ok_or("no call")?;
         let from = window.start;
         let s = if op == Bc::CallFunction {
@@ -610,10 +628,74 @@ impl<'e> WasmSource<'e> {
             let args = self.file(h, from)?;
             Self::callback(h, address, &[what, callee, args])
         };
-        Self::check(h, s)?;
-        self.reload(h, false)?;
         // What lies above the window belongs to the callee; the results are at its start.
-        self.unspill(h, from..self.n)
+        let (targets, first) = self.landings(h.pc());
+        if targets.is_empty() {
+            Self::check(h, s)?;
+            self.reload(h, false)?;
+            self.unspill(h, from..self.n)?;
+            return Ok(Flow::Next);
+        }
+        let (status, returned) = (self.status(), Self::bits(h, Rep::I64, WasmCtx::RETURNED));
+        let returned = Self::is(h, Compare::Eq, s, returned);
+        // A register that a handler gets something in may hold what is of another type when nothing is thrown, and both ways come together below.
+        for r in first..from {
+            let word = Self::read(h, r, Rep::Word);
+            h.set(r, word);
+        }
+        let goes_on = |h: &mut At<'_, 'e>| {
+            self.reload(h, false)?;
+            self.unspill(h, from..self.n)?;
+            let none = Self::bits(h, Rep::I64, 0);
+            h.set(status, none);
+            Ok(())
+        };
+        let lands = |h: &mut At<'_, 'e>| {
+            let to = self.catch(h, s, from)?;
+            h.set(status, to);
+            Ok(())
+        };
+        h.either(returned, goes_on, lands)?;
+        let next = h.pc() + 1;
+        Ok(Self::landed(h, h.get(status), (0, next), &targets))
+    }
+
+    /// Which handler gets what the instruction threw, by the number of its first instruction and one more, with the registers as it finds them; the function ends
+    /// with `status` when none does, or when that is another than `THREW`. The registers from `filed` on are in the register file.
+    fn catch(&self, h: &mut At<'_, 'e>, status: V, filed: usize) -> R<V> {
+        let thrown = Self::bits(h, Rep::I64, WasmCtx::THREW);
+        let thrown = Self::is(h, Compare::Eq, status, thrown);
+        h.return_unless(thrown, |_| Ok(status))?;
+        // One handler may get registers that another one has its values in.
+        let (_, first) = self.landings(h.pc());
+        self.spill(h, first..filed.max(first))?;
+        let (pc, regs, code) = (Self::bits(h, Rep::I64, h.pc().into()), self.file(h, 0)?, Self::bits(h, Rep::I64, self.f.this));
+        let to = Self::callback(h, self.f.caught, &[pc, regs, code]);
+        let some = Self::is_not_zero(h, to);
+        h.return_unless(some, |_| Ok(status))?;
+        self.reload(h, false)?;
+        self.unspill(h, first..self.n)?;
+        Ok(to)
+    }
+
+    /// Goes where `to`, as `catch` gives it, says, and by `zero` when that is 0.
+    fn landed(h: &mut At<'_, 'e>, to: V, zero: (u32, u32), targets: &[u32]) -> Flow<Self> {
+        if let &[target] = targets {
+            let some = Self::is_not_zero(h, to);
+            return Flow::Branch(some, target, zero.1);
+        }
+        let to = Self::cast(h, to, Rep::I32);
+        Flow::Switch(to, core::iter::once(zero).chain(targets.iter().map(|&t| (t + 1, t))).collect())
+    }
+
+    /// Throws by the interpreter.
+    fn throw(&self, h: &mut At<'_, 'e>) -> R<Flow<Self>> {
+        self.spill(h, 0..self.n)?;
+        let status = self.stepped(h)?;
+        let (targets, _) = self.landings(h.pc());
+        let Some(&first) = targets.first() else { return Ok(Flow::Return(status)) };
+        let to = self.catch(h, status, 0)?;
+        Ok(if targets.len() == 1 { Flow::Jump(first) } else { Self::landed(h, to, (0, first), &targets) })
     }
 
     /// A call of function `index` through `call`, the arguments in the register file.
@@ -913,8 +995,10 @@ impl<'e> Source for WasmSource<'e> {
             Bc::ReturnN => s.reads.extend(a..a + b),
             Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => {
                 let window = Self::window(op, w).unwrap_or_default();
-                s.writes.extend(window.start..self.registers());
-                s.reads.extend(window);
+                // What a handler gets below the window is there as it was when nothing is thrown.
+                let kept = self.landings(pc).1.min(window.start)..window.start;
+                s.writes.extend(kept.start..self.registers());
+                s.reads.extend(kept.chain(window));
             }
             _ => {
                 if let Some((words, result)) = self.atomic(op, w) {
@@ -1059,7 +1143,8 @@ impl<'e> Source for WasmSource<'e> {
             }
             Bc::GlobalGet => self.global_get(h, d, w.imm32())?,
             Bc::GlobalSet => self.global_set(h, d, w.imm32())?,
-            Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => self.call(h, op, w)?,
+            Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => return self.call(h, op, w),
+            Bc::ThrowTag | Bc::ThrowRef => return self.throw(h),
             Bc::ReturnCall | Bc::ReturnCallIndirect | Bc::ReturnCallRef => {
                 self.step_out(h)?;
                 let io = Self::io(h);
