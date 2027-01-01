@@ -1,4 +1,7 @@
+#![no_std]
 extern crate alloc;
+// To park a thread in `Atomics.wait` and to time it
+extern crate std;
 
 extern crate self as j8framework;
 

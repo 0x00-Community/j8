@@ -345,3 +345,41 @@ fn the_v_flag_reads_code_points_and_refuses_what_the_u_flag_refuses() {
     let errors = ["SyntaxError"; 8].join(" ");
     assert_eq!(got, format!("true true true xx 3 true true true false true {errors} 4"));
 }
+
+/// How many of `n` regexes made twice are compiled once, and whether all of the second time match what they should and nothing else.
+fn made_twice(n: usize) -> (usize, String) {
+    let platform = Bare::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Bare::runtime(set, Executor::default()).expect("runtime");
+        let script = format!(
+            "const make = () => Array.from({{ length: {n} }}, (_, i) => new RegExp('^k' + i + '$', i % 2 ? 'i' : '')); globalThis.first = make(); globalThis.again = make();
+             String(again.every((r, i) => r !== first[i] && r.test('k' + i) && r.test('K' + i) === (i % 2 === 1) && !r.test('k' + (i + 1))))"
+        );
+        let right = rt.eval(&script, "twice.js").map_or_else(|e| format!("error:{e}"), |v| rt.text(&v));
+        let shared = rt.enter(|a| {
+            let global = a.context.global.into();
+            let [first, again] = ["first", "again"].map(|name| a.get_named(global, name).expect("a list"));
+            (0..n)
+                .filter(|i| {
+                    let [x, y] = [first, again].map(|list| a.get_named(list, &i.to_string()).ok().and_then(j8::frame::Value::as_object).and_then(|o| o.regexp()).expect("a regex"));
+                    j8::frame::ScopeLocal::ptr_eq(x.compiled, y.compiled)
+                })
+                .count()
+        });
+        (shared, right)
+    })
+}
+
+#[test]
+fn regexes_in_turn_are_compiled_once() {
+    let (shared, right) = made_twice(100);
+    assert_eq!(right, "true");
+    assert!(shared >= 95, "{shared} of 100");
+}
+
+#[test]
+fn regexes_that_lost_their_place_are_compiled_again_and_right() {
+    let (shared, right) = made_twice(5000);
+    assert_eq!(right, "true");
+    assert!(shared < 5000, "the cache holds fewer than that");
+}
