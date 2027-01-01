@@ -454,7 +454,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 let obj = self.value(&p.right)?;
                 self.at_operator(p.left.span.end);
-                self.op(Op::In, d, key, obj);
+                self.op(Op::HasPrivate, d, obj, key);
             }
             Expression::StaticMemberExpression(m) => self.static_member(m, d)?,
             Expression::ComputedMemberExpression(m) => self.computed_member(m, d)?,

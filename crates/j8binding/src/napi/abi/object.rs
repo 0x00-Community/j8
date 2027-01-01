@@ -367,7 +367,7 @@ napi! {
         if finalize_cb.is_none() {
             return Err(Status::InvalidArg);
         }
-        let key = a.mc.alloc(SymbolData { description: Some(Box::from("napi finalizer")), private: false });
+        let key = a.mc.alloc(SymbolData::private("napi finalizer"));
         Env::set_private(a, o, key, Env::host(a, Attached(env.finalizer(finalize_cb, finalize_data, finalize_hint))).into());
         Ffi::put_opt(result, Box::into_raw(Box::new(Reference { value: a.global(o.into()), count: 0 })));
         Ok(())

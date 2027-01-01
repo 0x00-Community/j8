@@ -332,6 +332,8 @@ impl Emitter {
                 | Op::ToObject
                 | Op::GetNamed
                 | Op::GetKeyed
+                | Op::GetPrivate
+                | Op::HasPrivate
                 | Op::LoadGlobal
                 | Op::LoadGlobalTypeof
                 | Op::LoadLookup

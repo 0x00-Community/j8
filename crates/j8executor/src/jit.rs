@@ -164,7 +164,7 @@ impl<'e> Function<'e> {
         }
     }
 
-    const PROPERTY: [Op; 5] = [Op::GetNamed, Op::SetNamed, Op::SetNamedSloppy, Op::DefineNamed, Op::CallNamed];
+    const PROPERTY: [Op; 9] = [Op::GetNamed, Op::SetNamed, Op::SetNamedSloppy, Op::DefineNamed, Op::CallNamed, Op::GetPrivate, Op::SetPrivate, Op::DefinePrivate, Op::HasPrivate];
 
     const GLOBAL: [Op; 5] = [Op::LoadGlobal, Op::LoadGlobalTypeof, Op::StoreGlobal, Op::StoreGlobalSloppy, Op::CallGlobal];
 
@@ -215,6 +215,32 @@ impl<'e> Function<'e> {
     /// The property feedback of the named access at `pc`: a named load or store, or the method load of a named call.
     pub fn property(self, pc: usize) -> Option<PropertyFeedback> {
         self.property_ic(pc)?.feedback()
+    }
+
+    /// The number of the private name the access at `pc` was of, and where it was found.
+    pub fn private(self, pc: usize) -> Option<(u64, PropertyFeedback)> {
+        let ic = self.property_ic(pc)?;
+        Some((ic.private()?, ic.feedback()?))
+    }
+
+    /// `obj[key]` for a private name as the instruction `pc` does it, through its cache.
+    pub fn get_private<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
+        Executor::get_private(a, self.private_ic(pc), obj, key)
+    }
+
+    /// Whether `obj` has the private name `key`, as the instruction `pc` does it, through its cache.
+    pub fn has_private<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
+        Executor::has_private(a, self.private_ic(pc), obj, key)
+    }
+
+    /// `obj[key] = v` for a private name as the instruction `pc` does it, or that the object gets it.
+    pub fn store_private<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, [obj, key, v]: [Value<'scope>; 3], define: bool) -> Result<(), Error> {
+        let ic = self.private_ic(pc);
+        if define { Executor::define_private(a, ic, obj, key, v) } else { Executor::set_private(a, ic, obj, key, v) }
+    }
+
+    fn private_ic(self, pc: usize) -> &'e Ic {
+        self.property_ic(pc).expect("the cache of an instruction that ran")
     }
 
     /// The feedback of a named load at `pc` from a string.

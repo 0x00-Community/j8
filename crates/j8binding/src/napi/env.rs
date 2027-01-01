@@ -238,20 +238,15 @@ impl Env<'_> {
     }
 
     pub fn private<'scope>(o: JsObject<'scope>, key: JsSymbol<'scope>) -> Option<Value<'scope>> {
-        o.borrow().privates.iter().find_map(|&(k, p)| (j8framework::ScopeLocal::ptr_eq(k, key)).then_some(p)).and_then(|p| match p.slot {
-            j8framework::Slot::Data(v) => Some(v),
-            j8framework::Slot::Accessor { .. } => None,
-        })
+        o.private(key).and_then(|p| p.value())
     }
 
     pub fn set_private<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, key: JsSymbol<'scope>, v: Value<'scope>) {
-        let mut d = o.borrow_mut(a.mc);
-        d.privates.retain(|&(k, _)| !j8framework::ScopeLocal::ptr_eq(k, key));
-        d.privates.push((key, Property::hidden(v)));
+        o.define_private(a.mc, key, Property::hidden(v));
     }
 
     pub fn remove_private<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, key: JsSymbol<'scope>) {
-        o.borrow_mut(a.mc).privates.retain(|&(k, _)| !j8framework::ScopeLocal::ptr_eq(k, key));
+        o.remove_private(a.mc, key);
     }
 
     pub fn finalizer(&self, cb: Finalize, data: *mut c_void, hint: *mut c_void) -> Finalizer {
@@ -303,7 +298,7 @@ impl Env<'_> {
     }
 
     pub fn open<'scope>(a: &mut Scope<'scope, '_>, register: crate::napi::RegisterFn) -> Result<Value<'scope>, Error> {
-        let key = |a: &Scope<'scope, '_>, d: &str| -> ScopeGlobal<'scope, ValueBrand> { a.global(Value::Symbol(a.mc.alloc(SymbolData { description: Some(Box::from(d)), private: false }))) };
+        let key = |a: &Scope<'scope, '_>, d: &str| -> ScopeGlobal<'scope, ValueBrand> { a.global(Value::Symbol(a.mc.alloc(SymbolData::private(d)))) };
         let env = Box::new(Env {
             scope: Cell::new(None),
             handles: RefCell::default(),
@@ -321,7 +316,7 @@ impl Env<'_> {
         let ptr = NonNull::from(&*env);
         let holder = Self::host(a, Holder(env));
         let global = a.context.global;
-        let holder_key = a.mc.alloc(SymbolData { description: Some(Box::from("napi env")), private: false });
+        let holder_key = a.mc.alloc(SymbolData::private("napi env"));
         Self::set_private(a, global, holder_key, holder.into());
         let env = unsafe { ptr.as_ref() };
         let exports: Value<'scope> = a.object().into();

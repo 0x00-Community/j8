@@ -6,7 +6,7 @@ use crate::ScopeLocal;
 
 use super::proxy::Exotic;
 use crate::index_of_str;
-use crate::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, JsSymbol, ObjectKind, Property, Scope, Slot, Value};
+use crate::{Error, ErrorKind, HiddenSurrogates, JsObject, JsString, JsSymbol, ObjectKind, PrivateKey, Property, Scope, Slot, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Key<'k, 'scope> {
@@ -478,6 +478,7 @@ impl<'scope> Scope<'scope, '_> {
         }
         for (k, _) in d.object().props().entries() {
             match index_of_str(&k) {
+                None if PrivateKey::is(&k) => {}
                 Some(i) => indices.push((i, None)),
                 None => strings.push(PropertyKey::String(self.name_string(&k))),
             }

@@ -587,6 +587,12 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             }
             0
         }
+        Helper::GetPrivate(f, pc) => exe.jit_function(f).get_private(a, pc as usize, v(0), v(1))?.bits(),
+        Helper::HasPrivate(f, pc) => exe.jit_function(f).has_private(a, pc as usize, v(0), v(1))?.into(),
+        Helper::SetPrivate(f, pc, define) => {
+            exe.jit_function(f).store_private(a, pc as usize, [v(0), v(1), v(2)], define)?;
+            0
+        }
         Helper::CreateClosure(f, k) => Value::Object(exe.jit_create_closure(a, f, k as usize, v(0).as_context())).bits(),
         Helper::CreateContext(shape, n) => Value::context(j8framework::Env::context(n as usize, Value::Undefined, v(0).as_context(), Some(shape), None).alloc(a.mc)).bits(),
         Helper::ObjectLiteral(f, k) => Value::Object(exe.jit_object_literal(a, f, k as usize)).bits(),

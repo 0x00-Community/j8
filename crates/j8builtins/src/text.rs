@@ -506,7 +506,7 @@ impl Texts {
         if let Some(&(_, s)) = registry.get().iter().find(|(k, _)| **k == *key) {
             return Ok(s.into());
         }
-        let fresh: JsSymbol<'scope> = a.mc.alloc(SymbolData { description: Some(key.name().into()), private: false });
+        let fresh: JsSymbol<'scope> = a.mc.alloc(SymbolData::public(Some(key.name().into())));
         let s = registry.update_with(a.mc, |entries| {
             let mut entries = entries.clone();
             let found = entries.iter().find(|(k, _)| **k == *key).map(|&(_, s)| s);

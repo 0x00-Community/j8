@@ -54,6 +54,8 @@ impl Layout {
     pub const CLOSURE_FUNC: usize = core::mem::offset_of!(Closure<'static>, func);
     pub const CLOSURE_ENV: usize = core::mem::offset_of!(Closure<'static>, env);
     pub const STR_UNITS: usize = crate::JsStr::UNITS_OFFSET;
+    /// Of a symbol: the number of the private name it is, or else 0.
+    pub const SYMBOL_PRIVATE: usize = crate::SymbolData::PRIVATE_OFFSET;
 }
 
 const _: () = assert!(core::mem::size_of::<crate::ValueCell<'static>>() == 16);

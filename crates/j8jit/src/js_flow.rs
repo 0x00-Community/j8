@@ -156,7 +156,15 @@ impl About {
             Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::StoreContext | Op::StoreLookupStrict | Op::StoreLookupSloppy | Op::StoreLookupHoisting | Op::InitializeLookupThis => {
                 (vec![d, a], vec![])
             }
-            Op::SetKeyed | Op::SetKeyedSloppy | Op::DefineKeyed | Op::DefineInLiteral | Op::DefineInLiteralNamed | Op::SetInArrayLiteral | Op::DefineKeyedNamed => (vec![d, a, b], vec![]),
+            Op::SetKeyed
+            | Op::SetKeyedSloppy
+            | Op::SetPrivate
+            | Op::DefinePrivate
+            | Op::DefineKeyed
+            | Op::DefineInLiteral
+            | Op::DefineInLiteralNamed
+            | Op::SetInArrayLiteral
+            | Op::DefineKeyedNamed => (vec![d, a, b], vec![]),
             Op::GetNamedSuper | Op::NewCatchContext | Op::NewWithContext => (vec![d, a], vec![d]),
             Op::LoopInc => (vec![a, b], vec![a]),
             Op::Call | Op::Construct | Op::CallSpread | Op::ConstructSpread => (range(b, 2 + a), vec![d]),

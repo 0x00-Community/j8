@@ -1,5 +1,4 @@
 use crate::ValueKind;
-use alloc::boxed::Box;
 
 use crate::ScopeLocal;
 
@@ -7,18 +6,18 @@ use crate::ScopeLocal;
 const INSTANCE: &str = "an instance of class ";
 const CLASS: &str = "class ";
 
-use crate::{Error, ErrorKind, JsObject, JsSymbol, Property, Scope, Slot, SymbolData, Value};
+use crate::{Error, ErrorKind, JsSymbol, Property, Scope, Slot, SymbolData, Value};
 
 impl<'scope> Scope<'scope, '_> {
-    pub(crate) fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
+    pub fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
         match key.kind() {
-            ValueKind::Symbol(s) if s.private => Some(s),
+            ValueKind::Symbol(s) if s.private_key().is_some() => Some(s),
             _ => None,
         }
     }
 
     pub fn private_name(&self, description: &str) -> JsSymbol<'scope> {
-        self.mc.alloc(SymbolData { description: Some(Box::from(description)), private: true })
+        self.mc.alloc(SymbolData::private(description))
     }
 
     /// What only the objects with private methods of a class have. `of` is one with `of_instances` and else the class itself.
@@ -56,13 +55,9 @@ impl<'scope> Scope<'scope, '_> {
         self.throw(ErrorKind::Type, &alloc::format!("Cannot initialize {what} twice on the same object"))
     }
 
-    fn private_lookup(o: JsObject<'scope>, key: JsSymbol<'scope>) -> Option<Property<'scope>> {
-        o.borrow().privates.iter().find_map(|&(k, p)| ScopeLocal::ptr_eq(k, key).then_some(p))
-    }
-
     pub fn private_get(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<Value<'scope>, Error> {
         let Some(o) = obj.as_object() else { return Err(self.private_missing(obj, key, false)) };
-        match Self::private_lookup(o, key).map(|p| p.slot) {
+        match o.private(key).map(|p| p.slot) {
             Some(Slot::Data(v)) => Ok(v),
             Some(Slot::Accessor { get: Some(g), .. }) => self.call(g.into(), obj, &[]),
             Some(Slot::Accessor { get: None, .. }) => Err(self.throw(ErrorKind::Type, &alloc::format!("'{}' was defined without a getter", Self::private_label(key)))),
@@ -72,12 +67,9 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn private_set(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> Result<(), Error> {
         let Some(o) = obj.as_object() else { return Err(self.private_missing(obj, key, true)) };
-        match Self::private_lookup(o, key) {
+        match o.private(key) {
             Some(Property { slot: Slot::Data(_), writable: true, .. }) => {
-                let mut d = o.borrow_mut(self.mc);
-                if let Some((_, p)) = d.privates.iter_mut().find(|(k, _)| ScopeLocal::ptr_eq(*k, key)) {
-                    p.slot = Slot::Data(value);
-                }
+                o.define_private(self.mc, key, Property::data(value));
                 Ok(())
             }
             Some(Property { slot: Slot::Data(_), .. }) => Err(self.throw(ErrorKind::Type, &alloc::format!("Private method {} is not writable", Self::private_label(key)))),
@@ -87,9 +79,9 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub(crate) fn private_define(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>, prop: Property<'scope>) -> Result<(), Error> {
+    pub fn private_define(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>, prop: Property<'scope>) -> Result<(), Error> {
         let Some(o) = obj.as_object() else { return Err(self.private_missing(obj, key, true)) };
-        let existing = Self::private_lookup(o, key);
+        let existing = o.private(key);
         if existing.is_none() && o.non_extensible() {
             return Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot define private field {} on a non-extensible object", Self::private_label(key))));
         }
@@ -100,17 +92,13 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => return Err(self.private_twice(key)),
         };
-        let mut d = o.borrow_mut(self.mc);
-        match d.privates.iter_mut().find(|(k, _)| ScopeLocal::ptr_eq(*k, key)) {
-            Some((_, p)) => *p = merged,
-            None => d.privates.push((key, merged)),
-        }
+        o.define_private(self.mc, key, merged);
         Ok(())
     }
 
-    pub(crate) fn private_has(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<bool, Error> {
+    pub fn private_has(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<bool, Error> {
         match obj.kind() {
-            ValueKind::Object(o) => Ok(Self::private_lookup(o, key).is_some()),
+            ValueKind::Object(o) => Ok(o.private(key).is_some()),
             _ => {
                 let what = self.describe(obj);
                 Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot use 'in' operator to search for '{}' in {what}", Self::private_label(key))))

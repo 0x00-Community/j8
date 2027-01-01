@@ -409,7 +409,7 @@ impl<'scope> Scope<'scope, '_> {
 
     fn get_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if let ValueKind::Symbol(k) = key.kind() {
-            if k.private {
+            if k.private_key().is_some() {
                 return self.private_get(target, k);
             }
             return self.get_key_in(target, Key::Sym(k), target, safe);

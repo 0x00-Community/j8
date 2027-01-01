@@ -15,7 +15,7 @@ use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Me
 
 mod typed;
 
-use crate::shared::{ACCESSOR_TAG, ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, Shared};
+use crate::shared::{ACCESSOR_TAG, ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, SYMBOL_TAG, Shared};
 
 #[derive(Debug)]
 pub struct Js;
@@ -95,6 +95,12 @@ pub enum Helper {
     RegExpLiteral(FuncId, u32, u32),
     ArrayLiteral(FuncId, u32),
     EmptyArray,
+    /// The value under a private name, by the instruction at a pc of a function.
+    GetPrivate(FuncId, u32),
+    /// Whether an object has a private name, by the instruction at a pc of a function.
+    HasPrivate(FuncId, u32),
+    /// Stores the value under a private name, or defines it, by the instruction at a pc of a function.
+    SetPrivate(FuncId, u32, bool),
     /// Defines what a literal or a class has under a key worked out; whether a function takes its name from it.
     DefineKeyed(bool),
     Constant(FuncId, u32),
@@ -183,12 +189,13 @@ impl Helper {
             | Self::StrictEquals
             | Self::LooseEquals
             | Self::InstanceOf
+            | Self::HasPrivate(..)
             | Self::PlainArrays
             | Self::PlainArray
             | Self::Direct(_, FastOut::Bool)
             | Self::Fast(_, FastOut::Bool) => Rep::Bool,
             Self::Alloc(_) => Rep::I64,
-            Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) | Self::Throw(_) => Rep::None,
+            Self::SetNamed(..) | Self::SetPrivate(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) | Self::Throw(_) => Rep::None,
             _ => Rep::Word,
         }
     }
@@ -227,6 +234,8 @@ pub enum JsNode {
     LowInt(V, Fs),
     CheckObject(V, Fs),
     CheckString(V, Fs),
+    /// That it is the private name with this number.
+    CheckPrivate(V, u64, Fs),
     CheckNotHole(V, Fs),
     CheckNotLazy(V, Fs),
     CheckFunc(V, FuncId, Fs),
@@ -271,6 +280,7 @@ macro_rules! operands {
             | JsNode::LowInt(a, _)
             | JsNode::CheckObject(a, _)
             | JsNode::CheckString(a, _)
+            | JsNode::CheckPrivate(a, ..)
             | JsNode::CheckNotHole(a, _)
             | JsNode::CheckNotLazy(a, _)
             | JsNode::CheckFunc(a, ..)
@@ -315,6 +325,7 @@ impl Node for JsNode {
             | Self::LowInt(_, fs)
             | Self::CheckObject(_, fs)
             | Self::CheckString(_, fs)
+            | Self::CheckPrivate(.., fs)
             | Self::CheckNotHole(_, fs)
             | Self::CheckNotLazy(_, fs)
             | Self::CheckFunc(.., fs)
@@ -338,6 +349,7 @@ impl Node for JsNode {
             | Self::LowInt(_, fs)
             | Self::CheckObject(_, fs)
             | Self::CheckString(_, fs)
+            | Self::CheckPrivate(.., fs)
             | Self::CheckNotHole(_, fs)
             | Self::CheckNotLazy(_, fs)
             | Self::CheckFunc(.., fs)
@@ -355,9 +367,15 @@ impl Node for JsNode {
         match self {
             Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) => Effect::Pure,
             Self::ContextCell(..) | Self::TypedLength(..) => Effect::Read(STRUCTURE),
-            Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::LowInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => {
-                Effect::Guard
-            }
+            Self::UnboxInt(..)
+            | Self::UnboxFloat(..)
+            | Self::FloatToInt(..)
+            | Self::LowInt(..)
+            | Self::CheckObject(..)
+            | Self::CheckString(..)
+            | Self::CheckPrivate(..)
+            | Self::CheckNotHole(..)
+            | Self::CheckNotLazy(..) => Effect::Guard,
             Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::Accessor(..) | Self::TypedCount(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
             Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
@@ -931,6 +949,13 @@ impl Expansion {
             }
             JsNode::CheckObject(v, fs) => Some(Ops::pointer(c, v, OBJECT_TAG, fs)),
             JsNode::CheckString(v, fs) => Some(Ops::pointer(c, v, STRING_TAG, fs)),
+            JsNode::CheckPrivate(v, id, fs) => {
+                let p = Ops::pointer(c, v, SYMBOL_TAG, fs);
+                let found = c.push(Op::Load(Access { memory: Memory::NONE, ..FIELD }, p, i32::try_from(Layout::SYMBOL_PRIVATE).expect("a field")), Rep::I64);
+                let right = Ops::is(c, Compare::Eq, found, id);
+                Ops::check(c, right, true, fs, Reason::Shape);
+                None
+            }
             JsNode::CheckNotHole(v, fs) => {
                 let hole = Ops::is(c, Compare::Eq, v, ValueBits::UNINIT);
                 Ops::check(c, hole, false, fs, Reason::Hole);
