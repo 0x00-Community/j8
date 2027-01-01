@@ -318,6 +318,10 @@ name = "bigint_keys"
 path = "tests/bigint_keys.rs"
 
 [[test]]
+name = "jit_closures"
+path = "tests/jit_closures.rs"
+
+[[test]]
 name = "jit_memory"
 path = "tests/jit_memory.rs"
 required-features = ["jit"]

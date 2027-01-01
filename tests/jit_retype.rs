@@ -101,3 +101,18 @@ fn closures_that_share_a_context_are_no_wrong_guess() {
         assert_eq!(wrong, 0, "round {i}");
     }
 }
+
+#[test]
+fn a_loop_with_one_target_is_no_wrong_guess() {
+    let rounds = [
+        // A closure of each round of the loop around, one closure, one as a callback, one that calls itself
+        ("function make(k) { let c = 0; return x => (c += x * k); } let t = 0; for (let i = 0; i < 300; i++) { const f = make(i & 3); for (let j = 0; j < 200; j++) t = f(j) % 1000; } t", "700"),
+        ("const one = make(1); for (let i = 0; i < 30000; i++) t = one(i & 1); t", "15000"),
+        ("const a = Array.from({ length: 30000 }, (_, i) => i & 7); let s = 0; a.forEach(x => { s += x; }); s", "105000"),
+        ("const fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(22)", "17711"),
+    ];
+    for (i, (compiled, wrong)) in counts("a_loop_with_one_target_is_no_wrong_guess", &rounds).into_iter().enumerate() {
+        assert!(compiled >= 1, "round {i} is compiled");
+        assert_eq!(wrong, 0, "round {i}");
+    }
+}
