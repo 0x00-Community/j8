@@ -464,7 +464,7 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let strict = Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
-        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, local.as_ref(), strict, eval_scopes, None);
+        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, local.as_ref(), (strict, debug), eval_scopes, None);
         r.written_once = Self::written_once(scoping);
         let mut c = Compiler::new(src, &allocator, r, hidden, debug, long);
         c.lazy = lazy && debug == DebugInfo::Omit;
@@ -498,7 +498,7 @@ impl Compiler<'_, '_> {
         let eval_scopes: HashSet<oxc_syntax::scope::ScopeId> = scoping.scope_descendants_from_root().filter(|&id| scoping.scope_flags(id).contains_direct_eval()).collect();
         let (names, info) = Layout::of(src, program)?;
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
-        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, None, true, eval_scopes, Some(&[order]));
+        let mut r = Resolver::script(&program.body, Decls::TOP_THIS, &allocator, None, (true, debug), eval_scopes, Some(&[order]));
         r.written_once = Self::written_once(scoping);
         let suspend_count = r.suspend_count;
         let mut c = Compiler::new(src, &allocator, r, false, debug, long);

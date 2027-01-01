@@ -242,7 +242,7 @@ impl Deferred {
             _ => return Err(again()),
         };
         let checked = SemanticBuilder::new().build(&ret.program);
-        let mut r = Resolver::script(&[], Decls::TOP_THIS, &allocator, None, self.around.strict, HashSet::default(), None);
+        let mut r = Resolver::script(&[], Decls::TOP_THIS, &allocator, None, (self.around.strict, DebugInfo::Omit), HashSet::default(), None);
         match function {
             Ok(f) => r.function(f, self.self_name),
             Err(a) => r.arrow(a),

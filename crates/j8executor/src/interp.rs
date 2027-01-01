@@ -58,7 +58,7 @@ impl Executor<'_> {
             flow
         } else if let Some(flow) = self.step_object::<OP>(a, st, loaded, prepared, w, budget)? {
             flow
-        } else if let Some(flow) = self.step_scope::<OP>(a, st, loaded, prepared, w)? {
+        } else if let Some(flow) = self.step_scope::<OP>(a, st, loaded, prepared, w, budget)? {
             flow
         } else if let Some(flow) = self.step_construct::<OP>(a, st, prepared, w, budget)? {
             flow
@@ -382,7 +382,15 @@ impl Executor<'_> {
     /// Globals, lookup slots, modules, contexts and the checks of what they hold.
     #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn step_scope<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
+    fn step_scope<'scope, const OP: u16>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<Flow<'scope>>, Error> {
         let op = const { Self::op_of(OP) };
         let f = *st.f();
         let (d, x) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()));
@@ -390,8 +398,11 @@ impl Executor<'_> {
         match op {
             // ---- globals, lookup slots, modules ----
             Op::LoadGlobal | Op::LoadGlobalTypeof => {
-                let name = Self::name_at(loaded, w.imm32() as usize);
-                st.regs[d] = self.global_load(a, prepared.global_ic(f.insn), name, op == Op::LoadGlobalTypeof)?;
+                let (name, ic, global) = (Self::name_at(loaded, w.imm32() as usize), prepared.global_ic(f.insn), a.context.global);
+                if let Some(getter) = ic.getter(a.context.script_scope, global) {
+                    return Self::served(budget, self.call_from(a, st, getter.into(), global.into(), Args::Values(&[]), f.top, d)).map(Some);
+                }
+                st.regs[d] = self.global_load(a, ic, name, op == Op::LoadGlobalTypeof)?;
             }
             Op::StoreGlobal | Op::StoreGlobalSloppy => {
                 let name = Self::name_at(loaded, w.imm32() as usize);

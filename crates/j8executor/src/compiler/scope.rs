@@ -9,6 +9,7 @@ use oxc_ast::ast::{
 };
 use oxc_span::Span;
 
+use crate::compiler::js::DebugInfo;
 use crate::compiler::names::{Named, Names};
 
 pub(crate) type Key = u64;
@@ -624,6 +625,8 @@ pub(crate) struct Resolver<'a> {
     pub captured: HashSet<Key>,
     pub used: HashSet<Key>,
     strict: bool,
+    /// Code that a debugger evaluates in an arrow function may ask for a `this` that the function does not
+    arrows_keep_this: bool,
     eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
     pub eval_fns: HashSet<u32>,
     pub eval_this: HashSet<Key>,
@@ -642,11 +645,12 @@ impl<'a> Resolver<'a> {
         this: Key,
         alloc: &'a Allocator,
         local: Option<&Decls<'a>>,
-        strict: bool,
+        (strict, debug): (bool, DebugInfo),
         eval_scopes: HashSet<oxc_syntax::scope::ScopeId>,
         outer: Option<&[Vec<&'a str>]>,
     ) -> Self {
         let mut r = Self {
+            arrows_keep_this: debug == DebugInfo::Record,
             levels: Vec::new(),
             funcs: 0,
             func: 0,
@@ -840,6 +844,9 @@ impl<'a> Resolver<'a> {
         }
         let suspends = self.enter_suspends(false, a.r#async);
         let (outer, _) = self.parameters(None, None, &a.params, stmts, eval);
+        if self.arrows_keep_this {
+            self.reference(THIS);
+        }
         match &a.body {
             ArrowFunctionBody::FunctionBody(_) => self.statements(stmts),
             e => {

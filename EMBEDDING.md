@@ -701,6 +701,14 @@ let rt = MyHost::runtime(set, executor)?;
 Hot functions and loops are compiled to machine code. The test262 baseline also passes with the JIT on
 (`J8_TEST262_JIT=1`).
 
+The first function that is compiled waits for tables of the machine's instructions, which take milliseconds to make.
+Give the JITs of a process one `Machine`, whatever threads they are on, and they are made once:
+
+```rust,ignore
+let machine = j8::jit::Machine::default();
+let executor = || Executor::default().with_tier(j8::jit::Jit::default().with_machine(&machine));
+```
+
 ## 9. Several realms
 
 A page with frames, or `vm.createContext`, needs more than one global object in an isolate. `a.create_realm(&Builtins)`

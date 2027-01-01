@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
 use functable::{ExecBatch, Executor, MultiThreadExecutor};
-use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
+use j8lockfree::{Chain, Fifo, Oneshot, Receiver, SegVec};
 use jellygas::{Backend, Isa};
 
 /// What `make` returns; `None` when it panicked, which has been printed: a function that can't be compiled is one for the interpreter, not the
@@ -30,23 +30,28 @@ pub const HOST: bool = cfg!(any(
     all(not(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
 ));
 
+/// What is known of the machine's instructions. Putting it together takes milliseconds, which the first to compile spends; the JITs of a process, on
+/// whatever threads, do that once when they are given the same ([`Jit::with_machine`](crate::Jit::with_machine)).
+#[derive(Clone, Default)]
+pub struct Machine(Arc<Chain<Isa>>);
+
+impl Machine {
+    /// Two threads that are first at the same time both put it together, and either will do.
+    fn isa(&self) -> &Isa {
+        self.0.iter().next().unwrap_or_else(|| self.0.push(Isa::default()))
+    }
+}
+
 /// The compiler of a thread, made when it is needed first.
 #[derive(Default)]
 pub struct Compilers {
-    /// What is known of the machine.
-    isa: OnceCell<Isa>,
+    machine: Machine,
     backend: OnceCell<Backend>,
 }
 
 impl Compilers {
     pub fn backend(&self) -> &Backend {
-        self.backend.get_or_init(|| self.isa.get_or_init(Isa::default).backend())
-    }
-}
-
-impl From<Isa> for Compilers {
-    fn from(isa: Isa) -> Self {
-        Self { isa: isa.into(), backend: OnceCell::new() }
+        self.backend.get_or_init(|| self.machine.isa().backend())
     }
 }
 
@@ -75,8 +80,11 @@ impl Worker {
     }
 
     fn renew(&mut self) {
-        let isa = self.compiler.isa.clone();
-        *self = Self { compiler: Compilers { isa, backend: OnceCell::new() }, done: 0 };
+        *self = self.machine().clone().into();
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.compiler.machine
     }
 
     /// Runs the jobs of `desk` until it is closed and none is left; sleeps while there is none.
@@ -92,6 +100,12 @@ impl Worker {
                 None => std::thread::park(),
             }
         }
+    }
+}
+
+impl From<Machine> for Worker {
+    fn from(machine: Machine) -> Self {
+        Self { compiler: Compilers { machine, backend: OnceCell::new() }, done: 0 }
     }
 }
 
@@ -125,18 +139,19 @@ impl Background {
 
     /// Starts the threads: half of the processor's, at most `THREADS`. They end once this is dropped and
     /// the jobs are done; nobody waits for them.
-    pub fn start() -> Option<Self> {
+    pub fn start(machine: Machine) -> Option<Self> {
         let half = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
         let n = NonZeroUsize::new(half.clamp(1, Self::THREADS))?;
         let desk = Arc::new(Desk::default());
         let theirs = Arc::clone(&desk);
         let serve = move || {
             let desk = &*theirs;
-            let isa = Isa::default();
-            let serve = |isa: Isa| move || Worker { compiler: isa.into(), done: 0 }.serve(desk);
+            // Before there are several that would each do it
+            machine.isa();
+            let serve = |machine: Machine| move || Worker::from(machine).serve(desk);
             let mut batch = ExecBatch::new();
             for _ in 0..n.get() {
-                batch.add(serve(isa.clone()), None);
+                batch.add(serve(machine.clone()), None);
             }
             MultiThreadExecutor::from(n).execute(batch);
         };

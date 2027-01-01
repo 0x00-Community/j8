@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use j8builtins::Builtins;
 use j8executor::{Compiled, Entry, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
 use j8framework::{CreateParams, Isolate, Source};
-use j8jit::Jit;
+use j8jit::{Jit, Machine};
 use j8platform::DefaultPlatform;
 
 /// A JIT that counts the frames it is asked to go on with and those it does.
@@ -150,4 +150,27 @@ fn webassembly_goes_on_interpreted_until_its_code_is_ready() {
     let (got, asked, ran) = run_until(Jit::from(64).in_background(), &text, |ran| ran > 0);
     assert_eq!(got, "0");
     assert!(asked > ran, "{asked} times asked, and the script never went on without the code");
+}
+
+#[test]
+fn engines_that_share_a_machine() {
+    for background in [false, true] {
+        let machine = Machine::default();
+        let jit = |machine: &Machine| if background { Jit::from(64).in_background() } else { Jit::from(64) }.with_machine(machine);
+        let right = |jit: Jit| {
+            let (got, _, ran) = run_until(jit, LONG, |ran| ran > 0);
+            assert!(got == "0" && ran > 0, "{got}, its code ran {ran} times, in the background: {background}");
+        };
+        // They are there together, and the first is gone when the second compiles
+        let (first, second) = (jit(&machine), jit(&machine));
+        right(first);
+        right(second);
+        // On several threads, which are the first to compile at the same time
+        let machine = Machine::default();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..3).for_each(|_| right(jit(&machine))));
+            }
+        });
+    }
 }
