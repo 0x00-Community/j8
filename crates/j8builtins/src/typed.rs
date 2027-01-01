@@ -307,6 +307,10 @@ impl Typed {
         Ok(Self::usize_value(Scope::view_length(&v, k.size()).unwrap_or(0)))
     }
 
+    fn length0<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>) -> Option<Value<'scope>> {
+        this.as_object()?.typed_length().map(Self::usize_value)
+    }
+
     fn to_string_tag<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Ok(match this.kind() {
             ValueKind::Object(o) => Scope::typed_array(o).map_or(Value::Undefined, |(k, _)| a.string(k.name()).into()),
@@ -912,6 +916,7 @@ impl Installer<'_, '_> {
         self.getter(proto, "byteLength", Typed::byte_length);
         self.getter(proto, "byteOffset", Typed::byte_offset);
         self.getter(proto, "length", Typed::length);
+        self.direct_inline(Typed::length, j8framework::FastCall::A0(Typed::length0), j8framework::FastOut::Number, j8framework::FastInline::TypedLength);
         let tag = r.named_native(self.mc, Typed::to_string_tag, "get [Symbol.toStringTag]", 0);
         proto.borrow_mut(self.mc).define_symbol(r.symbols.to_string_tag, Property { slot: Slot::Accessor { get: Some(tag), set: None }, enumerable: false, writable: false, configurable: true });
         let methods: [(&str, j8framework::NativeFn, u32); 30] = [

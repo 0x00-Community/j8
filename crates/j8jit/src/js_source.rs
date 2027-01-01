@@ -12,6 +12,7 @@ use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction, Prop
 use j8framework::{BinaryOp, CompareOp, FastInline, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
+mod accessor;
 mod typed;
 
 use crate::js_flow::About;
@@ -139,8 +140,8 @@ impl<'e, 'p> Unit<'e, 'p> {
 /// Something known of values, or of the heap, at a place in the code.
 #[derive(Clone, PartialEq)]
 pub enum Fact {
-    /// The object has the shape with this address.
-    Shape(V, usize),
+    /// The object, which is a typed array or else none, has the shape with this address.
+    Shape(V, usize, bool),
     /// What a property has, by the address and offset of its cell.
     Property(V, i32, V),
     /// The address of an object's prototype.
@@ -168,7 +169,7 @@ impl jellygas::Fact for Fact {
 
     fn map(&self, f: &dyn Fn(V) -> V) -> Option<Self> {
         Some(match *self {
-            Self::Shape(v, s) => Self::Shape(f(v), s),
+            Self::Shape(v, s, typed) => Self::Shape(f(v), s, typed),
             Self::Property(b, o, v) => Self::Property(f(b), o, f(v)),
             Self::Proto(p, v) => Self::Proto(f(p), f(v)),
             Self::Object(w, p) => Self::Object(f(w), f(p)),
@@ -483,8 +484,13 @@ impl<'e, 'p> JsSource<'e, 'p> {
 impl<'e, 'p> JsSource<'e, 'p> {
     /// The registers of the arguments behind the parameters, behind all others.
     fn given_rest(&self) -> core::ops::Range<usize> {
-        let end = self.registers();
+        let end = self.nowhere();
         end - self.rest..end
+    }
+
+    /// The register behind all others, for what nobody reads.
+    fn nowhere(&self) -> usize {
+        self.registers() - 1
     }
 
     /// The registers of `new.target` and the constructed `this`, behind the function's own.
@@ -845,18 +851,24 @@ impl<'e, 'p> JsSource<'e, 'p> {
     }
 
     fn check_shape(&self, h: &mut At<'_, 'e, 'p>, p: V, shape: Option<ShapeKey>) {
-        let fact = Fact::Shape(p, shape.map_or(0, ShapeKey::id));
+        self.check_shape_of(h, p, shape, false);
+    }
+
+    /// [`Self::check_shape`] of an object that is a typed array or else none.
+    fn check_shape_of(&self, h: &mut At<'_, 'e, 'p>, p: V, shape: Option<ShapeKey>, typed: bool) {
+        let fact = Fact::Shape(p, shape.map_or(0, ShapeKey::id), typed);
         if h.facts().contains(&fact) {
             return;
         }
         let fs = h.state();
-        self.shape_at(h, p, shape, fs);
+        self.u.keep(shape);
+        Self::js(h, JsNode::CheckShape(p, shape, typed, fs), Rep::None);
         h.learn(fact);
     }
 
     fn shape_at(&self, h: &mut At<'_, 'e, 'p>, p: V, shape: Option<ShapeKey>, fs: Fs) {
         self.u.keep(shape);
-        Self::js(h, JsNode::CheckShape(p, shape, fs), Rep::None);
+        Self::js(h, JsNode::CheckShape(p, shape, false, fs), Rep::None);
     }
 
     /// Whether property `slot` of an object of the shape is in the object itself or in the one leaf behind it.
@@ -907,15 +919,20 @@ impl<'e, 'p> JsSource<'e, 'p> {
 
     /// Property `slot` of the object, whose shape is checked.
     fn property(&self, h: &mut At<'_, 'e, 'p>, p: V, slot: usize, shape: Option<ShapeKey>, name: &str) -> V {
+        let v = self.slot_of(h, p, slot, shape);
+        Self::not_lazy(h, v, name)
+    }
+
+    /// The word in the cell of property `slot` of the object.
+    fn slot_of(&self, h: &mut At<'_, 'e, 'p>, p: V, slot: usize, shape: Option<ShapeKey>) -> V {
         let off = Self::off(slot);
         let known = h.facts().iter().find_map(|f| if let Fact::Property(x, o, v) = f { ((*x, *o) == (p, off)).then_some(*v) } else { None });
-        let v = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let (base, at, access) = self.place(h, p, slot, shape);
             let v = h.push(Op::Load(access, base, at), Rep::Word);
             h.learn(Fact::Property(p, off, v));
             v
-        });
-        Self::not_lazy(h, v, name)
+        })
     }
 
     fn not_lazy(h: &mut At<'_, 'e, 'p>, v: V, name: &str) -> V {
@@ -944,14 +961,20 @@ impl<'e, 'p> JsSource<'e, 'p> {
     }
 
     /// The property found along the prototypes from `p` on.
-    fn proto_load(&self, h: &mut At<'_, 'e, 'p>, mut p: V, fb: &PropertyFeedback, name: &str) -> V {
+    fn proto_load(&self, h: &mut At<'_, 'e, 'p>, p: V, fb: &PropertyFeedback, name: &str) -> V {
+        let holder = self.holder(h, p, fb);
+        self.property(h, holder, fb.slot, fb.chain.last().copied(), name)
+    }
+
+    /// The last of the prototypes from `p` on, which has the property.
+    fn holder(&self, h: &mut At<'_, 'e, 'p>, mut p: V, fb: &PropertyFeedback) -> V {
         for (i, &s) in fb.chain.iter().enumerate() {
             self.check_shape(h, p, Some(s));
             if i + 1 < fb.chain.len() {
                 p = Self::proto(h, p);
             }
         }
-        self.property(h, p, fb.slot, fb.chain.last().copied(), name)
+        p
     }
 
     fn generic_get(&self, h: &mut At<'_, 'e, 'p>, obj: V, name: usize) -> R<V> {
@@ -987,12 +1010,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 return Ok(fields[1 + i]);
             }
             let proto = fields[0];
-            return match fb.filter(|fb| fb.depth >= 1 && fb.shape == shape && self.is_placed(fb)) {
+            return match fb.filter(|fb| fb.depth >= 1 && fb.shape == shape && fb.called.is_none() && !fb.typed && self.is_placed(fb)) {
                 Some(fb) => Ok(self.proto_load(h, proto, &fb, key)),
                 None => self.generic_get(h, obj, name),
             };
         }
-        let usable = |fb: &PropertyFeedback| fb.to.is_none() && (fb.shape.is_some() || fb.depth >= 1) && self.is_placed(fb);
+        let usable = |fb: &PropertyFeedback| fb.to.is_none() && fb.called.is_none() && (fb.shape.is_some() || fb.depth >= 1) && self.is_placed(fb);
         match self.f.string_property(pc) {
             Some(StringFeedback::Length) => return Ok(Self::string_length(h, obj)),
             Some(StringFeedback::Proto(fb)) if usable(&fb) => return Ok(self.string_proto_load(h, obj, &fb, key)),
@@ -1001,15 +1024,21 @@ impl<'e, 'p> JsSource<'e, 'p> {
         }
         let Some(fb) = fb.filter(usable) else { return self.generic_get(h, obj, name) };
         let p = Self::object(h, obj);
-        self.check_shape(h, p, fb.shape);
+        self.check_shape_of(h, p, fb.shape, fb.typed);
         if fb.depth == 0 {
             return Ok(self.property(h, p, fb.slot, fb.shape, key));
         }
+        let proto = self.first_proto(h, p, &fb);
+        Ok(self.proto_load(h, proto, &fb, key))
+    }
+
+    /// The prototype of the object, whose shape is checked to be that of `fb`.
+    fn first_proto(&self, h: &mut At<'_, 'e, 'p>, p: V, fb: &PropertyFeedback) -> V {
         let proto = Self::proto(h, p);
         if fb.shape.is_none() {
             Self::not_null(h, proto);
         }
-        Ok(self.proto_load(h, proto, &fb, key))
+        proto
     }
 
     fn string_length(h: &mut At<'_, 'e, 'p>, obj: V) -> V {
@@ -1042,7 +1071,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         if let Some((Made::Array | Made::Iterator | Made::Next, _)) = h.object(obj) {
             obj = h.real(obj)?;
         }
-        let fb = self.f.property(h.pc() as usize).filter(|_| !self.is_generic(h));
+        let fb = self.f.property(h.pc() as usize).filter(|fb| !self.is_generic(h) && fb.called.is_none() && !fb.typed);
         match (h.object(obj), &fb) {
             (Some((&Made::Shape(shape), fields)), Some(fb)) if shape == fb.shape => {
                 let mut fields = fields.to_vec();
@@ -1315,12 +1344,21 @@ impl<'e, 'p> JsSource<'e, 'p> {
     }
 
     fn known_direct(&self, pc: u32, args: usize) -> Option<Direct> {
-        let CallSeen::Native(native) = self.f.call(pc as usize) else { return None };
+        self.direct(self.f.call(pc as usize), args)
+    }
+
+    /// The function without a frame for what was seen to be called.
+    fn direct(&self, seen: CallSeen, args: usize) -> Option<Direct> {
+        let CallSeen::Native(native) = seen else { return None };
         self.u.realm.directs.iter().copied().find(|d| d.native == native as u64 && usize::from(d.arity) == args)
     }
 
     fn known_target(&self, pc: u32) -> Option<JitFunction<'e>> {
-        let CallSeen::Function(t) = self.f.call(pc as usize) else { return None };
+        self.target(self.f.call(pc as usize))
+    }
+
+    fn target(&self, seen: CallSeen) -> Option<JitFunction<'e>> {
+        let CallSeen::Function(t) = seen else { return None };
         self.u.exe.jit_live_function(t).filter(|t| !t.is_empty())
     }
 
@@ -1761,13 +1799,21 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 self.store_global(h, w.imm32() as usize, h.get(d))?;
                 return Ok(Flow::Next);
             }
-            Bc::GetNamed => self.get_named(h, h.get(a), b)?,
+            Bc::GetNamed => {
+                if let Some(flow) = self.get_accessor(h, h.get(a), d)? {
+                    return Ok(flow);
+                }
+                self.get_named(h, h.get(a), b)?
+            }
             Bc::SetNamed | Bc::SetNamedSloppy | Bc::DefineNamed => {
                 let store = match op {
                     Bc::SetNamed => Store::Strict,
                     Bc::SetNamedSloppy => Store::Sloppy,
                     _ => Store::Define,
                 };
+                if let Some(flow) = self.set_accessor(h, h.get(a), h.get(d))? {
+                    return Ok(flow);
+                }
                 self.set_named(h, h.get(a), b, h.get(d), store)?;
                 return Ok(Flow::Next);
             }
@@ -1827,7 +1873,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     }
 
     fn registers(&self) -> usize {
-        self.f.registers() + if self.construct { 2 } else { 0 } + self.rest
+        self.f.registers() + if self.construct { 2 } else { 0 } + self.rest + 1
     }
 
     fn step(&self, pc: u32) -> Step {

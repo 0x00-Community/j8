@@ -818,7 +818,8 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>
         }
     }
     let frame = |f: &Frame<<Js as Language>::Func, Vec<Slot>>| {
-        let (slots, rest) = f.slots.split_at(f.slots.len() - f.func.rest);
+        // The last is for what nobody reads
+        let (slots, rest) = f.slots.split_at(f.slots.len() - 1 - f.func.rest);
         let (own, constructed) = slots.split_at(slots.len() - if f.func.construct { 2 } else { 0 });
         DeoptFrame {
             func: f.func.id,
@@ -826,7 +827,7 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>
             regs: own.iter().map(slot).collect(),
             argc: f.func.argc.map_or(usize::MAX, |n| n as usize),
             construct: if let [target, this] = constructed { Some((slot(target), slot(this))) } else { None },
-            rest: rest.iter().map(slot).collect(),
+            rest: rest[..f.func.rest].iter().map(slot).collect(),
         }
     };
     st.frames.iter().map(frame).collect()
