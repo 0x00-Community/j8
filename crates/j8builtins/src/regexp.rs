@@ -617,13 +617,18 @@ impl Regexps {
     }
 
     fn cached<'scope>(a: &Scope<'scope, '_>, source: &str, flags: &str) -> Result<j8framework::RegExpCompiled<'scope>, Error> {
-        let slot = &a.context.get().regexp_cache[j8framework::RegExpCompiled::bucket(source, flags)];
-        if let Some(c) = slot.get().filter(|c| **c.source == *source && **c.flags == *flags) {
-            return Ok((*c).clone());
+        let bucket = j8framework::RegExpCompiled::bucket(source, flags);
+        let cache = &a.context.get().regexp_cache;
+        let (first, second) = (&cache[bucket], &cache[(bucket + 1) % j8framework::RegExpCompiled::BUCKETS]);
+        for slot in [first, second] {
+            if let Some(c) = slot.get().filter(|c| **c.source == *source && **c.flags == *flags) {
+                return Ok((*c).clone());
+            }
         }
         let regex = Compiled::new(Self::compile(a, source, flags)?, source, flags);
         let compiled = a.mc.alloc(Static(Box::new(regex) as Box<dyn core::any::Any + Send + Sync>));
         let entry = j8framework::RegExpCompiled { source: a.string(source), flags: a.string(flags), compiled };
+        let slot = if first.get().is_some() && second.get().is_none() { second } else { first };
         slot.set(a.mc.gc_scope(), Some(a.mc.alloc(entry.clone())));
         Ok(entry)
     }

@@ -1080,6 +1080,7 @@ fn push_u00(out: &mut String, b: u8) {
 #[cfg(test)]
 mod tests {
     use super::{ESCAPE, unescaped_prefix};
+    use alloc::vec;
 
     #[test]
     fn word_scan_matches_byte_scan_across_boundaries() {
