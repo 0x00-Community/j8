@@ -2,6 +2,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::num::NonZeroUsize;
 
 use j8builtins::Builtins;
 use j8executor::Executor;
@@ -16,7 +17,13 @@ function twice(x) { return x + x; }
 let t = 0; for (let i = 0; i < 400; i++) { t += sum(i & 15) + twice(i) * 0.5; } String(t)";
 
 /// What the script gives where building the graphs of `broken` panics, and the graphs that were to be built.
-fn run(mut jit: Jit, broken: Option<FuncId>) -> (String, Vec<(FuncId, Kind)>) {
+fn run(jit: Jit, broken: Option<FuncId>) -> (String, Vec<(FuncId, Kind)>) {
+    let (got, built, _) = run_script(jit, SCRIPT, CreateParams::default(), broken);
+    (got, built)
+}
+
+/// As [`run`], of `script`, and how often it was collected.
+fn run_script(mut jit: Jit, script: &str, params: CreateParams, broken: Option<FuncId>) -> (String, Vec<(FuncId, Kind)>, u64) {
     let built = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&built);
     jit.building = Some(Box::new(move |f, kind| {
@@ -24,15 +31,32 @@ fn run(mut jit: Jit, broken: Option<FuncId>) -> (String, Vec<(FuncId, Kind)>) {
         assert_ne!(Some(f), broken, "the compiler panics");
     }));
     let platform = DefaultPlatform::default();
-    let mut isolate = Isolate::new(&platform, CreateParams::default());
+    let mut isolate = Isolate::new(&platform, params);
     let executor = Executor::default().with_tier(jit);
     let context = isolate.create_context(&Builtins);
-    let got = executor.eval(&mut isolate, &context, &Source { text: SCRIPT, file: "script.js" }).unwrap_or_else(|e| panic!("{e:?}"));
+    let got = executor.eval(&mut isolate, &context, &Source { text: script, file: "script.js" }).unwrap_or_else(|e| panic!("{e:?}"));
     let got = isolate.enter(&context, &executor, |a| {
         let got = a.local(&got);
         String::from(&**a.to_string(got).expect("a string"))
     });
-    (got, built.take())
+    (got, built.take(), isolate.gc_cycles())
+}
+
+/// Machine code leaves for each collection in what it calls. That says nothing of what it guessed: it is entered again, and not compiled anew.
+#[test]
+fn collections_give_no_code_up() {
+    let script = |rounds: u32| {
+        format!(
+            "const churn = (n) => {{ let t; for (let i = 0; i < n; i++) t = [i, {{ i }}]; return t[0]; }};
+             const f = (i, n) => {{ const o = {{ i }}; Reflect.apply(churn, null, [n]); return o.i; }};
+             let s = 0; for (let i = 0; i < 300; i++) s += f(i, 300); for (let i = 0; i < {rounds}; i++) s += f(i, 3000); String(s)"
+        )
+    };
+    let ran = |rounds| run_script(Jit::from(20), &script(rounds), CreateParams { collect_threshold: NonZeroUsize::new(64 << 10), ..CreateParams::default() }, None);
+    let (few, many) = (ran(30), ran(600));
+    assert_eq!(many.0, (299 * 150 + 599 * 300).to_string());
+    assert!(many.2 > few.2 + 300, "{} collections, then {}", few.2, many.2);
+    assert_eq!(many.1, few.1, "the same is compiled");
 }
 
 #[test]

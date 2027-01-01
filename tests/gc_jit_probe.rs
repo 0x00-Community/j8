@@ -1,10 +1,10 @@
 //! Experiment: which callbacks are collected in when what makes them, or runs in them, is machine code.
-use std::num::NonZeroUsize;
 use j8builtins::Builtins;
 use j8executor::Executor;
 use j8framework::{CreateParams, Isolate, Source};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
+use std::num::NonZeroUsize;
 const THRESHOLD: NonZeroUsize = NonZeroUsize::new(256 << 10).unwrap();
 const COLLECTED: &[&str] = &[
     "Reflect.ownKeys(new Proxy({}, { ownKeys() { long(); return ['a', Symbol.iterator]; } }))",
@@ -61,10 +61,24 @@ const COLLECTED: &[&str] = &[
     "Object.fromEntries({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
 ];
 const MORE: &[&str] = &[
-    "[1].forEach(() => long())", "[1, 2].forEach(() => { long(); })", "[1, 2].map(() => long())", "[1, 2].reduce(() => long())", "[2, 1].sort(() => { long(); return 0; })",
-    "'a'.replace(/a/, () => { long(); return 'b'; })", "new Promise((r) => { long(); r(); })", "({ get a() { long(); return 1; } }).a", "({ set a(v) { long(); } }).a = 1",
-    "`${{ toString() { long(); return 'a'; } }}`", "1 + { valueOf() { long(); return 1; } }", "JSON.stringify({ toJSON() { long(); return 1; } })", "Reflect.apply(() => long(), null, [])",
-    "long()", "(() => long())()", "long.call(null)", "long.apply(null, [])", "new (class { constructor() { long(); } })()",
+    "[1].forEach(() => long())",
+    "[1, 2].forEach(() => { long(); })",
+    "[1, 2].map(() => long())",
+    "[1, 2].reduce(() => long())",
+    "[2, 1].sort(() => { long(); return 0; })",
+    "'a'.replace(/a/, () => { long(); return 'b'; })",
+    "new Promise((r) => { long(); r(); })",
+    "({ get a() { long(); return 1; } }).a",
+    "({ set a(v) { long(); } }).a = 1",
+    "`${{ toString() { long(); return 'a'; } }}`",
+    "1 + { valueOf() { long(); return 1; } }",
+    "JSON.stringify({ toJSON() { long(); return 1; } })",
+    "Reflect.apply(() => long(), null, [])",
+    "long()",
+    "(() => long())()",
+    "long.call(null)",
+    "long.apply(null, [])",
+    "new (class { constructor() { long(); } })()",
 ];
 #[test]
 fn measure() {
@@ -76,15 +90,22 @@ fn measure() {
                 n += 1;
                 let jit = jit.as_ref().map(|_| Jit::from(if how == "jit 1" { 1 } else { 40 }));
                 let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-                let executor = match jit { Some(jit) => Executor::default().with_tier(jit), None => Executor::default() };
+                let executor = match jit {
+                    Some(jit) => Executor::default().with_tier(jit),
+                    None => Executor::default(),
+                };
                 let cx = isolate.create_context(&Builtins);
-                let warm = format!("globalThis.n = 3; globalThis.long = () => {{ for (let i = 0; i < n; i++) new Array(20).fill(i); }};\nglobalThis.f = () => {{ let keep = {{ a: 1 }}; const r = ({case}); return keep.a; }}; for (let i = 0; i < 300; i++) f(); n = 30000; 0");
+                let warm = format!(
+                    "globalThis.n = 3; globalThis.long = () => {{ for (let i = 0; i < n; i++) new Array(20).fill(i); }};\nglobalThis.f = () => {{ let keep = {{ a: 1 }}; const r = ({case}); return keep.a; }}; for (let i = 0; i < 300; i++) f(); n = 30000; 0"
+                );
                 executor.eval(&mut isolate, &cx, &Source { text: &warm, file: "warm.js" }).expect("warm");
                 let text = if wrapped { String::from("f()") } else { format!("({case})") };
                 let before = isolate.gc_cycles();
                 let ran = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "collected.js" }).is_ok();
                 let cycles = isolate.gc_cycles() - before;
-                if !ran || cycles < 5 { bad.push(format!("  {cycles} ran {ran}: {case}")); }
+                if !ran || cycles < 5 {
+                    bad.push(format!("  {cycles} ran {ran}: {case}"));
+                }
             }
             println!("== {how}, called from {}: {} of {n} not collected in\n{}", if wrapped { "a hot function" } else { "the top level" }, bad.len(), bad.join("\n"));
         }

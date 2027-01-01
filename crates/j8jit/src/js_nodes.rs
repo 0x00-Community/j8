@@ -107,6 +107,8 @@ pub enum Helper {
     /// An object of a shape, from its prototype and its properties.
     Alloc(Option<ShapeKey>),
     Direct(u32, FastOut),
+    /// Tries to do that without calling the function, which cannot run scripts or throw; says in `Shared::miss` when it has to be called.
+    Fast(u32, FastOut),
     InlinePush(u32),
     /// `a[b]` at an instruction.
     GetKeyed(FuncId, u32, Element),
@@ -169,8 +171,16 @@ impl Helper {
 
     pub fn rep(self) -> Rep {
         match self {
-            Self::ModF | Self::Direct(_, FastOut::Number) | Self::InlinePush(_) => Rep::F64,
-            Self::ToBoolean | Self::Compare(_) | Self::StrictEquals | Self::LooseEquals | Self::InstanceOf | Self::PlainArrays | Self::PlainArray | Self::Direct(_, FastOut::Bool) => Rep::Bool,
+            Self::ModF | Self::Direct(_, FastOut::Number) | Self::Fast(_, FastOut::Number) | Self::InlinePush(_) => Rep::F64,
+            Self::ToBoolean
+            | Self::Compare(_)
+            | Self::StrictEquals
+            | Self::LooseEquals
+            | Self::InstanceOf
+            | Self::PlainArrays
+            | Self::PlainArray
+            | Self::Direct(_, FastOut::Bool)
+            | Self::Fast(_, FastOut::Bool) => Rep::Bool,
             Self::Alloc(_) => Rep::I64,
             Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) | Self::Throw(_) => Rep::None,
             _ => Rep::Word,
@@ -1006,6 +1016,21 @@ impl Expansion {
         }
     }
 
+    /// A call that may be waited for, in which the heap can be collected if the frames can be written down.
+    fn waited(&mut self, c: Cursor, h: Helper, words: Vec<V>, fs: Fs) -> V {
+        let waits = self.fits(c.graph(), fs).is_some();
+        if waits {
+            self.write_down(c, fs);
+        }
+        let w = self.call(c, h, words);
+        if waits {
+            self.made.calls.last_mut().expect("the call").waits = true;
+            Self::strike_out(c);
+        }
+        Self::pending(c, fs);
+        w
+    }
+
     fn helper(&mut self, c: Cursor, h: Helper, args: &[V], fs: Option<Fs>) -> Option<V> {
         match (h, args, fs) {
             (Helper::ModF, &[x, y], _) => Some(self.remainder(c, x, y)),
@@ -1043,16 +1068,17 @@ impl Expansion {
             _ => {
                 // The prototype of an object to be made is an address already
                 let bare = |i: usize| i == 0 && matches!(h, Helper::Alloc(_));
-                let words = args.iter().enumerate().map(|(i, &x)| if bare(i) { x } else { Ops::boxed(c, x) }).collect();
-                let waits = fs.filter(|&fs| h.may_wait() && self.fits(c.graph(), fs).is_some());
-                if let Some(fs) = waits {
-                    self.write_down(c, fs);
+                let words: Vec<V> = args.iter().enumerate().map(|(i, &x)| if bare(i) { x } else { Ops::boxed(c, x) }).collect();
+                if let (Helper::Direct(index, out), Some(fs)) = (h, fs) {
+                    let w = self.call(c, Helper::Fast(index, out), words.clone());
+                    let miss = Ops::shared(c, Shared::MISS);
+                    let done = Ops::is(c, Compare::Eq, miss, 0);
+                    return c.either(done, h.rep(), |_| Some(w), |c| Some(self.waited(c, h, words, fs)));
                 }
-                let w = self.call(c, h, words);
-                if waits.is_some() {
-                    self.made.calls.last_mut().expect("the call").waits = true;
-                    Self::strike_out(c);
-                }
+                let w = match fs.filter(|_| h.may_wait()) {
+                    Some(fs) => return Some(self.waited(c, h, words, fs)),
+                    None => self.call(c, h, words),
+                };
                 if let Some(fs) = fs {
                     Self::pending(c, fs);
                 }

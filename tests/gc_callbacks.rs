@@ -525,21 +525,44 @@ const COLLECTED: &[&str] = &[
     "Object.fromEntries({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
 ];
 
+/// The cases that fewer than five collections run in, with the JIT when there is a `threshold`. `hot`: a function that is compiled makes the call.
+fn not_collected_in(threshold: Option<u32>, hot: bool) -> Vec<&'static str> {
+    let platform = DefaultPlatform::default();
+    let missed = |case: &&str| {
+        let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+        let executor = threshold.map_or_else(Executor::default, |n| Executor::default().with_tier(j8jit::Jit::from(n)));
+        let cx = isolate.create_context(&Builtins);
+        let mut run = |text: &str| {
+            let before = isolate.gc_cycles();
+            let ran = executor.eval(&mut isolate, &cx, &Source { text, file: "collected.js" });
+            assert!(ran.is_ok(), "{case}");
+            isolate.gc_cycles() - before
+        };
+        run("let n = 3; const long = () => { for (let i = 0; i < n; i++) new Array(20).fill(i); };");
+        let cycles = if hot {
+            run(&format!("const f = () => {{ const kept = {{ a: 1 }}; ({case}); return kept.a; }}; for (let i = 0; i < 300; i++) f(); n = 30000;"));
+            run("if (f() !== 1) throw new Error('not kept');")
+        } else {
+            run(&format!("n = 30000; ({case});"))
+        };
+        cycles < 5
+    };
+    COLLECTED.iter().copied().filter(missed).collect()
+}
+
 #[test]
 fn what_is_collected_in() {
-    let platform = DefaultPlatform::default();
-    let mut bad = Vec::new();
-    for case in COLLECTED {
-        let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
-        let executor = Executor::default();
-        let cx = isolate.create_context(&Builtins);
-        let text = format!("const long = () => {{ for (let i = 0; i < 30000; i++) new Array(20).fill(i); }};\n{case};");
-        let before = isolate.gc_cycles();
-        let ran = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "collected.js" }).is_ok();
-        let cycles = isolate.gc_cycles() - before;
-        if !ran || cycles < 5 {
-            bad.push(format!("{cycles} collections, ran {ran}: {case}"));
+    assert_eq!(not_collected_in(None, false), [""; 0]);
+}
+
+#[test]
+fn what_is_collected_in_compiled() {
+    // The properties that are left are no call of the script: machine code does not write down its frames for them yet
+    const REST: &str = "...rest";
+    for threshold in [1, 40] {
+        for hot in [false, true] {
+            let missed: Vec<_> = not_collected_in(Some(threshold), hot).into_iter().filter(|case| !(hot && case.contains(REST))).collect();
+            assert_eq!(missed, [""; 0], "threshold {threshold}, from a hot function: {hot}");
         }
     }
-    assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), COLLECTED.len(), bad.join("\n"));
 }

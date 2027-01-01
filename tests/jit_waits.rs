@@ -81,7 +81,9 @@ fn an_object_that_is_not_made_yet() {
 
 #[test]
 fn a_loop_goes_on_behind_each_call() {
-    check("long = 300; const f = (n) => { const all = []; let sum = 0; for (let i = 0; i < n; i++) { const o = make(i); churn(); all.push(o); sum += o.i; } return all.every(whole) && sum; }; must(f(2000) === 1999000, 'sum');");
+    check(
+        "long = 300; const f = (n) => { const all = []; let sum = 0; for (let i = 0; i < n; i++) { const o = make(i); churn(); all.push(o); sum += o.i; } return all.every(whole) && sum; }; must(f(2000) === 1999000, 'sum');",
+    );
 }
 
 #[test]

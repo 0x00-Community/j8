@@ -461,8 +461,23 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = match h {
-        Helper::Direct(index, out) => direct(ctx, a, (index, out), ops, waits, &mut keep),
-        Helper::InlinePush(index) => direct(ctx, a, (index, j8framework::FastOut::Number), ops, waits, &mut keep),
+        Helper::Fast(index, out) => {
+            let Some(v) = fast(a, index, ops) else {
+                ctx.miss = 1;
+                return 0;
+            };
+            keep = true;
+            Ok(pack(out, v))
+        }
+        Helper::InlinePush(index) => {
+            let given = fast(a, index, ops);
+            keep = given.is_some();
+            given.map_or_else(|| native(ctx, a, j8framework::FastOut::Number, ops, waits), |v| Ok(pack(j8framework::FastOut::Number, v)))
+        }
+        Helper::Direct(_, out) => {
+            ctx.miss = 0;
+            native(ctx, a, out, ops, waits)
+        }
         Helper::Construct => {
             // SAFETY: what it takes are values: a value is its word
             let v = unsafe { core::slice::from_raw_parts(ops.as_ptr().cast::<Value<'_>>(), ops.len()) };
@@ -509,39 +524,34 @@ fn unpack<'scope>(out: j8framework::FastOut, w: u64) -> Value<'scope> {
     }
 }
 
-fn direct<'scope>(ctx: &mut Ctx, a: &mut Scope<'scope, '_>, (index, out): (u32, j8framework::FastOut), ops: &[u64], waits: bool, keep: &mut bool) -> Result<u64, Error> {
+/// What the built-in of `index`, which the first of `ops` has to be, gives by its fast entry.
+fn fast<'scope>(a: &mut Scope<'scope, '_>, index: u32, ops: &[u64]) -> Option<Value<'scope>> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
-    let this = v(1);
-    let callee = v(0).as_object().and_then(|o| o.native());
-    let entry = a.context.fast_builtins.get().get(usize::try_from(index).unwrap_or(usize::MAX));
-    let call = entry.filter(|e| callee.is_some_and(|n| core::ptr::fn_addr_eq(n.f, e.native))).map(|e| e.call);
-    let got = match call {
-        Some(j8framework::FastCall::A0(f)) if ops.len() == 2 => f(a, this),
-        Some(j8framework::FastCall::A1(f)) if ops.len() == 3 => f(a, this, v(2)),
-        Some(j8framework::FastCall::A2(f)) if ops.len() == 4 => f(a, this, v(2), v(3)),
+    let callee = v(0).as_object().and_then(|o| o.native())?;
+    let entry = a.context.fast_builtins.get().get(usize::try_from(index).unwrap_or(usize::MAX))?;
+    if !core::ptr::fn_addr_eq(callee.f, entry.native) {
+        return None;
+    }
+    match entry.call {
+        j8framework::FastCall::A0(f) if ops.len() == 2 => f(a, v(1)),
+        j8framework::FastCall::A1(f) if ops.len() == 3 => f(a, v(1), v(2)),
+        j8framework::FastCall::A2(f) if ops.len() == 4 => f(a, v(1), v(2), v(3)),
         _ => None,
-    };
-    let value = match got {
-        Some(value) => {
-            *keep = true;
-            value
-        }
-        None => {
-            let mut args = [Value::Undefined; ARGS_WORDS];
-            let n = ops.len().saturating_sub(2);
-            for (i, x) in args.iter_mut().enumerate().take(n) {
-                *x = v(2 + i);
-            }
-            ctx.wait(a, waits, |a, safe| if safe { a.call_safe(v(0), this, &args[..n]) } else { a.call(v(0), this, &args[..n]) })?
-        }
-    };
+    }
+}
+
+/// Calls the built-in that the first of `ops` is.
+fn native<'scope>(ctx: &mut Ctx, a: &mut Scope<'scope, '_>, out: j8framework::FastOut, ops: &[u64], waits: bool) -> Result<u64, Error> {
+    // SAFETY: what it takes are values: a value is its word
+    let v = unsafe { core::slice::from_raw_parts(ops.as_ptr().cast::<Value<'scope>>(), ops.len()) };
+    let value = ctx.wait(a, waits, |a, safe| if safe { a.call_safe(v[0], v[1], &v[2..]) } else { a.call(v[0], v[1], &v[2..]) })?;
     Ok(pack(out, value))
 }
 
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
-        Helper::Call | Helper::CallSpread | Helper::Rest | Helper::Construct | Helper::Direct(..) | Helper::InlinePush(_) => unreachable!("`dispatch` has the context they need"),
+        Helper::Call | Helper::CallSpread | Helper::Rest | Helper::Construct | Helper::Direct(..) | Helper::Fast(..) | Helper::InlinePush(_) => unreachable!("`dispatch` has the context they need"),
         Helper::GetNamed(f, k, pc) => exe.jit_function(f).get_named(a, pc as usize, v(0), k as usize)?.bits(),
         Helper::SetNamed(f, k, pc, store) => {
             let f = exe.jit_function(f);
