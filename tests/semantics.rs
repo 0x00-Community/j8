@@ -560,6 +560,12 @@ fn dates_are_read_from_many_texts() {
     as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
 }
 
+/// A language may be five to eight letters long, which no data is for: `default` is what pages write.
+#[test]
+fn locales_of_long_languages() {
+    as_in_v8(include_str!("intl_locales.js"), include_str!("intl_locales.expected"));
+}
+
 /// Its functions run often enough for caches to hold what they saw first.
 #[test]
 fn iteration_and_names_that_are_missing() {
