@@ -320,6 +320,7 @@ struct Activation<'scope> {
 }
 
 const MAX_DEPTH: usize = 50_000;
+/// The most elements a table has, whatever maximum it is declared with
 const MAX_TABLE: u64 = 10_000_000;
 
 impl WasmTypes {
@@ -431,9 +432,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.mc.alloc(WasmFunc { canon, index: 0, instance: GcSlot::default(), host: WordSlot::new(host), js: WordSlot::new(0) })
     }
 
-    /// A table of type `ty`, or None when there is no room for it.
+    /// A table of type `ty`, or None when there is no room for it or it starts out with more than [`MAX_TABLE`] elements.
     pub fn host_table(&self, ty: WasmTableType, init: u64) -> Option<ScopeLocal<'scope, WasmTable<'scope>>> {
-        let n = usize::try_from(ty.limits.min).ok()?;
+        let n = usize::try_from(ty.limits.min).ok().filter(|_| ty.limits.min <= MAX_TABLE)?;
         let cells = WasmCells::alloc(self.mc, n, core::iter::repeat_n(init, n), |bytes| self.host.has_room(bytes))?;
         Some(self.mc.alloc(WasmTable::new(ty, cells)))
     }
