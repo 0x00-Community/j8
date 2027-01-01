@@ -515,7 +515,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     /// Whether the frames of a call from this machine code can be handed to the interpreter that entered it: between that interpreter and the host, or
     /// who takes over its own frames, there is no native.
     pub fn hands_over(&self) -> bool {
-        self.budget.lent && self.exe.debug.is_none() || self.exe.jit_hands_over()
+        self.budget.lent && !self.exe.watched() || self.exe.jit_hands_over()
     }
 
     /// Whether a call was handed over, for which the machine code has to leave.
@@ -690,7 +690,7 @@ impl Executor<'_> {
 
     /// Whether nothing but the machine code that runs is raw, so that the interpreter can serve a collection once that has left.
     pub fn jit_hands_over(&self) -> bool {
-        self.debug.is_none() && self.raw.get() <= 1
+        !self.watched() && self.raw.get() <= 1
     }
 
     /// Runs `frames` (outermost first) in the interpreter, as a fresh execution: what a tier that runs outside any

@@ -129,6 +129,49 @@ fn cleared_breakpoints_and_debugger_statements() {
     assert_eq!(recorder.pauses(), ["debugger | :3 | 1 |  | "]);
 }
 
+/// The common cases run by a short way that looks at no breakpoint while the debugger waits for nothing. Wherever it begins to wait, in the code that runs or
+/// in what a native called, the code around goes on by the other way.
+#[test]
+fn stepping_begins_in_code_that_ran_without_a_debugger_waiting() {
+    const SCRIPT: &str = "function inner(v) {
+  let w = v + 1;
+  if (w === 2) debugger;
+  w = w * 2;
+  return w;
+}
+function outer(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum = sum + i;
+  }
+  const all = [0, 1, 2].map(inner);
+  sum = sum + all[1];
+  const direct = inner(1);
+  sum = sum + direct;
+  return sum;
+}
+outer(40);
+outer(3);
+";
+    let platform = DefaultPlatform::default();
+    let pauses = |actions: &[Action], waiting: bool| {
+        let recorder = Recorder::with(actions, &[]);
+        let mut session = Session::new(&platform);
+        let executor = Executor::default().with_debugger(&recorder);
+        if waiting {
+            executor.pause_on_exceptions(PauseOnExceptions::All);
+        }
+        assert_eq!(session.run(&executor, SCRIPT, "main.js"), Ok(String::from("11")));
+        recorder.pauses()
+    };
+    for actions in [[Action::StepOver; 12], [Action::StepInto; 12], [Action::StepOut; 12]] {
+        assert_eq!(pauses(&actions, false), pauses(&actions, true));
+    }
+    let stepped = pauses(&[Action::StepOver; 9], false);
+    let places: Vec<&str> = stepped.iter().map(|p| p.split(" | ").nth(1).expect("a place")).collect();
+    assert_eq!(places, ["inner:3", "inner:4", "inner:5", "inner:2", "inner:3", "inner:4", "inner:5", "outer:13", "outer:14", "inner:3", "inner:3", "inner:3"]);
+}
+
 #[test]
 fn breakpoints_resolve_in_loaded_scripts() {
     let platform = DefaultPlatform::default();

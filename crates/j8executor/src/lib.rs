@@ -1979,8 +1979,6 @@ impl Executor<'_> {
             let generation = a.mc.generation();
             let prepared = loaded.prepared();
             prepared.set_mode(self.mode());
-            #[cfg(not(tail_calls))]
-            let quick = self.debug.is_none();
             loop {
                 let f = st.f_mut();
                 let at = f.pc;
@@ -1989,13 +1987,17 @@ impl Executor<'_> {
                 if at >= prepared.steps.len() {
                     return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code"));
                 }
-                if self.debug.is_some() && prepared.is_armed(at) {
-                    self.debug_break(a, st, st.level(), false);
+                if self.attends(prepared, at) {
+                    if prepared.is_armed(at) {
+                        self.debug_break(a, st, st.level(), false);
+                    }
+                    // What ran before this, or the one who debugs, may have changed what the debugger waits for
+                    prepared.set_mode(self.mode());
                 }
                 let regs = st.window();
                 let pc = prepared.step(at);
                 #[cfg(not(tail_calls))]
-                let pc = if quick && prepared.fits {
+                let pc = if prepared.mode.get().quick && prepared.fits {
                     // SAFETY: `at` is a step of the running frame's code
                     let Some(pc) = (unsafe { interp::Step::ahead(self, a, st, loaded, at, budget, regs) }) else { break };
                     pc
@@ -2018,7 +2020,13 @@ impl Executor<'_> {
     /// The handlers this executor runs code by.
     #[inline]
     fn mode(&self) -> interp::Mode {
-        interp::Mode { record: self.tiering.get(), quick: self.debug.is_none() }
+        interp::Mode { record: self.tiering.get(), quick: !self.watched() }
+    }
+
+    /// Whether step `at` is one the debugger has to be asked about, or `prepared` has handlers that are not for what it waits for now.
+    #[inline]
+    fn attends(&self, prepared: &ExecutionData, at: usize) -> bool {
+        self.debug.is_some() && (prepared.is_armed(at) || prepared.mode.get().quick == self.watched())
     }
 
     /// Notes `n` bytecode instructions, or work worth as many, for the running execution to pay at its next check.
