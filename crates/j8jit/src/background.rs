@@ -12,7 +12,7 @@ use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
-use functable::{Executor, MultiThreadExecutor};
+use functable::{ExecBatch, Executor, MultiThreadExecutor};
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
 use jellygas::{Backend, Isa};
 
@@ -134,7 +134,11 @@ impl Background {
             let desk = &*theirs;
             let isa = Isa::default();
             let serve = |isa: Isa| move || Worker { compiler: isa.into(), done: 0 }.serve(desk);
-            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone())).collect());
+            let mut batch = ExecBatch::new();
+            for _ in 0..n.get() {
+                batch.add(serve(isa.clone()), None);
+            }
+            MultiThreadExecutor::from(n).execute(batch);
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
         Some(Self(desk))

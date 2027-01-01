@@ -130,13 +130,6 @@ unsafe impl crate::Trace for Shape<'_> {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-unsafe impl paragc::Shared for Shape<'_> {
-    fn edges(map: &mut paragc::EdgeMap, at: u32) {
-        <GcSlot<'_, ShapeSide<'_>> as paragc::Shared>::edges(map, at + paragc::EdgeMap::offset(core::mem::offset_of!(Shape<'static>, side)));
-    }
-}
-
 const KEY_END: usize = core::mem::size_of::<u32>();
 
 impl<'scope> Shape<'scope> {
@@ -176,9 +169,6 @@ impl<'scope> Shape<'scope> {
             }
         };
         let tail = (KEY_END + 1) * len + bytes;
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        let h = mc.gc_scope().alloc_shared_handle_tail(s, tail, fill);
-        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
         let h = mc.gc_scope().alloc_handle_tail(s, tail, fill);
         h.this.set(h.id());
         if len > LINEAR {
@@ -301,7 +291,6 @@ impl Dict<'_> {
 }
 
 #[repr(C)]
-#[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
 pub(crate) struct Cells<'scope> {
     inline: [ValueCell<'scope>; INLINE],
     /// The properties after those, or the dictionary with all of them

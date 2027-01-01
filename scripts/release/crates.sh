@@ -4,7 +4,7 @@
 #   crates.sh publish  the guards, then publish the crates crates.io lacks (CARGO_REGISTRY_TOKEN) and compare what
 #                      crates.io serves with what was packaged
 # Values, from the environment (release.yml sets them at its top):
-#   TAG      the tag, vX.Y.Z, or vX.Y.Z-ces.N on a ces line (github.ref_name); never a pre-release
+#   TAG      the tag, vX.Y.Z, vX.Y.Z-stage.N before that release, or vX.Y.Z-ces.N on a ces line (github.ref_name)
 #   BRANCH   the line's branch; the tagged commit must be on it
 #   STAGE    optional: a command given an empty directory, which it fills with the sources to publish (for crates
 #            whose published form differs from the checkout); empty publishes the checkout as is
@@ -15,17 +15,20 @@
 #            is what a dependent builds unless it repeats the patch (crates.io ignores [patch])
 # Guards: an annotated tag on a tag ref, naming the checked-out commit (and GITHUB_SHA), on origin/$BRANCH; Cargo.lock
 # agrees with the manifests; every crate to publish is at the tag's version (but INDEPENDENT_MEMBERS) and no crate
-# version is a pre-release (X.Y.Z, or X.Y.Z-ces.N on a ces line); no published
+# version has another form (X.Y.Z, X.Y.Z-stage.N, X.Y.Z-ces.N); no published
 # crate depends on a git source, on a path without a version, or on an exact version crates.io has yanked. Versions crates.io already has are skipped, so a failed run is repeated with
 # `gh workflow run <release workflow> --ref <tag>`.
 set -euo pipefail
 fail() { echo "::error::release: $*" >&2; exit 1; }
 
+# the versions that are published; alpha, beta, rc and any other suffix are not
+form='[0-9]+\.[0-9]+\.[0-9]+(-(ces|stage)\.[0-9]+)?'
+
 mode=${1:-}
 [[ $mode == check || $mode == publish ]] || fail 'usage: crates.sh check|publish'
 : "${TAG:?}" "${BRANCH:?}"
 [[ ${GITHUB_REF:-refs/tags/$TAG} == "refs/tags/$TAG" ]] || fail "run on the tag $TAG, not ${GITHUB_REF}"
-[[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-ces\.[0-9]+)?)$ ]] || fail "invalid tag $TAG (vX.Y.Z, or vX.Y.Z-ces.N; no pre-releases)"
+[[ $TAG =~ ^v($form)$ ]] || fail "invalid tag $TAG (vX.Y.Z, vX.Y.Z-stage.N or vX.Y.Z-ces.N)"
 version=${BASH_REMATCH[1]}
 
 git fetch -q --force origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" "+refs/tags/$TAG:refs/tags/$TAG"
@@ -57,9 +60,8 @@ missing=$(jq -r --argjson i "$independent" '[.[].name] as $n | $i[] | . as $x | 
 others=$(jq -r --arg v "$version" --argjson i "$independent" \
   '.[] | select(.version != $v and ((.name as $n | $i | index($n)) == null)) | "\(.name) \(.version)"' <<<"$crates")
 [[ -z $others ]] || fail "$TAG but these crates are not at $version: $others"
-# releases only: a version with any other suffix (alpha, beta, rc, ...) is never published
-pre=$(jq -r '.[] | select(.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+(-ces\\.[0-9]+)?$") | not) | "\(.name) \(.version)"' <<<"$crates")
-[[ -z $pre ]] || fail "pre-release versions are never published: $pre"
+other=$(jq -r --arg form "^($form)\$" '.[] | select(.version | test($form) | not) | "\(.name) \(.version)"' <<<"$crates")
+[[ -z $other ]] || fail "versions of this form are never published: $other"
 bad=$(jq -r '.[] | .name as $p | .dependencies[] | select(.kind != "dev")
   | select((.source // "" | startswith("git+")) or (.path != null and .req == "*")) | "\($p) -> \(.name)"' <<<"$crates")
 [[ -z $bad ]] || fail "dependencies crates.io cannot resolve: $bad"

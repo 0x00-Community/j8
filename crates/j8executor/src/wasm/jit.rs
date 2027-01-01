@@ -231,7 +231,7 @@ pub struct WasmJitFunction<'a> {
     pub registers: u32,
     pub memory64: Option<bool>,
     /// Imported functions: function `i` below this is called through `call`, at or above it through
-    /// `entries[i - imports]`, a word holding its machine entry once it has one.
+    /// `entries[i]`, a word holding its machine entry once it has one.
     pub imports: u32,
     pub entries: u64,
     /// The type of each global of the module.

@@ -2,9 +2,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern,
-    CatchClause, ChainElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function, MemberExpression,
-    ObjectPropertyKind, PrivateIdentifier, PropertyKey, SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
+    Argument, ArrayAssignmentTargetElement, ArrayExpressionElement, ArrayPatternElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
+    AssignmentTargetProperty, BindingIdentifier, BindingPattern, CatchClause, ChainElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit,
+    ForStatementLeft, FormalParameters, Function, MemberExpression, ObjectPropertyKind, PrivateIdentifier, PropertyKey, SimpleAssignmentTarget, Statement, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_span::Span;
 
@@ -148,7 +149,7 @@ impl<'a> Decls<'a> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                a.elements.iter().flatten().for_each(|e| self.pattern(e, kind, ready));
+                a.elements.iter().filter_map(ArrayPatternElement::as_binding_pattern).for_each(|e| self.pattern(e, kind, ready));
                 if let Some(r) = &a.rest {
                     self.pattern(&r.argument, kind, ready);
                 }
@@ -455,7 +456,7 @@ impl<'a> Decls<'a> {
                 }
                 ClassElement::PropertyDefinition(p) => match &p.key {
                     PropertyKey::PrivateIdentifier(id) => d.add(hidden(Hidden::private(alloc, id), id.span)),
-                    _ if p.computed => d.add(hidden(Hidden::field_key(alloc, p.span), p.span)),
+                    _ if p.key.is_computed() => d.add(hidden(Hidden::field_key(alloc, p.span), p.span)),
                     _ => {}
                 },
                 _ => {}
@@ -497,8 +498,10 @@ impl<'a> Decls<'a> {
     fn computes(p: &BindingPattern<'_>) -> bool {
         match p {
             BindingPattern::BindingIdentifier(_) => false,
-            BindingPattern::ObjectPattern(o) => o.properties.iter().any(|b| b.computed || Self::computes(&b.value)),
-            BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().any(Self::computes) || a.rest.as_ref().is_some_and(|r| Self::computes(&r.argument)),
+            BindingPattern::ObjectPattern(o) => o.properties.iter().any(|b| b.key.is_computed() || Self::computes(&b.value)),
+            BindingPattern::ArrayPattern(a) => {
+                a.elements.iter().filter_map(ArrayPatternElement::as_binding_pattern).any(Self::computes) || a.rest.as_ref().is_some_and(|r| Self::computes(&r.argument))
+            }
             BindingPattern::AssignmentPattern(_) => true,
         }
     }
@@ -865,14 +868,12 @@ impl<'a> Resolver<'a> {
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) => {
-                    if m.computed
-                        && let Some(k) = m.key.as_expression()
-                    {
+                    if let Some(k) = m.key.as_expression() {
                         self.expr(k);
                     }
                     self.function(&m.value, false);
                 }
-                ClassElement::PropertyDefinition(p) if p.computed => {
+                ClassElement::PropertyDefinition(p) => {
                     if let Some(k) = p.key.as_expression() {
                         self.expr(k);
                     }
@@ -887,7 +888,7 @@ impl<'a> Resolver<'a> {
                     ClassElement::PropertyDefinition(p) if p.r#static == statik => {
                         match &p.key {
                             PropertyKey::PrivateIdentifier(id) => self.reference(Hidden::private(self.alloc, id)),
-                            _ if p.computed => self.reference(Hidden::field_key(self.alloc, p.span)),
+                            _ if p.key.is_computed() => self.reference(Hidden::field_key(self.alloc, p.span)),
                             _ => {}
                         }
                         if let Some(v) = &p.value {
@@ -926,9 +927,7 @@ impl<'a> Resolver<'a> {
             BindingPattern::BindingIdentifier(id) => self.reference(id.name.as_str()),
             BindingPattern::ObjectPattern(o) => {
                 for b in &o.properties {
-                    if b.computed
-                        && let Some(k) = b.key.as_expression()
-                    {
+                    if let Some(k) = b.key.as_expression() {
                         self.expr(k);
                     }
                     self.pattern(&b.value);
@@ -938,7 +937,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             BindingPattern::ArrayPattern(a) => {
-                a.elements.iter().flatten().for_each(|e| self.pattern(e));
+                a.elements.iter().filter_map(ArrayPatternElement::as_binding_pattern).for_each(|e| self.pattern(e));
                 if let Some(r) = &a.rest {
                     self.pattern(&r.argument);
                 }
@@ -953,7 +952,7 @@ impl<'a> Resolver<'a> {
     fn target(&mut self, t: &'a AssignmentTarget<'a>) {
         match t {
             AssignmentTarget::ArrayAssignmentTarget(a) => {
-                for e in a.elements.iter().flatten() {
+                for e in a.elements.iter().filter_map(ArrayAssignmentTargetElement::as_assignment_target_maybe_default) {
                     self.maybe_default(e);
                 }
                 if let Some(r) = &a.rest {
@@ -970,9 +969,7 @@ impl<'a> Resolver<'a> {
                             }
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                            if p.computed
-                                && let Some(k) = p.name.as_expression()
-                            {
+                            if let Some(k) = p.name.as_expression() {
                                 self.expr(k);
                             }
                             self.maybe_default(&p.binding);
@@ -1304,6 +1301,12 @@ impl<'a> Resolver<'a> {
                                 self.expr(k);
                             }
                             self.expr(&p.value);
+                        }
+                        ObjectPropertyKind::MethodProperty(m) => {
+                            if let Some(k) = m.key.as_expression() {
+                                self.expr(k);
+                            }
+                            self.function(&m.value, true);
                         }
                         ObjectPropertyKind::SpreadProperty(s) => self.expr(&s.argument),
                     }

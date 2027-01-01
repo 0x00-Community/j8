@@ -608,9 +608,11 @@ impl<'e> WasmSource<'e> {
     /// A call to function `index`: straight into its machine code when it is this module's, has some and the native stack is above `WasmCtx::limit`;
     /// else through `call`.
     fn call_function(&self, h: &mut At<'_, 'e>, index: u64, window: core::ops::Range<usize>) -> R<V> {
-        let Some(local) = index.checked_sub(self.f.imports.into()) else { return self.call_out(h, index, window) };
+        if index < self.f.imports.into() {
+            return self.call_out(h, index, window);
+        }
         let status = self.status();
-        let cell = Self::bits(h, Rep::I64, self.f.entries + local * 8);
+        let cell = Self::bits(h, Rep::I64, self.f.entries + index * 8);
         let entry = h.push(Op::Load(Access::WORD, cell, 0), Rep::I64);
         let slow = |h: &mut At<'_, 'e>| {
             let s = self.call_out(h, index, window.clone())?;

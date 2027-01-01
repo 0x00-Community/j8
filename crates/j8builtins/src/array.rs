@@ -1671,7 +1671,7 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(proto, name, f, n);
         }
-        self.direct_push(Arrays::push, j8framework::FastCall::A1(Arrays::push1), j8framework::FastOut::Number);
+        self.direct_inline(Arrays::push, j8framework::FastCall::A1(Arrays::push1), j8framework::FastOut::Number, j8framework::FastInline::Push);
         self.direct(Arrays::push, j8framework::FastCall::A2(Arrays::push2), j8framework::FastOut::Number);
         self.direct(Arrays::pop, j8framework::FastCall::A0(Arrays::pop0), j8framework::FastOut::Value);
         self.method(proto, "with", Arrays::with, 2);

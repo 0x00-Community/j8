@@ -117,8 +117,8 @@ impl<'scope> Installer<'_, 'scope> {
         self.context.add_fast(self.mc, f, call, out);
     }
 
-    fn direct_push(&self, f: j8framework::NativeFn, call: j8framework::FastCall, out: j8framework::FastOut) {
-        self.context.add_fast_inline(self.mc, f, call, out);
+    fn direct_inline(&self, f: j8framework::NativeFn, call: j8framework::FastCall, out: j8framework::FastOut, inline: j8framework::FastInline) {
+        self.context.add_fast_inline(self.mc, f, call, out, inline);
     }
 
     fn constructor(&self, name: &str, f: j8framework::NativeFn, proto: JsObject<'scope>, n: u32) -> JsObject<'scope> {

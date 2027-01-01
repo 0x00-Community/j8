@@ -48,11 +48,11 @@ impl<'a> Compiler<'a, '_> {
                 });
                 for (i, b) in (0u16..).zip(&o.properties) {
                     let t = self.temp();
-                    match (self.static_name(&b.key, b.computed), list) {
+                    match (self.static_name(&b.key), list) {
                         (Some(name), None) => self.get_named(t, value, name),
                         (_, l) => {
                             let k = l.map_or_else(|| self.temp(), |l| l.offset(i + 1));
-                            self.property_key_into(&b.key, b.computed, k)?;
+                            self.property_key_into(&b.key, k)?;
                             self.op(Op::GetKeyed, t, value, k);
                         }
                     }
@@ -71,7 +71,7 @@ impl<'a> Compiler<'a, '_> {
                     let t = c.temp();
                     for e in &a.elements {
                         c.iterator_next(iter, t);
-                        if let Some(e) = e {
+                        if let Some(e) = e.as_binding_pattern() {
                             c.bind_pattern(e, t, init)?;
                         }
                     }
@@ -116,8 +116,8 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `k = ` the property key.
-    pub(super) fn property_key_into(&mut self, key: &'a PropertyKey<'a>, computed: bool, k: Reg) -> Result<(), Error> {
-        match self.static_key(key, computed) {
+    pub(super) fn property_key_into(&mut self, key: &'a PropertyKey<'a>, k: Reg) -> Result<(), Error> {
+        match self.static_key(key) {
             Some(c) => {
                 let c = c?;
                 self.load_const(k, c);
@@ -249,7 +249,7 @@ impl<'a> Compiler<'a, '_> {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             let k = list.map_or_else(|| self.temp(), |l| l.offset(i + 1));
-                            self.property_key_into(&pp.name, pp.computed, k)?;
+                            self.property_key_into(&pp.name, k)?;
                             let v = self.temp();
                             self.op(Op::GetKeyed, v, value, k);
                             self.assign_maybe_default(&pp.binding, v)?;
@@ -281,7 +281,7 @@ impl<'a> Compiler<'a, '_> {
         let iter = self.iterate(value);
         self.close_iterator_on_abrupt(iter, |c| {
             for e in &a.elements {
-                let Some(e) = e else {
+                let Some(e) = e.as_assignment_target_maybe_default() else {
                     let t = c.temp();
                     c.iterator_next(iter, t);
                     c.release(t);

@@ -86,3 +86,33 @@ fn what_calls_give_is_not_guessed_without_reason() {
     assert!(first.0 >= 1, "it is compiled");
     assert_eq!((first.1, again.1), (0, 0), "no guess is wrong");
 }
+
+#[test]
+fn closures_that_share_a_context_are_no_wrong_guess() {
+    let rounds = [
+        // One closure that each round loads anew, then two of one scope
+        ("class V { constructor(x) { this.x = x; } add(o) { return new V(this.x + o.x); } } let v = new V(0); const d = new V(1); for (let i = 0; i < 30000; i++) v = v.add(d); v.x", "30000"),
+        ("const make = () => { let c = 0; return { inc() { c++; }, get() { return c; } }; }; const o = make(); let t = 0; for (let i = 0; i < 30000; i++) { o.inc(); t = o.get(); } t", "30000"),
+        // Two of two scopes
+        ("const a = make(), b = make(); for (let i = 0; i < 30000; i++) { a.inc(); b.inc(); } a.get() + b.get()", "60000"),
+    ];
+    for (i, (compiled, wrong)) in counts("closures_that_share_a_context_are_no_wrong_guess", &rounds).into_iter().enumerate() {
+        assert!(compiled >= 1, "round {i} is compiled");
+        assert_eq!(wrong, 0, "round {i}");
+    }
+}
+
+#[test]
+fn a_loop_with_one_target_is_no_wrong_guess() {
+    let rounds = [
+        // A closure of each round of the loop around, one closure, one as a callback, one that calls itself
+        ("function make(k) { let c = 0; return x => (c += x * k); } let t = 0; for (let i = 0; i < 300; i++) { const f = make(i & 3); for (let j = 0; j < 200; j++) t = f(j) % 1000; } t", "700"),
+        ("const one = make(1); for (let i = 0; i < 30000; i++) t = one(i & 1); t", "15000"),
+        ("const a = Array.from({ length: 30000 }, (_, i) => i & 7); let s = 0; a.forEach(x => { s += x; }); s", "105000"),
+        ("const fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(22)", "17711"),
+    ];
+    for (i, (compiled, wrong)) in counts("a_loop_with_one_target_is_no_wrong_guess", &rounds).into_iter().enumerate() {
+        assert!(compiled >= 1, "round {i} is compiled");
+        assert_eq!(wrong, 0, "round {i}");
+    }
+}

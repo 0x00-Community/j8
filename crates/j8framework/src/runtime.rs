@@ -12,13 +12,11 @@ mod scope;
 mod stack;
 mod terminate;
 
-pub use context::{Agent, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
+pub use context::{Agent, Context, FastBuiltin, FastCall, FastInline, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub(crate) use isolate::HeapLimit;
 pub use isolate::{CreateParams, HeapLimitCallback, HeapRoomCallback, Isolate, Parked};
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-pub use isolate::{ErasedBrand, Shares};
 pub use parallel::Par;
 pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, TimerRequest, Timers, TypedModuleLookup};
 pub use profiler::{Counter, FuncId, Profiler};

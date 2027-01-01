@@ -399,6 +399,11 @@ impl Texts {
         Ok(f64::from(x.wrapping_mul(y)).into())
     }
 
+    fn imul2<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, x: Value<'scope>, y: Value<'scope>) -> Option<Value<'scope>> {
+        x.as_number().and(y.as_number())?;
+        Self::imul(a, this, &[x, y]).ok()
+    }
+
     fn random<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let mut s = a.context.random_state.load(core::sync::atomic::Ordering::Relaxed);
         if s == 0 {
@@ -809,6 +814,7 @@ impl<'scope> Installer<'_, 'scope> {
             for (name, f, n) in math {
                 self.method(m, name, f, n);
             }
+            self.direct_inline(Texts::imul, j8framework::FastCall::A2(Texts::imul2), j8framework::FastOut::Number, j8framework::FastInline::Imul);
         }
         if let Some(ctor) = self.global_fn("Symbol").as_object() {
             self.method(ctor, "for", Texts::symbol_for, 1);

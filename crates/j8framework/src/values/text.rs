@@ -224,31 +224,16 @@ const VIEW_MIN: usize = 32;
 
 #[repr(C)]
 #[derive(Collect)]
-#[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
 pub struct JsStr<'scope> {
     buf: Option<ScopeLocal<'scope, JsStr<'scope>>>,
     len: u32,
     units: u32,
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    start: u32,
     // Only private heaps reuse the capacity field as the byte offset of a view.
     cap_or_start: u32,
     used: AtomicU32,
 }
 
-#[cfg(not(all(target_os = "linux", feature = "crossheap")))]
 const _: () = assert!(core::mem::size_of::<JsStr<'static>>() == 24);
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-const _: () = {
-    use core::mem::{offset_of, size_of};
-
-    assert!(size_of::<JsStr<'static>>() == 32);
-    assert!(offset_of!(JsStr<'static>, buf) == 0);
-    assert!(offset_of!(JsStr<'static>, len) == 8);
-    assert!(offset_of!(JsStr<'static>, start) == 16);
-    assert!(offset_of!(JsStr<'static>, cap_or_start) == 20);
-    assert!(offset_of!(JsStr<'static>, used) == 24);
-};
 const _: () = assert!(core::mem::offset_of!(JsStr<'static>, units) == 12);
 const _: () = assert!(JsStr::UNITS_OFFSET == 12);
 
@@ -350,12 +335,6 @@ impl<'scope> JsStr<'scope> {
         (&raw const *self).wrapping_add(1).cast()
     }
 
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    fn view_start(&self) -> usize {
-        self.start as usize
-    }
-
-    #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
     fn view_start(&self) -> usize {
         (self.cap_or_start & !Self::NAMED) as usize
     }
@@ -431,9 +410,6 @@ impl<'scope> JsStr<'scope> {
 
     #[inline]
     fn try_place(mc: &Mutation<'scope>, s: Self, tail: usize, fill: impl FnOnce(Tail<'_>)) -> Result<ScopeLocal<'scope, Self>, paragc::AllocError> {
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        return mc.gc_scope().try_alloc_shared_tail(s, tail, fill);
-        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
         mc.gc_scope().try_alloc_tail(s, tail, fill)
     }
 
@@ -458,15 +434,7 @@ impl<'scope> JsStr<'scope> {
             Some(name) => (Self::NAMED, Self::name_head(name)?, Self::room(len, name.len, cap).checked_add(NAME_HEAD).ok_or(StringTooLong)?),
             None => (0, [0; NAME_HEAD], 0),
         };
-        let s = Self {
-            buf: None,
-            len: n(len)?,
-            units: n(units)?,
-            #[cfg(all(target_os = "linux", feature = "crossheap"))]
-            start: 0,
-            cap_or_start: n(cap)? | mark,
-            used: AtomicU32::new(n(len)?),
-        };
+        let s = Self { buf: None, len: n(len)?, units: n(units)?, cap_or_start: n(cap)? | mark, used: AtomicU32::new(n(len)?) };
         let tail = head.checked_add(wide).and_then(|to| to.checked_add(behind)).ok_or(StringTooLong)?;
         Self::try_place(mc, s, tail, |t| {
             let (bytes, rest) = t.split_at_mut(head);
@@ -750,18 +718,7 @@ impl<'scope> JsStr<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let mark = if name.is_some() { Self::NAMED } else { 0 };
         let head = name.map(|name| Self::name_head(name).unwrap_or_else(|StringTooLong| panic!("a name is shorter than 2 GiB")));
-        let view = Self {
-            buf: Some(own),
-            len: n(len),
-            units: n(units),
-            #[cfg(all(target_os = "linux", feature = "crossheap"))]
-            start: n(start),
-            #[cfg(all(target_os = "linux", feature = "crossheap"))]
-            cap_or_start: mark,
-            #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
-            cap_or_start: n(start) | mark,
-            used: AtomicU32::new(0),
-        };
+        let view = Self { buf: Some(own), len: n(len), units: n(units), cap_or_start: n(start) | mark, used: AtomicU32::new(0) };
         Self::place(mc, view, head.map_or(0, |head| head.len()), |t| {
             Self::write(t, head.as_ref().map_or(&[], |head| head));
         })

@@ -246,9 +246,12 @@ sysv! {
         let few = [a, b, c, d];
         let ops = if n > few.len() { &ctx.args[..n] } else { &few[..n] };
         let proto = unsafe { val(ops[0] | OBJECT_TAG) }.as_object();
-        let o = ObjectData::ordinary(s.mc, proto, n - 1);
+        let shape = shape.map(|s| unsafe { s.handle() });
+        let o = ObjectData::ordinary(s.mc, proto, shape.map_or(0, |s| s.len()));
         if let Some(shape) = shape {
-            o.fill(s.mc, unsafe { shape.handle() }, ops[1..].iter().map(|&w| PropSlot::Data(unsafe { passed(w) })));
+            // Machine code stores the properties it could not pass
+            let given = ops[1..].iter().map(|&w| unsafe { passed(w) });
+            o.fill(s.mc, shape, given.chain(core::iter::repeat(Value::Undefined)).map(PropSlot::Data));
         }
         if s.stop.is_set() || exe.owes_much() {
             // As after another helper

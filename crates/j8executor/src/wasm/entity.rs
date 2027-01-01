@@ -28,7 +28,7 @@ pub struct Code {
     pub memory64: Option<bool>,
     /// Imported functions of the module.
     pub imports: u32,
-    /// The module's machine entries (`WasmCompiled::entries`), by defined function.
+    /// The module's machine entries (`WasmCompiled::entries`).
     pub entries: u64,
     /// The type of each global of the module.
     pub globals: Arc<[j8bytecode::WasmValType]>,
@@ -85,7 +85,7 @@ pub struct WasmCompiled {
     pub module: Arc<WasmModule>,
     code: Box<[OnceBox<Arc<Code>>]>,
     inits: Box<[OnceBox<Arc<Code>>]>,
-    /// The machine entry of each defined function, zero until it has one.
+    /// The machine entry of each function, imported ones first as the module numbers them: zero until it has one, and for those always.
     entries: Box<[AtomicU64]>,
     imports: u32,
     /// The type of each global, imported ones first.

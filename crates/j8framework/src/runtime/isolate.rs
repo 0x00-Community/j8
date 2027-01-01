@@ -6,41 +6,6 @@ use j8lockfree::Fifo;
 use paragc::{BYTES_PER_SU, SuEdge, SuMeasure, SuTrigger, SuUsage};
 
 use crate::{AsyncJob, Heap, IsolateHandle, Mutation, Platform, Profiler, Realms, Scope, ScopeGlobal, Termination, ValueBrand, rebrand, rebrand_ref};
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-use crate::{Erased, ScopeLocal, erase};
-
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-paragc::brand!(pub ErasedBrand = for<'heap, 'scope> Erased);
-
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-#[derive(Default)]
-pub struct Shares<'i> {
-    cross: Option<paragc::CrossHeap<'i>>,
-    next: u64,
-    pending: Vec<(u64, ScopeGlobal<'i, ErasedBrand>)>,
-    signed: Vec<(u64, Option<paragc::Signature>)>,
-}
-
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-impl<'i> Shares<'i> {
-    pub fn share<'scope, T: crate::Trace>(&mut self, mc: &Mutation<'scope>, gc: ScopeLocal<'scope, T>) -> u64 {
-        let ticket = self.next;
-        self.next += 1;
-        self.pending.push((ticket, mc.stash::<ErasedBrand>(erase(gc))));
-        ticket
-    }
-
-    fn due(&self, heap: &Heap<'i>) -> bool {
-        self.cross.is_some() && (heap.promotion_pending() || !self.pending.is_empty())
-    }
-
-    fn settle(&mut self, heap: &mut Heap<'i>) {
-        let Some(cross) = &self.cross else { return };
-        let pending = core::mem::take(&mut self.pending);
-        let signed: Vec<_> = heap.scope(|m| cross.scope(|cm| pending.iter().map(|(ticket, root)| (*ticket, cm.sign_promoted(m.scope_in(root)))).collect()));
-        self.signed.extend(signed);
-    }
-}
 
 #[derive(Default)]
 pub struct Parked<'i> {
@@ -229,8 +194,6 @@ pub struct Isolate<'p> {
     stack_size: usize,
     allow_atomics_wait: bool,
     realms: Realms<'p>,
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    shares: Shares<'p>,
 }
 
 impl<'p> Isolate<'p> {
@@ -260,26 +223,7 @@ impl<'p> Isolate<'p> {
             allow_atomics_wait: params.allow_atomics_wait,
             stack_size: params.stack_size.map_or(CreateParams::DEFAULT_STACK_SIZE, NonZeroUsize::get),
             realms: Realms::default(),
-            #[cfg(all(target_os = "linux", feature = "crossheap"))]
-            shares: Shares::default(),
         }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    pub fn attach_cross_heap(&mut self, cross: paragc::CrossHeap<'p>) -> std::io::Result<()> {
-        self.heap.attach_cross_heap(&cross)?;
-        self.shares.cross = Some(cross);
-        Ok(())
-    }
-
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    pub fn cross_heap(&self) -> Option<&paragc::CrossHeap<'p>> {
-        self.shares.cross.as_ref()
-    }
-
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    pub fn take_signatures(&mut self) -> Vec<(u64, Option<paragc::Signature>)> {
-        core::mem::take(&mut self.shares.signed)
     }
 
     pub fn handle(&self) -> IsolateHandle {
@@ -325,8 +269,6 @@ impl<'p> Isolate<'p> {
         let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
         let realms = &self.realms;
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        let shares = &mut self.shares;
         self.ran = true;
         let carried = self.exception.take();
         let mut left = None;
@@ -359,8 +301,6 @@ impl<'p> Isolate<'p> {
                 handles: Vec::new(),
                 several_realms: realms.are_several(),
                 realms: unsafe { rebrand_ref(realms) },
-                #[cfg(all(target_os = "linux", feature = "crossheap"))]
-                shares: unsafe { &mut *core::ptr::from_mut(shares).cast() },
             });
             if let Some(v) = mc.take_exception() {
                 left = Some(mc.stash::<ValueBrand>(mc.alloc(v)));
@@ -387,12 +327,6 @@ impl<'p> Isolate<'p> {
 
     fn after_enter(&mut self) {
         self.stop.finish();
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        if self.shares.due(&self.heap) {
-            self.heap.collect_young();
-            self.generation += 1;
-            self.shares.settle(&mut self.heap);
-        }
         if self.stop.wants_reclaim() {
             self.serve_reclaim();
             return;

@@ -245,12 +245,21 @@ pub enum FastOut {
     Bool,
 }
 
+/// What machine code does itself in place of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastInline {
+    /// `push` of one value.
+    Push,
+    /// `Math.imul`.
+    Imul,
+}
+
 #[derive(Clone, Copy)]
 pub struct FastBuiltin {
     pub native: NativeFn,
     pub call: FastCall,
     pub out: FastOut,
-    pub inline_push: bool,
+    pub inline: Option<FastInline>,
 }
 
 #[derive(Clone, Copy)]
@@ -474,17 +483,17 @@ impl<'scope> Context<'scope> {
     }
 
     pub fn add_fast(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut) {
-        self.add_fast_at(mc, native, call, out, false);
+        self.add_fast_at(mc, native, call, out, None);
     }
 
-    pub fn add_fast_inline(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut) {
-        self.add_fast_at(mc, native, call, out, true);
+    pub fn add_fast_inline(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut, inline: FastInline) {
+        self.add_fast_at(mc, native, call, out, Some(inline));
     }
 
-    fn add_fast_at(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut, inline_push: bool) {
+    fn add_fast_at(&self, mc: &Mutation<'scope>, native: NativeFn, call: FastCall, out: FastOut, inline: Option<FastInline>) {
         self.fast_builtins.update_with(mc, |table| {
             let mut table = *table;
-            table.push(FastBuiltin { native, call, out, inline_push });
+            table.push(FastBuiltin { native, call, out, inline });
             (table, ())
         });
     }

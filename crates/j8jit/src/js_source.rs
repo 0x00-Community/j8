@@ -1,6 +1,6 @@
 //! JavaScript bytecode as `jellygas` takes it: what each instruction becomes, by what the interpreter has seen of it.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -9,7 +9,7 @@ use core::cell::{Cell, RefCell};
 
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, LiteralValue, Op as Bc};
 use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction, PropertyFeedback, StringFeedback, TypeHistory};
-use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
+use j8framework::{BinaryOp, CompareOp, FastInline, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
 use crate::js_flow::About;
@@ -36,7 +36,7 @@ pub struct Direct {
     index: u32,
     arity: u8,
     out: FastOut,
-    inline_push: bool,
+    inline: Option<FastInline>,
 }
 
 /// What is read of the realm a function runs in.
@@ -53,7 +53,7 @@ pub struct Realm<'e> {
 
 impl Realm<'_> {
     pub fn directs(a: &j8framework::Scope<'_, '_>) -> Vec<Direct> {
-        a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline_push: e.inline_push }).collect()
+        a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline: e.inline }).collect()
     }
 }
 
@@ -140,6 +140,8 @@ pub enum Fact {
     /// The address is none.
     Null(V),
     Distinct(V, V),
+    /// The `i32` is not below 0.
+    NotNegative(V),
     /// The context a function was made in.
     Env(V, V),
     /// The context around another.
@@ -150,7 +152,7 @@ pub enum Fact {
 
 impl jellygas::Fact for Fact {
     fn lasts(&self) -> bool {
-        matches!(self, Self::Object(..) | Self::Func(..) | Self::Null(_) | Self::Distinct(..) | Self::Env(..) | Self::Up(..))
+        matches!(self, Self::Object(..) | Self::Func(..) | Self::Null(_) | Self::Distinct(..) | Self::NotNegative(_) | Self::Env(..) | Self::Up(..))
     }
 
     fn map(&self, f: &dyn Fn(V) -> V) -> Option<Self> {
@@ -162,6 +164,7 @@ impl jellygas::Fact for Fact {
             Self::Func(v, id) => Self::Func(f(v), id),
             Self::Null(v) => Self::Null(f(v)),
             Self::Distinct(a, b) => Self::Distinct(f(a), f(b)),
+            Self::NotNegative(v) => Self::NotNegative(f(v)),
             Self::Env(w, c) => Self::Env(f(w), f(c)),
             Self::Up(c, up) => Self::Up(f(c), f(up)),
             Self::Global(func, k, v) => Self::Global(func, k, f(v)),
@@ -508,6 +511,19 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Some(i)
     }
 
+    /// As bitwise operators take it.
+    fn as_low_int(&self, h: &mut At<'_, 'e, 'p>, v: V) -> Option<V> {
+        if Self::rep(h, v) == Rep::I32 {
+            return Some(v);
+        }
+        if Self::rep(h, v) != Rep::F64 && self.hint(h.pc()) & HINT_FLOAT == 0 {
+            return self.as_int(h, v);
+        }
+        let f = self.as_float(h, v)?;
+        let fs = h.state();
+        Some(Self::js(h, JsNode::LowInt(f, fs), Rep::I32))
+    }
+
     fn as_float(&self, h: &mut At<'_, 'e, 'p>, v: V) -> Option<V> {
         if self.is_generic(h) || Self::is_virtual(h, v) {
             return None;
@@ -558,12 +574,22 @@ impl<'e, 'p> JsSource<'e, 'p> {
             _ => None,
         };
         if let Some(bitwise) = bitwise {
-            let Some(a) = self.as_int(h, l) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
+            let Some(a) = self.as_low_int(h, l) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
             let r = if l == r { a } else { r };
-            let Some(b) = self.as_int(h, r) else { return Self::helper(h, Helper::Binary(op), &[a, r]) };
+            let Some(b) = self.as_low_int(h, r) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
             let v = Self::binary(h, bitwise, a, b);
-            if bitwise == Binary::ShrU {
-                Self::not_negative(h, v);
+            let above = match bitwise {
+                Binary::ShrU if self.hint(h.pc()) & HINT_FLOAT != 0 => return Ok(h.push(Op::Convert(Convert::UintToFloat, v), Rep::F64)),
+                Binary::ShrU => {
+                    Self::not_negative(h, v);
+                    true
+                }
+                Binary::And => Self::is_natural(h, a) || Self::is_natural(h, b),
+                Binary::Shr => Self::is_natural(h, a),
+                _ => false,
+            };
+            if above {
+                h.learn(Fact::NotNegative(v));
             }
             return Ok(v);
         }
@@ -584,6 +610,11 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Ok(Self::binary(h, op, a, b))
     }
 
+    /// Whether the `i32` is known not to be below 0.
+    fn is_natural(h: &At<'_, 'e, 'p>, v: V) -> bool {
+        Self::const_int(h, v).is_some_and(|i| i >= 0) || h.facts().contains(&Fact::NotNegative(v))
+    }
+
     /// Goes back when the `i32` is below 0.
     fn not_negative(h: &mut At<'_, 'e, 'p>, v: V) {
         let zero = Self::int(h, 0);
@@ -595,6 +626,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
     /// Of `i32`s; goes back when the result is none.
     fn int_arith(h: &mut At<'_, 'e, 'p>, op: BinaryOp, a: V, b: V) -> V {
         let (x, y) = (Self::const_int(h, a), Self::const_int(h, b));
+        let (from, both) = (Self::is_natural(h, a), Self::is_natural(h, a) && Self::is_natural(h, b));
         let fs = h.state();
         let (v, sign) = match op {
             BinaryOp::Rem => {
@@ -603,7 +635,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                     let above = Self::is(h, Compare::Lt, zero, b);
                     Self::check(h, above, true, fs, Reason::Int);
                 }
-                (Self::binary(h, Binary::Rem, a, b), x.is_none_or(|x| x < 0).then_some(a))
+                (Self::binary(h, Binary::Rem, a, b), (!from).then_some(a))
             }
             _ => {
                 let how = match op {
@@ -614,7 +646,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 let v = h.push(Op::Overflowing(how, a, b, fs), Rep::I32);
                 h.note(v, Reason::Int as u32);
                 // A product with a positive number is 0 only of 0
-                let signs = how == Overflowing::Mul && x.is_none_or(|x| x <= 0) && y.is_none_or(|y| y <= 0);
+                let signs = how == Overflowing::Mul && !both && x.is_none_or(|x| x <= 0) && y.is_none_or(|y| y <= 0);
                 (v, signs.then(|| Self::binary(h, Binary::Or, a, b)))
             }
         };
@@ -625,6 +657,9 @@ impl<'e, 'p> JsSource<'e, 'p> {
             let below = h.push(Op::Select(is_zero, sign, zero), Rep::I32);
             let below = Self::is(h, Compare::Lt, below, zero);
             Self::check(h, below, false, fs, Reason::Int);
+        }
+        if op == BinaryOp::Rem && from || op != BinaryOp::Sub && both {
+            h.learn(Fact::NotNegative(v));
         }
         v
     }
@@ -712,18 +747,34 @@ impl<'e, 'p> JsSource<'e, 'p> {
         h.learn(Fact::Distinct(a, b));
     }
 
-    /// Slot `i` of the other contexts something is known of: that they are others is checked, or, where that was wrong before, what they have is stored
-    /// and, for a store here, forgotten.
+    /// Slot `i` of the other contexts something is known of: that they are others is checked, or, where that was wrong before or is likely to be, what
+    /// they have is stored and, for a store here, forgotten. It is likely of two that were loaded from closures: these may be made in one scope, or be
+    /// one closure that each round of a loop loads anew.
     fn part(&self, h: &mut At<'_, 'e, 'p>, c: V, i: i32, store: bool) -> R<()> {
         let others: Vec<V> = h.places().filter(|x| x.1 == i && x.0 != c).map(|x| x.0).collect();
+        let loaded = |h: &mut At<'_, 'e, 'p>, x: V| matches!(Self::node(h, x), Some(JsNode::BoxContext(_)));
         for other in others {
-            if !self.is_generic(h) {
+            if !(self.is_generic(h) || loaded(h, c) && loaded(h, other)) {
                 Self::distinct(h, other, c);
                 continue;
             }
             h.store_now(other, i)?;
             if store {
                 h.forget_places(|x, at| (x, at) != (other, i));
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads what the loop that starts behind this instruction stores, of contexts that stay the same in it: only a variable whose value is known before a
+    /// loop is kept in a register in it, and stored where the loop is left.
+    fn load_ahead(&self, h: &mut At<'_, 'e, 'p>) -> R<()> {
+        let pc = h.pc();
+        for &(head, end) in self.about.loops.iter().filter(|l| l.0 == pc + 1) {
+            let insns = || (head..=end).map(|pc| self.f.insn(pc as usize));
+            let written: BTreeSet<usize> = (pc..=end).flat_map(|pc| About::step(self.f, pc).writes).collect();
+            for w in insns().filter(|w| w.op() == Some(Bc::StoreContext) && !written.contains(&w.a().into())) {
+                self.load_slot(h, h.get(w.a().into()), Self::slot(w.b()))?;
             }
         }
         Ok(())
@@ -1024,7 +1075,15 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 let native = Self::object(h, h.get(base));
                 let fs = h.state();
                 Self::js(h, JsNode::CheckNative(native, d.native, fs), Rep::None);
-                let what = if d.inline_push && d.arity == 1 { Helper::InlinePush(d.index) } else { Helper::Direct(d.index, d.out) };
+                if d.inline == Some(FastInline::Imul)
+                    && let Some(a) = self.as_low_int(h, h.get(base + 2))
+                    && let Some(b) = self.as_low_int(h, h.get(base + 3))
+                {
+                    let v = Self::binary(h, Binary::Mul, a, b);
+                    h.set(dest, v);
+                    return Ok(Flow::Next);
+                }
+                let what = if d.inline == Some(FastInline::Push) && d.arity == 1 { Helper::InlinePush(d.index) } else { Helper::Direct(d.index, d.out) };
                 return Self::call_helper(h, what, base, args, dest);
             }
             if let Some(tf) = self.known_target(pc) {
@@ -1324,7 +1383,15 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let branch = |flag: V, on: bool| if on { Flow::Branch(flag, to, pc + 1) } else { Flow::Branch(flag, pc + 1, to) };
         let v = match op {
             Bc::Mov => h.get(a),
-            Bc::LoadInt => Self::int(h, w.imm32().cast_signed()),
+            Bc::LoadInt => {
+                let i = w.imm32().cast_signed();
+                let v = Self::int(h, i);
+                // Also of what a loop makes of it
+                if i >= 0 {
+                    h.learn(Fact::NotNegative(v));
+                }
+                v
+            }
             Bc::LoadConst => self.pool(h, w.imm32() as usize)?,
             Bc::LoadUndefined => Self::undefined(h),
             Bc::LoadNull => Self::word(h, ValueBits::NULL),
@@ -1349,7 +1416,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 }
                 None => Self::helper(h, Helper::Unary(UnaryOp::Neg), &[h.get(a)])?,
             },
-            Bc::Not => match if self.is_generic(h) { None } else { self.as_int(h, h.get(a)) } {
+            Bc::Not => match if self.is_generic(h) { None } else { self.as_low_int(h, h.get(a)) } {
                 Some(i) => {
                     let ones = Self::int(h, -1);
                     Self::binary(h, Binary::Xor, i, ones)
@@ -1648,7 +1715,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
 
     fn translate(&self, h: &mut At<'_, 'e, 'p>) -> Result<Flow<'e, 'p>, String> {
         let outside = self.within.is_some_and(|(first, last)| !(first..=last).contains(&h.pc()));
-        match if outside { Err(Stop::Unsupported) } else { self.insn(h) } {
+        match if outside { Err(Stop::Unsupported) } else { self.load_ahead(h).and_then(|()| self.insn(h)) } {
             Ok(flow) => Ok(flow),
             Err(Stop::Unsupported) => {
                 let fs = h.state();
@@ -1660,7 +1727,13 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     }
 
     fn make(&self, h: &mut At<'_, 'e, 'p>, shape: &Option<ShapeKey>, fields: &[V]) -> Result<V, String> {
-        Ok(Self::quiet(h, Helper::Alloc(*shape), fields.to_vec()))
+        let (passed, more) = fields.split_at(fields.len().min(ARGS_WORDS));
+        let o = Self::quiet(h, Helper::Alloc(*shape), passed.to_vec());
+        for (slot, &v) in (passed.len() - 1..).zip(more) {
+            let (base, at, _) = Self::cell(h, o, slot);
+            Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
+        }
+        Ok(o)
     }
 
     fn write(&self, h: &mut At<'_, 'e, 'p>, context: V, slot: i32, v: V) -> Result<(), String> {

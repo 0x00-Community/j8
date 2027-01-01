@@ -44,7 +44,6 @@ j8 0.7 需要 nightly Rust（2026-11-20 或更新）；仓库自身用 `nightly-
 cargo add j8                                    # 执行器 + 内建对象 + 标准平台
 cargo add j8 --features jit                     # 加 JIT, 自动认目标架构
 cargo add j8 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
-cargo add j8 --features crossheap               # Linux: 跨进程共享堆对象
 cargo add j8 --no-default-features --features compiler   # 只要 JS ⇒ 字节码
 ```
 
@@ -67,7 +66,7 @@ isolate.enter(&cx, &executor, |scope| {
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.0x00.community).
 
-## 0.7.3 已知问题
+## 0.8.0-stage.1 已知问题
 
 - 带剩余参数 (`...rest`) 或用到 `arguments` 的函数不会整个编译, 比不用它们的慢很多.
 - 反复中途退出机器码的函数, 可能比解释器还慢.
