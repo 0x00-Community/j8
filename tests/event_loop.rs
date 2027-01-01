@@ -341,6 +341,37 @@ fn a_timer_fires_between_tasks_that_never_let_the_loop_rest() {
 }
 
 #[test]
+fn a_checkpoint_hook_runs_before_and_after_the_jobs_of_a_checkpoint() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let setup = "globalThis.log = []; globalThis.ticks = []; globalThis.nextTick = f => ticks.push(f); globalThis.hook = () => { while (ticks.length) ticks.shift()(); };";
+        lp.eval(&Source { text: setup, file: "setup.js" }, ScriptKind::Classic).expect("runs");
+        lp.enter(|a| {
+            let hook = a.get_named(a.context.global.into(), "hook").expect("the hook");
+            a.set_checkpoint_hook(hook);
+        });
+        let script = "Promise.resolve().then(() => log.push('promise'));
+            nextTick(() => log.push('tick'));
+            nextTick(() => Promise.resolve().then(() => { log.push('promise from a tick'); nextTick(() => log.push('tick from a promise')); }));";
+        lp.eval(&Source { text: script, file: "order.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "tick,promise,promise from a tick,tick from a promise");
+        // A checkpoint that ends early (here: its first job, the hook, taken and never run) does not keep the next one from calling the hook
+        lp.enter(|a| {
+            let _ = a.next_job();
+        });
+        lp.eval(&Source { text: "log.length = 0; nextTick(() => log.push('tick only'));", file: "ticks.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "tick only", "the next checkpoint calls the hook again");
+        lp.enter(|a| a.set_checkpoint_hook(j8framework::Value::Undefined));
+        lp.eval(&Source { text: "log.length = 0; Promise.resolve().then(() => log.push('promise')); nextTick(() => log.push('tick'));", file: "off.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "promise", "without the hook the queued tick does not run");
+    });
+}
+
+#[test]
 fn thenable_assimilation_orders_jobs_and_settles_once() {
     let platform = Host::platform(DefaultPlatform::default());
     j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
