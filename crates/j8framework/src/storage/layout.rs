@@ -17,6 +17,8 @@ impl Layout {
     pub const OBJECT_FLAGS: usize = Object::ELEMENTS_OFFSET + ValueArray::FLAGS_OFFSET;
     /// Set in the flags of an object whose properties are in a dictionary.
     pub const OBJECT_DICT_BIT: u8 = Object::FLAG_DICT;
+    /// Set in the flags of an array that is longer than its elements reach.
+    pub const OBJECT_SPARSE_BIT: u8 = Object::FLAG_SPARSE;
     pub const OBJECT_INLINE: usize = Object::PROPS_OFFSET + Cells::INLINE_OFFSET;
     pub const INLINE_PROPS: usize = Cells::INLINE;
     /// The most properties that are in an object and the one leaf behind it. Those of a bigger one are in several.

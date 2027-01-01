@@ -39,7 +39,10 @@ pub use compiler::{Compile, CompileWasm, DebugInfo, WasmError, WasmErrorKind};
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory, WaitsAt};
+pub use jit::{
+    CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, PropertyWay, PropertyWays, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory,
+    WaitsAt,
+};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmEntrance, WasmExtern, WasmFunc, WasmGlobal, WasmHost,
@@ -102,6 +105,8 @@ struct ExecutionData {
     armed: Box<[Cell<bool>]>,
     /// The instructions with their handlers (direct threading), and one more for the end.
     steps: Box<[interp::Step]>,
+    /// The first `Return`.
+    first_return: Option<usize>,
     /// How many registers a frame has.
     registers: usize,
     /// Every instruction with a common case names only registers and places the code has.
@@ -161,6 +166,7 @@ impl ExecutionData {
             generator,
             armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
             steps: interp::Step::all(code, registers, mode),
+            first_return: code.insns.iter().position(|w| w.op() == Some(Op::Return)),
             #[cfg(not(tail_calls))]
             fits: interp::Step::fit(code, registers),
             registers,
@@ -1567,6 +1573,7 @@ impl Executor<'_> {
         if let Some(v) = cache.get(scope, global) {
             return Ok(v);
         }
+        cache.note_run();
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
             let v = e.load(i);
             if matches!(v.kind(), ValueKind::Uninit) {
@@ -1616,6 +1623,7 @@ impl Executor<'_> {
         if cache.set(a.mc, scope, global, v) {
             return Ok(());
         }
+        cache.note_run();
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
             if matches!(e.load(i).kind(), ValueKind::Uninit) {
                 return Err(Self::uninitialized(a, name));

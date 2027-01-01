@@ -1,5 +1,6 @@
 //! JavaScript bytecode as `jellygas` takes it: what each instruction becomes, by what the interpreter has seen of it.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -14,6 +15,7 @@ use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op,
 
 mod accessor;
 mod typed;
+mod ways;
 
 use crate::js_flow::About;
 use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, Made, PROPERTIES, Store, VARIABLES};
@@ -28,6 +30,11 @@ pub const HINT_FLOAT: u8 = 1;
 pub const HINT_GENERIC: u8 = 2;
 /// The call is not to be gone into.
 pub const HINT_NO_INLINE: u8 = 4;
+
+/// It runs, though the interpreter had not seen it.
+pub const HINT_SEEN: u8 = 8;
+/// The load met an object of another shape than it was made for.
+pub const HINT_SHAPES: u8 = 16;
 
 /// The arguments native code takes.
 pub const NATIVE_ARGS: usize = 3;
@@ -83,11 +90,13 @@ pub struct Unit<'e, 'p> {
 }
 
 #[derive(Default)]
-struct Seen {
+pub struct Seen {
     functions: BTreeMap<u32, Rc<About>>,
     /// The shapes and the functions the code refers to.
-    shapes: Vec<ShapeKey>,
-    codes: Vec<FuncId>,
+    pub shapes: Vec<ShapeKey>,
+    pub codes: Vec<FuncId>,
+    /// The instructions the interpreter has not run. It is left to them, which finds out what they work on.
+    pub unrun: BTreeSet<(FuncId, u32)>,
     /// The cells of the bindings of scripts, by their slots in the script scope. They are looked up in the first block: a binding stays where it is.
     bindings: BTreeMap<usize, V>,
 }
@@ -104,7 +113,7 @@ impl<'e, 'p> Unit<'e, 'p> {
             Kind::Native(n) => (Some(n.try_into().ok()?), false),
             _ => (None, f.constructs() || f.class_constructor()),
         };
-        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, rest: 0, within: None, entered: Cell::new(false) };
+        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, rest: 0, within: None, ran: f.has_run(), entered: Cell::new(false) };
         let start = match self.kind {
             Kind::Osr(at) => {
                 let &(head, _) = s.about.loops.iter().find(|x| x.1 as usize == at)?;
@@ -117,10 +126,9 @@ impl<'e, 'p> Unit<'e, 'p> {
         s.about.ok.then_some((s, start))
     }
 
-    /// The shapes and the functions the graph refers to.
-    pub fn into_kept(self) -> (Vec<ShapeKey>, Vec<FuncId>) {
-        let seen = self.seen.into_inner();
-        (seen.shapes, seen.codes)
+    /// What was found on the way.
+    pub fn into_seen(self) -> Seen {
+        self.seen.into_inner()
     }
 
     fn about(&self, f: JitFunction<'_>) -> Rc<About> {
@@ -200,6 +208,8 @@ pub struct JsSource<'e, 'p> {
     /// The first and the last instruction that is compiled, when not all are. What comes after the loops that are entered is left to the interpreter: it
     /// runs once, and a function it calls that is not compiled would run in an execution inside this code, which can neither pause nor collect.
     within: Option<(u32, u32)>,
+    /// The interpreter has run some of it, so that what it has not run is likely not to run.
+    ran: bool,
     /// It has just been entered.
     entered: Cell<bool>,
 }
@@ -371,11 +381,16 @@ impl<'e, 'p> JsSource<'e, 'p> {
 
     /// Has the runtime do what may throw or run a script.
     fn helper(h: &mut At<'_, 'e, 'p>, what: Helper, args: &[V]) -> R<V> {
+        Self::runs(h, args, what.rep(), |args, fs| JsNode::Call(what, args, Some(fs)))
+    }
+
+    /// Pushes a node, of these values, that may throw or run a script.
+    fn runs(h: &mut At<'_, 'e, 'p>, args: &[V], rep: Rep, node: impl FnOnce(Vec<V>, Fs) -> JsNode) -> R<V> {
         args.iter().try_for_each(|&a| h.real(a).map(|_| ()))?;
         let args = args.iter().map(|&a| h.latest(a)).collect();
         h.flush()?;
         let fs = h.state();
-        let v = Self::js(h, JsNode::Call(what, args, Some(fs)), what.rep());
+        let v = Self::js(h, node(args, fs), rep);
         Self::forget(h);
         Ok(v)
     }
@@ -433,7 +448,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             }
             (Rep::I64, _) | (_, Some(ValueBits::TRUE)) => Self::flag(h, true),
             (_, Some(ValueBits::FALSE | ValueBits::UNDEFINED | ValueBits::NULL)) => Self::flag(h, false),
-            _ => Self::quiet(h, Helper::ToBoolean, vec![v]),
+            _ => Self::js(h, JsNode::Truthy(v), Rep::Bool),
         }
     }
 
@@ -512,8 +527,19 @@ impl<'e, 'p> JsSource<'e, 'p> {
         learned | generic | float
     }
 
+    /// Whether it has worked on numbers, and nothing else.
+    fn is_numeric(&self, h: &At<'_, 'e, 'p>) -> bool {
+        self.f.types(h.pc() as usize) != 0 && !self.is_generic(h)
+    }
+
+    /// Whether leaving machine code there taught that it works on what it was not made for.
+    fn has_failed(&self, h: &At<'_, 'e, 'p>) -> bool {
+        self.u.hints.get(&(self.f.id().0, h.pc())).is_some_and(|hint| hint & HINT_GENERIC != 0)
+    }
+
     fn is_generic(&self, h: &At<'_, 'e, 'p>) -> bool {
-        self.hint(h.pc()) & HINT_GENERIC != 0
+        let hint = self.hint(h.pc());
+        hint & HINT_GENERIC != 0 || hint & HINT_SHAPES != 0 && !self.has_ways(h.pc())
     }
 
     /// Whether the keyed access is of an element of an array.
@@ -721,7 +747,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
     fn strict_equals(&self, h: &mut At<'_, 'e, 'p>, l: V, r: V) -> V {
         let number = |h: &At<'_, 'e, 'p>, v: V| matches!(Self::rep(h, v), Rep::I32 | Rep::F64);
         if !self.is_generic(h)
-            && (number(h, l) || number(h, r))
+            && (number(h, l) || number(h, r) || self.is_numeric(h))
             && let Some(Numbers::Ints(a, b) | Numbers::Floats(a, b)) = self.numbers(h, l, r)
         {
             return Self::is(h, Compare::Eq, a, b);
@@ -732,16 +758,33 @@ impl<'e, 'p> JsSource<'e, 'p> {
         }
         let plain = Self::plain(h, l) || Self::plain(h, r);
         let (a, b) = (Self::boxed(h, l), Self::boxed(h, r));
-        if plain { Self::is(h, Compare::Eq, a, b) } else { Self::quiet(h, Helper::StrictEquals, vec![a, b]) }
+        if plain { Self::is(h, Compare::Eq, a, b) } else { Self::js(h, JsNode::Same(a, b), Rep::Bool) }
+    }
+
+    fn loose_equals(&self, h: &mut At<'_, 'e, 'p>, l: V, r: V) -> R<V> {
+        let nullish = |h: &At<'_, 'e, 'p>, v: V| matches!(Self::const_word(h, v), Some(ValueBits::UNDEFINED | ValueBits::NULL));
+        if nullish(h, l) {
+            return Ok(Self::nullish(h, r));
+        }
+        if nullish(h, r) {
+            return Ok(Self::nullish(h, l));
+        }
+        if self.is_numeric(h) || [l, r].iter().all(|&v| matches!(Self::rep(h, v), Rep::I32 | Rep::F64)) {
+            return Ok(self.strict_equals(h, l, r));
+        }
+        if self.has_failed(h) || Self::is_virtual(h, l) || Self::is_virtual(h, r) {
+            return Self::helper(h, Helper::LooseEquals, &[l, r]);
+        }
+        let (a, b) = (Self::boxed(h, l), Self::boxed(h, r));
+        let fs = h.state();
+        Ok(Self::js(h, JsNode::Equal(a, b, fs), Rep::Bool))
     }
 
     /// Without the negation.
     fn comparison(&self, h: &mut At<'_, 'e, 'p>, op: CompareOp, l: V, r: V) -> R<V> {
-        let numbers = |h: &At<'_, 'e, 'p>| [l, r].iter().all(|&v| matches!(Self::rep(h, v), Rep::I32 | Rep::F64));
         match op {
             CompareOp::StrictEq => Ok(self.strict_equals(h, l, r)),
-            CompareOp::Eq if numbers(h) => Ok(self.strict_equals(h, l, r)),
-            CompareOp::Eq => Self::helper(h, Helper::LooseEquals, &[l, r]),
+            CompareOp::Eq => self.loose_equals(h, l, r),
             _ => self.compare(h, op, l, r),
         }
     }
@@ -991,7 +1034,13 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let (f, k, pc) = (self.f.id(), Self::number_of(name)?, h.pc());
         // What was loaded for a call is loaded again when the call was expected to be another: no getter may run for it
         let again = self.f.insn(pc as usize).op() == Some(Bc::CallNamed) && !self.is_generic(h);
-        Self::helper(h, if again { Helper::PeekNamed(f, k, pc) } else { Helper::GetNamed(f, k, pc) }, &[obj])
+        let what = if again { Helper::PeekNamed(f, k, pc) } else { Helper::GetNamed(f, k, pc) };
+        if !Self::is_virtual(h, obj)
+            && let Some((ways, _)) = self.ways(pc, self.f.name(name))
+        {
+            return Self::runs(h, &[obj], Rep::Word, |args, fs| JsNode::Found(args[0], Box::new(ways), what, fs));
+        }
+        Self::helper(h, what, &[obj])
     }
 
     fn number_of(i: usize) -> R<u32> {
@@ -1031,6 +1080,18 @@ impl<'e, 'p> JsSource<'e, 'p> {
             Some(StringFeedback::Proto(fb)) if usable(&fb) => return Ok(self.string_proto_load(h, obj, &fb, key)),
             Some(StringFeedback::Proto(_)) => return self.generic_get(h, obj, name),
             None => {}
+        }
+        if key == "length" && self.f.is_array_length(pc) {
+            let p = Self::object(h, obj);
+            let fs = h.state();
+            let n = Self::js(h, JsNode::ArrayLength(p, fs), Rep::I32);
+            h.learn(Fact::NotNegative(n));
+            return Ok(n);
+        }
+        if let Some((ways, true)) = self.ways(h.pc(), key).filter(|(ways, _)| ways.shapes.len() > 1) {
+            let p = Self::object(h, obj);
+            let fs = h.state();
+            return Ok(Self::js(h, JsNode::FoundIn(p, Box::new(ways), fs), Rep::Word));
         }
         let Some(fb) = fb.filter(usable) else { return self.generic_get(h, obj, name) };
         let p = Self::object(h, obj);
@@ -1505,7 +1566,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         /// wrong guess.
         const TOTAL: usize = 500;
         let rest = if tf.takes_rest() { args.saturating_sub(tf.params()) } else { 0 };
-        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, rest, within: None, entered: Cell::new(false) };
+        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, rest, within: None, ran: tf.has_run(), entered: Cell::new(false) };
         let size: usize = h.graph().blocks().map(|(_, b)| b.insts().len()).sum();
         (size <= TOTAL && self.hint(h.pc()) & HINT_NO_INLINE == 0 && callee.about.ok && h.may_inline(&callee)).then_some(callee)
     }
@@ -1658,6 +1719,10 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let pc = h.pc();
         let w = self.f.insn(pc as usize);
         let op = w.op().ok_or(Stop::Unsupported)?;
+        if self.ran && self.f.is_unrun(pc as usize) && self.hint(pc) & HINT_SEEN == 0 {
+            self.u.seen.borrow_mut().unrun.insert((self.f.id(), pc));
+            return Err(Stop::Unsupported);
+        }
         let (d, a, b) = (usize::from(w.d()), usize::from(w.a()), usize::from(w.b()));
         let to = About::at(pc, w.off().into());
         // Goes there when the flag is `on`

@@ -11,6 +11,7 @@ use core::cell::{Cell, RefCell, RefMut};
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
+use j8bytecode::Op as Bytecode;
 use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WaitsAt, WasmJitFunction};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
@@ -19,7 +20,7 @@ use crate::background::{Answer, Background, Compilers, HOST, Machine, Worker, gu
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Installed, Target};
 use crate::js_nodes::{Expanded, Expansion, Global, Helper, HelperCall, Host, Js, JsNode, Keeping, Place};
-use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, NATIVE_ARGS, Realm, Unit};
+use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, HINT_SEEN, HINT_SHAPES, Hints, NATIVE_ARGS, Realm, Unit};
 use crate::runtime::{self, Ctx};
 use crate::shared::{Kind, Reason, Record, Shared};
 use crate::sysv::sysv;
@@ -33,6 +34,8 @@ struct Meta {
     places: Vec<Place>,
     /// Whether it has a [`Record`](crate::shared::Record).
     linked: bool,
+    /// The instructions that it leaves at because the interpreter had not run them.
+    unrun: BTreeSet<(FuncId, u32)>,
 }
 
 /// Machine code has left.
@@ -79,6 +82,10 @@ struct Func {
     native_calls: u32,
     /// How often the code its calls enter guessed wrong.
     deopts: u32,
+    /// How often its code reached what the interpreter had not run, since it was last given up for that.
+    unseen: u32,
+    /// How often it was given up for that.
+    rounds: u32,
     native_never: bool,
     /// Whether it is quiet ([`Keeping`]), once its native code was built.
     quiet: Option<bool>,
@@ -94,6 +101,23 @@ struct Loop {
     debt: u64,
     deopts: u32,
     never: bool,
+}
+
+impl Func {
+    /// How often code may reach what the interpreter had not run until it is made anew with what was learned.
+    const UNSEEN: u32 = 8;
+
+    /// Takes note that its code reached such a thing. Whether the code is to be given up: each time it takes twice as often, as making it costs
+    /// more than leaving it now and then.
+    fn reached(&mut self) -> bool {
+        self.unseen += 1;
+        let over = self.unseen >= Self::UNSEEN << self.rounds.min(16);
+        if over {
+            self.unseen = 0;
+            self.rounds += 1;
+        }
+        over
+    }
 }
 
 impl Loop {
@@ -142,6 +166,7 @@ struct Draft {
     code: u32,
     start: std::time::Instant,
     built: core::time::Duration,
+    unrun: BTreeSet<(FuncId, u32)>,
 }
 
 struct Pending {
@@ -458,14 +483,25 @@ impl Jit {
         let frames = &d.state().frames;
         let Some(at) = frames.last() else { return };
         let osr = matches!(kind, Kind::Osr(_));
-        let reason = if osr && reason == Reason::Always { Reason::Left } else { reason };
+        let reason = match reason {
+            Reason::Always if d.meta.unrun.contains(&(at.func.id, at.pc)) => Reason::Unseen,
+            Reason::Always if osr => Reason::Left,
+            _ => reason,
+        };
         if self.debug.log {
             std::eprintln!("j8jit: deopt {root:?} {kind:?} at {:?}@{} ({reason:?}, v{})", at.func.id, at.pc, d.inst);
         }
         let mut key = d.was.map_or((at.func.id.0, at.pc), |(f, pc)| (f.0, pc));
         let mut st = self.st.borrow_mut();
+        let unseen = reason == Reason::Unseen;
         let bits = match reason {
+            Reason::Unseen => HINT_SEEN,
             Reason::Int => HINT_FLOAT,
+            // Where a property was loaded, the cache can tell of more shapes than one
+            Reason::Shape if matches!(exe.jit_function(FuncId(key.0)).insn(key.1 as usize).op(), Some(Bytecode::GetNamed | Bytecode::CallNamed)) => match st.hints.get(&key) {
+                Some(had) if had & HINT_SHAPES != 0 => HINT_GENERIC,
+                _ => HINT_SHAPES,
+            },
             Reason::Number | Reason::Shape => HINT_GENERIC,
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
             Reason::Poll | Reason::Throw | Reason::Handed | Reason::Collected | Reason::Hole | Reason::Depth | Reason::Left => return,
@@ -482,12 +518,15 @@ impl Jit {
                 }
             },
         };
+        *st.hints.entry(key).or_default() |= bits;
+        let f = Self::func(&mut st, root);
+        if unseen && !f.reached() {
+            return;
+        }
         for f in frames {
             exe.jit_function(f.func.id).relearn();
         }
-        *st.hints.entry(key).or_default() |= bits;
-        let f = Self::func(&mut st, root);
-        if !osr {
+        if !osr && !unseen {
             f.deopts += 1;
             if f.deopts >= MAX_DEOPTS {
                 f.enter_never = true;
@@ -499,7 +538,7 @@ impl Jit {
             Kind::Osr(at) => {
                 let l = f.loops.entry(at).or_default();
                 l.code = None;
-                l.deopts += 1;
+                l.deopts += u32::from(!unseen);
             }
             Kind::Native(_) => {
                 f.native_calls = 0;
@@ -570,7 +609,7 @@ impl Jit {
                 let Some(made) = p.answer.try_take() else { return Compiled::Later };
                 let p = st.pending.remove(&key).expect("it is there");
                 drop(st);
-                return self.installed(a, f, kind, &p.draft, made);
+                return self.installed(a, f, kind, p.draft, made);
             }
             if st.is_full(a) {
                 return Compiled::Later;
@@ -578,7 +617,7 @@ impl Jit {
         }
         let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
         match self.work(move |c| job.compile(c.backend())) {
-            Work::Done(made) => self.installed(a, f, kind, &draft, made),
+            Work::Done(made) => self.installed(a, f, kind, draft, made),
             Work::Later(answer) => {
                 self.st.borrow_mut().pending.insert(key, Pending { draft, answer });
                 Compiled::Later
@@ -633,9 +672,9 @@ impl Jit {
                 let (source, at) = unit.source()?;
                 Graph::build(&source, at)
             };
-            Some((graph, unit.into_kept()))
+            Some((graph, unit.into_seen()))
         });
-        let (graph, (shapes, codes)) = built??;
+        let (graph, seen) = built??;
         let mut graph = graph.map_err(|e| self.rejected(&e)).ok()?;
         let built = start.elapsed();
         if self.debug.ir {
@@ -643,14 +682,14 @@ impl Jit {
         }
         #[cfg(test)]
         self.drawn.iter().for_each(|see| see(&mut graph));
-        exe.jit_keep(f, &shapes, &codes);
+        exe.jit_keep(f, &seen.shapes, &seen.codes);
         let mut st = self.st.borrow_mut();
         self.number(&mut st, &mut graph)?;
         let keeping = Self::keeping(exe, &mut st, &graph, f, kind);
         let code = u32::try_from(st.codes.len()).ok()?;
         st.codes.push(Code::default());
         let name = format!("f{} {kind:?} {code}", f.0);
-        Some((Draft { code, start, built }, Job { graph, name, kind, code, keeping }))
+        Some((Draft { code, start, built, unrun: seen.unrun }, Job { graph, name, kind, code, keeping }))
     }
 
     /// For which calls of `g` the frames are written down; whether `f` is quiet is decided when its native code is built first.
@@ -706,14 +745,14 @@ impl Jit {
         }
     }
 
-    fn installed(&self, a: &Scope<'_, '_>, f: FuncId, kind: Kind, draft: &Draft, made: Option<Result<Made, String>>) -> Compiled<usize> {
+    fn installed(&self, a: &Scope<'_, '_>, f: FuncId, kind: Kind, draft: Draft, made: Option<Result<Made, String>>) -> Compiled<usize> {
         let code = made.and_then(|m| m.and_then(|m| self.install(f, kind, draft, m)).map_err(|e| self.rejected(&e)).ok());
         self.st.borrow_mut().count(a.mc);
         code.map_or(Compiled::Never, Compiled::Ready)
     }
 
     /// Puts compiled code where it can run.
-    fn install(&self, f: FuncId, kind: Kind, draft: &Draft, made: Made) -> Result<usize, String> {
+    fn install(&self, f: FuncId, kind: Kind, draft: Draft, made: Made) -> Result<usize, String> {
         let Made { code, states, expanded: Expanded { calls, places, linked } } = made;
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} bytes, build {:?} total {:?}", code.bytes().len(), draft.built, draft.start.elapsed());
@@ -724,13 +763,8 @@ impl Jit {
         let mut st = self.st.borrow_mut();
         let entry = st.installed.place(code)?;
         let addr = st.installed.start(u64::from(draft.code) << u32::BITS).unwrap_or(entry);
-        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind, places, linked })), calls };
+        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind, places, linked, unrun: draft.unrun })), calls };
         usize::try_from(addr).map_err(|e| format!("{e}"))
-    }
-
-    /// The first `return` instruction of `f`: where the interpreter takes over the result machine code returned.
-    fn return_pc(f: j8executor::JitFunction<'_>) -> Option<usize> {
-        (0..f.len()).find(|&i| f.insn(i).op() == Some(j8bytecode::Op::Return))
     }
 
     fn run_native(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize) -> Tiered {
@@ -776,7 +810,7 @@ impl Jit {
             return (Tiered::Threw(err), steps);
         }
         if !resumed {
-            let at = Self::return_pc(e.function()).expect("what returns has an instruction for it");
+            let at = e.function().first_return().expect("what returns has an instruction for it");
             e.returned(at, unsafe { runtime::passed(r) });
         }
         (Tiered::Resumed, steps)

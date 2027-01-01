@@ -892,7 +892,7 @@ impl<'scope> Object<'scope> {
     const FLAG_FAST: u8 = 4;
     const FLAG_DATA: u8 = 8;
     pub(crate) const FLAG_DICT: u8 = 16;
-    const FLAG_SPARSE: u8 = 32;
+    pub(crate) const FLAG_SPARSE: u8 = 32;
     const FLAG_RARE: u8 = 64;
     pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
 

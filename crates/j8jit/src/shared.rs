@@ -17,6 +17,7 @@ pub const CONTEXT_TAG: u64 = tag(ValueTag::CONTEXT);
 pub const INT_TAG: u64 = tag(ValueTag::NUMBER);
 pub const STRING_TAG: u64 = tag(ValueTag::STRING);
 pub const SYMBOL_TAG: u64 = tag(ValueTag::SYMBOL);
+pub const BIGINT_TAG: u64 = tag(ValueTag::BIGINT);
 pub const ACCESSOR_TAG: u64 = tag(ValueTag::ACCESSOR);
 
 /// Where a piece of machine code is entered.
@@ -108,12 +109,14 @@ pub enum Reason {
     Left,
     /// The heap was collected during a call, so that what machine code has in its values is where nothing is any more. It leaves as for `Throw`.
     Collected,
+    /// An instruction is reached that the interpreter had not run when the code was made. It leaves as for `Always`.
+    Unseen,
 }
 
 impl Reason {
     const ALL: [Self; 10] = [Self::Int, Self::Number, Self::Shape, Self::Func, Self::Hole, Self::Poll, Self::Throw, Self::Always, Self::Handed, Self::Depth];
 
-    /// Of what is noted of a guard: all but `Left` and `Collected`, which only the runtime tells from `Always` and `Throw`.
+    /// Of what is noted of a guard: all but `Left`, `Unseen` and `Collected`, which only the runtime tells from `Always` and `Throw`.
     pub fn noted(why: u32) -> Self {
         Self::ALL.into_iter().find(|&r| r as u32 == why).unwrap_or(Self::Always)
     }

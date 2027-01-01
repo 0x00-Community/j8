@@ -12,8 +12,8 @@ use core::ptr::NonNull;
 use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
-use crate::ic::Ic;
-pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
+pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, PropertyWay, PropertyWays, StringFeedback, TypeHistory};
+use crate::ic::{GlobalIc, Ic};
 use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Machine, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
@@ -131,6 +131,11 @@ impl<'e> Function<'e> {
         self.0.body().code.insns[pc]
     }
 
+    /// The first `Return` of one that has run: where the interpreter takes over what machine code returned.
+    pub fn first_return(self) -> Option<usize> {
+        self.0.prepared.get()?.first_return
+    }
+
     /// The number of declared parameters, `r2…`.
     pub fn params(self) -> usize {
         usize::from(self.0.body.get().map_or_else(|| self.0.later.as_ref().map_or(0, |d| d.params), |b| b.code.params))
@@ -212,9 +217,32 @@ impl<'e> Function<'e> {
         }
     }
 
+    /// Whether some instruction was run that leaves a trace of it.
+    pub fn has_run(self) -> bool {
+        self.0.prepared.get().is_some_and(|p| p.ics.iter().any(Ic::has_run) || p.globals.iter().any(GlobalIc::has_run) || p.calls.iter().any(|(_, c)| c.seen() != CallSeen::None))
+    }
+
+    /// Whether the instruction at `pc` is one that leaves a trace when it runs, and left none.
+    pub fn is_unrun(self, pc: usize) -> bool {
+        let property = self.property_ic(pc);
+        let global = self.feedback_of(pc, &Self::GLOBAL).and_then(|i| self.0.prepared.get()?.globals.get(i));
+        let call = self.0.prepared.get().and_then(|p| p.call_ic(pc));
+        match (property, global, call) {
+            (Some(ic), ..) => !ic.has_run(),
+            (_, Some(ic), _) => !ic.has_run(),
+            (.., Some(ic)) => ic.seen() == CallSeen::None,
+            _ => false,
+        }
+    }
+
     /// The property feedback of the named access at `pc`: a named load or store, or the method load of a named call.
     pub fn property(self, pc: usize) -> Option<PropertyFeedback> {
         self.property_ic(pc)?.feedback()
+    }
+
+    /// Where the load at `pc` found the property in what it met.
+    pub fn ways(self, pc: usize) -> Option<PropertyWays> {
+        Some(self.property_ic(pc)?.ways())
     }
 
     /// The number of the private name the access at `pc` was of, and where it was found.
@@ -241,6 +269,11 @@ impl<'e> Function<'e> {
 
     fn private_ic(self, pc: usize) -> &'e Ic {
         self.property_ic(pc).expect("the cache of an instruction that ran")
+    }
+
+    /// Whether the named load at `pc` was of the length of arrays only.
+    pub fn is_array_length(self, pc: usize) -> bool {
+        self.property_ic(pc).is_some_and(Ic::is_array_length)
     }
 
     /// The feedback of a named load at `pc` from a string.
