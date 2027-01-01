@@ -23,6 +23,18 @@ impl Put {
     const PLAIN: Self = Self { safe: false, strict: false };
 }
 
+/// The properties [`Scope::each_enumerable_safe`] goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enumerable {
+    All,
+    /// All but those whose names are held after the first value
+    Unnamed,
+    /// Those whose keys are strings
+    Strings,
+    /// The same, without reading them
+    Keys,
+}
+
 impl<'scope> Scope<'scope, '_> {
     pub fn object(&self) -> JsObject<'scope> {
         ObjectData { proto: Some(self.context.object_proto), ..ObjectData::default() }.alloc(self.mc)
@@ -85,6 +97,11 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn object_get(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.object_get_in(o, key, receiver, false)
+    }
+
+    /// [`Self::object_get`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn object_get_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.object_get_in(o, key, receiver, true)
     }
 
     pub(super) fn object_get_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
@@ -186,6 +203,11 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// [`Self::object_set`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn object_set_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
+        self.object_set_in(o, key, value, receiver, Put { safe: true, strict: false })
+    }
+
     pub fn object_set(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<bool, Error> {
         self.object_set_in(o, key, value, receiver, Put::PLAIN)
     }
@@ -266,11 +288,30 @@ impl<'scope> Scope<'scope, '_> {
         self.has_key(o, k.key())
     }
 
+    /// [`Self::has_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn has_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
+        if target.as_object().is_none() || Self::private_key(key).is_some() {
+            return self.has_keyed(target, key);
+        }
+        let mut held = [target];
+        let key = self.keeping(&mut held, |a| a.to_property_key_safe(key))?;
+        self.has_key_safe(held[0].as_object().expect("an object stays one"), key.key())
+    }
+
     pub fn has_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
+        self.has_key_in(o, key, false)
+    }
+
+    /// [`Self::has_key`] for a caller that uses nothing it had once this returns: a trap of a proxy can be collected in.
+    pub fn has_key_safe(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
+        self.has_key_in(o, key, true)
+    }
+
+    pub(super) fn has_key_in(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, safe: bool) -> Result<bool, Error> {
         let mut cur = o;
         loop {
             match self.exotic(cur, key)? {
-                Exotic::Proxy(t, h) => return self.proxy_has(t, h, key),
+                Exotic::Proxy(t, h) => return self.proxy_has(t, h, key, safe),
                 Exotic::Element(kind, view, i) => return Ok(Self::view_has(kind, &view, i)),
                 Exotic::Export(_, b) => return Ok(b.is_some()),
                 Exotic::No | Exotic::NamespaceSymbol => {}
@@ -292,6 +333,16 @@ impl<'scope> Scope<'scope, '_> {
         }
         let k = self.to_property_key(key)?;
         self.delete_key(target, k.key())
+    }
+
+    /// [`Self::delete_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn delete_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
+        if target.as_object().is_none() {
+            return self.delete_keyed(target, key);
+        }
+        let mut held = [target];
+        let key = self.keeping(&mut held, |a| a.to_property_key_safe(key))?;
+        self.delete_property_safe(held[0].as_object().expect("an object stays one"), key.key())
     }
 
     pub(crate) fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
@@ -619,24 +670,65 @@ impl<'scope> Scope<'scope, '_> {
         Ok(o.is_array())
     }
 
-    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[JsString<'scope>]) -> Result<(), Error> {
+    /// The target with the properties of `src` except those named, which may have moved as the getters and traps of `src` can be collected in.
+    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[JsString<'scope>]) -> Result<JsObject<'scope>, Error> {
         if src.is_nullish() {
-            return Ok(());
+            return Ok(target);
         }
         let from = self.to_object(src)?;
-        for k in self.own_property_keys(from)? {
-            if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| **e == *s)
-            {
-                continue;
+        let mut held: Vec<Value<'scope>> = core::iter::once(target.into()).chain(exclude.iter().map(|&s| s.into())).collect();
+        self.each_enumerable_safe(from, &mut held, Enumerable::Unnamed, |a, held, key, v| {
+            let target = a.handles[held].as_object().expect("an object stays one");
+            a.create_data_property_or_throw(target, key.key(), v)
+        })?;
+        Ok(held[0].as_object().expect("an object stays one"))
+    }
+
+    /// Calls `each` with every own enumerable property of `from`, its key and its value (undefined when only keys are asked for). Everything the program
+    /// runs meanwhile can be collected in: `held` is kept and updated, `each` finds it among the handles from the index it is given on, and may put more
+    /// there, which are returned. `which` says what is left out.
+    ///
+    /// For a caller that uses nothing it had but `held` once this returns.
+    pub fn each_enumerable_safe(
+        &mut self,
+        from: JsObject<'scope>,
+        held: &mut [Value<'scope>],
+        which: Enumerable,
+        mut each: impl FnMut(&mut Self, usize, PropertyKey<'scope>, Value<'scope>) -> Result<(), Error>,
+    ) -> Result<Vec<Value<'scope>>, Error> {
+        let mark = self.handles.len();
+        self.handles.push(from.into());
+        self.handles.extend_from_slice(held);
+        let (at, first) = (mark + 1, self.handles.len());
+        let done = self.own_property_keys_safe(from).and_then(|keys| {
+            let names = if which == Enumerable::Unnamed { at + 1..first } else { first..first };
+            let strings = matches!(which, Enumerable::Keys | Enumerable::Strings);
+            self.handles.extend(keys.into_iter().filter(|k| !strings || matches!(k, PropertyKey::String(_))).map(Value::from));
+            let n = self.handles.len() - first;
+            let from = |a: &Self| a.handles[mark].as_object().expect("an object stays one");
+            for i in first..first + n {
+                let key = PropertyKey::held(self.handles[i]);
+                if let PropertyKey::String(s) = key
+                    && self.handles[names.clone()].iter().any(|name| matches!(name.kind(), ValueKind::String(name) if *name == *s))
+                {
+                    continue;
+                }
+                if !self.get_own_property_safe(from(self), key.key())?.is_some_and(|p| p.enumerable) {
+                    continue;
+                }
+                let v = if which == Enumerable::Keys {
+                    Value::Undefined
+                } else {
+                    let (o, key) = (from(self), PropertyKey::held(self.handles[i]));
+                    self.get_key_in(o.into(), key.key(), o.into(), true)?
+                };
+                each(self, at, PropertyKey::held(self.handles[i]), v)?;
             }
-            let key = k.key();
-            if self.get_own_property(from, key)?.is_some_and(|p| p.enumerable) {
-                let v = self.get_key(from.into(), key, from.into())?;
-                self.create_data_property_or_throw(target, key, v)?;
-            }
-        }
-        Ok(())
+            Ok(self.handles.split_off(first + n))
+        });
+        held.copy_from_slice(&self.handles[at..first]);
+        self.handles.truncate(mark);
+        done
     }
 
     pub fn create_this(&mut self, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {

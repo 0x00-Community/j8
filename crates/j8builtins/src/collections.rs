@@ -93,8 +93,10 @@ impl Collections {
         if !a.is_callable(adder) {
             return Err(a.throw(ErrorKind::Type, "'set' / 'add' of the new collection is not a function"));
         }
-        let it = a.get_iterator(source)?;
-        while let Some(item) = a.iterator_step(it)? {
+        let mut held = [o.into(), adder, Value::Undefined, Value::Undefined];
+        let it = a.keeping(&mut held, |a| a.get_iterator_safe(source))?;
+        (held[2], held[3]) = (it.iterator, it.next);
+        while let Some(item) = a.iterator_step_held(&mut held, 2)? {
             let r = (|| {
                 let entry = match shape {
                     Shape::Set => alloc::vec![item],
@@ -106,13 +108,13 @@ impl Collections {
                         alloc::vec![a.get_index(item, 0.0)?, a.get_index(item, 1.0)?]
                     }
                 };
-                a.call(adder, o.into(), &entry)
+                a.call(held[1], held[0], &entry)
             })();
             if let Err(e) = r {
-                return Err(a.iterator_close_abrupt(it.iterator, e));
+                return Err(a.iterator_close_abrupt(held[2], e));
             }
         }
-        Ok(o.into())
+        Ok(held[0])
     }
 
     fn map<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

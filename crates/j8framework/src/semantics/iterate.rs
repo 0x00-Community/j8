@@ -3,7 +3,7 @@
 use super::errors::ErrorKind;
 use crate::ScopeLocal;
 use crate::ValueKind;
-use crate::{Error, IterKind, IteratorState, JsObject, JsString, Key, ObjectData, ObjectKind, PropertyKey, Scope, Value};
+use crate::{Error, IterKind, IteratorState, JsObject, Key, ObjectData, ObjectKind, PropertyKey, Scope, Value};
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -29,6 +29,13 @@ impl<'scope> Scope<'scope, '_> {
         Ok(out)
     }
 
+    /// [`Self::get_iterator`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn get_iterator_safe(&mut self, v: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
+        let iterator = self.iterator_object_in(v, true)?;
+        let next = self.get_named(iterator, "next")?;
+        Ok(IterRecord { iterator, next })
+    }
+
     pub fn get_iterator(&mut self, v: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
         let iterator = self.iterator_object(v)?;
         let next = self.get_named(iterator, "next")?;
@@ -43,6 +50,10 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.iterator_object_in(v, false)
+    }
+
+    fn iterator_object_in(&mut self, v: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
         if !self.is_callable(method) {
             let what = match v.kind() {
@@ -51,7 +62,7 @@ impl<'scope> Scope<'scope, '_> {
             };
             return Err(self.throw(ErrorKind::Type, &format!("{} is not iterable", &**what)));
         }
-        let iterator = self.call(method, v, &[])?;
+        let iterator = self.call_in(method, v, &[], safe)?;
         if iterator.as_object().is_none() {
             return Err(self.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
         }
@@ -119,6 +130,16 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn iterator_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        self.iterator_step_in(it, false)
+    }
+
+    /// [`Self::iterator_step`] of the iterator held at `at` with its `next` after it, which can be collected in: `held` is kept right.
+    pub fn iterator_step_held(&mut self, held: &mut [Value<'scope>], at: usize) -> Result<Option<Value<'scope>>, Error> {
+        let it = IterRecord { iterator: held[at], next: held[at + 1] };
+        self.keeping(held, |a| a.iterator_step_in(it, true))
+    }
+
+    fn iterator_step_in(&mut self, it: IterRecord<'scope>, safe: bool) -> Result<Option<Value<'scope>>, Error> {
         if let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) {
             let [array, string, _] = *self.context.builtin_nexts.get();
             let (is_array, is_string) = match &o.borrow().kind {
@@ -137,7 +158,7 @@ impl<'scope> Scope<'scope, '_> {
                 return if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) };
             }
         }
-        let r = self.call(it.next, it.iterator, &[])?;
+        let r = self.call_in(it.next, it.iterator, &[], safe)?;
         if r.as_object().is_none() {
             let what = self.to_string(r)?;
             return Err(self.throw(ErrorKind::Type, &format!("Iterator result {} is not an object", &**what)));
@@ -235,26 +256,41 @@ impl<'scope> Scope<'scope, '_> {
         Ok(out)
     }
 
+    /// For a caller that uses nothing it had once this returns: values may have moved.
     pub fn for_in_keys(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
-        let mut seen: Vec<JsString<'scope>> = Vec::new();
-        let mut out = Vec::new();
         if v.is_nullish() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
-        let mut cur = Some(self.to_object(v)?);
-        while let Some(o) = cur {
-            for k in self.own_property_keys(o)? {
-                let PropertyKey::String(s) = k else { continue };
-                if seen.iter().any(|x| **x == *s) {
+        let o = self.to_object(v)?;
+        let mark = self.handles.len();
+        self.handles.push(o.into());
+        let keys = self.for_in_keys_of(mark);
+        self.handles.truncate(mark);
+        keys
+    }
+
+    /// The keys of the object held at `mark` and of its prototypes, which takes its place one after the other. The names seen are held after it, as traps of
+    /// proxies can be collected in.
+    fn for_in_keys_of(&mut self, mark: usize) -> Result<Vec<Value<'scope>>, Error> {
+        let mut enumerable = Vec::new();
+        let object = |a: &Self| a.handles[mark].as_object().expect("an object stays one");
+        loop {
+            let (keys, seen) = (self.own_property_keys_safe(object(self))?, mark + 1 + enumerable.len());
+            self.handles.extend(keys.into_iter().filter(|k| matches!(k, PropertyKey::String(_))).map(Value::from));
+            // Those of this object that were not seen yet move up
+            for i in seen..self.handles.len() {
+                let PropertyKey::String(s) = PropertyKey::held(self.handles[i]) else { continue };
+                let end = mark + 1 + enumerable.len();
+                if self.handles[mark + 1..end].iter().any(|x| matches!(x.kind(), ValueKind::String(x) if *x == *s)) {
                     continue;
                 }
-                seen.push(s);
-                if self.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
-                    out.push(Value::String(s));
-                }
+                self.handles[end] = s.into();
+                enumerable.push(self.get_own_property_safe(object(self), Key::Str(s.name()))?.is_some_and(|p| p.enumerable));
             }
-            cur = self.get_prototype_of(o)?;
+            self.handles.truncate(mark + 1 + enumerable.len());
+            let Some(proto) = self.get_prototype_of_safe(object(self))? else { break };
+            self.handles[mark] = proto.into();
         }
-        Ok(out)
+        Ok(self.handles[mark + 1..].iter().zip(enumerable).filter_map(|(&k, yes)| yes.then_some(k)).collect())
     }
 }

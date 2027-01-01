@@ -2279,10 +2279,9 @@ impl Executor<'_> {
         let arg = |n: usize| args.get(n).copied().unwrap_or_default();
         match i {
             Intrinsic::CopyDataProperties => {
-                if let Some(t) = arg(0).as_object() {
-                    a.copy_data(t, arg(1), &[])?;
-                }
-                Ok(arg(0))
+                let Some(t) = arg(0).as_object() else { return Ok(arg(0)) };
+                let t = a.copy_data(t, arg(1), &[])?;
+                Ok(t.into())
             }
             Intrinsic::CopyDataPropertiesWithExcludedPropertiesOnStack => {
                 let src = arg(0);
@@ -2291,8 +2290,7 @@ impl Executor<'_> {
                 }
                 let exclude = args.iter().skip(1).filter(|k| !matches!(k.kind(), ValueKind::Symbol(_))).map(|&k| a.property_key(k)).collect::<Result<Vec<_>, _>>()?;
                 let ob = a.object();
-                a.copy_data(ob, src, &exclude)?;
-                Ok(ob.into())
+                Ok(a.copy_data(ob, src, &exclude)?.into())
             }
             Intrinsic::CreateJSGeneratorObject => {
                 let closure = arg(0);

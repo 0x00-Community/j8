@@ -287,6 +287,109 @@ expect('a date', when + '' === 'then' && when - 1 === 4 && `${when}` === 'then')
 ",
     ),
     (
+        "what proxies answer for",
+        r"
+const sym = Symbol('mine'), seen = [];
+const note = (name) => (t, ...rest) => { churn(); seen.push(name); return churn(Reflect[name](t, ...rest)); };
+const all_traps = Object.fromEntries(['ownKeys', 'has', 'deleteProperty', 'defineProperty', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'setPrototypeOf', 'isExtensible', 'preventExtensions', 'get', 'set'].map((n) => [n, note(n)]));
+for (let i = 0; i < 4; i++) {
+  const proto = box(90 + i), target = Object.assign(Object.create(proto), { ['a' + i]: box(1), ['b' + i]: box(2), [sym]: box(3) });
+  const p = new Proxy(target, all_traps);
+  const keys = Reflect.ownKeys(p);
+  expect('ownKeys ' + i, keys.length === 3 && keys[0] === 'a' + i && keys[1] === 'b' + i && keys[2] === sym);
+  expect('names and symbols ' + i, Object.getOwnPropertyNames(p).join() === 'a' + i + ',b' + i && Object.getOwnPropertySymbols(p)[0] === sym);
+  expect('keys, values, entries ' + i, Object.keys(p).join() === 'a' + i + ',b' + i && whole(Object.values(p)[1], 2) && Object.entries(p).every(([k, v], j) => k === 'ab'[j] + i && whole(v, j + 1)));
+  const copy = { ...p }, { ['a' + i]: first, ...rest } = p, into = box(5), same = Object.assign(into, p, { last: box(6) });
+  expect('spread ' + i, whole(copy['a' + i], 1) && whole(copy['b' + i], 2) && copy[sym] === target[sym] && Object.keys(copy).length === 2);
+  expect('rest ' + i, whole(first, 1) && !('a' + i in rest) && whole(rest['b' + i], 2) && rest[sym] === target[sym]);
+  expect('assign ' + i, same === into && into.i === 5 && whole(into['a' + i], 1) && into[sym] === target[sym] && whole(into.last, 6));
+  const looped = []; for (const k in p) looped.push(k);
+  expect('for in ' + i, looped.join() === 'a' + i + ',b' + i + ',i,s,inner');
+  expect('in ' + i, 'a' + i in p && !('none' + i in p) && sym in p && 's' in p && 'a' + i in Object.create(p));
+  expect('descriptor ' + i, whole(Object.getOwnPropertyDescriptor(p, 'a' + i).value, 1) && Reflect.getOwnPropertyDescriptor(p, sym).value === target[sym] && Object.hasOwn(p, 'b' + i) && !Object.hasOwn(p, 'none'));
+  const value = box(7), get = () => value;
+  expect('define ' + i, Object.defineProperty(p, 'c' + i, { value, configurable: true }) === p && target['c' + i] === value && Reflect.defineProperty(p, 'd' + i, { get, configurable: true }) && target['d' + i] === value);
+  expect('delete ' + i, delete p['c' + i] && Reflect.deleteProperty(p, 'd' + i) && !('c' + i in target) && !('d' + i in target));
+  p['e' + i] = value;
+  expect('store ' + i, target['e' + i] === value && delete p['e' + i]);
+  const other = box(8);
+  expect('prototype ' + i, Object.getPrototypeOf(p) === proto && Object.setPrototypeOf(p, other) === p && Reflect.getPrototypeOf(p) === other && Reflect.setPrototypeOf(p, null) && Object.getPrototypeOf(target) === null);
+  expect('extensible ' + i, Object.isExtensible(p) && Object.preventExtensions(p) === p && !Reflect.isExtensible(p) && !Object.isExtensible(target) && Reflect.preventExtensions(p));
+  const r = { get me() { churn(); return this; }, set me(v) { churn(); this.got = v; } }, me = box(9);
+  expect('Reflect get and set ' + i, Reflect.get(r, 'me', me) === me && Reflect.set(r, 'me', value, me) && me.got === value && !('got' in r));
+}
+expect('every trap ran', new Set(seen).size === 11);
+const fixed = Object.freeze({ kept: box(1) });
+const lies = (trap, f) => throws(() => f(new Proxy(fixed, { [trap]: () => churn(trap === 'ownKeys' ? [] : trap === 'getPrototypeOf' ? box(1) : trap === 'isExtensible' || trap === 'deleteProperty' || trap === 'defineProperty' ? true : false) }))) instanceof TypeError;
+expect('invariants', lies('ownKeys', Reflect.ownKeys) && lies('has', (p) => 'kept' in p) && lies('deleteProperty', (p) => Reflect.deleteProperty(p, 'kept')) && lies('defineProperty', (p) => Reflect.defineProperty(p, 'new', { value: 1 })) && lies('getPrototypeOf', Object.getPrototypeOf) && lies('isExtensible', Object.isExtensible));
+expect('a key listed twice', throws(() => Reflect.ownKeys(new Proxy({}, { ownKeys() { return churn(['a', 'a']); } }))) instanceof TypeError);
+const refused = (f, name) => { const e = throws(f); return e instanceof TypeError && e.message.includes(name); };
+expect('refused by name', refused(() => Object.defineProperty(new Proxy({}, { defineProperty: () => churn(false) }), 'na' + 'med', { value: 1 }), 'named') && refused(() => Object.assign(new Proxy({}, { set: () => churn(false) }), { ['na' + 'med']: 1 }), 'named'));
+expect('thrown', ['ownKeys', 'getOwnPropertyDescriptor', 'get'].every((trap, i) => whole(throws(() => ({ ...new Proxy({ a: 1 }, { [trap]() { churn(); throw box(i); } }) })), i)));
+const key = { toString() { churn(); return 'a'; } }, held = { a: box(4) };
+expect('keys that are objects', key in held && whole(held[key], 4) && delete held[key] && !('a' in held));
+const grown = { get a() { churn(); this.z = box(1); delete this.b; return box(2); }, b: box(3), c: box(4) };
+expect('changed on the way', Object.keys({ ...grown }).join() === 'a,c');
+",
+    ),
+    (
+        "what natives convert",
+        r"
+const order = [];
+const num = (i, name = i) => ({ i, valueOf() { churn(); order.push(name); return this.i; } });
+const str = (s) => ({ s, toString() { churn(); order.push(s); return this.s; } });
+const bad = { valueOf() { churn(); order.push('bad'); return Symbol(); }, toString() { churn(); order.push('bad'); return Symbol(); } };
+const ran = (f) => { order.length = 0; const r = f(); return [r, order.join()]; };
+const is = (name, f, want, calls) => { const [r, did] = ran(f); expect(name + ' gave ' + String(r) + ' after ' + did, Object.is(r, want) && did === calls); };
+for (let i = 0; i < 3; i++) {
+  const text = 'h\u00e9llo w' + i, list = boxes(6), one = box(7);
+  is('max', () => Math.max(num(1), num(5), num(3)), 5, '1,5,3'); is('min', () => Math.min(num(4), 2, num(3)), 2, '4,3');
+  is('hypot', () => Math.hypot(num(3), num(4)), 5, '3,4'); is('pow', () => Math.pow(num(2), num(5)), 32, '2,5'); is('atan2', () => Math.atan2(num(0), num(1)), 0, '0,1');
+  is('floor', () => Math.floor(num(2.5)), 2, '2.5'); is('round', () => Math.round(num(2.5)), 3, '2.5'); is('imul', () => Math.imul(num(3), num(4)), 12, '3,4'); is('fround', () => Math.fround(num(1)), 1, '1');
+  is('parseInt', () => parseInt(str('ff'), num(16)), 255, 'ff,16'); is('parseFloat', () => parseFloat(str('1.5x')), 1.5, '1.5x');
+  is('encodeURIComponent', () => encodeURIComponent(str('a b')) + decodeURIComponent(str('%41')), 'a%20bA', 'a b,%41');
+  is('charAt', () => text.charAt(num(1)), '\u00e9', '1'); is('charCodeAt', () => text.charCodeAt(num(0)), 104, '0'); is('codePointAt', () => text.codePointAt(num(1)), 233, '1'); is('at', () => text.at(num(-1)), String(i), '-1');
+  is('slice', () => text.slice(num(1), num(3)), '\u00e9l', '1,3'); is('substring', () => text.substring(num(3), num(1)), '\u00e9l', '3,1'); is('substr', () => text.substr(num(1), num(2)), '\u00e9l', '1,2');
+  is('indexOf', () => text.indexOf(str('l'), num(3)), 3, 'l,3'); is('lastIndexOf', () => text.lastIndexOf(str('l'), num(2)), 2, 'l,2');
+  is('includes', () => text.includes(str('w' + i), num(2)), true, 'w' + i + ',2'); is('startsWith', () => text.startsWith(str('llo'), num(2)), true, 'llo,2'); is('endsWith', () => text.endsWith(str('llo'), num(5)), true, 'llo,5');
+  is('repeat', () => 'ab'.repeat(num(3)), 'ababab', '3'); is('padStart', () => 'a'.padStart(num(3), 'xy'), 'xya', '3'); is('concat', () => 'a'.concat(str('b'), 1, str('c')), 'ab1c', 'b,c'); is('fromCharCode', () => String.fromCharCode(num(72), num(105)), 'Hi', '72,105');
+  const self = (f, ...a) => String.prototype[f].call(str('Self' + i), ...a);
+  is('receivers', () => [self('slice', num(1), num(4)), self('indexOf', str('f')), self('toUpperCase'), self('concat', str('!')), self('at', num(0)), self('trim'), self('includes', str('lf'))].join(), 'elf,3,SELF' + i + ',Self' + i + '!,S,Self' + i + ',true', ['1,4', 'f', null, '!', '0', null, 'lf'].map((x) => 'Self' + i + (x === null ? '' : ',' + x)).join());
+  expect('Array.at ' + i, list.at(num(-2)) === list[4] && list.at(num(9)) === undefined);
+  expect('Array.slice ' + i, all(list.slice(num(0), num(6)), 6) && list.slice(num(2), num(4)).map((v) => v.i).join() === '2,3');
+  expect('Array.indexOf and includes ' + i, list.indexOf(list[3], num(1)) === 3 && list.indexOf(list[0], num(1)) === -1 && list.includes(list[3], num(-3)) && !list.includes(one, num(0)));
+  const many = boxes(6), gone = many.splice(num(1), num(2), one, one);
+  expect('splice ' + i, gone.length === 2 && whole(gone[0], 1) && whole(gone[1], 2) && many.length === 6 && many[1] === one && many[2] === one && whole(many[3], 3));
+  const other = list.toSpliced(num(1), num(1), one);
+  expect('toSpliced ' + i, other.length === 6 && other[1] === one && whole(other[2], 2) && all(list, 6));
+  const filled = boxes(4); expect('fill ' + i, filled.fill(one, num(1), num(3)) === filled && whole(filled[0], 0) && filled[1] === one && filled[2] === one && whole(filled[3], 3));
+  const within = boxes(4); expect('copyWithin ' + i, within.copyWithin(num(0), num(2), num(4)) === within && within.map((v) => v.i).join() === '2,3,2,3');
+  expect('a length read before ' + i, (() => { const a = boxes(5); return a.slice({ valueOf() { churn(); a.length = 2; return 0; } }).length === 5; })());
+  class Day extends Date { constructor(...a) { super(...a); this.mine = one; } }
+  const day = new Day({ valueOf() { churn(); return 5000; } }), parts = new Day(num(2020), num(1), num(3));
+  expect('Date ' + i, day.getTime() === 5000 && day instanceof Day && day.mine === one && parts.getFullYear() === 2020 && parts.getMonth() === 1 && parts.getDate() === 3 && new Date(day).getTime() === 5000);
+}
+is('what is given too much', () => Math.floor(num(1), num(2)) + Math.pow(num(3), num(1), num(4)) + 'abc'.charAt(num(1), num(5)) + parseFloat(str('7'), num(6)), '4b7', '1,3,1,1,7');
+const after = (name, f, calls) => { const [e, did] = ran(() => throws(f)); expect(name + ' after ' + did, e instanceof TypeError && did === calls); };
+after('nothing after a symbol', () => Math.max(num(1), bad, num(2)), '1,bad'); after('nor in a text', () => 'a'.indexOf(bad, num(2)), 'bad'); after('nor after the receiver', () => String.prototype.slice.call(bad, num(1)), 'bad');
+after('a bigint is no number', () => Math.max({ valueOf() { churn(); order.push('big'); return 1n; } }, num(2)), 'big');
+after('no receiver', () => String.prototype.slice.call(null, num(1)), ''); after('a regex is refused first', () => 'a'.includes(/a/, num(1)), '');
+expect('thrown', whole(throws(() => 'abc'.slice(1, { valueOf() { churn(); throw box(3); } })), 3) && whole(throws(() => [1].at({ valueOf() { churn(); throw box(4); } })), 4));
+const steps = (n, make, closed = []) => ({ [Symbol.iterator]() { churn(); let i = 0; return { next() { churn(); return i < n ? { value: make(i++), done: false } : { done: true }; }, return() { closed.push(1); return {}; } }; } });
+const map = new Map(steps(20, (i) => [box(i), box(i + 1)])), set = new Set(steps(20, box));
+expect('a map', map.size === 20 && [...map].every(([k, v], i) => whole(k, i) && whole(v, i + 1)));
+expect('a set', all([...set], 20));
+class Named extends Map { constructor(it, name) { super(it); this.name = name; } set(k, v) { churn(); return super.set(k, [v]); } }
+const name = box(3), named = new Named(steps(8, (i) => ['k' + i, box(i)]), name);
+expect('a map of one\u0027s own', named.size === 8 && named.name === name && whole(named.get('k5')[0], 5));
+expect('Object.fromEntries', Object.values(Object.fromEntries(steps(12, (i) => ['k' + i, box(i)]))).every((v, i) => whole(v, i)));
+expect('Array.from', all(Array.from(steps(20, box)), 20) && Array.from(steps(20, box), (v, i) => churn([v, i])).every(([v, i]) => whole(v, i)));
+const closed = [];
+expect('closed when an entry is none', throws(() => new Map(steps(3, () => 1, closed))) instanceof TypeError && throws(() => Object.fromEntries(steps(3, () => 1, closed))) instanceof TypeError && closed.length === 2);
+expect('a step that throws', whole(throws(() => new Set(steps(5, (i) => { if (i === 3) throw box(i); return i; }))), 3));
+",
+    ),
+    (
         "one in another",
         r"
 const state = { list: boxes(6) };
@@ -359,5 +462,82 @@ cases! {
     promises, promises_compiled: "promises";
     json, json_compiled: "JSON.stringify";
     conversions, conversions_compiled: "conversions";
+    proxies_answer, proxies_answer_compiled: "what proxies answer for";
+    natives_convert, natives_convert_compiled: "what natives convert";
     one_in_another, one_in_another_compiled: "one in another";
+}
+
+/// Calls back once, and the callback makes garbage for many collections.
+const COLLECTED: &[&str] = &[
+    "Reflect.ownKeys(new Proxy({}, { ownKeys() { long(); return ['a', Symbol.iterator]; } }))",
+    "Reflect.has(new Proxy({}, { has() { long(); return true; } }), 'a')",
+    "'a' in new Proxy({}, { has() { long(); return true; } })",
+    "'a' in Object.create(new Proxy({}, { has() { long(); return true; } }))",
+    "Reflect.deleteProperty(new Proxy({}, { deleteProperty() { long(); return true; } }), 'a')",
+    "delete new Proxy({}, { deleteProperty() { long(); return true; } }).a",
+    "Reflect.defineProperty(new Proxy({}, { defineProperty() { long(); return true; } }), 'a', { value: {} })",
+    "Object.defineProperty(new Proxy({}, { defineProperty() { long(); return true; } }), 'a', { value: {} })",
+    "Reflect.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { long(); return { value: 1, configurable: true }; } }), 'a')",
+    "Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { long(); return { value: 1, configurable: true }; } }), 'a')",
+    "Object.hasOwn(new Proxy({}, { getOwnPropertyDescriptor() { long(); } }), 'a')",
+    "Reflect.getPrototypeOf(new Proxy({}, { getPrototypeOf() { long(); return null; } }))",
+    "Object.getPrototypeOf(new Proxy({}, { getPrototypeOf() { long(); return null; } }))",
+    "Reflect.setPrototypeOf(new Proxy({}, { setPrototypeOf() { long(); return true; } }), null)",
+    "Object.setPrototypeOf(new Proxy({}, { setPrototypeOf() { long(); return true; } }), null)",
+    "Reflect.isExtensible(new Proxy({}, { isExtensible() { long(); return true; } }))",
+    "Object.isExtensible(new Proxy({}, { isExtensible() { long(); return true; } }))",
+    "Reflect.preventExtensions(new Proxy({}, { preventExtensions() { long(); return false; } }))",
+    "Reflect.get(new Proxy({}, { get() { long(); } }), 'a')",
+    "Reflect.set(new Proxy({}, { set() { long(); return true; } }), 'a', 1)",
+    "Reflect.get({ get a() { long(); } }, 'a')",
+    "Object.keys(new Proxy({}, { ownKeys() { long(); return ['a']; } }))",
+    "Object.keys(new Proxy({ a: 1 }, { getOwnPropertyDescriptor(t, k) { long(); return Reflect.getOwnPropertyDescriptor(t, k); } }))",
+    "Object.getOwnPropertyNames(new Proxy({}, { ownKeys() { long(); return ['a']; } }))",
+    "Object.values({ get a() { long(); return {}; } })",
+    "Object.entries(new Proxy({ a: 1 }, { get() { long(); return {}; } }))",
+    "Object.assign({}, { get a() { long(); return {}; } })",
+    "Object.assign({ set a(v) { long(); } }, { a: {} })",
+    "({ ...{ get a() { long(); return {}; } } })",
+    "({ ...new Proxy({ a: 1 }, { ownKeys() { long(); return ['a']; } }) })",
+    "(() => { const { b, ...rest } = { get a() { long(); return {}; }, b: 1 }; return rest; })()",
+    "(() => { for (const k in new Proxy({ a: 1 }, { ownKeys() { long(); return ['a']; } })) return k; })()",
+    "Math.max({ valueOf() { long(); return 1; } })",
+    "Math.floor({ valueOf() { long(); return 1; } })",
+    "parseInt({ toString() { long(); return '1'; } })",
+    "parseFloat({ toString() { long(); return '1'; } })",
+    "'abc'.charAt({ valueOf() { long(); return 1; } })",
+    "'abc'.slice({ valueOf() { long(); return 1; } })",
+    "'abc'.indexOf({ toString() { long(); return 'b'; } })",
+    "'abc'.includes({ toString() { long(); return 'b'; } })",
+    "'a'.padStart({ valueOf() { long(); return 3; } })",
+    "'a'.repeat({ valueOf() { long(); return 3; } })",
+    "'a'.concat({ toString() { long(); return 'b'; } })",
+    "[1, 2, 3].slice({ valueOf() { long(); return 1; } })",
+    "[1, 2, 3].at({ valueOf() { long(); return 1; } })",
+    "new Date({ valueOf() { long(); return 1; } })",
+    "new Map({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
+    "new Set({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
+    "Array.from({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
+    "[...{ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } }]",
+    "(() => { for (const x of { [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } }); })()",
+    "Object.fromEntries({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
+];
+
+#[test]
+fn what_is_collected_in() {
+    let platform = DefaultPlatform::default();
+    let mut bad = Vec::new();
+    for case in COLLECTED {
+        let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+        let executor = Executor::default();
+        let cx = isolate.create_context(&Builtins);
+        let text = format!("const long = () => {{ for (let i = 0; i < 30000; i++) new Array(20).fill(i); }};\n{case};");
+        let before = isolate.gc_cycles();
+        let ran = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "collected.js" }).is_ok();
+        let cycles = isolate.gc_cycles() - before;
+        if !ran || cycles < 5 {
+            bad.push(format!("{cycles} collections, ran {ran}: {case}"));
+        }
+    }
+    assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), COLLECTED.len(), bad.join("\n"));
 }

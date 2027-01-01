@@ -1,4 +1,4 @@
-use j8framework::{Error, Scope, Value};
+use j8framework::{Error, Hint, Scope, Value};
 
 use crate::{Args, Installer};
 
@@ -44,7 +44,7 @@ impl Math {
     }
 
     fn unary<'scope, const N: usize>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Ok((UNARY[N].1)(a.to_number(args.at(0))?).into())
+        Ok((UNARY[N].1)(a.to_number_safe(args.at(0))?).into())
     }
 
     fn unary1<'scope, const N: usize>(_: &mut Scope<'scope, '_>, _: Value<'scope>, v: Value<'scope>) -> Option<Value<'scope>> {
@@ -70,24 +70,29 @@ impl Math {
     }
 
     fn round<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let x = a.to_number(args.at(0))?;
+        let x = a.to_number_safe(args.at(0))?;
         let f = libm::floor(x);
         // From -0.5 up to 0 it is -0
         Ok(libm::copysign(if x - f >= 0.5 { f + 1.0 } else { f }, x).into())
     }
 
     fn pow<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(Value::Undefined, args, None, &[Hint::Number, Hint::Number])?;
+        let args = &*primed.args;
         let (x, y) = (args.at(0), args.at(1));
         a.binary(j8framework::BinaryOp::Exp, x, y)
     }
 
     fn atan2<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(Value::Undefined, args, None, &[Hint::Number, Hint::Number])?;
+        let args = &*primed.args;
         Ok(libm::atan2(a.to_number(args.at(0))?, a.to_number(args.at(1))?).into())
     }
 
     fn extreme<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], max: bool) -> Result<Value<'scope>, Error> {
+        let primed = a.primed_all(Value::Undefined, args, None, Hint::Number)?;
         let mut acc = if max { f64::NEG_INFINITY } else { f64::INFINITY };
-        for &v in args {
+        for &v in &*primed.args {
             let x = a.to_number(v)?;
             let better = if x.is_nan() || acc.is_nan() {
                 true
@@ -112,8 +117,9 @@ impl Math {
     }
 
     fn hypot<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed_all(Value::Undefined, args, None, Hint::Number)?;
         let mut all = Vec::with_capacity(args.len());
-        for &v in args {
+        for &v in &*primed.args {
             all.push(a.to_number(v)?.abs());
         }
         if all.contains(&f64::INFINITY) {

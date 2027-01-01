@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsSymbol, Scope, SymbolData, Value};
+use j8framework::{Error, ErrorKind, Hint, JsSymbol, Scope, SymbolData, Value};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use unicode_normalization::UnicodeNormalization;
@@ -54,6 +54,8 @@ impl Texts {
     }
 
     fn from_char_code<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed_all(Value::Undefined, args, None, Hint::Number)?;
+        let args = &*primed.args;
         if let [v] = args {
             #[expect(clippy::cast_possible_truncation, reason = "ToUint16 just takes the low 16 bits")]
             let u = a.to_uint32(*v)? as u16;
@@ -122,6 +124,8 @@ impl Texts {
     }
 
     fn code_point_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this_string(a, this)?;
         let units = s.units();
         let pos = a.to_integer_or_infinity(args.at(0))?;
@@ -155,6 +159,8 @@ impl Texts {
 
     #[cfg(not(feature = "intl"))]
     fn locale_compare_plain<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::String])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this_string(a, this)?;
         let t = a.to_string(args.at(0))?;
         let (x, y): (String, String) = (s.nfc().collect(), t.nfc().collect());
@@ -167,6 +173,8 @@ impl Texts {
     }
 
     fn normalize<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::String])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this_string(a, this)?;
         let form = match args.at(0).kind() {
             ValueKind::Undefined => Form::Nfc,
@@ -199,6 +207,8 @@ impl Texts {
     }
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(this, args, Some(Hint::String), &[Hint::Number, Hint::Number])?;
+        let (this, args) = (primed.this, &*primed.args);
         let s = Self::this_string(a, this)?;
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
         let size = s.utf16_len() as f64;
@@ -377,7 +387,7 @@ impl Texts {
     }
 
     fn unary<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], f: fn(f64) -> f64) -> Result<Value<'scope>, Error> {
-        Ok(f(a.to_number(args.at(0))?).into())
+        Ok(f(a.to_number_safe(args.at(0))?).into())
     }
 
     fn fround<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -394,6 +404,8 @@ impl Texts {
     }
 
     fn imul<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let primed = a.primed(Value::Undefined, args, None, &[Hint::Number, Hint::Number])?;
+        let args = &*primed.args;
         let x = a.to_int32(args.at(0))?;
         let y = a.to_int32(args.at(1))?;
         Ok(f64::from(x.wrapping_mul(y)).into())
@@ -547,7 +559,7 @@ impl Texts {
     }
 
     fn encode<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, keep: &str) -> Result<Value<'scope>, Error> {
-        let s = a.to_string(v)?;
+        let s = a.to_string_safe(v)?;
         if s.lone_surrogates() {
             return Err(Self::uri_error(a));
         }
@@ -581,7 +593,7 @@ impl Texts {
     }
 
     fn decode<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, preserve: &str) -> Result<Value<'scope>, Error> {
-        let s = a.to_string(v)?;
+        let s = a.to_string_safe(v)?;
         if !s.lone_surrogates() {
             let text = Self::decode_text(a, s.as_str(), preserve)?;
             return Ok(a.try_string(&text)?.into());

@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Bound, BoundName, Descriptor, Error, ErrorKind, Integrity, IterKind, JsObject, Key, Lazy, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use j8framework::{Bound, BoundName, Descriptor, Enumerable, Error, ErrorKind, Integrity, IterKind, JsObject, Key, Lazy, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
@@ -33,21 +33,15 @@ impl Objects {
 
     fn enumerable_own<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, kind: IterKind) -> Result<Value<'scope>, Error> {
         let o = a.to_object(v)?;
-        let mut out = Vec::new();
-        for k in a.own_property_keys(o)? {
-            let PropertyKey::String(s) = k else { continue };
-            if !a.get_own_property(o, Key::Str(s.name()))?.is_some_and(|p| p.enumerable) {
-                continue;
-            }
-            out.push(match kind {
-                IterKind::Keys => s.into(),
-                IterKind::Values => a.get_named(o.into(), s.name())?,
-                IterKind::Entries => {
-                    let v = a.get_named(o.into(), s.name())?;
-                    a.array(alloc::vec![s.into(), v]).into()
-                }
-            });
-        }
+        let out = a.each_enumerable_safe(o, &mut [], if matches!(kind, IterKind::Keys) { Enumerable::Keys } else { Enumerable::Strings }, |a, _, key, v| {
+            let out = match kind {
+                IterKind::Keys => key.into(),
+                IterKind::Values => v,
+                IterKind::Entries => a.array(alloc::vec![key.into(), v]).into(),
+            };
+            a.handles.push(out);
+            Ok(())
+        })?;
         Ok(a.array(out).into())
     }
 
@@ -64,26 +58,32 @@ impl Objects {
     }
 
     fn assign<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        // The target and the sources
+        let mut held: Vec<Value<'scope>> = args.to_vec();
         let to = a.to_object(args.at(0))?;
-        for &src in args.iter().skip(1).filter(|v| !v.is_nullish()) {
-            let from = a.to_object(src)?;
-            for k in a.own_property_keys(from)? {
-                let key = k.key();
-                if a.get_own_property(from, key)?.is_some_and(|p| p.enumerable) {
-                    let v = a.get_key(from.into(), key, from.into())?;
-                    if !a.set_key(to.into(), key, v, to.into())? {
-                        let t = a.key_text(key);
-                        return Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot assign to read only property '{t}' of object")));
-                    }
-                }
+        held.resize(args.len().max(1), Value::Undefined);
+        held[0] = to.into();
+        for i in 1..held.len() {
+            if held[i].is_nullish() {
+                continue;
             }
+            let from = a.to_object(held[i])?;
+            a.each_enumerable_safe(from, &mut held, Enumerable::All, |a, held, key, v| {
+                let to = a.handles[held].as_object().expect("an object stays one");
+                let mut kept = [Value::from(key)];
+                if a.keeping(&mut kept, |a| a.object_set_safe(to, key.key(), v, to.into()))? {
+                    return Ok(());
+                }
+                let t = a.key_text(j8framework::PropertyKey::held(kept[0]).key());
+                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot assign to read only property '{t}' of object")))
+            })?;
         }
-        Ok(to.into())
+        Ok(held[0])
     }
 
     fn get_prototype_of<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = a.to_object(args.at(0))?;
-        Ok(a.get_prototype_of(o)?.map_or(Value::Null, Value::Object))
+        Ok(a.get_prototype_of_safe(o)?.map_or(Value::Null, Value::Object))
     }
 
     fn proto_arg<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
@@ -104,10 +104,11 @@ impl Objects {
         }
         let proto = Self::proto_arg(a, args.at(1))?;
         let Some(o) = target.as_object() else { return Ok(target) };
-        if !a.set_prototype_of(o, proto)? {
+        let mut held = [target];
+        if !a.keeping(&mut held, |a| a.set_prototype_of_safe(o, proto))? {
             return Err(a.throw(ErrorKind::Type, "Cannot set prototype: object is not extensible or the chain would be cyclic"));
         }
-        Ok(target)
+        Ok(held[0])
     }
 
     fn define_properties_on<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, props: Value<'scope>) -> Result<(), Error> {
@@ -144,14 +145,18 @@ impl Objects {
         let o = Self::require_object(a, args.at(0), "defineProperty")?;
         let key = a.to_property_key(args.at(1))?;
         let desc = a.to_property_descriptor(args.at(2))?;
-        a.define_property_or_throw(o, key.key(), desc)?;
-        Ok(o.into())
+        let mut held = [o.into(), Value::from(key)];
+        if a.keeping(&mut held, |a| a.define_own_property_safe(o, key.key(), desc))? {
+            return Ok(held[0]);
+        }
+        let k = a.key_text(PropertyKey::held(held[1]).key());
+        Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {k}")))
     }
 
     fn get_own_property_descriptor<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = a.to_object(args.at(0))?;
         let key = a.to_property_key(args.at(1))?;
-        let p = a.get_own_property(o, key.key())?;
+        let p = a.get_own_property_safe(o, key.key())?;
         Ok(a.from_property_descriptor(p))
     }
 
@@ -170,7 +175,7 @@ impl Objects {
 
     fn own_keys_of<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, symbols: bool) -> Result<Value<'scope>, Error> {
         let o = a.to_object(v)?;
-        let keys = a.own_property_keys(o)?.into_iter().filter(|k| matches!(k, PropertyKey::Symbol(_)) == symbols).map(Value::from).collect();
+        let keys = a.own_property_keys_safe(o)?.into_iter().filter(|k| matches!(k, PropertyKey::Symbol(_)) == symbols).map(Value::from).collect();
         Ok(a.array(keys).into())
     }
 
@@ -200,17 +205,17 @@ impl Objects {
     }
 
     fn prevent_extensions<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        if let Some(o) = args.at(0).as_object()
-            && !a.prevent_extensions(o)?
-        {
+        let Some(o) = args.at(0).as_object() else { return Ok(args.at(0)) };
+        let mut held = [o.into()];
+        if !a.keeping(&mut held, |a| a.prevent_extensions_safe(o))? {
             return Err(a.throw(ErrorKind::Type, "Cannot prevent extensions"));
         }
-        Ok(args.at(0))
+        Ok(held[0])
     }
 
     fn is_extensible<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Ok(match args.at(0).kind() {
-            ValueKind::Object(o) => a.is_extensible(o)?,
+            ValueKind::Object(o) => a.is_extensible_safe(o)?,
             _ => false,
         }
         .into())
@@ -239,7 +244,7 @@ impl Objects {
     fn has_own<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = a.to_object(args.at(0))?;
         let key = a.to_property_key(args.at(1))?;
-        Ok(a.has_own_property(o, key.key())?.into())
+        Ok(a.get_own_property_safe(o, key.key())?.is_some().into())
     }
 
     fn from_entries<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -247,9 +252,12 @@ impl Objects {
         if iterable.is_nullish() {
             return Err(a.throw(ErrorKind::Type, "Object.fromEntries requires an iterable"));
         }
-        let o = a.object();
-        let it = a.get_iterator(iterable)?;
-        while let Some(item) = a.iterator_step(it)? {
+        // The object, and what goes through the entries
+        let mut held = [a.object().into(), Value::Undefined, Value::Undefined];
+        let it = a.keeping(&mut held, |a| a.get_iterator_safe(iterable))?;
+        (held[1], held[2]) = (it.iterator, it.next);
+        while let Some(item) = a.iterator_step_held(&mut held, 1)? {
+            let o = held[0].as_object().expect("an object stays one");
             let r = (|| {
                 if item.as_object().is_none() {
                     let t = a.describe(item);
@@ -261,10 +269,10 @@ impl Objects {
                 a.create_data_property_or_throw(o, key.key(), v)
             })();
             if let Err(e) = r {
-                return Err(a.iterator_close_abrupt(it.iterator, e));
+                return Err(a.iterator_close_abrupt(held[1], e));
             }
         }
-        Ok(o.into())
+        Ok(held[0])
     }
 
     fn group_by<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -351,7 +359,7 @@ impl Objects {
     fn has_own_property<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let key = a.to_property_key(args.at(0))?;
         let o = a.to_object(this)?;
-        Ok(a.has_own_property(o, key.key())?.into())
+        Ok(a.get_own_property_safe(o, key.key())?.is_some().into())
     }
 
     fn is_prototype_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -370,7 +378,7 @@ impl Objects {
     fn property_is_enumerable<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let key = a.to_property_key(args.at(0))?;
         let o = a.to_object(this)?;
-        Ok(a.get_own_property(o, key.key())?.is_some_and(|p| p.enumerable).into())
+        Ok(a.get_own_property_safe(o, key.key())?.is_some_and(|p| p.enumerable).into())
     }
 
     fn proto_getter<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

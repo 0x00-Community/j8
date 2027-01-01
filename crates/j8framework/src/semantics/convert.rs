@@ -6,6 +6,7 @@ use crate::ScopeLocal;
 use crate::ValueKind;
 use crate::{Error, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Scope, Value};
 use alloc::format;
+use alloc::vec::Vec;
 use num_traits::Zero;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,6 +14,12 @@ pub enum Hint {
     Default,
     Number,
     String,
+}
+
+/// What [`Scope::primed`] gives.
+pub struct Primed<'a, 'scope> {
+    pub this: Value<'scope>,
+    pub args: alloc::borrow::Cow<'a, [Value<'scope>]>,
 }
 
 impl<'scope> Scope<'scope, '_> {
@@ -160,6 +167,48 @@ impl<'scope> Scope<'scope, '_> {
             ValueKind::Symbol(s) => !self.context.agent.symbol_registry.get().iter().any(|(_, x)| ScopeLocal::ptr_eq(*x, s)),
             _ => false,
         }
+    }
+
+    /// See [`Self::to_primitive_safe`].
+    pub fn to_integer_or_infinity_safe(&mut self, v: Value<'scope>) -> Result<f64, Error> {
+        let p = self.to_primitive_safe(v, Hint::Number)?;
+        self.to_integer_or_infinity(p)
+    }
+
+    /// The receiver and the arguments of a native that begins by converting them in this order, each to what its hint says (without one it is left as it
+    /// is): the objects among them are primitive values already, and what they ran could be collected in.
+    ///
+    /// For a native that has nothing yet. What cannot be converted ends it, and is left for the native to refuse: nothing after it may run.
+    pub fn primed<'a>(&mut self, this: Value<'scope>, args: &'a [Value<'scope>], receiver: Option<Hint>, hints: &[Hint]) -> Result<Primed<'a, 'scope>, Error> {
+        self.primed_in(this, args, receiver, hints.iter().copied())
+    }
+
+    /// As [`Self::primed`], for a native that converts all its arguments in the same way.
+    pub fn primed_all<'a>(&mut self, this: Value<'scope>, args: &'a [Value<'scope>], receiver: Option<Hint>, hint: Hint) -> Result<Primed<'a, 'scope>, Error> {
+        self.primed_in(this, args, receiver, core::iter::repeat(hint))
+    }
+
+    #[inline]
+    fn primed_in<'a>(&mut self, this: Value<'scope>, args: &'a [Value<'scope>], receiver: Option<Hint>, hints: impl Iterator<Item = Hint> + Clone) -> Result<Primed<'a, 'scope>, Error> {
+        let object = |v: &Value<'scope>| v.as_object().is_some();
+        let any = (receiver.is_some() && object(&this)) || args.iter().zip(hints.clone()).any(|(v, _)| object(v));
+        if !any {
+            return Ok(Primed { this, args: alloc::borrow::Cow::Borrowed(args) });
+        }
+        let mut held: Vec<Value<'scope>> = core::iter::once(this).chain(args.iter().copied()).collect();
+        for (i, hint) in core::iter::once(receiver).chain(hints.map(Some)).enumerate().take(held.len()) {
+            let Some(hint) = hint else { continue };
+            if i == 0 && held[0].is_nullish() {
+                break;
+            }
+            let v = held[i];
+            let v = self.keeping(&mut held, |a| a.to_primitive_safe(v, hint))?;
+            held[i] = v;
+            if matches!(v.kind(), ValueKind::Symbol(_)) || (hint == Hint::Number && matches!(v.kind(), ValueKind::BigInt(_))) {
+                break;
+            }
+        }
+        Ok(Primed { this: held[0], args: alloc::borrow::Cow::Owned(held.split_off(1)) })
     }
 
     pub fn to_integer_or_infinity(&mut self, v: Value<'scope>) -> Result<f64, Error> {
