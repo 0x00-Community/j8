@@ -14,14 +14,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 
-use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmValType};
+use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmAtomicOp, WasmValType};
 use j8executor::{WasmCtx, WasmJitFunction};
 use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Memory, Op, Rep, Source, Step, Unary, V};
-
-const DIVIDE_BY_ZERO: u64 = 1;
-const OVERFLOW: u64 = 2;
-const INVALID_CONVERSION: u64 = 3;
-const NULL_REFERENCE: u64 = 9;
 
 /// The most runs of a jump table compared one by one whatever its targets.
 const SEARCHED: usize = 16;
@@ -369,6 +364,19 @@ impl<'e> WasmSource<'e> {
         }
     }
 
+    /// The registers an atomic operator takes its operands from, and whether the first of them gets a result.
+    fn atomic(&self, op: Bc, w: Insn) -> Option<(core::ops::Range<usize>, bool)> {
+        let Some(Constant::Atomic(does)) = (op == Bc::MemoryAtomic).then(|| self.f.code.constants.get(usize::from(w.d())))? else { return None };
+        let n = match does.op {
+            WasmAtomicOp::Fence => 0,
+            WasmAtomicOp::Load => 1,
+            WasmAtomicOp::Wait | WasmAtomicOp::CompareExchange => 3,
+            _ => 2,
+        };
+        let base = usize::from(w.b());
+        Some((base..base + n, !matches!(does.op, WasmAtomicOp::Fence | WasmAtomicOp::Store)))
+    }
+
     /// The access of a load or a store machine code does itself (memory 0, a known index width).
     fn access(&self, op: Bc) -> Option<(Access, Rep, bool)> {
         self.f.memory64.and_then(|_| access(op))
@@ -552,14 +560,19 @@ impl<'e> WasmSource<'e> {
         h.return_unless(ok, |_| Ok(status))
     }
 
-    /// Hands the instruction to the interpreter over the register file.
-    fn step_out(&self, h: &mut At<'_, 'e>) -> R<()> {
-        self.spill(h, 0..self.n)?;
+    /// The interpreter runs the instruction over the register file.
+    fn interpret(&self, h: &mut At<'_, 'e>) -> R<()> {
         let pc = Self::bits(h, Rep::I64, h.pc().into());
         let regs = self.file(h, 0)?;
         let code = Self::bits(h, Rep::I64, self.f.this);
         let s = Self::callback(h, self.f.step, &[pc, regs, code]);
-        Self::check(h, s)?;
+        Self::check(h, s)
+    }
+
+    /// Hands the instruction to the interpreter with all registers.
+    fn step_out(&self, h: &mut At<'_, 'e>) -> R<()> {
+        self.spill(h, 0..self.n)?;
+        self.interpret(h)?;
         self.reload(h, false)?;
         self.unspill(h, 0..self.n)
     }
@@ -668,7 +681,7 @@ impl<'e> WasmSource<'e> {
             Does::NotNull => {
                 let zero = Self::bits(h, from, 0);
                 let null = Self::is(h, Compare::Eq, a, zero);
-                h.stop_if(null, NULL_REFERENCE)?;
+                h.stop_if(null, WasmCtx::NULL_REFERENCE)?;
                 a
             }
         })
@@ -683,7 +696,7 @@ impl<'e> WasmSource<'e> {
         if known.is_none_or(|k| k == 0) {
             let zero = Self::bits(h, rep, 0);
             let zero = Self::is(h, Compare::Eq, b, zero);
-            h.stop_if(zero, DIVIDE_BY_ZERO)?;
+            h.stop_if(zero, WasmCtx::DIVIDE_BY_ZERO)?;
         }
         // A known divisor other than -1 cannot overflow.
         if matches!(op, Binary::DivU | Binary::RemU) || known.is_some_and(|k| k != Self::narrow(rep, u64::MAX)) {
@@ -700,7 +713,7 @@ impl<'e> WasmSource<'e> {
         let least = Self::is(h, Compare::Eq, a, min);
         let no = Self::bits(h, Rep::Bool, 0);
         let over = h.push(Op::Select(minus, least, no), Rep::Bool);
-        h.stop_if(over, OVERFLOW)?;
+        h.stop_if(over, WasmCtx::OVERFLOW)?;
         Ok(b)
     }
 
@@ -723,18 +736,35 @@ impl<'e> WasmSource<'e> {
             min - 1.0
         };
         let nan = Self::is(h, Compare::Ne, x, x);
-        h.stop_if(nan, INVALID_CONVERSION)?;
+        h.stop_if(nan, WasmCtx::INVALID_CONVERSION)?;
         let bits = |v: f64| if single { u64::from(narrow(v).to_bits()) } else { v.to_bits() };
         let (low, high) = (Self::bits(h, from, bits(low)), Self::bits(h, from, bits(high)));
         let under = Self::is(h, Compare::Le, x, low);
-        h.stop_if(under, OVERFLOW)?;
+        h.stop_if(under, WasmCtx::OVERFLOW)?;
         let over = Self::is(h, Compare::Le, high, x);
-        h.stop_if(over, OVERFLOW)
+        h.stop_if(over, WasmCtx::OVERFLOW)
+    }
+
+    /// Traps when `end` is above the `limit` that a length of memory 0 gives. A shared one may have become longer than it was here.
+    fn within(&self, h: &mut At<'_, 'e>, end: V, [above, within]: [Compare; 2], limit: impl Fn(&mut At<'_, 'e>, V) -> V) -> R<()> {
+        let most = limit(h, h.get(self.mem_len()));
+        if !self.f.shared {
+            let out = Self::is(h, above, most, end);
+            return h.stop_if(out, WasmCtx::OUT_OF_BOUNDS);
+        }
+        let fits = Self::is(h, within, end, most);
+        h.unless(fits, |h| {
+            let len = Self::callback(h, self.f.length, &[]);
+            h.set(self.mem_len(), len);
+            let most = limit(h, len);
+            let out = Self::is(h, above, most, end);
+            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)
+        })
     }
 
     /// The base and offset of an access of `size` bytes at `[a + offset]`, bounds checked.
     fn address(&self, h: &mut At<'_, 'e>, a: usize, offset: u16, size: u8) -> R<(V, i32)> {
-        let (base, len) = (h.get(self.mem_base()), h.get(self.mem_len()));
+        let base = h.get(self.mem_base());
         if self.f.memory64 == Some(true) {
             // The sums may overflow.
             let i = Self::read(h, a, Rep::I64);
@@ -747,8 +777,7 @@ impl<'e> WasmSource<'e> {
                 let wraps = Self::is(h, Compare::LtU, end, at);
                 h.stop_if(wraps, WasmCtx::OUT_OF_BOUNDS)?;
             }
-            let out = Self::is(h, Compare::LtU, len, end);
-            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)?;
+            self.within(h, end, [Compare::LtU, Compare::LeU], |_, len| len)?;
             return Ok((Self::binary(h, Binary::Add, base, at), 0));
         }
         // A 32-bit index: `index + offset + size` cannot overflow and the length is below 2^63, so
@@ -759,9 +788,7 @@ impl<'e> WasmSource<'e> {
         let reach = u64::from(offset) + u64::from(size);
         if !h.facts().iter().any(|k| k.0 == index && k.1 >= reach) {
             let k = Self::bits(h, Rep::I64, reach);
-            let limit = Self::binary(h, Binary::Sub, len, k);
-            let out = Self::is(h, Compare::Lt, limit, i);
-            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)?;
+            self.within(h, i, [Compare::Lt, Compare::Le], |h, len| Self::binary(h, Binary::Sub, len, k))?;
             let oldest = h.facts().first().copied().filter(|_| h.facts().len() >= CHECKS);
             h.forget(|k| k.0 != index && Some(*k) != oldest);
             h.learn(Within(index, reach));
@@ -878,8 +905,14 @@ impl<'e> Source for WasmSource<'e> {
                 s.reads.extend(window);
             }
             _ => {
-                if let Some((_, _, store)) = self.access(op) {
+                if let Some((words, result)) = self.atomic(op, w) {
+                    s.writes.extend(result.then_some(words.start));
+                    s.reads.extend(words);
+                } else if let Some((_, _, store)) = self.access(op) {
                     s.reads.extend([a, self.mem_base(), self.mem_len()]);
+                    if self.f.shared {
+                        s.writes.push(self.mem_len());
+                    }
                     if store { s.reads.push(d) } else { s.writes.push(d) }
                 } else if scalar(op).is_some() {
                     let [_, q, r] = op.spec().args();
@@ -1018,7 +1051,11 @@ impl<'e> Source for WasmSource<'e> {
                 return Ok(Self::returned(h));
             }
             _ => {
-                if let Some((access, rep, store)) = self.access(op) {
+                if let Some((words, result)) = self.atomic(op, w) {
+                    self.spill(h, words.clone())?;
+                    self.interpret(h)?;
+                    self.unspill(h, words.take(result.into()))?;
+                } else if let Some((access, rep, store)) = self.access(op) {
                     let v = store.then(|| Self::read(h, d, rep));
                     let (p, off) = self.address(h, a, w.b(), access.bytes)?;
                     if let Some(v) = v {

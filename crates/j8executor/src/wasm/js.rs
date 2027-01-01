@@ -5,12 +5,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::TypeId;
 use core::ptr::NonNull;
+use core::time::Duration;
 
 use crate::compiler::{CompileWasm, WasmError};
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8framework::{
-    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace, Tracer, Value,
-    ValueCell, ValueKind, WordSlot,
+    Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, ObjectData, ObjectKind, Property, Scope, ScopeLocal, SharedMemory, Slot, Trace, Tracer,
+    Value, ValueCell, ValueKind, WaitResult, WordSlot,
 };
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -132,6 +133,48 @@ impl WasmModuleHandle {
         let realm = a.context.web_assembly.get().and_then(Realm::of).ok_or_else(|| a.throw(ErrorKind::Type, "this realm has no WebAssembly"))?;
         let code = Js::counted(a, WasmCompiled::from(Arc::clone(&self.module)))?;
         Ok(Js::module_object(a, realm, Compiled { code, options: self.options.clone() }))
+    }
+
+    /// About how many bytes the module takes in memory, which all its handles share.
+    pub fn size(&self) -> usize {
+        self.module.size()
+    }
+
+    /// Where the module is in memory: the same for all handles of one compilation, and no other's while one of them is there.
+    pub fn address(&self) -> usize {
+        Arc::as_ptr(&self.module).addr()
+    }
+}
+
+/// A shared `WebAssembly.Memory` outside any heap: for an embedder that passes it between realms, as structured cloning does. A memory made from it has the
+/// same bytes, on any thread.
+#[derive(Clone, Debug)]
+pub struct WasmMemoryHandle {
+    memory: Arc<SharedMemory>,
+    ty: WasmMemoryType,
+}
+
+impl WasmMemoryHandle {
+    /// None if `v` is not a memory itself, or one that is not shared.
+    pub fn of(v: Value<'_>) -> Option<Self> {
+        let memory = Ptr::get::<WasmMemory<'_>>(Js::seen(v, Kind::Memory)?.word)?;
+        Some(Self { memory: Arc::clone(memory.shared()?), ty: *memory.ty })
+    }
+
+    /// A new `WebAssembly.Memory` of the running realm, whatever its script made of the global `WebAssembly`. Throws where the realm was installed
+    /// without [`WebAssembly`], and where the heap has no room for the bytes, which each heap they are in counts.
+    pub fn memory<'scope>(&self, a: &mut Scope<'scope, '_>) -> Result<JsObject<'scope>, Error> {
+        let realm = a.context.web_assembly.get().and_then(Realm::of).ok_or_else(|| a.throw(ErrorKind::Type, "this realm has no WebAssembly"))?;
+        let charge = a.try_charge_external(self.memory.len()).ok_or_else(|| Js::no_room(a, "the memory"))?;
+        let m = a.mc.alloc(WasmMemory::sharing(self.ty, Arc::clone(&self.memory), charge));
+        let o = Js::wrap(a.mc, Kind::Memory, Ptr::of(m), None, &[], Some(realm.proto(Kind::Memory)));
+        m.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
+        Ok(o)
+    }
+
+    /// The bytes that all its handles share.
+    pub fn bytes(&self) -> &Arc<SharedMemory> {
+        &self.memory
     }
 }
 
@@ -337,6 +380,7 @@ natives! {
     exception => Js::new_exception;
     exception_get_arg => Js::exception_get_arg;
     exception_is => Js::exception_is;
+    exception_stack => Js::exception_stack;
     compile_error => Js::compile_error;
     link_error => Js::link_error;
     runtime_error => Js::runtime_error;
@@ -417,6 +461,7 @@ impl<'scope> Api<'_, 'scope> {
         let (_, ep) = self.interface(ns, realm, Kind::Exception, Natives::exception, 2);
         self.method(ep, realm, "getArg", Natives::exception_get_arg, 2);
         self.method(ep, realm, "is", Natives::exception_is, 1);
+        self.getter(ep, realm, "stack", Natives::exception_stack, None);
         let mut values: Vec<Value<'scope>> = alloc::vec![Value::Undefined; REALM_LEN];
         for (i, p) in [mp, ip, memp, tp, gp, tagp, ep].into_iter().enumerate() {
             values[REALM_PROTOS + i] = p.into();
@@ -510,6 +555,17 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
         }
         // Nothing can be collected until WebAssembly returns
         self.a.defer_heap_limit();
+    }
+
+    fn shared_memory(&self, len: usize, most: usize) -> Option<Arc<SharedMemory>> {
+        self.a.shared_memory(len, Some(most))
+    }
+
+    fn wait(&mut self, memory: &SharedMemory, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<WaitResult, WasmTrap> {
+        if !self.a.can_block() {
+            return Err(WasmTrap::BlockedWait);
+        }
+        memory.wait(at, size, expected, timeout, self.a.stop).map_err(|_| WasmTrap::Terminated)
     }
 
     fn charge(&mut self, _: &Mutation<'scope>, bytes: usize) -> Option<j8framework::ExternalCharge> {
@@ -689,10 +745,8 @@ impl Js {
     }
 
     fn counted(a: &Scope<'_, '_>, code: WasmCompiled) -> Result<Arc<WasmCompiled>, Error> {
-        if !a.has_heap_room(code.module.size()) {
-            return Err(Self::no_room(a, "the module"));
-        }
-        Ok(Arc::new(code.counted(a.mc)))
+        let charge = a.try_charge_external(code.module.size()).ok_or_else(|| Self::no_room(a, "the module"))?;
+        Ok(Arc::new(code.counted(charge)))
     }
 
     fn canonicalize<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule) -> Result<Vec<u32>, Error> {
@@ -941,7 +995,7 @@ impl Js {
     fn exports_object<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, inst: &'scope WasmInstance<'scope>) -> JsObject<'scope> {
         let o = ObjectData { proto: None, ..ObjectData::default() }.alloc(a.mc);
         for e in &inst.module.module.exports {
-            let Some(ext) = WasmStore::export(inst, &e.name) else { continue };
+            let Some(ext) = WasmStore::exported(inst, e) else { continue };
             let v = Self::extern_value(a, realm, ext);
             o.define(a.mc, &j8framework::HiddenSurrogates::name(&e.name), Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
@@ -1389,13 +1443,13 @@ impl Js {
         let shared = Self::field(a, desc, "shared")?;
         let shared = a.to_boolean(shared);
         if shared && limits.max.is_none() {
-            return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
+            return Err(a.throw(ErrorKind::Type, "If shared is true, maximum property should be defined."));
         }
-        let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
+        let ty = WasmMemoryType { limits, memory64: wide, shared, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
         let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
         let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
         let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;
-        let mem = a.mc.alloc(WasmMemory::new(ty, charge).ok_or_else(no_room)?);
+        let mem = a.mc.alloc(WasmMemory::new(ty, charge, |len, most| a.shared_memory(len, Some(most))).ok_or_else(no_room)?);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1408,12 +1462,32 @@ impl Js {
 
     fn memory_buffer<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let m = Self::memory_of(a, this)?;
+        if let Some(shared) = m.shared() {
+            return Ok(Self::shared_buffer(a, m, shared));
+        }
         Ok(Self::cached(a, &m.buffer, || {
             let data = m.data();
             let owner: Box<dyn Send> = Box::new(m.bytes.0.clone());
             let ext = unsafe { External::from_raw(data.as_mut_ptr(), data.len(), owner) };
             Self::buffer(a, BufferData::for_wasm_memory(Backing::from(ext)))
         }))
+    }
+
+    /// A buffer of the bytes there are now, frozen: another after the memory grew, here or on another thread.
+    fn shared_buffer<'scope>(a: &Scope<'scope, '_>, m: &WasmMemory<'scope>, shared: &Arc<SharedMemory>) -> Value<'scope> {
+        let bits = m.buffer.get();
+        if bits != 0 {
+            let v = unsafe { Value::from_bits(bits) };
+            if v.as_object().is_some_and(|o| matches!(&o.borrow().kind, ObjectKind::ArrayBuffer(b) if b.bytes().is_some_and(|b| b.len() == shared.len()))) {
+                return v;
+            }
+        }
+        let Some(window) = m.bytes.window() else { return Value::Undefined };
+        let data = BufferData::for_shared_wasm_memory(window);
+        let o = ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(data)), proto: Some(a.context.shared_array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        o.set_non_extensible(true);
+        m.buffer.set(a.mc.gc_scope(), Value::from(o).bits());
+        o.into()
     }
 
     pub fn detach<'scope>(mc: &Mutation<'scope>, m: &WasmMemory<'scope>) {
@@ -1627,7 +1701,8 @@ impl Js {
         if options.as_object().is_some() {
             let trace = a.get_named(options, "traceStack")?;
             if a.to_boolean(trace) {
-                let s = a.string("");
+                let text = alloc::format!("Error{}", a.stack_frames(&a.capture()));
+                let s = a.string(&text);
                 o.define(a.mc, "stack", Property::hidden(s.into()));
             }
         }
@@ -1636,6 +1711,12 @@ impl Js {
 
     fn exception_of<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<u64, Error> {
         Ok(Self::this(a, this, Kind::Exception)?.word)
+    }
+
+    /// The trace of an exception made with one is its own property: this is for the others
+    fn exception_stack<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::exception_of(a, this)?;
+        Ok(Value::Undefined)
     }
 
     fn exception_get_arg<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

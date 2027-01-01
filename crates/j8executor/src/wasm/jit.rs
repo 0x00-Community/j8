@@ -67,7 +67,11 @@ impl WasmCtx<'_, '_> {
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
+    pub const DIVIDE_BY_ZERO: u64 = WasmTrap::IntegerDivideByZero as u64;
+    pub const OVERFLOW: u64 = WasmTrap::IntegerOverflow as u64;
+    pub const INVALID_CONVERSION: u64 = WasmTrap::InvalidConversion as u64;
     pub const OUT_OF_BOUNDS: u64 = WasmTrap::OutOfBoundsMemory as u64;
+    pub const NULL_REFERENCE: u64 = WasmTrap::NullReference as u64;
     pub const UNSUPPORTED: u64 = WasmTrap::Unsupported as u64;
     /// How much native stack machine code may take below the outermost entry before calls go through the
     /// interpreter.
@@ -230,6 +234,8 @@ pub struct WasmJitFunction<'a> {
     pub results: u32,
     pub registers: u32,
     pub memory64: Option<bool>,
+    /// Memory 0 is shared: another thread may make it longer than `WasmCtx::MEM_LEN` says, which `length` gives anew.
+    pub shared: bool,
     /// Imported functions: function `i` below this is called through `call`, at or above it through
     /// `entries[i]`, a word holding its machine entry once it has one.
     pub imports: u32,
@@ -244,6 +250,7 @@ pub struct WasmJitFunction<'a> {
     pub indirect: u64,
     pub call_ref: u64,
     pub poll: u64,
+    pub length: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -254,12 +261,15 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-const TRAPS: [WasmTrap; 20] = [
+const TRAPS: [WasmTrap; 23] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
     WasmTrap::InvalidConversion,
     WasmTrap::OutOfBoundsMemory,
+    WasmTrap::UnalignedAtomic,
+    WasmTrap::UnsharedWait,
+    WasmTrap::BlockedWait,
     WasmTrap::OutOfBoundsTable,
     WasmTrap::UndefinedElement,
     WasmTrap::UninitializedElement,
@@ -294,6 +304,15 @@ impl WasmJit {
             let r = unsafe { ctx.store() }.poll();
             ctx.refresh();
             ctx.status(r)
+        }
+    }
+
+    native! {
+        /// How long memory 0 is now.
+        fn length<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            ctx.refresh();
+            ctx.mem_len
         }
     }
 
@@ -439,6 +458,7 @@ impl WasmJit {
             results: code.outputs,
             registers: code.registers,
             memory64: code.memory64,
+            shared: code.shared,
             imports: code.imports,
             entries: code.entries,
             globals: &code.globals,
@@ -449,6 +469,7 @@ impl WasmJit {
             indirect: Self::indirect as *const () as usize as u64,
             call_ref: Self::call_ref as *const () as usize as u64,
             poll: Self::poll as *const () as usize as u64,
+            length: Self::length as *const () as usize as u64,
         };
         let m = match tier.wasm(&f) {
             Compiled::Ready(m) => m,

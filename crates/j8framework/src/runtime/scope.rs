@@ -192,6 +192,7 @@ pub struct Scope<'scope, 'x> {
     pub parked: &'x core::cell::RefCell<crate::Parked<'x>>,
     pub(crate) async_waits: &'x crate::backing::wait_async::AsyncWaits<'x>,
     pub spare_regs: Vec<Vec<Value<'scope>>>,
+    pub(crate) addresses: &'x alloc::sync::Arc<crate::backing::AddressRoom>,
     pub(crate) heap_limit: Option<&'x crate::HeapLimit<'x>>,
     pub(crate) stack_limit: usize,
     pub(crate) allow_atomics_wait: bool,
@@ -296,6 +297,16 @@ impl<'scope> Scope<'scope, '_> {
     /// As [`Scope::charge_external`], refusing with None (and no exception), for an operation that reports failure itself (a WebAssembly memory's grow).
     pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
         self.charge_or_refuse(bytes, true)
+    }
+
+    /// A shared memory made here. None when there is no room for it: one that may grow takes addresses for all it may have, and an isolate's memories get so
+    /// many together. No other count shows those, so the heap is collected soon once half of them are taken.
+    pub fn shared_memory(&self, len: usize, max: Option<usize>) -> Option<alloc::sync::Arc<crate::SharedMemory>> {
+        let memory = crate::SharedMemory::made(len, max, Some(self.addresses));
+        if self.addresses.is_crowded() {
+            self.stop.request_full_collect();
+        }
+        memory
     }
 
     /// As [`Scope::charge_external`], for a native called straight from running code whose only live values are `held`: when the bytes are refused, the

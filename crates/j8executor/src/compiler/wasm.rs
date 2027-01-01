@@ -307,7 +307,7 @@ impl ModuleBuilder<'_> {
 
 impl CompileWasm for WasmModule {
     fn compile_wasm(bytes: &[u8]) -> Result<Self, WasmError> {
-        let mut validator = Validator::new_with_features(WasmFeatures::WASM3);
+        let mut validator = Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::LEGACY_EXCEPTIONS | WasmFeatures::THREADS);
         let mut b = ModuleBuilder { bytes, module: WasmModule::default(), functions: Vec::new() };
         for payload in Parser::new(0).parse_all(bytes) {
             b.payload(&mut validator, payload?)?;

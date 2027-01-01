@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, Fmt, Op, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
+use j8bytecode::{Arg, Constant, Fmt, Op, WasmAtomic, WasmAtomicOp, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
 use wasmparser::{BlockType, Catch, CompositeInnerType, FuncValidator, FunctionBody, Operator, RefType, ValType, ValidatorResources, WasmModuleResources};
 
 use super::emit::{Emitter, Label};
@@ -34,11 +34,29 @@ struct Control {
     exit: Label,
     otherwise: Option<Label>,
     catches: Option<Vec<WasmCatch>>,
+    legacy: Option<LegacyTry>,
+}
+
+/// A `try` of the exception handling proposal's first version.
+#[derive(Default)]
+struct LegacyTry {
+    /// Where the body ended and its first `catch` begins.
+    end: Option<u32>,
+    /// Where a `rethrow` in one of its catches finds the exception.
+    exception: Option<u32>,
 }
 
 impl Control {
     fn arity(&self) -> u32 {
         if self.frame == Frame::Loop { self.params } else { self.results }
+    }
+
+    /// The handler of its body, which ends at `end`; `depth` blocks are around it.
+    fn handler(&mut self, end: u32, depth: usize, delegate: Option<usize>) -> Option<WasmHandler> {
+        let catches = self.catches.take().filter(|c| !c.is_empty() || delegate.is_some())?;
+        let end = self.legacy.as_ref().and_then(|l| l.end).unwrap_or(end);
+        let short = |n| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(WasmHandler { start: self.start, end, depth: short(depth), catches: catches.into(), delegate: delegate.map(short) })
     }
 }
 
@@ -68,11 +86,13 @@ pub(super) struct Body<'a, 'm> {
     alias: Vec<Option<u32>>,
     controls: Vec<Control>,
     results: u32,
+    /// The registers after the locals that keep exceptions for `rethrow`.
+    kept: core::ops::Range<u32>,
 }
 
 impl<'a, 'm> Body<'a, 'm> {
     pub(super) fn new(module: &'m [u8], v: FuncValidator<ValidatorResources>, func: FunctionBody<'a>) -> Self {
-        Self { module, v, func, e: Emitter::new(0, false), locals: Vec::new(), at: Vec::new(), post: Vec::new(), alias: Vec::new(), controls: Vec::new(), results: 0 }
+        Self { module, v, func, e: Emitter::new(0, false), locals: Vec::new(), at: Vec::new(), post: Vec::new(), alias: Vec::new(), controls: Vec::new(), results: 0, kept: 0..0 }
     }
 
     fn width(t: Option<ValType>) -> u32 {
@@ -98,6 +118,36 @@ impl<'a, 'm> Body<'a, 'm> {
         e.kind == WasmErrorKind::Unsupported && &*e.message == LONG
     }
 
+    /// How many exceptions the function has to keep at once: as deep as its `try`s are nested, if it has a `rethrow`.
+    fn kept_exceptions(&self) -> Result<u32, WasmError> {
+        const TRY: u8 = 0x06;
+        const RETHROW: u8 = 0x09;
+        let bytes = self.func.as_bytes();
+        if !bytes.contains(&TRY) || !bytes.contains(&RETHROW) {
+            return Ok(0);
+        }
+        let (mut open, mut now, mut most, mut rethrows) = (Vec::new(), 0u32, 0, false);
+        let mut ops = self.func.get_operators_reader()?;
+        while !ops.eof() {
+            let is_try = match ops.read()? {
+                Operator::Try { .. } => true,
+                Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } | Operator::TryTable { .. } => false,
+                Operator::End | Operator::Delegate { .. } => {
+                    now -= u32::from(open.pop() == Some(true));
+                    continue;
+                }
+                op => {
+                    rethrows |= matches!(op, Operator::Rethrow { .. });
+                    continue;
+                }
+            };
+            open.push(is_try);
+            now += u32::from(is_try);
+            most = most.max(now);
+        }
+        Ok(if rethrows { most } else { 0 })
+    }
+
     fn compile_body(&mut self, ty: u32, params: u32, results: u32, long: bool) -> Result<WasmFunction, WasmError> {
         let total = self.v.len_locals();
         self.locals.clear();
@@ -107,6 +157,8 @@ impl<'a, 'm> Body<'a, 'm> {
             next += Self::width(self.v.get_local_type(i));
         }
         let param_words = self.locals.get(params as usize).copied().unwrap_or(next);
+        self.kept = next..next + self.kept_exceptions()?;
+        next = self.kept.end;
         self.e = Emitter::new(next, long);
         self.at.clear();
         self.at.push(next);
@@ -115,7 +167,7 @@ impl<'a, 'm> Body<'a, 'm> {
         self.results = results;
         let result_words = self.v.resources().sub_type_at(ty).map_or(results, |t| Self::words(t.unwrap_func().results()));
         self.e.touch(next + result_words.max(1));
-        self.controls.push(Control { frame: Frame::Block, base: 0, params: 0, results, start: 0, exit: Label::default(), otherwise: None, catches: None });
+        self.controls.push(Control { frame: Frame::Block, base: 0, params: 0, results, start: 0, exit: Label::default(), otherwise: None, catches: None, legacy: None });
         let mut ops = self.func.get_operators_reader()?;
         while !ops.eof() {
             let (op, pos) = ops.read_with_offset()?;
@@ -308,6 +360,35 @@ impl<'a, 'm> Body<'a, 'm> {
         self.e.bind(&mut skip);
     }
 
+    /// Begins the part of the innermost `try` that catches `tag`, or everything. `live` if the part before gets here.
+    fn catch(&mut self, tag: Option<u32>, live: bool) {
+        let words = tag.map_or(0, |t| self.tag_words(t).1);
+        let Some(c) = self.controls.last_mut() else { return };
+        if live {
+            self.e.jump(&mut c.exit);
+        }
+        self.e.join();
+        let here = self.e.pc();
+        let kept = c.legacy.as_mut().and_then(|legacy| {
+            legacy.end.get_or_insert(here);
+            legacy.exception
+        });
+        let kind = match (tag, kept) {
+            (Some(_), Some(_)) => WasmCatchKind::CatchRef,
+            (Some(_), None) => WasmCatchKind::Catch,
+            (None, Some(_)) => WasmCatchKind::CatchAllRef,
+            (None, None) => WasmCatchKind::CatchAll,
+        };
+        let land = self.at[c.base as usize];
+        self.e.touch(land + words);
+        if let Some(catches) = &mut c.catches {
+            catches.push(WasmCatch { kind, tag: tag.unwrap_or(0), target: here, land });
+        }
+        if let Some(kept) = kept {
+            self.e.mov(kept, land + words, 1);
+        }
+    }
+
     // ---- types ----
 
     fn arity(&self, bt: BlockType) -> (u32, u32) {
@@ -354,6 +435,11 @@ impl<'a, 'm> Body<'a, 'm> {
                 | Operator::Loop { .. }
                 | Operator::If { .. }
                 | Operator::TryTable { .. }
+                | Operator::Try { .. }
+                | Operator::Catch { .. }
+                | Operator::CatchAll
+                | Operator::Delegate { .. }
+                | Operator::Rethrow { .. }
                 | Operator::Else
                 | Operator::End
                 | Operator::Unreachable
@@ -418,7 +504,7 @@ impl<'a, 'm> Body<'a, 'm> {
                 };
                 self.e.join();
                 let start = self.e.pc();
-                self.controls.push(Control { frame, base: top.saturating_sub(p), params: p, results: r, start, exit: Label::default(), otherwise, catches: None });
+                self.controls.push(Control { frame, base: top.saturating_sub(p), params: p, results: r, start, exit: Label::default(), otherwise, catches: None, legacy: None });
             }
             Operator::TryTable { ref try_table } => {
                 let (p, r) = self.arity(try_table.ty);
@@ -449,7 +535,33 @@ impl<'a, 'm> Body<'a, 'm> {
                     self.e.bind(&mut over);
                 }
                 let start = self.e.pc();
-                self.controls.push(Control { frame: Frame::Block, base: land, params: p, results: r, start, exit: Label::default(), otherwise: None, catches: live.then_some(catches) });
+                self.controls.push(Control { frame: Frame::Block, base: land, params: p, results: r, start, exit: Label::default(), otherwise: None, catches: live.then_some(catches), legacy: None });
+            }
+            Operator::Try { blockty } => {
+                let (p, r) = self.arity(blockty);
+                let depth = u32::try_from(self.controls.iter().filter(|c| c.legacy.is_some()).count()).unwrap_or(u32::MAX);
+                let exception = self.kept.clone().nth(depth as usize);
+                self.e.join();
+                self.controls.push(Control {
+                    frame: Frame::Block,
+                    base: h.saturating_sub(p),
+                    params: p,
+                    results: r,
+                    start: self.e.pc(),
+                    exit: Label::default(),
+                    otherwise: None,
+                    catches: Some(Vec::new()),
+                    legacy: Some(LegacyTry { end: None, exception }),
+                });
+            }
+            Operator::Catch { tag_index } => self.catch(Some(tag_index), live),
+            Operator::CatchAll => self.catch(None, live),
+            Operator::Delegate { relative_depth } => {
+                let mut c = self.controls.pop().ok_or_else(|| WasmError::unsupported(at, "delegate"))?;
+                let depth = self.controls.len();
+                let to = depth.saturating_sub(1 + relative_depth as usize);
+                self.e.handlers.extend(c.handler(self.e.pc(), depth, Some(to)));
+                self.e.bind(&mut c.exit);
             }
             Operator::Else => {
                 let i = self.controls.len() - 1;
@@ -465,9 +577,7 @@ impl<'a, 'm> Body<'a, 'm> {
             Operator::End => {
                 let mut c = self.controls.pop().ok_or_else(|| WasmError::unsupported(at, "end"))?;
                 let here = self.e.pc();
-                if let Some(catches) = c.catches.take() {
-                    self.e.handlers.push(WasmHandler { start: c.start, end: here, catches: catches.into() });
-                }
+                self.e.handlers.extend(c.handler(here, self.controls.len(), None));
                 self.e.bind(&mut c.exit);
                 if let Some(mut o) = c.otherwise.take() {
                     self.e.bind(&mut o);
@@ -750,6 +860,11 @@ impl<'a, 'm> Body<'a, 'm> {
                 let (base, top) = (self.at[(h - n) as usize], self.at[h as usize]);
                 self.e.op(Op::ThrowTag, Self::index(at, tag_index, "tag")?, top - base, base);
             }
+            Operator::Rethrow { relative_depth } => {
+                let i = self.control(relative_depth);
+                let r = self.controls[i].legacy.as_ref().and_then(|l| l.exception).ok_or_else(|| WasmError::unsupported(at, "rethrow"))?;
+                self.e.op(Op::ThrowRef, 0, r, 0);
+            }
             Operator::ThrowRef => {
                 let r = self.at[(h - 1) as usize];
                 self.e.op(Op::ThrowRef, 0, r, 0);
@@ -770,6 +885,12 @@ impl<'a, 'm> Body<'a, 'm> {
     /// An operator that is one instruction of the shape its `#[op]` declares.
     fn generic(&mut self, op: &Operator<'_>, at: usize, h: u32) -> Result<(), WasmError> {
         let (code, mut imm) = self.raw(at);
+        if code >> 16 == ATOMIC_PREFIX
+            && let Some(does) = WasmAtomicOp::from_wasm(code & 0xffff)
+        {
+            self.atomic(does, imm, h);
+            return Ok(());
+        }
         let mut o = Op::from_wasm(code).ok_or_else(|| WasmError::unsupported(at, format!("{op:?}")))?;
         let reads = Self::reads(o);
         let m = u32::from(!Self::stores(o));
@@ -777,17 +898,8 @@ impl<'a, 'm> Body<'a, 'm> {
         // The `b` / `imm` field: a memory argument or a lane.
         let mut third = 0u32;
         if let Some(lane) = Self::memory_access(o) {
-            let (align, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
-            let memory = if align & 0x40 != 0 {
-                let (v, k) = Leb::u64(&self.module[imm..]);
-                imm += k;
-                u32::try_from(v).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            let (offset, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
+            let (memory, offset);
+            (memory, offset, imm) = self.memory_argument(imm);
             if lane || memory != 0 || offset > u64::from(u16::MAX) {
                 let lane = if lane { self.module[imm] } else { 0 };
                 third = self.e.constant(Constant::MemArg(WasmMemArg { op: o, memory, offset, lane }));
@@ -844,6 +956,31 @@ impl<'a, 'm> Body<'a, 'm> {
             }
         }
         Ok(())
+    }
+
+    /// The memory and the offset of a memory argument at `at`, and where it ends.
+    fn memory_argument(&self, mut at: usize) -> (u32, u64, usize) {
+        const HAS_MEMORY: u64 = 0x40;
+        let mut next = || {
+            let (v, n) = Leb::u64(&self.module[at..]);
+            at += n;
+            v
+        };
+        let memory = if next() & HAS_MEMORY == 0 { 0 } else { u32::try_from(next()).unwrap_or(u32::MAX) };
+        let offset = next();
+        (memory, offset, at)
+    }
+
+    /// An operator of the threads proposal.
+    fn atomic(&mut self, (op, size): (WasmAtomicOp, u8), imm: usize, h: u32) {
+        let (memory, offset, _) = if op == WasmAtomicOp::Fence { (0, 0, imm) } else { self.memory_argument(imm) };
+        let results = u32::from(!matches!(op, WasmAtomicOp::Fence | WasmAtomicOp::Store));
+        let first = self.height() - results;
+        for s in first..h {
+            self.own(s);
+        }
+        let k = self.e.constant(Constant::Atomic(WasmAtomic { op, size, memory, offset }));
+        self.e.op(Op::MemoryAtomic, k, 0, self.at[first as usize]);
     }
 
     /// Instructions that read their `d`.
@@ -979,6 +1116,9 @@ fn lane_access(op: Op) -> bool {
     use Op as O;
     matches!(op, O::S128Load8Lane | O::S128Load16Lane | O::S128Load32Lane | O::S128Load64Lane | O::S128Store8Lane | O::S128Store16Lane | O::S128Store32Lane | O::S128Store64Lane)
 }
+
+/// The byte before the operators of the threads proposal.
+const ATOMIC_PREFIX: u32 = 0xfe;
 
 /// The message of the error that asks for a compilation in long mode.
 const LONG: &str = "branches out of 16-bit range";

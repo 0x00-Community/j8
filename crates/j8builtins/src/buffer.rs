@@ -73,7 +73,7 @@ impl Buffers {
     }
 
     pub(crate) fn made<'scope>(a: &Scope<'scope, '_>, proto: JsObject<'scope>, len: usize, max: Option<usize>, shared: bool, charge: j8framework::ExternalCharge) -> Result<JsObject<'scope>, Error> {
-        let bytes = if shared { j8framework::SharedMemory::new(len, max).map(Backing::from) } else { Backing::zeroed(len) };
+        let bytes = if shared { a.shared_memory(len, max).map(Backing::from) } else { Backing::zeroed(len) };
         let bytes = bytes.ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
         Ok(Self::buffer_object(a, proto, BufferData::new(bytes, max, shared, charge)))
     }
