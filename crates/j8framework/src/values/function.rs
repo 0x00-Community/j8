@@ -87,6 +87,8 @@ pub enum Forward {
     No,
     Call,
     Apply,
+    /// `Reflect.apply`, which is given what to call
+    ReflectApply,
 }
 
 impl Native {

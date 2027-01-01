@@ -1196,12 +1196,13 @@ impl Executor<'_> {
                 }
             };
             if let CallStep::Forward(n) = step
-                && a.is_callable(this)
+                && let mut rest = args.slice(regs).iter().copied()
+                && let target = if n.forward == j8framework::Forward::ReflectApply { rest.next().unwrap_or_default() } else { this }
+                && a.is_callable(target)
             {
-                let target = this;
-                let mut rest = args.slice(regs).iter().copied();
                 this = rest.next().unwrap_or_default();
                 let list = match n.forward {
+                    j8framework::Forward::ReflectApply => a.in_realm(n.realm, |a| a.list_from_array_like(rest.next().unwrap_or_default()))?,
                     j8framework::Forward::Apply => match rest.next().unwrap_or_default().kind() {
                         ValueKind::Undefined | ValueKind::Null => Vec::new(),
                         list => a.in_realm(n.realm, |a| a.list_from_array_like(Value::from(list)))?,

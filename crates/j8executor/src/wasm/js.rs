@@ -294,7 +294,7 @@ const U32_LIMIT: f64 = 4_294_967_295.0;
 
 impl Seen<'_> {
     fn of(o: JsObject<'_>) -> Option<Seen<'_>> {
-        let ObjectKind::Host(h) = o.borrow().kind else { return None };
+        let (ObjectKind::Host(h) | ObjectKind::Opaque(h)) = o.borrow().kind else { return None };
         let cell = h.get().try_borrow()?;
         let p = cell.find(TypeId::of::<Marker>())?;
         let w = unsafe { p.cast::<Wrapped<'_>>().as_ref() };
@@ -642,7 +642,8 @@ impl Js {
     fn wrap<'scope>(mc: &Mutation<'scope>, kind: Kind, word: u64, module: Option<Compiled>, values: &[Value<'scope>], proto: Option<JsObject<'scope>>) -> JsObject<'scope> {
         let w = Wrapped { kind, word: WordSlot::new(word), module, values: values.iter().map(|&v| ValueCell::new(v)).collect() };
         let data = mc.alloc(j8framework::GcCell::new(mc, Host::new(w)));
-        ObjectData { kind: ObjectKind::Host(data), proto, ..ObjectData::default() }.alloc(mc)
+        let kind = if kind == Kind::Object { ObjectKind::Opaque(data) } else { ObjectKind::Host(data) };
+        ObjectData { kind, proto, ..ObjectData::default() }.alloc(mc)
     }
 
     fn realm_of(me: JsObject<'_>) -> Realm<'_> {

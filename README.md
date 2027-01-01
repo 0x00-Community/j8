@@ -30,21 +30,21 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 | Check | Result |
 | --- | --- |
-| test262 baseline | **46,129** passing, interpreter and JIT, no regression allowed |
+| test262 baseline | **46,499** passing, interpreter and JIT, no regression allowed |
 | vs V8 jitless | **2.4×** the time, without the JIT |
 | vs V8 (with JIT) | **3.0×** the time |
 
-The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23.
+The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23. They have not been measured again for 0.8.0-stage.1.
 
 ## Install
 
-j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop.
+j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop. 0.8.0-stage.1 is a pre-release, which Cargo takes only when it is named; without the version it adds the last 0.6.
 
 ```sh
-cargo add j8                                    # executor + builtins + standard platform
-cargo add j8 --features jit                     # plus the JIT, for the architecture you build for
-cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
-cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only
+cargo add j8@=0.8.0-stage.1                                    # executor + builtins + standard platform
+cargo add j8@=0.8.0-stage.1 --features jit                     # plus the JIT, for the architecture you build for
+cargo add j8@=0.8.0-stage.1 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
+cargo add j8@=0.8.0-stage.1 --no-default-features --features executor   # only the executor: no built-ins, no platform
 ```
 
 ```rust
@@ -68,11 +68,13 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 
 ## Known issues in 0.8.0-stage.1
 
+- On arm64, machine code can lose the upper half of a 64-bit value and give a wrong result ([#271](https://github.com/0x00-Community/j8/issues/271)). It was found in WebAssembly, in about 1 of 2,000 random programs. The interpreter and x86-64 are not affected; where results on arm64 matter, leave the JIT off.
+- In compiled code, garbage made in a callback of `map`, `forEach`, `replace` and many other built-in functions is collected only after the call ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.
 - What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.
 - A panic that leaves a callback of the host aborts the process when compiled code called it ([EMBEDDING.md](EMBEDDING.md), 5.9).
-- Once a second realm of an agent loads code, the JIT is off for that isolate.
+- Once a second realm of an agent loads code, the JIT is off for the JavaScript of that isolate; WebAssembly is still compiled.
 - `arch-riscv` compiles, but has never been run.
 
 ## Quick start
@@ -129,7 +131,7 @@ J8_WASM_JIT=1         cargo test --release --test wasmspec   # every function th
 
 The `WebAssembly` JavaScript API is checked against `tests/wasm-jsapi`, the JS API tests of
 [WebAssembly/spec](https://github.com/WebAssembly/spec/tree/main/test/js-api) (the upstream of WPT `wasm/jsapi`), run
-with a small testharness (`tests/wasmjsapi.harness.js`), each file in its own process: 1,053 of 1,111 subtests pass.
+with a small testharness (`tests/wasmjsapi.harness.js`), each file in its own process: 1,150 of 1,185 subtests pass.
 `j8::Runtime` (and so dune) installs `WebAssembly` on every context; with the JS JIT on, wasm goes through the wasm JIT too.
 
 ```sh

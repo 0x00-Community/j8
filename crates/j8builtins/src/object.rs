@@ -561,7 +561,7 @@ impl Objects {
     }
 }
 
-impl Installer<'_, '_> {
+impl<'scope> Installer<'_, 'scope> {
     pub(crate) fn object(&mut self) {
         let proto = self.context.object_proto;
         let ctor = self.constructor("Object", Objects::object, proto, 1);
@@ -613,20 +613,23 @@ impl Installer<'_, '_> {
         proto.define(self.mc, "__proto__", Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
     }
 
+    /// Has the executor make the call a method is for, which then takes no native stack.
+    pub(crate) fn forward(&self, holder: JsObject<'scope>, name: &str, forward: j8framework::Forward) {
+        if let Some(ValueKind::Object(f)) = holder.own(self.mc, name).map(Value::kind)
+            && let ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind
+        {
+            n.forward = forward;
+        }
+    }
+
     pub(crate) fn function(&mut self) {
         let proto = self.context.function_proto;
         proto.borrow_mut(self.mc).kind = ObjectKind::Native(j8framework::Native::function(Objects::noop).of_realm(self.context.realm));
         self.context.name_function(self.mc, proto, "", Some(0));
         self.method(proto, "call", Objects::call, 1);
         self.method(proto, "apply", Objects::apply, 2);
-        for (name, forward) in [("call", j8framework::Forward::Call), ("apply", j8framework::Forward::Apply)] {
-            let f = proto.own(self.mc, name);
-            if let Some(ValueKind::Object(f)) = f.map(Value::kind)
-                && let ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind
-            {
-                n.forward = forward;
-            }
-        }
+        self.forward(proto, "call", j8framework::Forward::Call);
+        self.forward(proto, "apply", j8framework::Forward::Apply);
         self.method(proto, "bind", Objects::bind, 1);
         self.method(proto, "toString", Objects::function_to_string, 0);
         let has_instance = self.context.named_native(self.mc, Objects::has_instance, "[Symbol.hasInstance]", 1);

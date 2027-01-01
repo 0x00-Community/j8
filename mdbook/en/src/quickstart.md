@@ -4,8 +4,8 @@
 
 ```sh
 cargo add j8                                              # default feature `runtime`: executor + built-ins + standard platform
-cargo add j8 --features jit                               # plus the x86-64 JIT (x86-64 Unix and Windows)
-cargo add j8 --no-default-features --features compiler    # only JS ⇒ bytecode
+cargo add j8 --features jit                               # plus the JIT, for the architecture you build for
+cargo add j8 --no-default-features --features executor    # only the executor
 ```
 
 The smallest evaluation:

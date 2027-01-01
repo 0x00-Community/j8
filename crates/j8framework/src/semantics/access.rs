@@ -126,7 +126,7 @@ impl<'scope> Scope<'scope, '_> {
                 Exotic::Proxy(t, h) => return self.proxy_get(t, h, key, receiver, safe),
                 Exotic::Element(kind, view, i) => return Ok(self.typed_load(kind, &view, i).unwrap_or_default()),
                 Exotic::Export(name, b) => return Ok(self.namespace_own(b, name)?.and_then(|p| p.value()).unwrap_or_default()),
-                Exotic::No | Exotic::NamespaceSymbol => {}
+                Exotic::No | Exotic::NamespaceSymbol | Exotic::Opaque => {}
             }
             if let Some(p) = self.own_beside_exotic(cur, key) {
                 return match p.slot {
@@ -223,6 +223,7 @@ impl<'scope> Scope<'scope, '_> {
             match self.exotic(cur, key)? {
                 Exotic::Proxy(t, h) => return self.proxy_set(t, h, key, value, receiver, put),
                 Exotic::Export(..) | Exotic::NamespaceSymbol => return Ok(false),
+                Exotic::Opaque => return Err(self.opaque()),
                 Exotic::Element(kind, view, i) => {
                     if Self::buffer_is_immutable(view.buffer) {
                         return Ok(false);
@@ -303,7 +304,7 @@ impl<'scope> Scope<'scope, '_> {
                 Exotic::Proxy(t, h) => return self.proxy_has(t, h, key, safe),
                 Exotic::Element(kind, view, i) => return Ok(Self::view_has(kind, &view, i)),
                 Exotic::Export(_, b) => return Ok(b.is_some()),
-                Exotic::No | Exotic::NamespaceSymbol => {}
+                Exotic::No | Exotic::NamespaceSymbol | Exotic::Opaque => {}
             }
             if self.own_beside_exotic(cur, key).is_some() {
                 return Ok(true);
