@@ -892,9 +892,9 @@ dependencies = [
 
 [[package]]
 name = "jellygas"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6b132b1419c5fcea3fb616230372b7fad97c49b39a699a2786daa4522273705"
+checksum = "e05475594f5516968470cbace08edf442f3742363e9ed27b83fcc8a3a2096c7b"
 dependencies = [
  "functable",
  "mliruno",
@@ -978,9 +978,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mlircontext"
-version = "0.6.3"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a40e88fd5db003dff74531b1709a9ab792bdb98b0e7bfa9a2990a5ab749cc5b"
+checksum = "d0de5b5a9cc7735691e7280d797e947ac54e8ccb730668172ddd28c9a998e5c5"
 dependencies = [
  "fixedbitset",
  "functable",
@@ -989,9 +989,9 @@ dependencies = [
 
 [[package]]
 name = "mlirformat"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fe5ba79c9982b4e43bab2ce70895196c7417b5acc136b883b12bb7b5c875a6"
+checksum = "c3e1d6a6d9ecfb569bc661e8b6893956a458d2c4b98649a8b03c5145df102cb1"
 dependencies = [
  "functable",
  "mlircontext",
@@ -1012,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b0d9dc6564fed41c9a9f8c1bee9d82986bed5ea17e50ddeb9407efc6bd4e95b"
+checksum = "d8c870c42a4a9dc97222afad489e8fa96a016ca4efa8a0f793e979ed039099ac"
 dependencies = [
  "functable",
  "libm",
@@ -1026,9 +1026,9 @@ dependencies = [
 
 [[package]]
 name = "mlirtarget"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dac01cbf31beb63b26c1d4a92c6bb01eaf5d7bcbb7c6c505afd940a71665cefd"
+checksum = "220d41d19432abb504944c6cf0a8bd974ef8e172ce8a5bd9e5fb3397bfd03fca"
 dependencies = [
  "functable",
  "mlircontext",
@@ -1037,9 +1037,9 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be19c6b2cc2f79e6f801b185bcc3e428af6177aa87c5d39968d6e4827eb8b011"
+checksum = "1edfd13bddf2d2aceb8fd9613e7ad00b8dc04dc4847fa41f9b146121a8b710da"
 dependencies = [
  "clap",
  "functable",
@@ -1737,9 +1737,9 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unoalloc"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a75bd0a6eef258576cefa180fb87c2615494d32c6d328de0e7c7b5bf8dbda5d"
+checksum = "d8cd5bb21c029cf8d440d555b2de4d2403ad0e1bd0eda412a03e88a606730827"
 dependencies = [
  "allocator-api2",
  "bumpalo",
