@@ -277,11 +277,11 @@ impl<'scope> Scope<'scope, '_> {
         loop {
             let (keys, seen) = (self.own_property_keys_safe(object(self))?, mark + 1 + enumerable.len());
             self.handles.extend(keys.into_iter().filter(|k| matches!(k, PropertyKey::String(_))).map(Value::from));
-            // Those of this object that were not seen yet move up
+            // Those of this object that none before it had move up. It has none twice
             for i in seen..self.handles.len() {
                 let PropertyKey::String(s) = PropertyKey::held(self.handles[i]) else { continue };
                 let end = mark + 1 + enumerable.len();
-                if self.handles[mark + 1..end].iter().any(|x| matches!(x.kind(), ValueKind::String(x) if *x == *s)) {
+                if self.handles[mark + 1..seen].iter().any(|x| matches!(x.kind(), ValueKind::String(x) if *x == *s)) {
                     continue;
                 }
                 self.handles[end] = s.into();
