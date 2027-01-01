@@ -11,6 +11,7 @@ compile_error!("the features arch-* name other architectures than the one this i
 pub use j8binding::Json;
 pub use j8binding::{ArrayBuffer, Backing, BufferRef, External, Shared, SharedMemory, Transfer};
 pub use j8binding::{Bytes, Class, ClassHandle, FromJs, Function, Install, IntoJs, Member, Module, Object, Promise, Rest, This};
+pub use j8binding::{CloneError, Delegate, Deserializer, Plain, Serialized, Serializer, deserialize_value, serialize_value};
 pub use j8macros::{Trace, class, function, module, object};
 
 #[cfg(all(feature = "executor", feature = "builtins"))]
