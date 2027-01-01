@@ -15,7 +15,7 @@ use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Me
 
 mod typed;
 
-use crate::shared::{ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, Shared};
+use crate::shared::{ACCESSOR_TAG, ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, Shared};
 
 #[derive(Debug)]
 pub struct Js;
@@ -227,7 +227,12 @@ pub enum JsNode {
     CheckNotLazy(V, Fs),
     CheckFunc(V, FuncId, Fs),
     CheckNative(V, u64, Fs),
-    CheckShape(V, Option<ShapeKey>, Fs),
+    /// The shape of an object, which is a typed array or else none.
+    CheckShape(V, Option<ShapeKey>, bool, Fs),
+    /// The address of the getter of the accessor the word is, or of its setter.
+    Accessor(V, bool, Fs),
+    /// How many elements a typed array has, which are all in its buffer.
+    TypedCount(V, Fs),
     /// Where the elements of the typed array `.0` start, of this kind and all in its buffer, to write them or not.
     TypedBytes(V, ElementKind, bool, Fs),
     /// How many elements the typed array `.0` has, of which `.1` is where they start.
@@ -267,6 +272,8 @@ macro_rules! operands {
             | JsNode::CheckFunc(a, ..)
             | JsNode::CheckNative(a, ..)
             | JsNode::CheckShape(a, ..)
+            | JsNode::Accessor(a, ..)
+            | JsNode::TypedCount(a, _)
             | JsNode::TypedBytes(a, ..)
             | JsNode::ContextCell(a, _) => $f(a),
             JsNode::StoreCell(a, _, b, _) | JsNode::TypedLength(a, b) => {
@@ -309,6 +316,8 @@ impl Node for JsNode {
             | Self::CheckFunc(.., fs)
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
+            | Self::Accessor(.., fs)
+            | Self::TypedCount(_, fs)
             | Self::TypedBytes(.., fs)
             | Self::CallJit(.., fs)
             | Self::Global(.., fs) => Some(*fs),
@@ -330,6 +339,8 @@ impl Node for JsNode {
             | Self::CheckFunc(.., fs)
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
+            | Self::Accessor(.., fs)
+            | Self::TypedCount(_, fs)
             | Self::TypedBytes(.., fs)
             | Self::Global(.., fs) => *fs = to,
             _ => {}
@@ -343,7 +354,7 @@ impl Node for JsNode {
             Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::LowInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => {
                 Effect::Guard
             }
-            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
+            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::Accessor(..) | Self::TypedCount(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
             Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
             Self::StoreCell(.., memory) => Effect::Write(*memory),
@@ -653,7 +664,7 @@ impl Ops {
 
     // ---- objects ----
 
-    /// What the object at `p` calls, which has the tag `want`.
+    /// What the object at `p` has beside it, which has the tag `want`: what it calls, or its elements.
     fn callable(c: Cursor, p: V, want: u8, fs: Fs, why: Reason) -> V {
         let x = Self::load(c, p, Layout::OBJECT_CALL);
         let x = Self::untag(c, x);
@@ -665,12 +676,16 @@ impl Ops {
         x
     }
 
-    fn check_shape(c: Cursor, p: V, shape: Option<ShapeKey>, fs: Fs) {
+    fn check_shape(c: Cursor, p: V, shape: Option<ShapeKey>, typed: bool, fs: Fs) {
         let have = Self::load(c, p, Layout::OBJECT_SHAPE);
         let right = Self::is(c, Compare::Eq, have, shape.map_or(0, |s| s.id() as u64));
         Self::check(c, right, true, fs, Reason::Shape);
-        let plain = Self::has_bit(c, p, Layout::OBJECT_CLASS, Layout::OBJECT_PLAIN_BIT);
-        Self::check(c, plain, true, fs, Reason::Shape);
+        if typed {
+            Self::callable(c, p, Layout::FAST_TYPED_TAG, fs, Reason::Shape);
+        } else {
+            let plain = Self::has_bit(c, p, Layout::OBJECT_CLASS, Layout::OBJECT_PLAIN_BIT);
+            Self::check(c, plain, true, fs, Reason::Shape);
+        }
         if shape.is_none() {
             let dict = Self::has_bit(c, p, Layout::OBJECT_FLAGS, Layout::OBJECT_DICT_BIT);
             Self::check(c, dict, false, fs, Reason::Shape);
@@ -936,9 +951,20 @@ impl Expansion {
             }
             JsNode::TypedBytes(p, kind, write, fs) => Some(Ops::typed_bytes(c, p, kind, write, fs)),
             JsNode::TypedLength(p, _) => Some(Ops::typed_length(c, p)),
-            JsNode::CheckShape(p, shape, fs) => {
-                Ops::check_shape(c, p, shape, fs);
+            JsNode::TypedCount(p, fs) => Some(Ops::typed_count(c, p, fs)),
+            JsNode::CheckShape(p, shape, typed, fs) => {
+                Ops::check_shape(c, p, shape, typed, fs);
                 None
+            }
+            JsNode::Accessor(v, set, fs) => {
+                let raw = Ops::raw(c, v);
+                let accessor = Ops::has_tag(c, raw, ACCESSOR_TAG);
+                Ops::check(c, accessor, true, fs, Reason::Shape);
+                let p = Ops::untag(c, raw);
+                let f = Ops::load(c, p, if set { Layout::ACCESSOR_SET } else { Layout::ACCESSOR_GET });
+                let some = Ops::is(c, Compare::Ne, f, 0);
+                Ops::check(c, some, true, fs, Reason::Shape);
+                Some(f)
             }
             JsNode::ContextCell(cx, i) => Some(Ops::context_cell(c, cx, i)),
             JsNode::StoreCell(base, off, v, _) => {

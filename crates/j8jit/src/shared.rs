@@ -16,6 +16,7 @@ pub const CONTEXT_TAG: u64 = tag(ValueTag::CONTEXT);
 /// An `i32`, as machine code passes it to machine code and gets it back: a number is a float everywhere else.
 pub const INT_TAG: u64 = tag(ValueTag::NUMBER);
 pub const STRING_TAG: u64 = tag(ValueTag::STRING);
+pub const ACCESSOR_TAG: u64 = tag(ValueTag::ACCESSOR);
 
 /// Where a piece of machine code is entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

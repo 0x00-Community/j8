@@ -42,6 +42,26 @@ impl Ops {
         Self::bytes(c, x, kind, write, &mut fail)
     }
 
+    pub(super) fn typed_count(c: Cursor, p: V, fs: Fs) -> V {
+        let x = Self::callable(c, p, Layout::FAST_TYPED_TAG, fs, Reason::Shape);
+        let tracks = Self::narrow(c, x, Layout::TYPED_TRACKS, 1);
+        let fixed = Self::is(c, Compare::Eq, tracks, 0);
+        Self::check(c, fixed, true, fs, Reason::Shape);
+        let window = Self::load(c, x, Layout::TYPED_WINDOW);
+        let offset = Self::load(c, x, Layout::TYPED_OFFSET);
+        let length = Self::load(c, x, Layout::TYPED_LENGTH);
+        let shift = Self::narrow(c, x, Layout::TYPED_SHIFT, 1);
+        let shift = Self::convert(c, Convert::Bits, shift, Rep::I64);
+        let size = c.push(Op::Binary(Binary::Shl, length, shift), Rep::I64);
+        let end = c.push(Op::Binary(Binary::Add, offset, size), Rep::I64);
+        let room = Self::load(c, window, Layout::WINDOW_LEN);
+        let fits = c.push(Op::Compare(Compare::LeU, end, room), Rep::Bool);
+        Self::check(c, fits, true, fs, Reason::Shape);
+        let small = Self::is(c, Compare::LtU, length, 1 << 31);
+        Self::check(c, small, true, fs, Reason::Shape);
+        Self::narrow(c, x, Layout::TYPED_LENGTH, 4)
+    }
+
     /// Only asked of a typed array.
     pub(super) fn typed_length(c: Cursor, p: V) -> V {
         let x = Self::load(c, p, Layout::OBJECT_CALL);

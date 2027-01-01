@@ -263,6 +263,10 @@ impl Collections {
         Ok(Self::size_of(a, o).into())
     }
 
+    fn size0<'scope, const SET: bool>(_: &mut Scope<'scope, '_>, this: Value<'scope>) -> Option<Value<'scope>> {
+        Self::read_collection(this, SET, |c| f64::from(u32::try_from(c.size).unwrap_or(u32::MAX)).into())
+    }
+
     fn size_of<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> f64 {
         f64::from(u32::try_from(Self::with(a, o, |c| c.size)).unwrap_or(u32::MAX))
     }
@@ -675,6 +679,7 @@ impl<'scope> Installer<'_, 'scope> {
         self.set(map, "entries", entries.into());
         map.borrow_mut(self.mc).define_symbol(iter, j8framework::Property::hidden(entries.into()));
         self.getter(map, "size", Collections::size::<false>);
+        self.direct(Collections::size::<false>, j8framework::FastCall::A0(Collections::size0::<false>), j8framework::FastOut::Number);
         let set = r.set_proto;
         let set_ctor = self.constructor("Set", Collections::set_ctor, set, 0);
         self.species(set_ctor);
@@ -703,6 +708,7 @@ impl<'scope> Installer<'_, 'scope> {
         self.set(set, "keys", values.into());
         set.borrow_mut(self.mc).define_symbol(iter, j8framework::Property::hidden(values.into()));
         self.getter(set, "size", Collections::size::<true>);
+        self.direct(Collections::size::<true>, j8framework::FastCall::A0(Collections::size0::<true>), j8framework::FastOut::Number);
         self.method(r.collection_iterator_proto, "next", Collections::next::<false>, 0);
         self.method(r.set_iterator_proto, "next", Collections::next::<true>, 0);
         let wm = r.weakmap_proto;

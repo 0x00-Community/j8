@@ -287,6 +287,8 @@ pub enum FastInline {
     Push,
     /// `Math.imul`.
     Imul,
+    /// The getter of `length` of typed arrays.
+    TypedLength,
 }
 
 #[derive(Clone, Copy)]

@@ -10,7 +10,7 @@ use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
 use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, UnaryOp, Value, ValueKind};
 
-use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, State, ic};
+use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, NO_RESULT, State, ic};
 
 /// `become`: a macro, as the feature gate is checked when the code is parsed, before `cfg` removes it.
 #[cfg(tail_calls)]
@@ -56,7 +56,7 @@ impl Executor<'_> {
             flow
         } else if let Some(flow) = self.step_branch::<OP>(a, st, loaded, prepared, w, budget)? {
             flow
-        } else if let Some(flow) = self.step_object::<OP>(a, st, loaded, prepared, w)? {
+        } else if let Some(flow) = self.step_object::<OP>(a, st, loaded, prepared, w, budget)? {
             flow
         } else if let Some(flow) = self.step_scope::<OP>(a, st, loaded, prepared, w)? {
             flow
@@ -299,7 +299,15 @@ impl Executor<'_> {
     /// Literals, closures and properties.
     #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn step_object<'scope, const OP: u16>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn) -> Result<Option<Flow<'scope>>, Error> {
+    fn step_object<'scope, const OP: u16>(
+        &self,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        prepared: &ExecutionData,
+        w: Insn,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<Flow<'scope>>, Error> {
         let op = const { Self::op_of(OP) };
         let f = *st.f();
         let (d, x, y) = (f.base + usize::from(w.d()), f.base + usize::from(w.a()), f.base + usize::from(w.b()));
@@ -328,14 +336,18 @@ impl Executor<'_> {
             }
             // ---- properties ----
             Op::GetNamed => {
-                let obj = st.regs[x];
-                let name = Self::name_at(loaded, k);
-                st.regs[d] = Self::get_named(a, prepared.property_ic(f.insn), obj, name)?;
+                let (obj, ic) = (st.regs[x], prepared.property_ic(f.insn));
+                if let Some(getter) = obj.as_object().and_then(|o| ic.getter(o)) {
+                    return Self::served(budget, self.call_from(a, st, getter.into(), obj, Args::Values(&[]), f.top, d)).map(Some);
+                }
+                st.regs[d] = Self::get_named(a, ic, obj, Self::name_at(loaded, k))?;
             }
             Op::SetNamed | Op::SetNamedSloppy => {
-                let (obj, v) = (st.regs[x], st.regs[d]);
-                let name = Self::name_at(loaded, k);
-                Self::set_named(a, prepared.property_ic(f.insn), obj, name, v, op == Op::SetNamed)?;
+                let (obj, v, ic) = (st.regs[x], st.regs[d], prepared.property_ic(f.insn));
+                if let Some(setter) = obj.as_object().and_then(|o| ic.setter(o)) {
+                    return Self::served(budget, self.call_from(a, st, setter.into(), obj, Args::Values(&[v]), f.top, NO_RESULT)).map(Some);
+                }
+                Self::set_named(a, ic, obj, Self::name_at(loaded, k), v, op == Op::SetNamed)?;
             }
             Op::DefineNamed => {
                 let v = st.regs[d];
