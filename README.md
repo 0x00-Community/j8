@@ -34,17 +34,17 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 | vs V8 jitless | **2.4×** the time, without the JIT |
 | vs V8 (with JIT) | **3.0×** the time |
 
-The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23. They have not been measured again for 0.8.0-stage.1.
+The times are the geometric mean over the 11 benchmarks of [samples/benchv8](samples/benchv8/benchmark.md), the best of ten runs each: j8 0.7.3 and V8 152.2 on x86-64 (Xeon Platinum 8269CY), 2026-12-23. They have not been measured again for 0.8.0-stage.2.
 
 ## Install
 
-j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop. 0.8.0-stage.1 is a pre-release, which Cargo takes only when it is named; without the version it adds the last 0.6.
+j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop. 0.8.0-stage.2 is a pre-release, which Cargo takes only when it is named; without the version it adds the last 0.6.
 
 ```sh
-cargo add j8@=0.8.0-stage.1                                    # executor + builtins + standard platform
-cargo add j8@=0.8.0-stage.1 --features jit                     # plus the JIT, for the architecture you build for
-cargo add j8@=0.8.0-stage.1 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
-cargo add j8@=0.8.0-stage.1 --no-default-features --features executor   # only the executor: no built-ins, no platform
+cargo add j8@=0.8.0-stage.2                                    # executor + builtins + standard platform
+cargo add j8@=0.8.0-stage.2 --features jit                     # plus the JIT, for the architecture you build for
+cargo add j8@=0.8.0-stage.2 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
+cargo add j8@=0.8.0-stage.2 --no-default-features --features executor   # only the executor: no built-ins, no platform
 ```
 
 ```rust
@@ -66,7 +66,7 @@ isolate.enter(&cx, &executor, |scope| {
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0x00.community).
 
-## Known issues in 0.8.0-stage.1
+## Known issues in 0.8.0-stage.2
 
 - In compiled code, garbage made in some callbacks is collected only after the call: a `valueOf` or `toString` that an operator calls, and what `{ a, ...rest } = o` calls ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.

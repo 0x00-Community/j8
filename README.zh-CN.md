@@ -34,17 +34,17 @@
 | 对 V8 jitless | 不开 JIT, 耗时 **2.4×** |
 | 对 V8 (带 JIT) | 耗时 **3.0×** |
 
-耗时是 [samples/benchv8](samples/benchv8/benchmark.md) 里 11 个基准的几何平均, 每个取十次里最短的一次: j8 0.7.3 对 V8 152.2, x86-64 (Xeon Platinum 8269CY), 2026-12-23. 0.8.0-stage.1 尚未重测.
+耗时是 [samples/benchv8](samples/benchv8/benchmark.md) 里 11 个基准的几何平均, 每个取十次里最短的一次: j8 0.7.3 对 V8 152.2, x86-64 (Xeon Platinum 8269CY), 2026-12-23. 0.8.0-stage.2 尚未重测.
 
 ## 安装
 
-j8 0.8 用 stable Rust 即可编译；仓库自身用 1.101.0。在 nightly 上解释器用尾调用逐条往下跳，在 stable 上用循环。0.8.0-stage.1 是预发布版, 写明版本 Cargo 才会用它; 不写版本, 装到的是最后一个 0.6。
+j8 0.8 用 stable Rust 即可编译；仓库自身用 1.101.0。在 nightly 上解释器用尾调用逐条往下跳，在 stable 上用循环。0.8.0-stage.2 是预发布版, 写明版本 Cargo 才会用它; 不写版本, 装到的是最后一个 0.6。
 
 ```sh
-cargo add j8@=0.8.0-stage.1                                    # 执行器 + 内建对象 + 标准平台
-cargo add j8@=0.8.0-stage.1 --features jit                     # 加 JIT, 自动认目标架构
-cargo add j8@=0.8.0-stage.1 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
-cargo add j8@=0.8.0-stage.1 --no-default-features --features executor   # 只要执行器, 不带内建对象和平台
+cargo add j8@=0.8.0-stage.2                                    # 执行器 + 内建对象 + 标准平台
+cargo add j8@=0.8.0-stage.2 --features jit                     # 加 JIT, 自动认目标架构
+cargo add j8@=0.8.0-stage.2 --features intl                    # 加 Intl 与 Date 的宿主时区 (ICU4X 的代码与数据, 约 17 MB)
+cargo add j8@=0.8.0-stage.2 --no-default-features --features executor   # 只要执行器, 不带内建对象和平台
 ```
 
 ```rust
@@ -66,7 +66,7 @@ isolate.enter(&cx, &executor, |scope| {
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.0x00.community).
 
-## 0.8.0-stage.1 已知问题
+## 0.8.0-stage.2 已知问题
 
 - 编译后的代码里，有些回调中产生的垃圾要等调用结束才回收：运算符调用的 `valueOf` 或 `toString`，以及 `{ a, ...rest } = o` 调用的函数 ([#207](https://github.com/0x00-Community/j8/issues/207))。
 - 用到 `arguments` 的函数不会整个编译, 比不用它的慢很多. 带剩余参数 (`...rest`) 的函数, 要调用它的函数也编译了, 且它小到能编进去, 才快.

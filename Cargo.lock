@@ -742,7 +742,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "j8"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "j8binding",
  "j8builtins",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "j8binding"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "j8builtins",
  "j8executor",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "j8builtins"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
@@ -807,14 +807,14 @@ dependencies = [
 
 [[package]]
 name = "j8bytecode"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "j8macros",
 ]
 
 [[package]]
 name = "j8executor"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "functable",
  "j8builtins",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "j8framework"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "hashbrown",
  "j8lockfree",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "j8jit"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "functable",
  "j8builtins",
@@ -870,11 +870,11 @@ dependencies = [
 
 [[package]]
 name = "j8lockfree"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 
 [[package]]
 name = "j8macros"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "j8platform"
-version = "0.8.0-stage.1"
+version = "0.8.0-stage.2"
 dependencies = [
  "dunce",
  "functable",
@@ -893,9 +893,9 @@ dependencies = [
 
 [[package]]
 name = "jellygas"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e09be659edc18102ff927b88ae8f8811ca2b773733bb80310e4cd47341a543c6"
+checksum = "a7a38392a3b83c6caef0c5958e58af37455a386cb97c2caee40783b00bb05e0d"
 dependencies = [
  "functable",
  "mliruno",
@@ -1013,9 +1013,9 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23161d1c6eb765bb0522e6b8750e87389342fca3468248855111a80effaec24c"
+checksum = "7b7aecbf45a6b45b2dc388e5462b07f0c1829a61cb5e6b02ca658bb670f301ae"
 dependencies = [
  "functable",
  "libm",
@@ -1038,9 +1038,9 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08fedca8a15fa1e5982964cfa79da270d2eca0671c9f03cdd723cc4332f68c1f"
+checksum = "4a650f9007ce2ab8b6a84602f80721a01ff269de710d480da1e231122ae1ba83"
 dependencies = [
  "clap",
  "functable",
