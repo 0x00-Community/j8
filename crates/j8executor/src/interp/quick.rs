@@ -141,7 +141,7 @@ pub(super) unsafe fn run<'scope, const RECORD: bool>(exe: &Executor<'_>, a: &mut
                         None
                     }
                     CALL_GLOBAL => {
-                        if !RECORD && let Some(to) = unsafe { called::<true>(exe, a, st, now, budget) } {
+                        if !RECORD && let Some(to) = unsafe { called_by_name(exe, a, st, now, budget) } {
                             now = to;
                             budget.tick -= 1;
                             continue;
@@ -234,6 +234,16 @@ unsafe fn called<'e, 'scope, const NAMED: bool>(exe: &Executor<'_>, a: &mut Scop
     st.side.extend_from_slice(&[Value::Undefined, Value::Uninit]);
     st.frames.push(Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: false });
     Some(At { loaded, prepared, pc: prepared.steps.as_ptr(), regs: st.window() })
+}
+
+/// [`called`] for a `CallGlobal`: apart, as a second copy of it in [`run`] makes every other instruction there slower.
+///
+/// # Safety
+/// As in [`called`].
+#[cfg(not(tail_calls))]
+#[inline(never)]
+unsafe fn called_by_name<'e, 'scope>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, at: At<'e, 'scope>, budget: &Budget<'_>) -> Option<At<'e, 'scope>> {
+    unsafe { called::<true>(exe, a, st, at, budget) }
 }
 
 /// The return to a caller that waits in the same execution, for which nothing else is to be done: where it goes on.

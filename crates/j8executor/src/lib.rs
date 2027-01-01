@@ -608,7 +608,7 @@ impl<'scope> State<'scope> {
         self.regs.as_mut_ptr().wrapping_add(base)
     }
 
-    /// Pops the running frame; false when it was the bottom one.
+    /// Pops the running frame; `None` when it was the bottom one. What it leaves in the caller's registers stays there: a call clears what it needs.
     #[inline]
     fn pop_frame(&mut self) -> Option<Frame> {
         let done = self.frames.pop()?;
@@ -618,9 +618,6 @@ impl<'scope> State<'scope> {
             grow(&mut self.regs, top);
         } else {
             self.regs.truncate(top);
-        }
-        if let Some(window) = self.regs.get_mut(done.base..) {
-            clear(window);
         }
         Some(done)
     }
