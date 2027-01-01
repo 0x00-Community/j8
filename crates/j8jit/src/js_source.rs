@@ -1,6 +1,6 @@
 //! JavaScript bytecode as `jellygas` takes it: what each instruction becomes, by what the interpreter has seen of it.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -140,6 +140,8 @@ pub enum Fact {
     /// The address is none.
     Null(V),
     Distinct(V, V),
+    /// The `i32` is not below 0.
+    NotNegative(V),
     /// The context a function was made in.
     Env(V, V),
     /// The context around another.
@@ -150,7 +152,7 @@ pub enum Fact {
 
 impl jellygas::Fact for Fact {
     fn lasts(&self) -> bool {
-        matches!(self, Self::Object(..) | Self::Func(..) | Self::Null(_) | Self::Distinct(..) | Self::Env(..) | Self::Up(..))
+        matches!(self, Self::Object(..) | Self::Func(..) | Self::Null(_) | Self::Distinct(..) | Self::NotNegative(_) | Self::Env(..) | Self::Up(..))
     }
 
     fn map(&self, f: &dyn Fn(V) -> V) -> Option<Self> {
@@ -162,6 +164,7 @@ impl jellygas::Fact for Fact {
             Self::Func(v, id) => Self::Func(f(v), id),
             Self::Null(v) => Self::Null(f(v)),
             Self::Distinct(a, b) => Self::Distinct(f(a), f(b)),
+            Self::NotNegative(v) => Self::NotNegative(f(v)),
             Self::Env(w, c) => Self::Env(f(w), f(c)),
             Self::Up(c, up) => Self::Up(f(c), f(up)),
             Self::Global(func, k, v) => Self::Global(func, k, f(v)),
@@ -562,8 +565,17 @@ impl<'e, 'p> JsSource<'e, 'p> {
             let r = if l == r { a } else { r };
             let Some(b) = self.as_int(h, r) else { return Self::helper(h, Helper::Binary(op), &[a, r]) };
             let v = Self::binary(h, bitwise, a, b);
-            if bitwise == Binary::ShrU {
-                Self::not_negative(h, v);
+            let above = match bitwise {
+                Binary::ShrU => {
+                    Self::not_negative(h, v);
+                    true
+                }
+                Binary::And => Self::is_natural(h, a) || Self::is_natural(h, b),
+                Binary::Shr => Self::is_natural(h, a),
+                _ => false,
+            };
+            if above {
+                h.learn(Fact::NotNegative(v));
             }
             return Ok(v);
         }
@@ -584,6 +596,11 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Ok(Self::binary(h, op, a, b))
     }
 
+    /// Whether the `i32` is known not to be below 0.
+    fn is_natural(h: &At<'_, 'e, 'p>, v: V) -> bool {
+        Self::const_int(h, v).is_some_and(|i| i >= 0) || h.facts().contains(&Fact::NotNegative(v))
+    }
+
     /// Goes back when the `i32` is below 0.
     fn not_negative(h: &mut At<'_, 'e, 'p>, v: V) {
         let zero = Self::int(h, 0);
@@ -595,6 +612,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
     /// Of `i32`s; goes back when the result is none.
     fn int_arith(h: &mut At<'_, 'e, 'p>, op: BinaryOp, a: V, b: V) -> V {
         let (x, y) = (Self::const_int(h, a), Self::const_int(h, b));
+        let (from, both) = (Self::is_natural(h, a), Self::is_natural(h, a) && Self::is_natural(h, b));
         let fs = h.state();
         let (v, sign) = match op {
             BinaryOp::Rem => {
@@ -603,7 +621,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                     let above = Self::is(h, Compare::Lt, zero, b);
                     Self::check(h, above, true, fs, Reason::Int);
                 }
-                (Self::binary(h, Binary::Rem, a, b), x.is_none_or(|x| x < 0).then_some(a))
+                (Self::binary(h, Binary::Rem, a, b), (!from).then_some(a))
             }
             _ => {
                 let how = match op {
@@ -614,7 +632,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 let v = h.push(Op::Overflowing(how, a, b, fs), Rep::I32);
                 h.note(v, Reason::Int as u32);
                 // A product with a positive number is 0 only of 0
-                let signs = how == Overflowing::Mul && x.is_none_or(|x| x <= 0) && y.is_none_or(|y| y <= 0);
+                let signs = how == Overflowing::Mul && !both && x.is_none_or(|x| x <= 0) && y.is_none_or(|y| y <= 0);
                 (v, signs.then(|| Self::binary(h, Binary::Or, a, b)))
             }
         };
@@ -625,6 +643,9 @@ impl<'e, 'p> JsSource<'e, 'p> {
             let below = h.push(Op::Select(is_zero, sign, zero), Rep::I32);
             let below = Self::is(h, Compare::Lt, below, zero);
             Self::check(h, below, false, fs, Reason::Int);
+        }
+        if op == BinaryOp::Rem && from || op != BinaryOp::Sub && both {
+            h.learn(Fact::NotNegative(v));
         }
         v
     }
@@ -726,6 +747,20 @@ impl<'e, 'p> JsSource<'e, 'p> {
             h.store_now(other, i)?;
             if store {
                 h.forget_places(|x, at| (x, at) != (other, i));
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads what the loop that starts behind this instruction stores, of contexts that stay the same in it: only a variable whose value is known before a
+    /// loop is kept in a register in it, and stored where the loop is left.
+    fn load_ahead(&self, h: &mut At<'_, 'e, 'p>) -> R<()> {
+        let pc = h.pc();
+        for &(head, end) in self.about.loops.iter().filter(|l| l.0 == pc + 1) {
+            let insns = || (head..=end).map(|pc| self.f.insn(pc as usize));
+            let written: BTreeSet<usize> = (pc..=end).flat_map(|pc| About::step(self.f, pc).writes).collect();
+            for w in insns().filter(|w| w.op() == Some(Bc::StoreContext) && !written.contains(&w.a().into())) {
+                self.load_slot(h, h.get(w.a().into()), Self::slot(w.b()))?;
             }
         }
         Ok(())
@@ -1326,7 +1361,15 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let branch = |flag: V, on: bool| if on { Flow::Branch(flag, to, pc + 1) } else { Flow::Branch(flag, pc + 1, to) };
         let v = match op {
             Bc::Mov => h.get(a),
-            Bc::LoadInt => Self::int(h, w.imm32().cast_signed()),
+            Bc::LoadInt => {
+                let i = w.imm32().cast_signed();
+                let v = Self::int(h, i);
+                // Also of what a loop makes of it
+                if i >= 0 {
+                    h.learn(Fact::NotNegative(v));
+                }
+                v
+            }
             Bc::LoadConst => self.pool(h, w.imm32() as usize)?,
             Bc::LoadUndefined => Self::undefined(h),
             Bc::LoadNull => Self::word(h, ValueBits::NULL),
@@ -1650,7 +1693,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
 
     fn translate(&self, h: &mut At<'_, 'e, 'p>) -> Result<Flow<'e, 'p>, String> {
         let outside = self.within.is_some_and(|(first, last)| !(first..=last).contains(&h.pc()));
-        match if outside { Err(Stop::Unsupported) } else { self.insn(h) } {
+        match if outside { Err(Stop::Unsupported) } else { self.load_ahead(h).and_then(|()| self.insn(h)) } {
             Ok(flow) => Ok(flow),
             Err(Stop::Unsupported) => {
                 let fs = h.state();
