@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
+use super::numbers::index_of_number;
 use crate::{ElementKind, Error, ErrorKind, JsObject, ObjectKind, Scope, Value, ViewData};
 
 const TWO_32: f64 = 4_294_967_296.0;
@@ -19,7 +20,18 @@ pub enum Element {
     BigInt(BigInt),
 }
 
+#[inline]
 fn modulo(x: f64, bits: u32) -> u64 {
+    // What an i64 holds keeps its low bits in it, and nearly every number is one of those
+    if x.abs() < 9e18 {
+        #[expect(clippy::cast_possible_truncation, reason = "in the range, and meant to lose the fraction")]
+        return (x as i64).cast_unsigned() & ((1 << bits) - 1);
+    }
+    modulo_of_large(x, bits)
+}
+
+#[cold]
+fn modulo_of_large(x: f64, bits: u32) -> u64 {
     if !x.is_finite() {
         return 0;
     }
@@ -31,19 +43,13 @@ fn modulo(x: f64, bits: u32) -> u64 {
     r
 }
 
+#[inline]
 fn clamp_u8(x: f64) -> u8 {
-    if x.is_nan() || x <= 0.0 {
-        return 0;
-    }
-    if x >= 255.0 {
-        return 255;
-    }
-    let f = libm::floor(x);
-    let up = f + 0.5 < x || (f + 0.5 == x && f % 2.0 != 0.0);
-    let r = if up { f + 1.0 } else { f };
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "already clamped to [0, 255]")]
-    let r = r as u8;
-    r
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the cast clamps, takes NaN for 0 and rounds down")]
+    let n = x as u8;
+    let over = x - f64::from(n);
+    // Halves go to the even one
+    if n < u8::MAX && (over > 0.5 || over == 0.5 && n % 2 == 1) { n + 1 } else { n }
 }
 
 pub fn f64_to_f16(x: f64) -> u16 {
@@ -107,6 +113,45 @@ pub fn f16_to_f64(h: u16) -> f64 {
 }
 
 impl ElementKind {
+    /// The element at byte `at` of `b`; none of a BigInt.
+    #[inline]
+    fn number_at(self, b: &[u8], at: usize) -> Option<f64> {
+        let rest = b.get(at..)?;
+        Some(match self {
+            ElementKind::Int8 => f64::from(rest.first()?.cast_signed()),
+            ElementKind::Uint8 | ElementKind::Uint8Clamped => f64::from(*rest.first()?),
+            ElementKind::Int16 => f64::from(i16::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Uint16 => f64::from(u16::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Int32 => f64::from(i32::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Uint32 => f64::from(u32::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Float16 => f16_to_f64(u16::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Float32 => f64::from(f32::from_le_bytes(*rest.first_chunk()?)),
+            ElementKind::Float64 => f64::from_le_bytes(*rest.first_chunk()?),
+            ElementKind::BigInt64 | ElementKind::BigUint64 => return None,
+        })
+    }
+
+    /// Makes `x` the element at byte `at` of `b`; false, with nothing written, of a BigInt or past the end.
+    #[inline]
+    fn put_number_at(self, b: &mut [u8], at: usize, x: f64) -> bool {
+        let Some(rest) = b.get_mut(at..) else { return false };
+        #[inline]
+        fn put<const N: usize>(to: &mut [u8], bytes: [u8; N]) -> bool {
+            to.first_chunk_mut().map(|to| *to = bytes).is_some()
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "already reduced modulo, or meant to round")]
+        match self {
+            ElementKind::Int8 | ElementKind::Uint8 => put(rest, [modulo(x, 8) as u8]),
+            ElementKind::Uint8Clamped => put(rest, [clamp_u8(x)]),
+            ElementKind::Int16 | ElementKind::Uint16 => put(rest, (modulo(x, 16) as u16).to_le_bytes()),
+            ElementKind::Int32 | ElementKind::Uint32 => put(rest, (modulo(x, 32) as u32).to_le_bytes()),
+            ElementKind::Float16 => put(rest, f64_to_f16(x).to_le_bytes()),
+            ElementKind::Float32 => put(rest, (x as f32).to_le_bytes()),
+            ElementKind::Float64 => put(rest, x.to_le_bytes()),
+            ElementKind::BigInt64 | ElementKind::BigUint64 => false,
+        }
+    }
+
     pub fn encode(self, v: &Element) -> Vec<u8> {
         let mut out = [0; 8];
         let n = self.encode_into(v, &mut out);
@@ -239,6 +284,30 @@ impl<'scope> Scope<'scope, '_> {
             Element::Number(x) => x.into(),
             Element::BigInt(b) => self.bigint(b),
         }
+    }
+
+    /// What `o`, a typed array of numbers, has at `i`; `None` of anything else and where it has nothing.
+    #[inline]
+    pub fn typed_number(o: JsObject<'scope>, i: f64) -> Option<f64> {
+        let i = index_of_number(i)? as usize;
+        let (k, view) = Self::typed_array(o)?;
+        let buffer = view.buffer.borrow();
+        let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
+        let bytes = b.bytes()?;
+        (i < Self::length_in(&view, k.size(), bytes.len())?).then(|| k.number_at(bytes, view.offset + i * k.size()))?
+    }
+
+    /// Makes `x` what `o`, a typed array of numbers, has at `i`; false, with nothing changed, when that is not all there
+    /// is to it.
+    #[inline]
+    pub fn typed_put_number(&self, o: JsObject<'scope>, i: f64, x: f64) -> bool {
+        let Some(i) = index_of_number(i) else { return false };
+        let Some((k, view)) = Self::typed_array(o) else { return false };
+        let mut buffer = view.buffer.borrow_mut(self.mc);
+        let ObjectKind::ArrayBuffer(b) = &mut buffer.kind else { return false };
+        let Some(bytes) = b.bytes_mut() else { return false };
+        let i = i as usize;
+        Self::length_in(&view, k.size(), bytes.len()).is_some_and(|n| i < n) && k.put_number_at(bytes, view.offset + i * k.size(), x)
     }
 
     pub fn typed_get(&self, o: JsObject<'scope>, i: f64) -> Option<Value<'scope>> {
