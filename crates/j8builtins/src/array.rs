@@ -1020,7 +1020,8 @@ impl Arrays {
                     0 => fast.call(a, &[]),
                     1 => fast.call(a, &[acc]),
                     2 => fast.call(a, &[acc, v]),
-                    _ => fast.call(a, &[acc, v, k]),
+                    3 => fast.call(a, &[acc, v, k]),
+                    _ => fast.call(a, &[acc, v, k, fast.o.into()]),
                 }?
                 .0;
             }

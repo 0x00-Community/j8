@@ -20,6 +20,7 @@ mod words;
 
 pub use ways::{Spot, Way, Ways};
 
+use crate::js_source::REGISTER_ARGS;
 use crate::shared::{ACCESSOR_TAG, ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, SYMBOL_TAG, Shared};
 
 #[derive(Debug)]
@@ -1080,15 +1081,21 @@ impl Expansion {
             JsNode::Found(v, ref ways, h, fs) => c.attempt(Rep::Word, |c, miss| Some(Ops::found(c, v, ways, Else::Miss(miss))), |c| self.helper(c, h, &[v], Some(fs))),
             JsNode::FoundIn(v, ref ways, fs) => Some(Ops::found(c, v, ways, Else::Back(fs, Reason::Shape))),
             JsNode::CallJit(f, at, ref args, fs) => {
+                /// The context, the callee, its receiver and the first arguments.
+                const REGISTERS: usize = 3 + REGISTER_ARGS;
                 let mut words = vec![Ops::context(c)];
                 words.extend(args.iter().map(|&x| Ops::passed(c, x)).collect::<Vec<_>>());
-                while words.len() < 6 {
+                let more = words.split_off(words.len().min(REGISTERS));
+                while words.len() < REGISTERS {
                     words.push(Ops::bits(c, ValueBits::UNDEFINED, Rep::I64));
                 }
                 let at = Ops::bits(c, at, Rep::I64);
                 let code = Ops::load(c, at, 0);
                 let values = !self.keeping.callees.contains(&f) && self.fits(c.graph(), fs).is_some();
                 self.write_down(c, fs, values);
+                for (at, w) in (Shared::ARGS..).step_by(8).skip(REGISTERS - 1).zip(more) {
+                    Ops::set_shared(c, at, w);
+                }
                 let w = c.push(Op::Call(code, words, Memory::ALL), Rep::Word);
                 // Who is called leaves its own there
                 let at = c.push(Op::Reserved(0), Rep::I64);

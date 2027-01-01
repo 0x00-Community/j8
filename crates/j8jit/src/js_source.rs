@@ -36,8 +36,12 @@ pub const HINT_SEEN: u8 = 8;
 /// The load met an object of another shape than it was made for.
 pub const HINT_SHAPES: u8 = 16;
 
-/// The arguments native code takes.
-pub const NATIVE_ARGS: usize = 3;
+/// The most parameters of a function that native code is given. Arguments behind the first few lie in the context, where those of a call by the
+/// runtime do ([`Shared::ARGS`]), and always as many as it has parameters.
+pub const NATIVE_ARGS: usize = ARGS_WORDS - 2;
+
+/// How many arguments are in registers.
+pub const REGISTER_ARGS: usize = 3;
 
 /// A native function that can be called without a frame.
 #[derive(Clone, Copy)]
@@ -1411,8 +1415,13 @@ impl<'e, 'p> JsSource<'e, 'p> {
         if let Some(callee) = inner {
             return Ok(Some(Flow::Inline { callee, args: words, ret: dest }));
         }
-        if args > NATIVE_ARGS {
+        if args > NATIVE_ARGS && tf.params() > NATIVE_ARGS {
             return Ok(None);
+        }
+        let taken = 2 + tf.params().clamp(REGISTER_ARGS, NATIVE_ARGS);
+        words.truncate(taken);
+        while taken > 2 + REGISTER_ARGS && words.len() < taken {
+            words.push(Self::undefined(h));
         }
         self.call_jit(h, tf.id(), &words, dest)?;
         Ok(Some(Flow::Next))
@@ -2061,7 +2070,11 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
             h.set(0, callee);
             for r in 1..n {
                 let v = if r <= 1 + args {
-                    let raw = h.push(Op::Param(1 + u32::try_from(r).map_err(|e| e.to_string())?), Rep::Word);
+                    let raw = if r <= 1 + REGISTER_ARGS {
+                        h.push(Op::Param(1 + u32::try_from(r).map_err(|e| e.to_string())?), Rep::Word)
+                    } else {
+                        h.push(Op::Load(Access::WORD, cx, Shared::ARGS + Self::off(r * 8)), Rep::Word)
+                    };
                     Self::js(h, JsNode::Plain(raw), Rep::Word)
                 } else {
                     Self::undefined(h)
