@@ -18,7 +18,7 @@ mod runtime;
 #[cfg(all(feature = "executor", feature = "builtins"))]
 pub use j8executor::{EventLoop, EventLoopSet, Meter, Purse, Reclaimer, Usage, Verdict};
 #[cfg(all(feature = "executor", feature = "builtins"))]
-pub use runtime::{Host, HostPlatform, Runtime};
+pub use runtime::{Host, HostPlatform, Runtime, Ticket};
 
 pub use j8binding as binding;
 pub use j8binding::Glue;

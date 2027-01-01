@@ -142,7 +142,8 @@ impl Glue {
         args.get(i).copied().unwrap_or_default()
     }
 
-    #[doc(hidden)]
+    /// A new object of class `T` holding `value`, with prototype `proto`: how a host returns an instance it made in Rust
+    /// (a copy of `this`, an object a native hands out). Take `proto` from an existing instance or the class constructor.
     pub fn wrap<'scope, T: Class<'scope>>(a: &Scope<'scope, '_>, value: T, proto: JsObject<'scope>) -> JsObject<'scope> {
         let data = a.mc.alloc(GcCell::new(a.mc, Host::new(Hosted(value))));
         ObjectData { kind: ObjectKind::Host(data), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc)
@@ -163,7 +164,8 @@ impl Glue {
         Ok(())
     }
 
-    #[doc(hidden)]
+    /// The Rust data of `this` when it is a host object, else the "Illegal invocation" TypeError for class `T`. Follow with
+    /// [`Glue::borrow`] (or [`Glue::borrow_mut`]) and [`Glue::cast`] (or [`Glue::cast_mut`]) to reach the `T`.
     pub fn host<'scope, T: Class<'scope>>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<HostData<'scope>, Error> {
         let data = match this.kind() {
             ValueKind::Object(o) => match o.borrow().kind {
@@ -179,22 +181,22 @@ impl Glue {
         a.throw(ErrorKind::Type, &alloc::format!("Illegal invocation: receiver is not a {class}"))
     }
 
-    #[doc(hidden)]
+    /// Borrow the data [`Glue::host`] found; a TypeError while it is mutably borrowed (a method that reaches its own object again).
     pub fn borrow<'d, 'scope>(a: &Scope<'scope, '_>, data: &'d GcCell<'scope, Host<'scope>>, class: &str) -> Result<CellRef<'d, Host<'scope>>, Error> {
         data.try_borrow().ok_or_else(|| Self::busy(a, class))
     }
 
-    #[doc(hidden)]
+    /// As [`Glue::borrow`], mutably.
     pub fn borrow_mut<'d, 'scope>(a: &Scope<'scope, '_>, data: &'d GcCell<'scope, Host<'scope>>, class: &str) -> Result<CellMut<'d, Host<'scope>>, Error> {
         data.try_borrow_mut(a.mc).ok_or_else(|| Self::busy(a, class))
     }
 
-    #[doc(hidden)]
+    /// The `T` in borrowed host data, or the "Illegal invocation" TypeError when it holds another class.
     pub fn cast<'d, 'scope, T: Class<'scope>>(a: &Scope<'scope, '_>, cell: &'d CellRef<'_, Host<'scope>>) -> Result<&'d T, Error> {
         cell.find(T::brand()).map(|p| unsafe { p.cast::<T>().as_ref() }).ok_or_else(|| Self::illegal(a, T::NAME))
     }
 
-    #[doc(hidden)]
+    /// As [`Glue::cast`], mutably.
     pub fn cast_mut<'d, 'scope, T: Class<'scope>>(a: &Scope<'scope, '_>, cell: &'d mut CellMut<'_, Host<'scope>>) -> Result<&'d mut T, Error> {
         cell.find_mut(T::brand()).map(|p| unsafe { p.cast::<T>().as_mut() }).ok_or_else(|| Self::illegal(a, T::NAME))
     }

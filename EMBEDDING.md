@@ -198,9 +198,24 @@ rt.call_native("runMain", file.to_owned())?;
 rt.run_until_idle()?;
 ```
 
+Every blocking entry point has a submitting twin that returns a `j8::Ticket` at once: `rt.submit` (a script, as
+`eval`), `rt.submit_module`, `rt.submit_boot_module`, `rt.submit_native` (as `call_native`), `rt.submit_call` (any
+function the closure picks, with its arguments) and `rt.submit_enter` (a native closure run once, unsliced, as `enter`).
+What is submitted runs in order, after everything submitted before it; a closure runs on the loop thread when its turn
+comes, so submitting never waits for the isolate, even one stuck in a loop. Poll the ticket with `try_take` or wait
+with `take`; an exited isolate (`IsolateHandle::exit`) answers every outstanding ticket with `Error::Terminated`.
+
 For lower-level work use `rt.enter(|a| …)`, which gives you the `Scope` of the context (`a.get_named`, `a.call`,
 `a.local`, `a.to_string` …). `Value`s cannot leave the closure. Root them with `a.global(v)` (a
 `ScopeGlobal<'p, ValueBrand>`) if you need them afterwards.
+
+### 3.3 State of the host, per runtime: `Runtime::on_with`
+
+A host that runs several runtimes side by side often gives each its own state (a working directory, an environment, a
+file system view) that its natives look up. `Runtime::on_with::<X>(set, executor, setup)` runs `setup(&mut Scope)` in
+the new realm after the natives are installed and before the preludes run, so the preludes already see that state; put
+it in the registry (`Glue::natives`), for instance as an instance of a `#[j8::class]` made with `Glue::wrap`.
+`X::runtime(set, executor)` is `on_with` with nothing to set up.
 
 ## 4. Writing bindings
 
@@ -259,6 +274,10 @@ runtime thread, this also works for the results of `async fn`s.
   TypeError instead of panicking.
 - JS values in a class are traced edges, not roots: a cycle through a host object is collected like any other.
   Outside the heap (a thread, a channel) keep a `ScopeGlobal` root instead.
+- To return a new instance from Rust (a copy of `this`, an object a native hands out), make it with
+  `Glue::wrap(a, value, proto)`, taking `proto` from an existing instance or the constructor. To reach the `T` inside a
+  value that is not `this` (an instance kept in the registry), use what the generated methods use:
+  `Glue::host::<T>(a, v)`, then `Glue::borrow` and `Glue::cast::<T>` (or their `_mut` forms).
 
 ### 4.4 Stack traces
 
@@ -323,7 +342,7 @@ reactor, and wake the waker from there.
 `threads` loop threads for the duration of the closure; `j8::Runtime::on::<Host>(set, executor)` (or `set.spawn`)
 puts an event loop there. Each event loop lives on one thread and is not shared, so a thread runs its event loops
 with no locks: 8 threads and 1000 event loops make 125 on each. Host threads reach them by messages (submitting a
-script, `enter`), and wait for the answer.
+script or a call, `enter`), and wait for the answer or poll its ticket.
 
 - **Load balancing.** A new event loop goes to the least loaded thread (event loops there plus those waiting for a
   turn). A thread with nothing to run asks the busiest one for half of the event loops waiting in its queue (work
@@ -332,7 +351,8 @@ script, `enter`), and wait for the answer.
   between turns, with its isolate, engine, paused script and pending futures; wakes and messages follow it.
 - **One quota.** Every turn runs the set's slice of steps (`set.set_slice`) times the event loop's weight
   (`EventLoop::set_weight`), checking the queue every `set.set_check` steps. `set.loads()`, `set.spent()` and
-  `EventLoop::spent()` show where the work went.
+  `EventLoop::spent()` show where the work went. `EventLoop::busy()` (and `Runtime::busy()`) is the wall time an event
+  loop's tasks, lent scopes and interrupts have taken on its thread, readable from any thread without waiting for it.
 
 Many runtimes run the same preludes and import the same modules: give their executors one `CodeCache`, and each such
 source is parsed and compiled once (preludes run as `ScriptKind::Shared`; one-off scripts are not kept).
@@ -473,7 +493,10 @@ impl Platform for MyPlatform {
 ```
 
 A handler attached before the microtasks drain (`await`, `then`, `catch`) takes the promise off the list. One attached
-on a later turn does not take back a report.
+on a later turn does not take back a report, but the first handler attached to any rejected promise that had none
+calls `Platform::rejection_handled(scope, promise)` (Node's `rejectionHandled`, the Web's `rejectionhandled`): a host
+that reports these keeps the promises it passed to `unhandled_rejection` (a `WeakSet` in its prelude, say) and checks
+the promise against them.
 
 ### 5.7 Running code on the JS thread from another thread
 
@@ -484,6 +507,9 @@ loop is idle. JIT code leaves to the interpreter at the check, so `f` may run JS
 assumed. A long-running native builtin (a big `sort`, regular expression backtracking, a big `JSON.parse`) delays `f`
 until it returns. A debugger that sets a breakpoint or pauses a busy loop needs exactly this. Without a request the
 checks cost what they did before. See the book's Framework chapter.
+
+To stop a runtime from another thread, `Runtime::handle()` gives its `IsolateHandle`: `terminate()` ends what runs with
+`Error::Terminated` at the next check, a wait of the host's included.
 
 ### 5.8 A heap limit
 
