@@ -1,5 +1,6 @@
 use crate::ScopeLocal;
 use crate::ValueKind;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::{Collect, Mutation};
@@ -179,6 +180,13 @@ impl<'scope> Callback<'scope> {
     }
 }
 
+/// What a native goes on with once the script it calls returns, when a collection may run under it. The collector reads the values and writes back where they
+/// are after it, so that they cost nothing while none runs.
+pub trait Kept<'scope> {
+    /// Calls `f` with each of them, always in the same order.
+    fn each(&mut self, f: &mut dyn FnMut(&mut Value<'scope>));
+}
+
 pub struct Scope<'scope, 'x> {
     pub mc: &'x Mutation<'scope>,
     pub platform: &'x dyn Platform,
@@ -199,6 +207,8 @@ pub struct Scope<'scope, 'x> {
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
     pub handles: Vec<Value<'scope>>,
+    /// What natives go on with that are in [`Scope::with_kept`], the innermost last.
+    pub kept: Vec<Box<dyn Kept<'scope> + 'scope>>,
     pub(crate) realms: &'x crate::Realms<'x>,
     /// Whether there are several, so that code that runs in the only one need not look which it is.
     pub(crate) several_realms: bool,
@@ -537,6 +547,17 @@ impl<'scope> Scope<'scope, '_> {
         held.copy_from_slice(&self.handles[mark..mark + held.len()]);
         self.handles.truncate(mark);
         r
+    }
+
+    /// Runs `f`, which calls a script, and gives `kept` back: what it names is alive then, and may have moved.
+    pub fn with_kept<K: Kept<'scope> + 'scope, R>(&mut self, kept: Box<K>, f: impl FnOnce(&mut Self) -> R) -> (R, Box<K>) {
+        let depth = self.kept.len();
+        self.kept.push(kept);
+        let r = f(self);
+        self.kept.truncate(depth + 1);
+        let Some(kept) = self.kept.pop() else { unreachable!("pushed above") };
+        // SAFETY: it is the box pushed above, as whoever pushes another takes it away again.
+        (r, unsafe { Box::from_raw(Box::into_raw(kept).cast::<K>()) })
     }
 
     /// [`Self::call`] for a caller that uses nothing it had once this returns: values may have moved.

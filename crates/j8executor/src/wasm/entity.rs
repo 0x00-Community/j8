@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
+use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmReferences, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
 use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
@@ -19,6 +19,7 @@ const TAG_MASK: u64 = 0xFFFF << 48;
 pub struct Code {
     pub code: j8bytecode::Code,
     pub handlers: Box<[WasmHandler]>,
+    pub references: WasmReferences,
     /// Parameter and result values; a `v128` is one value in two registers.
     pub params: u32,
     pub results: u32,
@@ -50,6 +51,7 @@ impl Code {
         Self {
             code: f.code.clone(),
             handlers: f.handlers.clone(),
+            references: f.references.clone(),
             params: f.params,
             results: f.results,
             registers: u32::from(f.code.registers),
@@ -65,6 +67,11 @@ impl Code {
             calls: AtomicU32::new(0),
             loops: AtomicU32::new(0),
         }
+    }
+
+    /// How many words the frame of its machine code has for registers, before a `Held`.
+    pub fn filed(&self) -> usize {
+        (self.registers as usize).max(self.code.params.into()) + 2
     }
 
     /// The word holding this function's machine entry, which calls from machine code read.
@@ -484,6 +491,11 @@ pub struct Ptr;
 impl Ptr {
     pub fn of<T>(p: ScopeLocal<'_, T>) -> u64 {
         OBJECT_TAG | u64::try_from(p.as_ptr().expose_provenance()).unwrap_or(0)
+    }
+
+    /// As [`Ptr::of`] for what a handle of the heap gave.
+    pub fn at<T>(p: &T) -> u64 {
+        OBJECT_TAG | u64::try_from(core::ptr::from_ref(p).expose_provenance()).unwrap_or(0)
     }
 
     pub fn is_wasm(w: u64) -> bool {

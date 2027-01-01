@@ -305,6 +305,7 @@ impl<'p> Isolate<'p> {
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
                 handles: Vec::new(),
+                kept: Vec::new(),
                 several_realms: realms.are_several(),
                 realms: unsafe { rebrand_ref(realms) },
             });
