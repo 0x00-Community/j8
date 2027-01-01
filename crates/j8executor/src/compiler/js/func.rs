@@ -318,14 +318,14 @@ impl<'a> Compiler<'a, '_> {
                         self.store(name, true, reg);
                     }
                 }
-                pat => self.bind_pattern(pat, reg, true)?,
+                pat => self.bind_declared(pat, params.span.start, reg)?,
             }
         }
         self.frame().param_names.clear();
         if let Some(r) = &params.rest {
             let t = self.temp();
             self.e().wide(Op::NewRestParameter, t, 0);
-            self.bind_pattern(&r.rest.argument, t, true)?;
+            self.bind_declared(&r.rest.argument, params.span.start, t)?;
             self.release(t);
         }
         self.frame().eval_parameter_scope = None;

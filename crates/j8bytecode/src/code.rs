@@ -64,6 +64,13 @@ impl Code {
         i.checked_sub(1).map(|i| self.positions[i])
     }
 
+    /// The source position of what the call `pc` reads to call it.
+    pub fn read_position_at(&self, pc: u32) -> Option<SourcePosition> {
+        let i = self.positions.partition_point(|p| p.offset <= pc);
+        let before = i.checked_sub(2).map(|i| self.positions[i]).filter(|p| p.offset == pc);
+        before.or_else(|| self.position_at(pc))
+    }
+
     /// The statement positions, for breakpoints and stepping.
     pub fn statements(&self) -> &[SourcePosition] {
         self.debug.as_ref().map_or(&[], |d| &d.statements)

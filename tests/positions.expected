@@ -1,0 +1,533 @@
+class A { #p; static t(o){ return   o.#p; } } A.t({}) => 1:39 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o  .  #p; } } A.t({}) => 1:43 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ o.#p = 1; } } A.t({}) => 1:33 Cannot write private member #p to an object whose class did not declare it
+class A { #p; static t(o){ o.#p += 1; } } A.t({}) => 1:29 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ o.#p++; } } A.t({}) => 1:29 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o.#m(); } #m(){} } A.t({}) => 1:39 Receiver must be an instance of class A
+class A { #p; static t(o){ return   o.#p(); } } A.t({}) => 1:39 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o.#p(1, 2); } } A.t(new A) => 1:41 o[#p] is not a function
+class A { #p; static t(o){ return   #p in o; } } A.t(1) => 1:40 Cannot use 'in' operator to search for '#p' in 1
+class A { get #p() {} static t(o){ return   o.#p; } } A.t({}) => 1:47 Receiver must be an instance of class A
+class A { set #p(v) {} static t(o){ return   o.#p; } } A.t(new A) => 1:48 '#p' was defined without a getter
+class A { get #p() {} static t(o){ o.#p = 1; } } A.t(new A) => 1:38 '#p' was defined without a setter
+class A { #m() {} static t(o){ o.#m = 1; } } A.t(new A) => 1:34 Private method '#m' is not writable
+class A { #p; static t(o){ return   o.b.#p; } } A.t({b: {}}) => 1:41 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o().#p; } } A.t(()=>({})) => 1:40 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o?.#p; } } A.t({}) => 1:38 Cannot read private member #p from an object whose class did not declare it
+class A { #p; static t(o){ return   o.#p.x; } } A.t(new A) => 1:42 Cannot read properties of undefined (reading 'x')
+zs().b.c => 1:7 Cannot read properties of undefined (reading 'c')
+zs().b.c.d => 1:7 Cannot read properties of undefined (reading 'c')
+zs()  .b  .c => 1:11 Cannot read properties of undefined (reading 'c')
+zs().b[0] => 1:7 Cannot read properties of undefined (reading '0')
+zs()[0].b => 1:8 Cannot read properties of undefined (reading 'b')
+zs()[0][1] => 1:8 Cannot read properties of undefined (reading '1')
+O?.b.c => 1:5 Cannot read properties of undefined (reading 'c')
+O?.  b.c => 1:7 Cannot read properties of undefined (reading 'c')
+O?.a.b.c => 1:5 Cannot read properties of null (reading 'b')
+(O?.b).c => 1:8 Cannot read properties of undefined (reading 'c')
+(O?.b.c) => 1:6 Cannot read properties of undefined (reading 'c')
+(zs()).b.c => 1:10 Cannot read properties of undefined (reading 'c')
+(zs().b).c => 1:10 Cannot read properties of undefined (reading 'c')
+zs`a`.b.c => 1:9 Cannot read properties of undefined (reading 'c')
+new zs().b.c => 1:1 zs is not a constructor
+new (zs().b).c => 1:14 Cannot read properties of undefined (reading 'c')
+O.b.c => 1:5 Cannot read properties of undefined (reading 'c')
+O . b . c => 1:9 Cannot read properties of undefined (reading 'c')
+O.b[  0] => 1:4 Cannot read properties of undefined (reading '0')
+O.b  [0] => 1:6 Cannot read properties of undefined (reading '0')
+O?.[0].c => 1:7 Cannot read properties of undefined (reading 'c')
+O?.[0][1] => 1:7 Cannot read properties of undefined (reading '1')
+zs(O.b.c).d => 1:8 Cannot read properties of undefined (reading 'c')
+O.b.c().d => 1:5 Cannot read properties of undefined (reading 'c')
+zs()() => 1:5 zs(...) is not a function
+zs().x() => 1:6 zs(...).x is not a function
+zs()  .x() => 1:8 zs(...).x is not a function
+zs()["x"]() => 1:10 zs(...).x is not a function
+zs().x.y() => 1:7 Cannot read properties of undefined (reading 'y')
+zs?.().b.c => 1:9 Cannot read properties of undefined (reading 'c')
+O.n?.() => 1:6 O.n is not a function
+O.n  ?.  () => 1:10 O.n is not a function
+O.n?.(1) => 1:6 O.n is not a function
+zs()?.b.c => 1:8 Cannot read properties of undefined (reading 'c')
+super1.x => 1:1 super1 is not defined
+this.b.c => 1:8 Cannot read properties of undefined (reading 'c')
+globalThis.b.c => 1:14 Cannot read properties of undefined (reading 'c')
+N.b = 1 => 1:5 Cannot set properties of null (setting 'b')
+N.b  =  1 => 1:6 Cannot set properties of null (setting 'b')
+N.b = zs() => 1:5 Cannot set properties of null (setting 'b')
+O.b.c = 1 => 1:7 Cannot set properties of undefined (setting 'c')
+zs().b.c = 1 => 1:10 Cannot set properties of undefined (setting 'c')
+N[0]  = 1 => 1:7 Cannot set properties of null (setting '0')
+N[zs()] = 1 => 1:9 Cannot set properties of null (setting '#<Object>')
+a = N.b = 1 => 1:9 Cannot set properties of null (setting 'b')
+N.b += 1 => 1:1 Cannot read properties of null (reading 'b')
+zs().b.c += 1 => 1:5 Cannot read properties of undefined (reading 'c')
+N[0] += 1 => 1:1 Cannot read properties of null (reading '0')
+N.b ||= 1 => 1:1 Cannot read properties of null (reading 'b')
+N.b ??= 1 => 1:1 Cannot read properties of null (reading 'b')
+N.b **= 1 => 1:1 Cannot read properties of null (reading 'b')
+N.b++ => 1:1 Cannot read properties of null (reading 'b')
+++N.b => 1:1 Cannot read properties of null (reading 'b')
+--N[0] => 1:1 Cannot read properties of null (reading '0')
+N[0]-- => 1:1 Cannot read properties of null (reading '0')
+a += S => 1:6 Cannot convert a Symbol value to a string
+a   += S => 1:8 Cannot convert a Symbol value to a string
+a.x += S => 1:8 Cannot convert a Symbol value to a number
+a -= S => 1:6 Cannot convert a Symbol value to a number
+a++; S++ => 1:6 Cannot convert a Symbol value to a number
+S++ => 1:1 Cannot convert a Symbol value to a number
+++S => 1:1 Cannot convert a Symbol value to a number
+-S => 1:1 Cannot convert a Symbol value to a number
+  -  S => 1:3 Cannot convert a Symbol value to a number
+typeof N.b => 1:10 Cannot read properties of null (reading 'b')
+a + S => 1:3 Cannot convert a Symbol value to a string
+a   +   S => 1:5 Cannot convert a Symbol value to a string
+(a) + (S) => 1:5 Cannot convert a Symbol value to a string
+a + 1 + S => 1:7 Cannot convert a Symbol value to a string
+a + (1 + S) => 1:8 Cannot convert a Symbol value to a number
+a * S + 1 => 1:3 Cannot convert a Symbol value to a number
+a == N.b => 1:8 Cannot read properties of null (reading 'b')
+a in 1 => 1:3 Cannot use 'in' operator to search for '#<Object>' in 1
+a instanceof 1 => 1:3 Right-hand side of 'instanceof' is not an object
+a  >>>  S => 1:4 Cannot convert a Symbol value to a number
+S ? N.b : 1 => 1:7 Cannot read properties of null (reading 'b')
+!S; +S => 1:5 Cannot convert a Symbol value to a number
+`${S}` => 1:1 Cannot convert a Symbol value to a string
+`a${1}b${S}` => 1:10 Cannot convert a Symbol value to a string
+`a${1}b${S}c${2}` => 1:10 Cannot convert a Symbol value to a string
+a = `${S}` => 1:1 Cannot convert a Symbol value to a string
+f(`${S}`) => 1:6 Cannot convert a Symbol value to a string
+S + "" => 1:3 Cannot convert a Symbol value to a string
+[] + S => 1:4 Cannot convert a Symbol value to a string
+const [x] = 5 => 1:13 5 is not iterable
+const [x] =   5 => 1:15 5 is not iterable
+let [x] = N => 1:11 N is not iterable
+var [x, y] = N, z = 1 => 1:14 N is not iterable
+[a] = 5 => 1:5 number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+[a]   =   5 => 1:7 number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+[a.b] = N => 1:7 object null is not iterable (cannot read property Symbol(Symbol.iterator))
+({x: a} = N) => 1:6 Cannot destructure property 'x' of 'N' as it is null.
+({x: a.b} = N) => 1:6 Cannot read properties of null (reading 'x')
+({x} = N) => 1:3 Cannot destructure property 'x' of 'N' as it is null.
+({x = 1} = N) => 1:3 Cannot read properties of null (reading 'x')
+({} = N) => 1:2 Cannot destructure 'N' as it is null.
+({...a} = N) => 1:6 Cannot destructure 'N' as it is null.
+const {x} = N => 1:8 Cannot destructure property 'x' of 'N' as it is null.
+const {x: y} = N => 1:11 Cannot destructure property 'x' of 'N' as it is null.
+const {x: {y}} = {} => 1:12 Cannot read properties of undefined (reading 'y')
+const {x: {y}} = N => 1:11 Cannot destructure property 'x' of 'N' as it is null.
+const {[a]: y} = N => 1:7 Cannot destructure 'N' as it is null.
+const {x = 1} = N => 1:8 Cannot read properties of null (reading 'x')
+const {} = N => 1:7 Cannot destructure 'N' as it is null.
+const {...r} = N => 1:11 Cannot destructure 'N' as it is null.
+const { x } =   O.a => 1:9 Cannot destructure property 'x' of 'O.a' as it is null.
+const { x } = O.a.b => 1:19 Cannot read properties of null (reading 'b')
+((({x}) => 1)(N)) => 1:5 Cannot destructure property 'x' of 'object null' as it is null.
+(({x: y}) => 1)() => 1:7 Cannot destructure property 'x' of 'undefined' as it is undefined.
+(([x]) => 1)() => 1:2 undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+((  {x}) => 1)() => 1:6 Cannot destructure property 'x' of 'undefined' as it is undefined.
+((q, [x]) => 1)(1, 2) => 1:2 number 2 is not iterable (cannot read property Symbol(Symbol.iterator))
+for ([a] of [N]) ; => 1:6 object null is not iterable (cannot read property Symbol(Symbol.iterator))
+for (const x in N.b) ; => 1:19 Cannot read properties of null (reading 'b')
+for (const x of N) ; => 1:17 N is not iterable
+f(...N) => 1:1 N is not iterable (cannot read property null)
+f(...   N) => 1:1 N is not iterable (cannot read property null)
+f(1, ...5) => 1:1 Spread syntax requires ...iterable[Symbol.iterator] to be a function
+new f(...5) => 1:1 Spread syntax requires ...iterable[Symbol.iterator] to be a function
+[...5] => 1:5 5 is not iterable
+[1, ...  5] => 1:10 5 is not iterable
+[...a, ...5] => 1:5 a is not iterable
+a.b(...5) => 1:3 Spread syntax requires ...iterable[Symbol.iterator] to be a function
+Math.max(...5) => 1:6 Spread syntax requires ...iterable[Symbol.iterator] to be a function
+new zs.x => 1:1 zs.x is not a constructor
+new zs.x(1) => 1:1 zs.x is not a constructor
+new   a => 1:1 a is not a constructor
+new  (a)() => 1:1 a is not a constructor
+new a.b.c => 1:9 Cannot read properties of undefined (reading 'c')
+new (zs()) => 1:1 zs(...) is not a constructor
+class B extends   a {} => 1:19 Class extends value #<Object> is not a constructor or null
+class B extends a.b.c {} => 1:21 Cannot read properties of undefined (reading 'c')
+class B extends zs {} new B => 1:17 Class extends value () => ({}) is not a constructor or null
+class B { [N.b]() {} } => 1:14 Cannot read properties of null (reading 'b')
+class B { static x = N.b } => 1:24 Cannot read properties of null (reading 'b')
+class B { x = N.b } new B => 1:17 Cannot read properties of null (reading 'b')
+class B extends Object { constructor() { this.x; } } new B => 1:42 Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+class B extends Object { constructor() { super(); super(); } } new B => 1:51 Super constructor may only be called once
+class B {} B() => 1:12 Class constructor B cannot be invoked without 'new'
+class B {}   B() => 1:14 Class constructor B cannot be invoked without 'new'
+x1; let x1 = 1 => 1:1 Cannot access 'x1' before initialization
+zs(x1); let x1 = 1 => 1:4 Cannot access 'x1' before initialization
+x1 = 2; let x1 = 1 => 1:4 Cannot access 'x1' before initialization
+const c1 = 1; c1 = 2 => 1:18 Assignment to constant variable.
+const c1 = 1; c1 += 2 => 1:18 Assignment to constant variable.
+const c1 = 1; c1++ => 1:17 Assignment to constant variable.
+const c1 = 1; [c1] = [1] => 1:16 Assignment to constant variable.
+miss => 1:1 miss is not defined
+zs(miss) => 1:4 miss is not defined
+miss + 1 => 1:1 miss is not defined
+a + miss => 1:5 miss is not defined
+a[miss] => 1:3 miss is not defined
+[miss] => 1:2 miss is not defined
+({b: miss}) => 1:6 miss is not defined
+zs(1, miss) => 1:7 miss is not defined
+miss = miss2 => 1:1 miss2 is not defined
+a = miss => 1:1 miss is not defined
+typeof a.b.c => 1:12 Cannot read properties of undefined (reading 'c')
+delete N.b => 1:1 Cannot convert undefined or null to object
+delete N[0] => 1:1 Cannot convert undefined or null to object
+"use strict"; delete Object.freeze({x: 1}).x => 1:29 Cannot delete property 'x' of #<Object>
+"use strict"; Object.freeze({x: 1}).x = 2 => 1:39 Cannot assign to read only property 'x' of object '#<Object>'
+"use strict"; miss = 1 => 1:20 miss is not defined
+"use strict"; undefined = 1 => 1:25 Cannot assign to read only property 'undefined' of object '#<Object>'
+"use strict"; (1).x = 1 => 1:21 Cannot create property 'x' on number '1'
+"use strict"; "abc".length = 1 => 1:28 Cannot assign to read only property 'length' of string 'abc'
+"use strict"; "abc"[0] = 1 => 1:24 Cannot assign to read only property '0' of string 'abc'
+with (N) ; => 1:1 Cannot convert undefined or null to object
+switch (N.b) {} => 1:11 Cannot read properties of null (reading 'b')
+switch (1) { case N.b: } => 1:21 Cannot read properties of null (reading 'b')
+while (N.b) ; => 1:10 Cannot read properties of null (reading 'b')
+do {} while (N.b) => 1:16 Cannot read properties of null (reading 'b')
+for (N.b;;) ; => 1:8 Cannot read properties of null (reading 'b')
+for (;;N.b) ; => 1:10 Cannot read properties of null (reading 'b')
+for (let i = N.b;;) ; => 1:16 Cannot read properties of null (reading 'b')
+if (N.b) ; => 1:7 Cannot read properties of null (reading 'b')
+throw   a.b.c => 1:13 Cannot read properties of undefined (reading 'c')
+throw   new Error("x") => 1:9 x
+return a.b.c => 1:12 Cannot read properties of undefined (reading 'c')
+a.b.c; => 1:5 Cannot read properties of undefined (reading 'c')
+N.b, N.c => 1:3 Cannot read properties of null (reading 'b')
+(a, N.b) => 1:7 Cannot read properties of null (reading 'b')
+a && N.b => 1:8 Cannot read properties of null (reading 'b')
+a ? N.b : 1 => 1:7 Cannot read properties of null (reading 'b')
+!N.b => 1:4 Cannot read properties of null (reading 'b')
+void N.b => 1:8 Cannot read properties of null (reading 'b')
+eval("N.b") => -1:3 Cannot read properties of null (reading 'b')
+(0, eval)("O.a.b") => -1:5 Cannot read properties of null (reading 'b')
+new Function("N", "N.b")(N) => 1:3 Cannot read properties of null (reading 'b')
+[1, 2].map((x) => x.y.z) => 1:23 Cannot read properties of undefined (reading 'z')
+new Proxy({}, N) => 1:1 Cannot create proxy with a non-object as target or handler
+a.b.c; throw 1 => 1:5 Cannot read properties of undefined (reading 'c')
+O.delete() => 1:9 O.delete is not a function
+O.default(1) => 1:10 O.default is not a function
+O.get(1) => 1:3 O.get is not a function
+O.of() => 1:3 O.of is not a function
+O.return() => 1:9 O.return is not a function
+O.let() => 1:3 O.let is not a function
+O.static() => 1:3 O.static is not a function
+O.yield() => 1:3 O.yield is not a function
+O.await() => 1:3 O.await is not a function
+O.async() => 1:3 O.async is not a function
+O.class() => 1:8 O.class is not a function
+O.this() => 1:7 O.this is not a function
+O.null() => 1:7 O.null is not a function
+O.enum() => 1:7 O.enum is not a function
+O.if() => 1:5 O.if is not a function
+O.typeof() => 1:9 O.typeof is not a function
+O.true() => 1:7 O.true is not a function
+O.super() => 1:3 O.super is not a function
+O.implements() => 1:3 O.implements is not a function
+O.as() => 1:3 O.as is not a function
+O.from() => 1:3 O.from is not a function
+O.using() => 1:3 O.using is not a function
+O.accessor() => 1:3 O.accessor is not a function
+O.arguments() => 1:3 O.arguments is not a function
+O.eval() => 1:3 O.eval is not a function
+O.target() => 1:3 O.target is not a function
+O.new() => 1:6 O.new is not a function
+O.import() => 1:9 O.import is not a function
+O.constructor.x() => 1:15 O.constructor.x is not a function
+O.\u0061bc() => 1:3 O.abc is not a function
+zs().b() => 1:6 zs(...).b is not a function
+zs().b.c() => 1:7 Cannot read properties of undefined (reading 'c')
+zs().b.c.d() => 1:7 Cannot read properties of undefined (reading 'c')
+zs()?.b() => 1:7 zs(...)?.b is not a function
+zs()?.b.c() => 1:8 Cannot read properties of undefined (reading 'c')
+O?.b() => 1:4 O?.b is not a function
+O?.b.c() => 1:5 Cannot read properties of undefined (reading 'c')
+O?.a.b() => 1:5 Cannot read properties of null (reading 'b')
+O.a.b() => 1:5 Cannot read properties of null (reading 'b')
+O.q.b() => 1:5 Cannot read properties of undefined (reading 'b')
+O["a"].b() => 1:8 Cannot read properties of null (reading 'b')
+zs()["a"].b() => 1:10 Cannot read properties of undefined (reading 'b')
+zs()["a"]() => 1:10 zs(...).a is not a function
+zs()  .q  (1) => 1:8 zs(...).q is not a function
+O?.[1].b => 1:7 Cannot read properties of undefined (reading 'b')
+O?.[1]() => 1:7 O?.[1] is not a function
+O.q[1] => 1:4 Cannot read properties of undefined (reading '1')
+O.q  [1] => 1:6 Cannot read properties of undefined (reading '1')
+(O?.q)[1] => 1:7 Cannot read properties of undefined (reading '1')
+zs()?.[1][2] => 1:10 Cannot read properties of undefined (reading '2')
+O.n?.[1][2] => 1:9 Cannot read properties of undefined (reading '2')
+O?.n() => 1:4 O?.n is not a function
+O?.n?.() => 1:7 O?.n is not a function
+zs()`a`.b.c => 1:5 zs(...) is not a function
+zs()``.q.r => 1:5 zs(...) is not a function
+O.n`a` => 1:4 O.n is not a function
+O.n  `a` => 1:6 O.n is not a function
+zs()  () => 1:7 zs(...) is not a function
+(zs)()() => 1:7 zs(...) is not a function
+(zq)() => 1:1 zq is not defined
+(O.n)() => 1:6 O.n is not a function
+return (zq)() => 1:1 zq is not defined
+return (O.n)() => 1:13 O.n is not a function
+if (zq(1)) {} => 1:1 zq is not defined
+if (O.n(1)) {} => 1:7 O.n is not a function
+return zq(a) => 1:1 zq is not defined
+return N.b(a) => 1:10 Cannot read properties of null (reading 'b')
+return zs().b(a) => 1:13 zs(...).b is not a function
+return zs().q.b(a) => 1:14 Cannot read properties of undefined (reading 'b')
+throw zq(a) => 1:1 zq is not defined
+throw zs(1).b(a) => 1:13 zs(...).b is not a function
+a = zq(a) => 1:1 zq is not defined
+const q = zq(a) => 1:11 zq is not defined
+const q =   zq(a), t = 3 => 1:13 zq is not defined
+const q = 1, t = zq(a) => 1:18 zq is not defined
+const q = 1, t = N.b => 1:20 Cannot read properties of null (reading 'b')
+let q = zs().b(1) => 1:14 zs(...).b is not a function
+var q = N.b(1) => 1:11 Cannot read properties of null (reading 'b')
+for (let i = zq(); ; ) ; => 1:14 zq is not defined
+for (let i = 1; zq(); ) ; => 1:17 zq is not defined
+for (let i = 1; i < zq; ) ; => 1:21 zq is not defined
+for (let i = 1; i < 2; i += zq) ; => 1:29 zq is not defined
+for (let i = 1; i < 2; zq()) ; => 1:24 zq is not defined
+for (let i = 1; i < 2; zq) ; => 1:24 zq is not defined
+for (a = zq; i < 2; i = zq) ; => 1:6 zq is not defined
+for (zq; i < 2; i = zq) ; => 1:6 zq is not defined
+for (let i = S; i < 2; i++) ; => 1:19 Cannot convert a Symbol value to a number
+for (let i = 1; i < S; i++) ; => 1:19 Cannot convert a Symbol value to a number
+for (let i = 1; i in S; i++) ; => 1:19 Cannot use 'in' operator to search for '1' in Symbol(s)
+for (let i = 1; S; i = S + 1) ; => 1:26 Cannot convert a Symbol value to a number
+while (zq) ; => 1:8 zq is not defined
+while (1 < zq) ; => 1:12 zq is not defined
+while (S < 1) ; => 1:10 Cannot convert a Symbol value to a number
+do { } while (zq) => 1:15 zq is not defined
+do { } while (S + 1) => 1:17 Cannot convert a Symbol value to a number
+do { } while (zq()) => 1:15 zq is not defined
+switch (zq) {} => 1:1 zq is not defined
+switch (1) { case zq: } => 1:19 zq is not defined
+switch (1) { case S + 1: } => 1:21 Cannot convert a Symbol value to a number
+switch (S + 1) { } => 1:11 Cannot convert a Symbol value to a number
+for (const x of zq) ; => 1:17 zq is not defined
+for (const x of zq()) ; => 1:17 zq is not defined
+for (const x in zq) ; => 1:17 zq is not defined
+with (zq) {} => 1:1 zq is not defined
+with (N) {} => 1:1 Cannot convert undefined or null to object
+with (zs()) { zq } => 1:15 zq is not defined
+with (zs()) { zq() } => 1:15 zq is not defined
+with (zs()) { return zq(1) } => 1:15 zq is not defined
+with (zs()) { return zq + 1 } => 1:15 zq is not defined
+with (zs()) { return a + zq } => 1:26 zq is not defined
+return x1; let x1 => 1:1 Cannot access 'x1' before initialization
+x1; let x1 => 1:1 Cannot access 'x1' before initialization
+x1(); let x1 => 1:1 Cannot access 'x1' before initialization
+return x1(); let x1 => 1:1 Cannot access 'x1' before initialization
+return 1 + x1; let x1 => 1:12 Cannot access 'x1' before initialization
+a + x1; let x1 => 1:5 Cannot access 'x1' before initialization
+x1 + 1; let x1 => 1:1 Cannot access 'x1' before initialization
+x1.b; let x1 => 1:1 Cannot access 'x1' before initialization
+x1[0]; let x1 => 1:1 Cannot access 'x1' before initialization
+return -x1; let x1 => 1:1 Cannot access 'x1' before initialization
+typeof x1; let x1 => 1:1 Cannot access 'x1' before initialization
+return typeof x1; let x1 => 1:1 Cannot access 'x1' before initialization
+f(x1); let x1 => 1:3 Cannot access 'x1' before initialization
+x1 = 2; let x1 => 1:4 Cannot access 'x1' before initialization
+x1  =  2; let x1 => 1:5 Cannot access 'x1' before initialization
+x1 += 2; let x1 => 1:1 Cannot access 'x1' before initialization
+x1++; let x1 => 1:1 Cannot access 'x1' before initialization
+++x1; let x1 => 1:1 Cannot access 'x1' before initialization
+(() => x1)(); let x1 => 1:8 Cannot access 'x1' before initialization
+(() => { return x1 })(); let x1 => 1:10 Cannot access 'x1' before initialization
+(() => { x1 = 1 })(); let x1 => 1:13 Cannot access 'x1' before initialization
+const c1 = 1; c1  =  a => 1:19 Assignment to constant variable.
+const c1 = 1; c1  ++ => 1:19 Assignment to constant variable.
+const c1 = 1; ++c1 => 1:17 Assignment to constant variable.
+const c1 = 1; (() => { c1 = 2 })() => 1:27 Assignment to constant variable.
+const c1 = 1; [c1] = [2] => 1:16 Assignment to constant variable.
+const c1 = 1; ({x: c1} = {}) => 1:20 Assignment to constant variable.
+const c1 = 1; ({c1} = {}) => 1:17 Assignment to constant variable.
+const c1 = 1; for (c1 of [1]) ; => 1:20 Assignment to constant variable.
+class A extends x {} => 1:17 x is not defined
+class A extends   a {} => 1:19 Class extends value #<Object> is not a constructor or null
+class A extends zs() {} => 1:17 Class extends value #<Object> is not a constructor or null
+class A { [zq]() {} } => 1:12 zq is not defined
+class A { [S + 1]() {} } => 1:14 Cannot convert a Symbol value to a number
+class A { static x = zq } => 1:22 zq is not defined
+class A { static x = N.b } => 1:24 Cannot read properties of null (reading 'b')
+class A { static x = S + 1 } => 1:24 Cannot convert a Symbol value to a number
+class A { x = N.b } new A => 1:17 Cannot read properties of null (reading 'b')
+class A { static { zq } } => 1:20 zq is not defined
+class A { static { N.b() } } => 1:22 Cannot read properties of null (reading 'b')
+({ [zq]: 1 }) => 1:5 zq is not defined
+({ x: zq }) => 1:7 zq is not defined
+({ x: N.b }) => 1:9 Cannot read properties of null (reading 'b')
+({ x: 1, ...zq }) => 1:13 zq is not defined
+({ x: 1, ...N.b }) => 1:15 Cannot read properties of null (reading 'b')
+({ get x() { return zq } }).x => 1:14 zq is not defined
+({ get x() { return N.b } }).x => 1:23 Cannot read properties of null (reading 'b')
+[zq] => 1:2 zq is not defined
+[1, zq] => 1:5 zq is not defined
+[N.b] => 1:4 Cannot read properties of null (reading 'b')
+[1, N.b] => 1:7 Cannot read properties of null (reading 'b')
+`${zq}` => 1:1 zq is not defined
+`a${zq}` => 1:5 zq is not defined
+`a${N.b}` => 1:7 Cannot read properties of null (reading 'b')
+`a${a}${N.b}` => 1:11 Cannot read properties of null (reading 'b')
+delete zq.b => 1:1 zq is not defined
+delete zs().b.c => 1:12 Cannot convert undefined or null to object
+void zq => 1:1 zq is not defined
+!zq => 1:1 zq is not defined
+-N.b => 1:4 Cannot read properties of null (reading 'b')
+- S => 1:1 Cannot convert a Symbol value to a number
++ S => 1:1 Cannot convert a Symbol value to a number
+~ S => 1:1 Cannot convert a Symbol value to a number
+return -S => 1:8 Cannot convert a Symbol value to a number
+return   - S => 1:10 Cannot convert a Symbol value to a number
+return S + 1 => 1:10 Cannot convert a Symbol value to a number
+return S   + 1 => 1:12 Cannot convert a Symbol value to a number
+return a + S => 1:10 Cannot convert a Symbol value to a string
+a = S + 1 => 1:7 Cannot convert a Symbol value to a number
+S ** 2 => 1:3 Cannot convert a Symbol value to a number
+2 ** S => 1:3 Cannot convert a Symbol value to a number
+S * 2 => 1:3 Cannot convert a Symbol value to a number
+S - 1 => 1:3 Cannot convert a Symbol value to a number
+S | 1 => 1:3 Cannot convert a Symbol value to a number
+S << 1 => 1:3 Cannot convert a Symbol value to a number
+S < 1 => 1:3 Cannot convert a Symbol value to a number
+S <= 1 => 1:3 Cannot convert a Symbol value to a number
+1n + 1 => 1:4 Cannot mix BigInt and other types, use explicit conversions
+1n * 1 => 1:4 Cannot mix BigInt and other types, use explicit conversions
+return 1n + 1 => 1:11 Cannot mix BigInt and other types, use explicit conversions
+if (S < 1) {} => 1:7 Cannot convert a Symbol value to a number
+if (S + 1) {} => 1:7 Cannot convert a Symbol value to a number
+if (1 in N) {} => 1:7 Cannot use 'in' operator to search for '1' in null
+1 in N => 1:3 Cannot use 'in' operator to search for '1' in null
+1 in  5 => 1:3 Cannot use 'in' operator to search for '1' in 5
+return 1 in  5 => 1:10 Cannot use 'in' operator to search for '1' in 5
+a instanceof   5 => 1:3 Right-hand side of 'instanceof' is not an object
+if (a instanceof 5) {} => 1:7 Right-hand side of 'instanceof' is not an object
+a instanceof f.x => 1:3 Right-hand side of 'instanceof' is not an object
+a++; zq => 1:6 zq is not defined
+S-- => 1:1 Cannot convert a Symbol value to a number
+O.S = S; O.S++ => 1:10 Cannot convert a Symbol value to a number
+O.S = S; ++O.S => 1:10 Cannot convert a Symbol value to a number
+O.S = S; O.S += 1 => 1:10 Cannot convert a Symbol value to a number
+O.S = S; O["S"]++ => 1:10 Cannot convert a Symbol value to a number
+a = S; a++ => 1:8 Cannot convert a Symbol value to a number
+a = S; ++a => 1:8 Cannot convert a Symbol value to a number
+a = S; a += 1 => 1:8 Cannot convert a Symbol value to a number
+a = S; a -= 1 => 1:8 Cannot convert a Symbol value to a number
+a = S; a  =  a + 1 => 1:16 Cannot convert a Symbol value to a number
+a = S; return a++ => 1:8 Cannot convert a Symbol value to a number
+a = S; return ++a => 1:8 Cannot convert a Symbol value to a number
+O.a.b++ => 1:3 Cannot read properties of null (reading 'b')
+O.a.b += 1 => 1:3 Cannot read properties of null (reading 'b')
+O.a[0]++ => 1:3 Cannot read properties of null (reading '0')
+++O.a.b => 1:5 Cannot read properties of null (reading 'b')
+++  O.a[0] => 1:7 Cannot read properties of null (reading '0')
+O.a.b ||= 1 => 1:3 Cannot read properties of null (reading 'b')
+O.a.b = zq => 1:9 zq is not defined
+N.b = zq => 1:7 zq is not defined
+a.b = zq => 1:7 zq is not defined
+a[0] = zq => 1:8 zq is not defined
+N.b = N.c => 1:9 Cannot read properties of null (reading 'c')
+a.b.c = zq => 1:9 zq is not defined
+zs().x = zq => 1:10 zq is not defined
+zs().x.y = 1 => 1:10 Cannot set properties of undefined (setting 'y')
+zs().x[0] = 1 => 1:11 Cannot set properties of undefined (setting '0')
+zs().x[0].y = 1 => 1:7 Cannot read properties of undefined (reading '0')
+return zs().x.y = 1 => 1:17 Cannot set properties of undefined (setting 'y')
+new zq => 1:1 zq is not defined
+new zq() => 1:1 zq is not defined
+return new zq => 1:1 zq is not defined
+return new zq(a) => 1:1 zq is not defined
+new a => 1:1 a is not a constructor
+new (a) => 1:1 a is not a constructor
+new a.b => 1:1 a.b is not a constructor
+new N.b => 1:7 Cannot read properties of null (reading 'b')
+return new N.b => 1:14 Cannot read properties of null (reading 'b')
+new (zs().b) => 1:1 zs(...).b is not a constructor
+new (zs())() => 1:1 zs(...) is not a constructor
+return new a => 1:8 a is not a constructor
+throw new zq(1) => 1:1 zq is not defined
+throw new a(1) => 1:7 a is not a constructor
+throw a.b.c => 1:11 Cannot read properties of undefined (reading 'c')
+throw N.b => 1:9 Cannot read properties of null (reading 'b')
+return N.b => 1:10 Cannot read properties of null (reading 'b')
+return zq.b => 1:1 zq is not defined
+return zq[0] => 1:1 zq is not defined
+return N[0] => 1:9 Cannot read properties of null (reading '0')
+return   N  [  0  ] => 1:13 Cannot read properties of null (reading '0')
+a?.b.c.d => 1:5 Cannot read properties of undefined (reading 'c')
+return zq?.b => 1:1 zq is not defined
+return [zq] => 1:9 zq is not defined
+return {x: zq} => 1:12 zq is not defined
+return [...N] => 1:12 N is not iterable
+return f(...N) => 1:8 N is not iterable (cannot read property null)
+return new f(...N) => 1:8 N is not iterable (cannot read property null)
+return zq ? 1 : 2 => 1:1 zq is not defined
+return zq && 1 => 1:1 zq is not defined
+return zq || N.b => 1:1 zq is not defined
+return 0 || N.b => 1:15 Cannot read properties of null (reading 'b')
+return a ? zq : 1 => 1:12 zq is not defined
+return a ? N.b : 1 => 1:14 Cannot read properties of null (reading 'b')
+zq, 1 => 1:1 zq is not defined
+1, zq => 1:4 zq is not defined
+return 1, zq => 1:11 zq is not defined
+return (1, zq) => 1:12 zq is not defined
+return (zq) => 1:1 zq is not defined
+(zq) => 1:1 zq is not defined
+((zq)) => 1:1 zq is not defined
+(a, zq) => 1:5 zq is not defined
+try { zq } catch (e) { N.b } => 1:26 Cannot read properties of null (reading 'b')
+try { zq } catch (e) { zq } => 1:24 zq is not defined
+try { zq } finally { N.b } => 1:24 Cannot read properties of null (reading 'b')
+try { zq } catch ({x}) { x.y } => 1:28 Cannot read properties of undefined (reading 'y')
+try { throw 1 } catch ({x: {y}}) { } => 1:29 Cannot read properties of undefined (reading 'y')
+label: zq => 1:8 zq is not defined
+label: { N.b } => 1:12 Cannot read properties of null (reading 'b')
+if (1) zq => 1:8 zq is not defined
+if (1) N.b => 1:10 Cannot read properties of null (reading 'b')
+if (0) ; else zq => 1:15 zq is not defined
+if (1) return zq => 1:8 zq is not defined
+{ zq } => 1:3 zq is not defined
+{ N.b } => 1:5 Cannot read properties of null (reading 'b')
+import("x").then.b.c => 1:20 Cannot read properties of undefined (reading 'c')
+async () => 1; zq => 1:16 zq is not defined
+(async () => { await zq })(); zq => 1:31 zq is not defined
+eval("zq") => -1:1 zq is not defined
+eval("  N.b") => -1:5 Cannot read properties of null (reading 'b')
+function g() { return zq } g() => 1:16 zq is not defined
+function g() { N.b } g() => 1:18 Cannot read properties of null (reading 'b')
+(() => zq)() => 1:8 zq is not defined
+(() => N.b)() => 1:10 Cannot read properties of null (reading 'b')
+(() => a.b.c)() => 1:12 Cannot read properties of undefined (reading 'c')
+(x => x.y.z)({}) => 1:11 Cannot read properties of undefined (reading 'z')
+((x = zq) => x)() => 1:7 zq is not defined
+((x = N.b) => x)() => 1:9 Cannot read properties of null (reading 'b')
+(({x}) => x)() => 1:4 Cannot destructure property 'x' of 'undefined' as it is undefined.
+(({x}) => x)(null) => 1:4 Cannot destructure property 'x' of 'object null' as it is null.
+(([x]) => x)() => 1:2 undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+(({x: {y}}) => x)({}) => 1:8 Cannot read properties of undefined (reading 'y')
+(({[zq]: x}) => x)({}) => 1:5 zq is not defined
+function g({x}) {} g() => 1:13 Cannot destructure property 'x' of 'undefined' as it is undefined.
+function g([x]) {} g() => 1:11 undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+function g([x]) {} g({}) => 1:11 object is not iterable (cannot read property Symbol(Symbol.iterator))
+function g({x}) {} return g() => 1:13 Cannot destructure property 'x' of 'undefined' as it is undefined.
+function g() { g() } g() => 1:16 Maximum call stack size exceeded
+Reflect.construct(1) => 1:9 1 is not a constructor
+Reflect.construct(a) => 1:9 #<Object> is not a constructor
+new Array(-1) => 1:1 Invalid array length
+return new Array(-1) => 1:8 Invalid array length
+throw new Error("x") => 1:7 x
+throw Error("x") => 1:7 x
+return Error.x.y => 1:16 Cannot read properties of undefined (reading 'y')
+const q = new Error("x"); throw q => 1:11 x
+const q = Error("x"); throw q => 1:11 x
+a = new Error("x"); throw a => 1:5 x
+[1].map(zq) => 1:9 zq is not defined
+[1].map(x => zq) => 1:14 zq is not defined
+[1].map(x => N.b) => 1:16 Cannot read properties of null (reading 'b')
+[1].map(x => x.b.c) => 1:18 Cannot read properties of undefined (reading 'c')
+[1].map(function (x) { N.b }) => 1:26 Cannot read properties of null (reading 'b')
+O.n.x.y.z => 1:7 Cannot read properties of undefined (reading 'y')
+O.n  .x  .y  .z => 1:11 Cannot read properties of undefined (reading 'y')

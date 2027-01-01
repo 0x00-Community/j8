@@ -6,7 +6,7 @@ use j8framework::Error;
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
     ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectMethodKind, ObjectMethodProperty, ObjectPropertyKind,
-    StaticMemberExpression, TemplateElement, UnaryOperator, UpdateExpression, UpdateOperator,
+    SimpleAssignmentTarget, StaticMemberExpression, TemplateElement, UnaryOperator, UpdateExpression, UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -15,6 +15,7 @@ use crate::compiler::class_info::Private;
 use crate::compiler::emit::{Label, Reg};
 use crate::compiler::flavor::{Body, Flavor, Kind};
 use crate::compiler::scope::{Decls, Hidden, NEW_TARGET, THIS};
+use crate::compiler::wording::{key_position, name_position};
 
 const DYNAMIC_IMPORT_ARGS: u16 = 3;
 const IMPORT_PHASE_EVALUATION: i32 = 2;
@@ -204,6 +205,7 @@ impl<'a> Compiler<'a, '_> {
     /// A register holding the value of `e`: the variable's own register, or a new temporary.
     pub(super) fn value(&mut self, e: &'a Expression<'a>) -> Result<Reg, Error> {
         if let Some(r) = self.in_register(e) {
+            self.e().operand();
             return Ok(r);
         }
         let t = self.temp();
@@ -216,6 +218,7 @@ impl<'a> Compiler<'a, '_> {
         if Self::cannot_assign(later)
             && let Some(r) = self.in_register(e)
         {
+            self.e().operand();
             return Ok(r);
         }
         let t = self.temp();
@@ -269,7 +272,7 @@ impl<'a> Compiler<'a, '_> {
                     Some(i) => (Self::with_imm(branch), i.cast_unsigned()),
                     None => (branch, self.value(&b.right)?.0),
                 };
-                self.at(b.span.start);
+                self.at_operator(b.left.span().end);
                 match (when, Self::negated(op)) {
                     (true, _) => self.e().branch(op, a.0, rhs, label),
                     (false, Some(neg)) => self.e().branch(neg, a.0, rhs, label),
@@ -317,16 +320,26 @@ impl<'a> Compiler<'a, '_> {
             Expression::NullLiteral(_) => self.null(d),
             Expression::TemplateLiteral(t) => {
                 let first = t.quasis.first().expect("a template has a first quasi");
-                let k = self.quasi(first)?;
-                self.load_const(d, k);
                 let s = self.temp();
+                let mut empty = first.value.raw.is_empty() && !t.expressions.is_empty();
+                if !empty {
+                    let k = self.quasi(first)?;
+                    self.load_const(d, k);
+                }
                 for (e, q) in t.expressions.iter().zip(t.quasis.iter().skip(1)) {
                     self.expr(e, s)?;
-                    self.op(Op::ToString, s, s, Reg(0));
-                    self.op(Op::Add, d, d, s);
-                    let k = self.quasi(q)?;
-                    self.load_const(s, k);
-                    self.op(Op::Add, d, d, s);
+                    if empty {
+                        self.op(Op::ToString, d, s, Reg(0));
+                        empty = false;
+                    } else {
+                        self.op(Op::ToString, s, s, Reg(0));
+                        self.op(Op::Add, d, d, s);
+                    }
+                    if !q.value.raw.is_empty() {
+                        let k = self.quasi(q)?;
+                        self.load_const(s, k);
+                        self.op(Op::Add, d, d, s);
+                    }
                 }
             }
             Expression::Identifier(id) => self.load_at(id.name.as_str(), id.span.start, d),
@@ -350,7 +363,7 @@ impl<'a> Compiler<'a, '_> {
                     // `typeof (x)` reads the same reference as `typeof x`, so an unresolvable name gives "undefined"
                     let v = match u.argument.without_parentheses() {
                         Expression::Identifier(id) => {
-                            self.load_typeof(id.name.as_str(), d);
+                            self.load_typeof(id.name.as_str(), id.span.start, d);
                             d
                         }
                         a => self.value(a)?,
@@ -363,14 +376,17 @@ impl<'a> Compiler<'a, '_> {
                 }
                 UnaryOperator::UnaryNegation => {
                     let v = self.value(&u.argument)?;
+                    self.at(u.span.start);
                     self.op(Op::Neg, d, v, Reg(0));
                 }
                 UnaryOperator::UnaryPlus => {
                     let v = self.value(&u.argument)?;
+                    self.at(u.span.start);
                     self.op(Op::ToNumber, d, v, Reg(0));
                 }
                 UnaryOperator::BitwiseNot => {
                     let v = self.value(&u.argument)?;
+                    self.at(u.span.start);
                     self.op(Op::Not, d, v, Reg(0));
                 }
                 UnaryOperator::LogicalNot => {
@@ -408,6 +424,7 @@ impl<'a> Compiler<'a, '_> {
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 let receiver = self.temp();
                 self.load(THIS, receiver);
+                self.at(m.property.span.start);
                 self.super_named_get(receiver, m.property.name.as_str(), d);
             }
             Expression::ComputedMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
@@ -415,12 +432,14 @@ impl<'a> Compiler<'a, '_> {
                 self.load(THIS, receiver);
                 let key = self.temp();
                 self.expr(&m.expression, key)?;
+                self.at_operator(m.object.span().end);
                 self.super_keyed_get(receiver, key, d);
             }
             Expression::PrivateFieldExpression(p) => {
                 let obj = self.temp();
                 self.expr(&p.object, obj)?;
                 self.optional(p.optional, p.span, obj)?;
+                self.at(name_position(self.src.text, &p.object, p.optional, p.field.span.start));
                 self.private_get(obj, Hidden::private(self.alloc, &p.field), d);
             }
             Expression::PrivateInExpression(p) => {
@@ -434,6 +453,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                 }
                 let obj = self.value(&p.right)?;
+                self.at_operator(p.left.span.end);
                 self.op(Op::In, d, key, obj);
             }
             Expression::StaticMemberExpression(m) => self.static_member(m, d)?,
@@ -447,6 +467,7 @@ impl<'a> Compiler<'a, '_> {
                     ChainElement::PrivateFieldExpression(p) => {
                         self.expr(&p.object, d)?;
                         self.optional(p.optional, p.span, d)?;
+                        self.at(name_position(self.src.text, &p.object, p.optional, p.field.span.start));
                         self.private_get(d, Hidden::private(self.alloc, &p.field), d);
                     }
                     ChainElement::TSNonNullExpression(e) => return Err(self.unsupported(e.span, "optional chain element")),
@@ -545,12 +566,12 @@ impl<'a> Compiler<'a, '_> {
         let op = Self::binary_op(b.operator).expect("every binary operator");
         let a = self.value_before(&b.left, &b.right)?;
         if let (Binary::Imm(_, imm), Some(i)) = (op, Self::small_int(&b.right)) {
-            self.at(b.span.start);
+            self.at_operator(b.left.span().end);
             self.op_n(imm, d, a, i.cast_unsigned());
             return Ok(());
         }
         let r = self.value(&b.right)?;
-        self.at(b.span.start);
+        self.at_operator(b.left.span().end);
         self.binary_into(op, d, a, r);
         Ok(())
     }
@@ -570,15 +591,19 @@ impl<'a> Compiler<'a, '_> {
     fn assignment(&mut self, a: &'a AssignmentExpression<'a>, d: Reg) -> Result<(), Error> {
         let Some(t) = a.left.as_simple_assignment_target() else {
             self.expr(&a.right, d)?;
-            return self.assign_target(&a.left, d);
+            let at = self.operator(a.left.span().end);
+            return self.assign_target_at(&a.left, at, d);
         };
+        let at = self.operator(a.left.span().end);
         if a.operator == AssignmentOperator::Assign
             && Self::cannot_assign(&a.right)
             && let Some(m) = t.as_member_expression()
         {
             match m {
                 MemberExpression::StaticMemberExpression(m) if let Some(obj) = self.in_register(&m.object) => {
+                    self.e().operand();
                     self.expr(&a.right, d)?;
+                    self.at(at);
                     self.set_named(d, obj, m.property.name.as_str());
                     return Ok(());
                 }
@@ -587,8 +612,10 @@ impl<'a> Compiler<'a, '_> {
                         && let Some(obj) = self.in_register(&m.object) =>
                 {
                     let mark = self.mark();
+                    self.e().operand();
                     let key = self.value(&m.expression)?;
                     self.expr(&a.right, d)?;
+                    self.at(at);
                     self.set_keyed(d, obj, key);
                     self.release_to(mark);
                     return Ok(());
@@ -604,7 +631,7 @@ impl<'a> Compiler<'a, '_> {
                     Some(n) => self.expr_named(&a.right, n, d)?,
                     None => self.expr(&a.right, d)?,
                 }
-                self.target_store(&t, d);
+                self.target_store(&t, at, d);
             }
             AssignmentOperator::LogicalOr | AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalNullish => {
                 let op = match a.operator {
@@ -619,7 +646,7 @@ impl<'a> Compiler<'a, '_> {
                     Some(n) => self.expr_named(&a.right, n, d)?,
                     None => self.expr(&a.right, d)?,
                 }
-                self.target_store(&t, d);
+                self.target_store(&t, at, d);
                 self.bind(&mut end);
             }
             op => {
@@ -634,7 +661,7 @@ impl<'a> Compiler<'a, '_> {
                         self.release_to(mark);
                     }
                 }
-                self.target_store(&t, d);
+                self.target_store(&t, at, d);
             }
         }
         self.target_release(&t);
@@ -669,11 +696,13 @@ impl<'a> Compiler<'a, '_> {
                     Some(n) => self.expr_named(&a.right, n, t)?,
                     None => self.expr(&a.right, t)?,
                 }
-                self.store_dead(name, false, id.span.start, t);
+                let at = self.operator(a.left.span().end);
+                self.store_dead(name, false, id.span.start, Some(at), t);
             }
             op => match Self::compound(op).and_then(Self::binary_op) {
                 Some(Binary::Imm(_, imm)) if let Some(i) = Self::small_int(&a.right) => self.op_n(imm, r, r, i.cast_unsigned()),
                 Some(op) if Self::cannot_assign(&a.right) => {
+                    self.e().operand();
                     let v = self.value(&a.right)?;
                     self.binary_into(op, r, r, v);
                 }
@@ -707,20 +736,31 @@ impl<'a> Compiler<'a, '_> {
             }
             return Ok(());
         }
+        let at = if u.prefix { Self::last_token(&u.argument) } else { self.operator(u.argument.span().end) };
         let t = self.target(&u.argument)?;
         self.target_load(&t, d);
         if u.prefix || discard {
             self.op_n(Op::AddImm, d, d, step);
-            self.target_store(&t, d);
+            self.target_store(&t, at, d);
         } else {
             self.op(Op::ToNumeric, d, d, Reg(0));
             let v = self.temp();
             self.op_n(Op::AddImm, v, d, step);
-            self.target_store(&t, v);
+            self.target_store(&t, at, v);
             self.release(v);
         }
         self.target_release(&t);
         Ok(())
+    }
+
+    /// Where the last token of the target is.
+    fn last_token(t: &SimpleAssignmentTarget<'_>) -> u32 {
+        match t.as_member_expression() {
+            Some(MemberExpression::StaticMemberExpression(m)) => m.property.span.start,
+            Some(MemberExpression::PrivateFieldExpression(p)) => p.field.span.start,
+            Some(MemberExpression::ComputedMemberExpression(m)) => m.span.end.saturating_sub(1),
+            None => t.span().start,
+        }
     }
 
     fn static_member(&mut self, m: &'a StaticMemberExpression<'a>, d: Reg) -> Result<(), Error> {
@@ -732,7 +772,7 @@ impl<'a> Compiler<'a, '_> {
                 d
             }
         };
-        self.at(m.property.span.start);
+        self.at(name_position(self.src.text, &m.object, m.optional, m.property.span.start));
         self.get_named(d, obj, m.property.name.as_str());
         Ok(())
     }
@@ -740,7 +780,10 @@ impl<'a> Compiler<'a, '_> {
     fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>, d: Reg) -> Result<(), Error> {
         let mark = self.mark();
         let obj = match self.in_register(&m.object).filter(|_| !m.optional && Self::cannot_assign(&m.expression)) {
-            Some(obj) => obj,
+            Some(obj) => {
+                self.e().operand();
+                obj
+            }
             None => {
                 let obj = self.temp();
                 self.expr(&m.object, obj)?;
@@ -749,7 +792,7 @@ impl<'a> Compiler<'a, '_> {
             }
         };
         let key = self.value(&m.expression)?;
-        self.at(m.expression.span().start);
+        self.at(key_position(self.src.text, &m.object));
         self.op(Op::GetKeyed, d, obj, key);
         self.release_to(mark);
         Ok(())
