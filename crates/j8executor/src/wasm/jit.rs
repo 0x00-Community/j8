@@ -121,6 +121,12 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         self.budget <= 0
     }
 
+    /// Whether it is after `n` more instructions.
+    #[inline]
+    pub(super) fn is_spent_by(&self, n: usize) -> bool {
+        self.budget <= i64::try_from(n).unwrap_or(i64::MAX)
+    }
+
     /// Charges work worth `n` instructions.
     pub(super) fn work(&mut self, n: usize) {
         self.budget = self.budget.saturating_sub_unsigned(n as u64);
@@ -184,7 +190,7 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     }
 
     /// Whether the native stack is too deep to enter machine code.
-    fn deep(&self) -> bool {
+    pub(super) fn deep(&self) -> bool {
         self.limit != 0 && here() < self.limit
     }
 

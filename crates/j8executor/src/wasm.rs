@@ -8,6 +8,7 @@ mod entity;
 mod gc;
 mod jit;
 mod js;
+mod quick;
 mod simd;
 mod types;
 
@@ -1050,6 +1051,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
         let mc = self.mc;
         loop {
+            if single.is_none() {
+                self.quick(frames);
+            }
             let depth = frames.len();
             let Some(f) = frames.last_mut() else { break };
             if single.is_some_and(|s| depth == 1 && f.pc != s) {
