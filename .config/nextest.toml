@@ -1,5 +1,5 @@
 # test262, wasmspec and wasmjsapi have their own harness (no --list); run them with
-# `cargo test --release --test <name>` (ci.yml's extra suite)
+# `cargo test --release --test <name>`
 [profile.default]
 default-filter = "not (binary_id(j8::test262) | binary_id(j8::wasmspec) | binary_id(j8::wasmjsapi))"
 # a hung test fails after 5 min instead of stalling the job; the slowest debug test takes ~21s on CI
