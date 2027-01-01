@@ -545,6 +545,35 @@ fn dates_are_read_from_many_texts() {
     as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
 }
 
+/// Its functions run often enough for caches to hold what they saw first.
+#[test]
+fn iteration_and_names_that_are_missing() {
+    as_in_v8(include_str!("iteration.js"), include_str!("iteration.expected"));
+}
+
+#[test]
+fn switches_over_integers() {
+    as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
+}
+
+#[test]
+fn elements_of_typed_arrays_and_rounding() {
+    as_in_v8(include_str!("elements.js"), include_str!("elements.expected"));
+}
+
+/// An object a property was deleted from has no shape, and neither has an empty one: what a cache found for the one says nothing of the other.
+#[test]
+fn caches_tell_an_empty_object_from_one_without_a_shape() {
+    let text = "(() => { const get = (o) => o.toString, empty = {}; for (let i = 0; i < 5; i++) get(empty); \
+                const o = { a: 1, b: 2 }; delete o.a; o.toString = 1; return get(o); })()";
+    as_in_v8(text, "1\n");
+}
+
+#[test]
+fn random_programs() {
+    as_in_v8(include_str!("programs.js"), include_str!("programs.expected"));
+}
+
 /// Evaluates `J8_EVAL` and prints the completion: `J8_EVAL='1+1' cargo test --test semantics eval -- --ignored --nocapture`
 /// (with `J8_JIT=64`, through the JIT).
 #[test]
