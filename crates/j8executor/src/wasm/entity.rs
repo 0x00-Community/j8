@@ -90,9 +90,9 @@ pub struct WasmCompiled {
     imports: u32,
     /// The type of each global, imported ones first.
     globals: Arc<[j8bytecode::WasmValType]>,
-    /// For the module. Every heap it is in counts it whole.
+    /// For the module. Every heap it is in counts it whole, beside its objects as a buffer's bytes are: it is made once, and large whatever the script then keeps.
     #[expect(dead_code, reason = "gives the bytes back when it is dropped")]
-    held: Held,
+    charge: Option<ExternalCharge>,
 }
 
 impl From<WasmModule> for WasmCompiled {
@@ -110,16 +110,15 @@ impl From<Arc<WasmModule>> for WasmCompiled {
         let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
         let imported = module.imports.iter().filter_map(|i| if let j8bytecode::WasmImportKind::Global(g) = &i.kind { Some(g.content) } else { None });
         let globals = imported.chain(module.globals.iter().map(|g| g.ty.content)).collect();
-        Self { module, code, inits, entries, imports, globals, held: Held::default() }
+        Self { module, code, inits, entries, imports, globals, charge: None }
     }
 }
 
 impl WasmCompiled {
-    /// Counts the module in the heap of `mc`, for as long as this lives.
+    /// The module, which `charge` counts for as long as this lives.
     #[must_use]
-    pub fn counted(self, mc: &Mutation<'_>) -> Self {
-        let held = Held::new(mc, self.module.size());
-        Self { held, ..self }
+    pub(super) fn counted(self, charge: ExternalCharge) -> Self {
+        Self { charge: Some(charge), ..self }
     }
 
     fn memory64(&self) -> Option<bool> {

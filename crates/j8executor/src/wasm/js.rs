@@ -701,10 +701,8 @@ impl Js {
     }
 
     fn counted(a: &Scope<'_, '_>, code: WasmCompiled) -> Result<Arc<WasmCompiled>, Error> {
-        if !a.has_heap_room(code.module.size()) {
-            return Err(Self::no_room(a, "the module"));
-        }
-        Ok(Arc::new(code.counted(a.mc)))
+        let charge = a.try_charge_external(code.module.size()).ok_or_else(|| Self::no_room(a, "the module"))?;
+        Ok(Arc::new(code.counted(charge)))
     }
 
     fn canonicalize<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, module: &WasmModule) -> Result<Vec<u32>, Error> {
