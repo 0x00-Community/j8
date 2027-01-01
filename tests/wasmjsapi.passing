@@ -845,12 +845,15 @@ limits.any.js	Compile maximum table size beyond its dynamic limit
 limits.any.js	Compile memories limit
 limits.any.js	Compile memories minimum
 limits.any.js	Compile module size limit
+limits.any.js	Compile module size over limit
 limits.any.js	Compile tables limit
 limits.any.js	Compile tables minimum
 limits.any.js	Compile tables over limit
 limits.any.js	Compile types limit
 limits.any.js	Compile types minimum
 limits.any.js	Compile types over limit
+limits.any.js	Grow WebAssembly.Table object beyond the embedder-defined limit
+limits.any.js	Instantiate initial table size over limit
 limits.any.js	Validate data segments limit
 limits.any.js	Validate data segments minimum
 limits.any.js	Validate data segments over limit
@@ -886,6 +889,7 @@ limits.any.js	Validate maximum table size beyond its dynamic limit
 limits.any.js	Validate memories limit
 limits.any.js	Validate memories minimum
 limits.any.js	Validate module size limit
+limits.any.js	Validate module size over limit
 limits.any.js	Validate tables limit
 limits.any.js	Validate tables minimum
 limits.any.js	Validate tables over limit

@@ -305,8 +305,14 @@ impl ModuleBuilder<'_> {
     }
 }
 
+/// The most bytes of a module, as the JS API has it
+const MAX_MODULE: usize = 1 << 30;
+
 impl CompileWasm for WasmModule {
     fn compile_wasm(bytes: &[u8]) -> Result<Self, WasmError> {
+        if bytes.len() > MAX_MODULE {
+            return Err(WasmError { kind: WasmErrorKind::Invalid, message: "a module has at most 1 GiB".into(), offset: MAX_MODULE });
+        }
         let mut validator = Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::LEGACY_EXCEPTIONS | WasmFeatures::THREADS);
         let mut b = ModuleBuilder { bytes, module: WasmModule::default(), functions: Vec::new() };
         for payload in Parser::new(0).parse_all(bytes) {

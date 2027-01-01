@@ -287,7 +287,6 @@ const INSTANCE_EXPORTS: usize = 0;
 const PAGE_LOG2: u32 = 16;
 const MAX_PAGES32: u64 = 65_536;
 const MAX_PAGES64: u64 = (1 << 37) - 1;
-const TABLE_MAX: u64 = 10_000_000;
 const I31_MIN: f64 = -1_073_741_824.0;
 const I31_MAX: f64 = 1_073_741_823.0;
 const U32_LIMIT: f64 = 4_294_967_295.0;
@@ -1592,7 +1591,7 @@ impl Js {
         let es = a.to_string(ev)?;
         let element = Self::element(a, &String::from(&**es))?;
         let wide = Self::address_kind(a, desc)?;
-        let limits = Self::limits(a, desc, wide, TABLE_MAX)?;
+        let limits = Self::limits(a, desc, wide, u64::MAX)?;
         let init = Self::present(args, 1);
         let init = Self::default_value(a, realm, WasmValType::Ref(element), init)?;
         let ty = WasmTableType { element, limits, table64: wide };
