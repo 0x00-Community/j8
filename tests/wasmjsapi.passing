@@ -848,6 +848,7 @@ memory/grow-memory64.any.js	Zero initial growing too much (i64)
 memory/grow-memory64.any.js	Zero initial with respected maximum (i64)
 memory/grow-memory64.any.js	Zero initial with respected maximum grown twice (i64)
 memory/grow.any.js	Branding
+memory/grow.any.js	Growing shared memory does not detach old buffer
 memory/grow.any.js	Missing arguments
 memory/grow.any.js	Non-zero initial
 memory/grow.any.js	Out-of-range argument: "0x100000000"
