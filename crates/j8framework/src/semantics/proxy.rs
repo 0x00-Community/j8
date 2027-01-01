@@ -17,6 +17,8 @@ pub(super) enum Exotic<'k, 'scope> {
     Export(&'k str, Option<ResolvedBinding<'scope>>),
     /// A symbol key of a module namespace, which is a property that cannot be written
     NamespaceSymbol,
+    /// Any key of an object that has no properties and refuses changes
+    Opaque,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +91,7 @@ impl<'scope> Scope<'scope, '_> {
             (&ObjectKind::TypedArray(kind, view), Key::Str(k)) => canonical_numeric(k).map_or(Exotic::No, |i| Exotic::Element(kind, view, i)),
             (ObjectKind::ModuleNamespace(exports), Key::Str(k)) => Exotic::Export(k, exports.iter().find(|(n, _)| *n.name() == *k).map(|&(_, b)| b)),
             (ObjectKind::ModuleNamespace(_), Key::Sym(_)) => Exotic::NamespaceSymbol,
+            (ObjectKind::Opaque(_), _) => Exotic::Opaque,
             _ => Exotic::No,
         })
     }

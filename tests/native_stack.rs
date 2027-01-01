@@ -116,3 +116,31 @@ fn a_loop_cannot_ask_for_more_stack_than_its_threads_have() {
     let (asked, given) = (depths(Some(2 << 20), Some(1 << 30)), depths(Some(2 << 20), None));
     assert_eq!(asked, given);
 }
+
+/// What `Reflect.apply` calls is called by the executor, as with `Function.prototype.apply`: calls nest as deep as direct ones.
+#[test]
+fn calls_through_reflect_apply_nest_as_deep_as_direct_ones() {
+    let depth = |call: &str| {
+        let text = format!("let n = 0; const g = () => {{ n++; {call} }}; try {{ g(); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} n");
+        eval(&text, false).parse::<u32>().expect("a number")
+    };
+    let (direct, applied) = (depth("g();"), depth("Reflect.apply(g, null, []);"));
+    assert!(applied >= direct / 10 * 9, "{applied} calls through Reflect.apply, {direct} direct ones");
+}
+
+#[test]
+fn reflect_apply_takes_what_to_call_from_its_arguments() {
+    for (text, want) in [
+        ("Reflect.apply(function (a, b) { 'use strict'; return [this, a, b, arguments.length].join(); }, 'me', { length: 2, 0: 1, 1: 2 })", "me,1,2,2"),
+        ("Reflect.apply.call(1, Math.max, 2, [3, 4])", "4"),
+        ("Reflect.apply(Reflect.apply, null, [Math.max, null, [3, 4]])", "4"),
+        ("Reflect.apply(Function.prototype.call, Math.max, [null, 3, 4])", "4"),
+        ("Reflect.apply(new Proxy(Math.max, { apply: (f, me, list) => me + list.length }), 5, [3, 4])", "7"),
+        ("[undefined, null, 1].map(list => { try { return Reflect.apply(Math.max, null, list); } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"),
+        ("try { Reflect.apply(Math.max); } catch (e) { e.name; }", "TypeError"),
+        ("[undefined, 1, {}].map(f => { try { return Reflect.apply(f, () => 'called', []); } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"),
+        ("try { Reflect.apply(class {}, null, []); } catch (e) { e.name; }", "TypeError"),
+    ] {
+        assert_eq!(eval(text, false), want, "{text}");
+    }
+}

@@ -193,7 +193,7 @@ impl<'scope> Scope<'scope, '_> {
                 let mutable = !Self::buffer_is_immutable(view.buffer);
                 Property { slot: Slot::Data(value), enumerable: true, writable: mutable, configurable: mutable }
             })),
-            Exotic::No | Exotic::NamespaceSymbol => Ok(self.own_beside_exotic(o, key)),
+            Exotic::No | Exotic::NamespaceSymbol | Exotic::Opaque => Ok(self.own_beside_exotic(o, key)),
         }
     }
 
@@ -261,7 +261,7 @@ impl<'scope> Scope<'scope, '_> {
                 }
                 return Ok(true);
             }
-            Exotic::No | Exotic::NamespaceSymbol => {}
+            Exotic::No | Exotic::NamespaceSymbol | Exotic::Opaque => {}
         }
         let (array, string) = match &o.borrow().kind {
             ObjectKind::Array => (true, None),
@@ -409,6 +409,10 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    pub(super) fn opaque(&self) -> Error {
+        self.throw(ErrorKind::Type, "The properties of an opaque object cannot be changed")
+    }
+
     pub fn delete_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         self.delete_property_in(o, key, false)
     }
@@ -423,6 +427,7 @@ impl<'scope> Scope<'scope, '_> {
             Exotic::Proxy(t, h) => return self.proxy_delete(t, h, key, safe),
             Exotic::Export(_, b) => return Ok(b.is_none()),
             Exotic::Element(kind, view, i) => return Ok(!Self::view_has(kind, &view, i)),
+            Exotic::Opaque => return Err(self.opaque()),
             Exotic::No | Exotic::NamespaceSymbol => {}
         }
         match self.own_beside_exotic(o, key) {
@@ -514,6 +519,9 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
             return self.proxy_prevent_extensions(t, h, safe);
+        }
+        if matches!(o.borrow().kind, ObjectKind::Opaque(_)) {
+            return Ok(false);
         }
         o.set_non_extensible(true);
         Ok(true)

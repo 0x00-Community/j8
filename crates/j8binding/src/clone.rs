@@ -300,7 +300,7 @@ impl<'scope> Serializer<'scope> {
             ObjectKind::ArrayBuffer(_) => Shape::Buffer,
             ObjectKind::TypedArray(kind, view) => Shape::View(Some(*kind), *view),
             ObjectKind::DataView(view) => Shape::View(None, *view),
-            ObjectKind::Host(_) => Shape::Host,
+            ObjectKind::Host(_) | ObjectKind::Opaque(_) => Shape::Host,
             _ => Shape::Refused,
         };
         match shape {

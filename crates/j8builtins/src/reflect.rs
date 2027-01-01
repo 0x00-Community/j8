@@ -177,6 +177,7 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(reflect, name, f, n);
         }
+        self.forward(reflect, "apply", j8framework::Forward::ReflectApply);
         let tag = self.text("Reflect");
         reflect.borrow_mut(self.mc).define_symbol(r.symbols.to_string_tag, Property { slot: j8framework::Slot::Data(tag), enumerable: false, writable: false, configurable: true });
         self.set(r.global, "Reflect", reflect.into());

@@ -83,6 +83,8 @@ pub enum ObjectKind<'scope> {
     /// Of `JSON.rawJSON`
     RawJson,
     Host(HostData<'scope>),
+    /// A host object that has no properties and refuses to be given or to lose any, as structs and arrays of WebAssembly do
+    Opaque(HostData<'scope>),
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
     WeakRef(crate::WeakTarget<'scope>),
     FinalizationRegistry {
@@ -104,7 +106,7 @@ pub enum ObjectKind<'scope> {
 
 impl ObjectKind<'_> {
     pub(crate) fn has_ordinary_properties(&self) -> bool {
-        !(matches!(self, ObjectKind::Proxy(_) | ObjectKind::Array | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::Arguments(_))
+        !(matches!(self, ObjectKind::Proxy(_) | ObjectKind::Array | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::Opaque(_) | ObjectKind::Arguments(_))
             || matches!(self, ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::String(_))))
     }
 
@@ -247,7 +249,7 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjectKind::Date(_) => "Date",
             ObjectKind::DisposeStack(_) => "DisposableStack",
-            ObjectKind::Host(_) => "Host",
+            ObjectKind::Host(_) | ObjectKind::Opaque(_) => "Host",
             ObjectKind::ModuleNamespace(_) => "Module",
             ObjectKind::WeakRef(_) => "WeakRef",
             ObjectKind::FinalizationRegistry { .. } => "FinalizationRegistry",
@@ -415,7 +417,7 @@ impl Class {
         let bit = |b: bool, v: u8| if b { v } else { 0 };
         bit(matches!(kind, ObjectKind::Array), Self::ARRAY)
             | bit(kind.has_ordinary_properties(), Self::ORDINARY)
-            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_)), Self::PLAIN)
+            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::Opaque(_)), Self::PLAIN)
             | bit(kind.is_callable(), Self::CALLABLE)
     }
 }

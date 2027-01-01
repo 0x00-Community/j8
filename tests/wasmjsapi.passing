@@ -409,11 +409,16 @@ gc/exported-object.tentative.any.js	GC objects as set element
 gc/exported-object.tentative.any.js	GC objects as weak map keys
 gc/exported-object.tentative.any.js	GC objects as weak set element
 gc/exported-object.tentative.any.js	defineProperty
+gc/exported-object.tentative.any.js	delete (non-strict mode)
+gc/exported-object.tentative.any.js	delete (strict mode)
 gc/exported-object.tentative.any.js	getPrototypeOf
 gc/exported-object.tentative.any.js	isExtensible
 gc/exported-object.tentative.any.js	ownPropertyNames
+gc/exported-object.tentative.any.js	preventExtensions
 gc/exported-object.tentative.any.js	property access
+gc/exported-object.tentative.any.js	property assignment (non-strict mode)
 gc/exported-object.tentative.any.js	property assignment (strict mode)
+gc/exported-object.tentative.any.js	sealing
 gc/exported-object.tentative.any.js	setPrototypeOf
 gc/exported-object.tentative.any.js	toString
 gc/exported-object.tentative.any.js	typeof
@@ -776,23 +781,114 @@ js-string/basic.any.js	Incorrect types
 js-string/basic.any.js	undefined
 js-string/constants.any.js	undefined
 js-string/imports.any.js	undefined
+limits.any.js	Async compile data segments limit
+limits.any.js	Async compile data segments minimum
+limits.any.js	Async compile element segments minimum
+limits.any.js	Async compile exports minimum
+limits.any.js	Async compile function locals limit
+limits.any.js	Async compile function locals minimum
+limits.any.js	Async compile function params limit
+limits.any.js	Async compile function params minimum
+limits.any.js	Async compile function params+locals limit
+limits.any.js	Async compile function params+locals minimum
+limits.any.js	Async compile function returns limit
+limits.any.js	Async compile function returns minimum
+limits.any.js	Async compile function size limit
+limits.any.js	Async compile function size minimum
+limits.any.js	Async compile functions limit
+limits.any.js	Async compile functions minimum
+limits.any.js	Async compile globals limit
+limits.any.js	Async compile globals minimum
+limits.any.js	Async compile imports minimum
+limits.any.js	Async compile initial table size beyond its dynamic limit.
+limits.any.js	Async compile maximum table size beyond its dynamic limit.
+limits.any.js	Async compile memories limit
+limits.any.js	Async compile memories minimum
+limits.any.js	Async compile module size limit
+limits.any.js	Async compile tables limit
+limits.any.js	Async compile tables minimum
+limits.any.js	Async compile types limit
+limits.any.js	Async compile types minimum
+limits.any.js	Async instantiate initial table size over limit
+limits.any.js	Compile data segments limit
+limits.any.js	Compile data segments minimum
+limits.any.js	Compile data segments over limit
+limits.any.js	Compile element segments minimum
+limits.any.js	Compile element segments over limit
 limits.any.js	Compile exports minimum
 limits.any.js	Compile exports over limit
+limits.any.js	Compile function locals limit
+limits.any.js	Compile function locals minimum
+limits.any.js	Compile function locals over limit
+limits.any.js	Compile function params limit
+limits.any.js	Compile function params minimum
+limits.any.js	Compile function params over limit
+limits.any.js	Compile function params+locals limit
+limits.any.js	Compile function params+locals minimum
+limits.any.js	Compile function params+locals over limit
+limits.any.js	Compile function returns limit
+limits.any.js	Compile function returns minimum
+limits.any.js	Compile function returns over limit
+limits.any.js	Compile function size limit
+limits.any.js	Compile function size minimum
+limits.any.js	Compile function size over limit
 limits.any.js	Compile functions limit
 limits.any.js	Compile functions minimum
 limits.any.js	Compile functions over limit
+limits.any.js	Compile globals limit
+limits.any.js	Compile globals minimum
+limits.any.js	Compile globals over limit
 limits.any.js	Compile imports minimum
 limits.any.js	Compile imports over limit
+limits.any.js	Compile initial table size beyond its dynamic limit
+limits.any.js	Compile maximum table size beyond its dynamic limit
+limits.any.js	Compile memories limit
+limits.any.js	Compile memories minimum
+limits.any.js	Compile module size limit
+limits.any.js	Compile tables limit
+limits.any.js	Compile tables minimum
+limits.any.js	Compile tables over limit
 limits.any.js	Compile types limit
 limits.any.js	Compile types minimum
 limits.any.js	Compile types over limit
+limits.any.js	Validate data segments limit
+limits.any.js	Validate data segments minimum
+limits.any.js	Validate data segments over limit
+limits.any.js	Validate element segments minimum
+limits.any.js	Validate element segments over limit
 limits.any.js	Validate exports minimum
 limits.any.js	Validate exports over limit
+limits.any.js	Validate function locals limit
+limits.any.js	Validate function locals minimum
+limits.any.js	Validate function locals over limit
+limits.any.js	Validate function params limit
+limits.any.js	Validate function params minimum
+limits.any.js	Validate function params over limit
+limits.any.js	Validate function params+locals limit
+limits.any.js	Validate function params+locals minimum
+limits.any.js	Validate function params+locals over limit
+limits.any.js	Validate function returns limit
+limits.any.js	Validate function returns minimum
+limits.any.js	Validate function returns over limit
+limits.any.js	Validate function size limit
+limits.any.js	Validate function size minimum
+limits.any.js	Validate function size over limit
 limits.any.js	Validate functions limit
 limits.any.js	Validate functions minimum
 limits.any.js	Validate functions over limit
+limits.any.js	Validate globals limit
+limits.any.js	Validate globals minimum
+limits.any.js	Validate globals over limit
 limits.any.js	Validate imports minimum
 limits.any.js	Validate imports over limit
+limits.any.js	Validate initial table size beyond its dynamic limit
+limits.any.js	Validate maximum table size beyond its dynamic limit
+limits.any.js	Validate memories limit
+limits.any.js	Validate memories minimum
+limits.any.js	Validate module size limit
+limits.any.js	Validate tables limit
+limits.any.js	Validate tables minimum
+limits.any.js	Validate tables over limit
 limits.any.js	Validate types limit
 limits.any.js	Validate types minimum
 limits.any.js	Validate types over limit
@@ -848,6 +944,7 @@ memory/grow-memory64.any.js	Zero initial growing too much (i64)
 memory/grow-memory64.any.js	Zero initial with respected maximum (i64)
 memory/grow-memory64.any.js	Zero initial with respected maximum grown twice (i64)
 memory/grow.any.js	Branding
+memory/grow.any.js	Growing shared memory does not detach old buffer
 memory/grow.any.js	Missing arguments
 memory/grow.any.js	Non-zero initial
 memory/grow.any.js	Out-of-range argument: "0x100000000"
