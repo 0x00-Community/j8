@@ -719,7 +719,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let others: Vec<V> = h.places().filter(|x| x.1 == i && x.0 != c).map(|x| x.0).collect();
         let loaded = |h: &mut At<'_, 'e, 'p>, x: V| matches!(Self::node(h, x), Some(JsNode::BoxContext(_)));
         for other in others {
-            if !self.is_generic(h) && !(loaded(h, c) && loaded(h, other)) {
+            if !(self.is_generic(h) || loaded(h, c) && loaded(h, other)) {
                 Self::distinct(h, other, c);
                 continue;
             }
