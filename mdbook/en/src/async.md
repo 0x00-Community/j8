@@ -124,6 +124,10 @@ When the microtasks have drained, every promise that was rejected and still has 
 (`await`, `then`, `catch`) takes it off the list, one attached on a later turn doesn't take a report back. The default
 does nothing and `HostPlatform` passes it to the platform it wraps. `scope.stack_text(reason)` gives the text to print.
 
+Attaching a handler to a promise that is already rejected and had none calls
+`Platform::rejection_handled(scope, promise)` once (HostPromiseRejectionTracker with `"handle"`), reported or not; a
+host matches it against the promises it reported for Node's `rejectionHandled` or the Web's `rejectionhandled`.
+
 ## Not yet
 
 - **No reactor**: futures needing tokio's (or another runtime's) reactor never wake.

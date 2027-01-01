@@ -3,9 +3,9 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::GcSlot as Slot;
-use crate::{Collect, Cow, GcCell, GcQueue, Mutation, ScopeLocal};
+use crate::{Collect, Cow, GcCell, GcQueue, Mutation, ScopeLocal, Trace, Tracer};
 
-use crate::{ErrorKind, Job, JsObject, JsString, JsSymbol, Native, NativeFn, ObjectData, ObjectKind, Property, SymbolData, Value};
+use crate::{ErrorKind, Job, JsObject, JsString, JsSymbol, Native, NativeFn, ObjectData, ObjectKind, Property, SymbolData, Value, ValueKind};
 
 #[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
@@ -58,9 +58,36 @@ pub struct Agent<'scope> {
     pub jobs: GcQueue<'scope, Job<'scope>>,
     pub rejections: GcQueue<'scope, Rejection<'scope>>,
     pub weak: GcCell<'scope, crate::WeakState<'scope>>,
+    pub(crate) checkpoint: GcCell<'scope, Checkpoint<'scope>>,
     /// The number of its first realm.
     #[collect(require_static)]
     pub first_realm: u32,
+}
+
+/// The host's checkpoint hook (see `Scope::set_checkpoint_hook`), and when it runs next.
+pub(crate) struct Checkpoint<'scope> {
+    /// The function to call, or `undefined` for none.
+    pub(crate) hook: Value<'scope>,
+    /// No job of the current checkpoint has been handed out yet.
+    pub(crate) fresh: bool,
+    /// A job ran since the hook last did.
+    pub(crate) due: bool,
+}
+
+unsafe impl Trace for Checkpoint<'_> {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        self.hook.trace(t);
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        self.hook.relocate(t);
+    }
+}
+
+impl fmt::Debug for Checkpoint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Checkpoint").field("hook", &!matches!(self.hook.kind(), ValueKind::Undefined)).field("fresh", &self.fresh).field("due", &self.due).finish()
+    }
 }
 
 /// A promise rejected without a handler, and the realm that ran then.
@@ -97,6 +124,7 @@ impl<'scope> Agent<'scope> {
             jobs: GcQueue::new(mc),
             rejections: GcQueue::new(mc),
             weak: GcCell::new(mc, crate::WeakState::default()),
+            checkpoint: GcCell::new(mc, Checkpoint { hook: Value::Undefined, fresh: true, due: false }),
             first_realm,
         })
     }

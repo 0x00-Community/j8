@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
@@ -259,6 +259,64 @@ fn the_queue_is_checked_between_slices_of_a_script() {
     });
 }
 
+/// Whether a gate is open, and the waker of the job waiting on it.
+type GateSide = (Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>);
+
+/// Host work that is ready once its gate opens, settling with its number.
+struct Gate {
+    open: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    number: f64,
+}
+
+impl Future for Gate {
+    type Output = j8framework::Settle;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.open.load(Ordering::Acquire) {
+            let number = self.number;
+            return Poll::Ready(Box::new(move |_| Ok(j8framework::Value::from(number))));
+        }
+        *self.waker.lock().expect("not poisoned") = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[test]
+fn jobs_woken_together_settle_in_wake_order() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let gates: Vec<GateSide> = (0..2).map(|_| (Arc::default(), Arc::default())).collect();
+        let spawned = gates.clone();
+        lp.enter(move |a| {
+            for ((open, waker), (name, number)) in spawned.into_iter().zip([("p0", 0.0), ("p1", 1.0)]) {
+                let promise = a.new_promise();
+                let (resolve, reject) = a.promise_resolvers(promise);
+                let gate = Gate { open, waker, number };
+                let job = j8framework::AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(gate));
+                assert!(a.spawn(job).is_ok(), "the event loop takes host work");
+                let p = a.global(promise.into());
+                let v = a.local(&p);
+                a.context.global.define(a.mc, name, j8framework::Property::data(v));
+            }
+        });
+        lp.eval(&Source { text: "globalThis.log = []; p0.then(v => log.push(v)); p1.then(v => log.push(v));", file: "a.js" }, ScriptKind::Classic).expect("runs");
+        assert!(until(|| gates.iter().all(|(_, waker)| waker.lock().expect("not poisoned").is_some())), "both jobs were polled");
+        // Both wakes come while a script runs, so the loop takes them in one batch; the job in the later slot is woken first
+        let t = lp.submit(&Source { text: &long(0), file: "long.js" }, ScriptKind::Classic);
+        std::thread::sleep(Duration::from_millis(1));
+        for (open, waker) in gates.iter().rev() {
+            open.store(true, Ordering::Release);
+            waker.lock().expect("not poisoned").take().expect("polled").wake();
+        }
+        lp.wait(t).expect("runs");
+        lp.run().expect("settles");
+        let log = lp.eval(&Source { text: "log.join()", file: "b.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "1,0");
+    });
+}
+
 #[test]
 fn a_timer_fires_between_tasks_that_never_let_the_loop_rest() {
     let platform = Host::platform(DefaultPlatform::default());
@@ -279,6 +337,37 @@ fn a_timer_fires_between_tasks_that_never_let_the_loop_rest() {
         rt.run_until_idle().expect("settles");
         let log = rt.eval("log.join()", "check.js").expect("runs");
         assert_eq!(rt.text(&log), "10,20,true");
+    });
+}
+
+#[test]
+fn a_checkpoint_hook_runs_before_and_after_the_jobs_of_a_checkpoint() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let setup = "globalThis.log = []; globalThis.ticks = []; globalThis.nextTick = f => ticks.push(f); globalThis.hook = () => { while (ticks.length) ticks.shift()(); };";
+        lp.eval(&Source { text: setup, file: "setup.js" }, ScriptKind::Classic).expect("runs");
+        lp.enter(|a| {
+            let hook = a.get_named(a.context.global.into(), "hook").expect("the hook");
+            a.set_checkpoint_hook(hook);
+        });
+        let script = "Promise.resolve().then(() => log.push('promise'));
+            nextTick(() => log.push('tick'));
+            nextTick(() => Promise.resolve().then(() => { log.push('promise from a tick'); nextTick(() => log.push('tick from a promise')); }));";
+        lp.eval(&Source { text: script, file: "order.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "tick,promise,promise from a tick,tick from a promise");
+        // A checkpoint that ends early (here: its first job, the hook, taken and never run) does not keep the next one from calling the hook
+        lp.enter(|a| {
+            let _ = a.next_job();
+        });
+        lp.eval(&Source { text: "log.length = 0; nextTick(() => log.push('tick only'));", file: "ticks.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "tick only", "the next checkpoint calls the hook again");
+        lp.enter(|a| a.set_checkpoint_hook(j8framework::Value::Undefined));
+        lp.eval(&Source { text: "log.length = 0; Promise.resolve().then(() => log.push('promise')); nextTick(() => log.push('tick'));", file: "off.js" }, ScriptKind::Classic).expect("runs");
+        let log = lp.eval(&Source { text: "log.join()", file: "log.js" }, ScriptKind::Classic).expect("runs");
+        assert_eq!(text(&lp, &log), "promise", "without the hook the queued tick does not run");
     });
 }
 
@@ -342,6 +431,19 @@ fn wasm_jsapi_harness_reports_falsy_failures() {
         rt.run_until_idle().expect("promise tests settle");
         let got = rt.eval("setup(() => { throw null; }); test(() => {}, 'setup'); log.join('|')", "wpt-check.js").expect("check runs");
         assert_eq!(rt.text(&got), "FAIL\tsync\tundefined|PASS\tcontrol|second cleanup|FAIL\tcleanup\tnull|FAIL\tpromise\tundefined|DONE|FAIL\tsetup\tnull",);
+    });
+}
+
+#[test]
+fn runtimes_block_in_atomics_wait_only_when_their_params_allow_it() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let source = "try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10) } catch (e) { e.constructor.name }";
+        let default = j8::Runtime::on::<Host>(set, Executor::default()).unwrap();
+        assert_eq!(default.text(&default.eval(source, "wait.js").unwrap()), "TypeError");
+        let params = j8::frame::CreateParams { allow_atomics_wait: true, ..j8::frame::CreateParams::default() };
+        let allowed = j8::Runtime::on_with_params::<Host>(set, Executor::default(), params).unwrap();
+        assert_eq!(allowed.text(&allowed.eval(source, "wait.js").unwrap()), "timed-out");
     });
 }
 
@@ -714,4 +816,57 @@ fn a_panic_leaves_the_loops_of_other_threads_alone() {
     for (name, end) in ends {
         the_rest_after(name, end);
     }
+}
+
+/// Waits for a ticket's answer without blocking on it.
+fn taken<'p>(ticket: &mut j8executor::Ticket<'p>) -> Result<ScopeGlobal<'p, ValueBrand>, j8framework::Error> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = ticket.try_take() {
+            return answer;
+        }
+        assert!(Instant::now() < end, "the ticket is answered in time");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn submitting_to_a_stuck_isolate_never_waits_and_its_exit_answers_every_ticket() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let stuck = set.spawn(Executor::default(), &Builtins);
+        let other = set.spawn(Executor::default(), &Builtins);
+        let mut spin = stuck.submit(&Source { text: "for (;;) {}", file: "spin.js" }, ScriptKind::Classic);
+        let start = Instant::now();
+        let mut script = stuck.submit(&Source { text: "1", file: "after.js" }, ScriptKind::Classic);
+        let mut call = stuck.submit_call(|a| Ok((a.get_named(j8framework::Value::Object(a.context.global), "String")?, Vec::new())));
+        assert!(start.elapsed() < Duration::from_secs(1), "submitting does not wait for the isolate");
+        let mut fine = other.submit(&Source { text: "6 * 7", file: "other.js" }, ScriptKind::Classic);
+        let answer = taken(&mut fine).expect("another isolate of the set goes on");
+        assert_eq!(text(&other, &answer), "42");
+        assert!(spin.try_take().is_none() && script.try_take().is_none() && call.try_take().is_none(), "nothing ends the loop yet");
+        stuck.handle().exit();
+        for (name, ticket) in [("the loop", &mut spin), ("a script", &mut script), ("a call", &mut call)] {
+            assert!(matches!(taken(ticket), Err(j8framework::Error::Terminated)), "{name} is answered by the exit");
+        }
+    });
+}
+
+#[test]
+fn a_submitted_call_runs_after_what_was_submitted_before_it() {
+    let platform = DefaultPlatform::default();
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let lp = set.spawn(Executor::default(), &Builtins);
+        let mut first = lp.submit(&Source { text: "globalThis.log = []; globalThis.note = (x) => log.push(x); for (let i = 0; i < 100000; i++);", file: "first.js" }, ScriptKind::Classic);
+        let mut call = lp.submit_call(|a| {
+            let note = a.get_named(j8framework::Value::Object(a.context.global), "note")?;
+            Ok((note, vec![j8framework::Value::from(1.0)]))
+        });
+        let mut last = lp.submit(&Source { text: "note(2); log.join()", file: "last.js" }, ScriptKind::Classic);
+        taken(&mut first).expect("the first script runs");
+        taken(&mut call).expect("the call finds what the first script defined");
+        assert_eq!(text(&lp, &taken(&mut last).expect("the last script runs")), "1,2");
+        let failing = lp.submit_call(|a| Err(a.throw(j8framework::ErrorKind::Type, "no target")));
+        assert!(lp.wait(failing).is_err(), "a target's error is the call's answer");
+    });
 }
