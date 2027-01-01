@@ -2071,6 +2071,44 @@ fn an_unsliced_task_reads_no_more_cpu_time_than_its_one_slice_of_wall_time_and_a
     });
 }
 
+#[test]
+fn an_async_task_that_never_settles_but_yields_between_pieces_of_work_starts_its_turn_again_each_time() {
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let serve = "globalThis.wake = null; globalThis.served = 0;
+            (async () => { for (;;) { let n = 0; for (let i = 0; i < 1e6; i++) n += i % 3; served++; await new Promise((r) => { wake = r; }); } })();
+            'serving'";
+        assert_eq!(rt.text(&rt.eval(serve, "serve.js").unwrap()), "serving");
+        let before = reader.total();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let turns = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let mut turns = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    turns.push(reader.turn());
+                    std::thread::yield_now();
+                }
+                turns
+            });
+            for _ in 0..30 {
+                rt.eval("wake(); served", "wake.js").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert_eq!(rt.text(&rt.eval("served", "served.js").unwrap()), "31", "the task served every wake and still has not settled");
+        let spent = reader.total().saturating_sub(before);
+        let longest = turns.iter().max().copied().unwrap_or_default();
+        assert!(spent > std::time::Duration::ZERO, "the pieces of work ran");
+        assert!(longest * 3 <= spent, "each piece is a turn of its own, not one that grows across the awaits (a CPU clock may tick by {CPU_TICK:?}): {longest:?} against {spent:?}");
+        assert_eq!(reader.turn(), std::time::Duration::ZERO, "back at the event loop, no turn is running");
+    });
+}
+
 fn note(a: &mut j8::frame::Scope<'_, '_>, what: &str) -> Result<(), j8::frame::Error> {
     let global = a.context.global.into();
     let note = a.get_named(global, "note")?;
