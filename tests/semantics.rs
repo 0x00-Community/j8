@@ -572,6 +572,12 @@ fn iteration_and_names_that_are_missing() {
     as_in_v8(include_str!("iteration.js"), include_str!("iteration.expected"));
 }
 
+/// `RegExp.$1`, `RegExp.lastMatch` and the like after every way to match.
+#[test]
+fn what_the_last_match_was() {
+    as_in_v8(include_str!("regexp_last.js"), include_str!("regexp_last.expected"));
+}
+
 #[test]
 fn switches_over_integers() {
     as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
