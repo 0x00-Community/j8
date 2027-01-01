@@ -408,12 +408,16 @@ struct Rare<'scope> {
     shape_root: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     /// An array's length when its elements end before it, or how far indices go that are among the properties
     sparse_length: crate::IsoCell<u32>,
+    /// How often its dictionary was searched for a name that an instruction has, and how often it had a shape again
+    searched: crate::IsoCell<u32>,
+    settled: crate::IsoCell<u32>,
 }
 
 impl Rare<'_> {
     /// The same for another place.
     fn again(&self) -> Self {
-        Self { shape_root: self.shape_root.get().into(), sparse_length: crate::IsoCell::new(self.sparse_length.get()) }
+        let same = |c: &crate::IsoCell<u32>| crate::IsoCell::new(c.get());
+        Self { shape_root: self.shape_root.get().into(), sparse_length: same(&self.sparse_length), searched: same(&self.searched), settled: same(&self.settled) }
     }
 }
 
@@ -843,6 +847,39 @@ impl<'scope> Object<'scope> {
 
     pub(crate) fn enter_dict(&self) {
         self.mark(Self::FLAG_DICT);
+    }
+
+    pub(crate) fn leave_dict(&self) {
+        self.elements.marks.flags.set(self.flags() & !Self::FLAG_DICT);
+    }
+
+    /// Tells that an instruction looks for a name it has in the object, an ordinary one, and nothing remembers where that is.
+    /// A dictionary that is searched like this more than a few times becomes a shape, which caches know: most often it is that
+    /// of a prototype with many methods, or of an object that lost a property. The next property it gets or loses makes it a
+    /// dictionary again, and after some of these turns it stays one.
+    pub fn settle(&self, mc: &Mutation<'scope>) {
+        const TURNS: u32 = 8;
+        const SEARCHES: u32 = 4;
+        if !self.in_dict() || !self.is_plain() {
+            return;
+        }
+        let rare = self.rare_or_new(mc);
+        if rare.settled.get() >= TURNS {
+            return;
+        }
+        let searched = rare.searched.get() + 1;
+        rare.searched.set(searched);
+        // What it takes goes by the number of properties
+        if searched < SEARCHES.max(u32::try_from(self.props().len() / 8).unwrap_or(u32::MAX)) {
+            return;
+        }
+        let proto = self.proto();
+        if self.props().settle(mc, || proto.map(|p| p.get().root_shape(mc))) {
+            rare.searched.set(0);
+            rare.settled.set(rare.settled.get() + 1);
+        } else {
+            rare.settled.set(TURNS);
+        }
     }
 
     #[inline]

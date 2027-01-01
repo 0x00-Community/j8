@@ -1,5 +1,5 @@
 use crate::values::{Accessor, TypedView, Window};
-use crate::{Cells, Closure, Env, Object, ValueArray, ValueCell};
+use crate::{Cells, Closure, Env, Object, StorePath, ValueArray, ValueCell};
 
 pub struct Layout;
 
@@ -19,9 +19,8 @@ impl Layout {
     pub const OBJECT_DICT_BIT: u8 = Object::FLAG_DICT;
     pub const OBJECT_INLINE: usize = Object::PROPS_OFFSET + Cells::INLINE_OFFSET;
     pub const INLINE_PROPS: usize = Cells::INLINE;
-    /// The most properties an object that is not wide has in a shape. The store behind them is one leaf; a wide object's can be
-    /// more, and stays so when properties are removed.
-    pub const FLAT_PROPS: usize = crate::storage::shape::MAX_FAST;
+    /// The most properties that are in an object and the one leaf behind it. Those of a bigger one are in several.
+    pub const FLAT_PROPS: usize = crate::storage::shape::FLAT;
     pub const CELL: usize = core::mem::size_of::<ValueCell<'static>>();
     pub const STORE_CELLS: usize = core::mem::size_of::<usize>();
     /// How many cells a leaf of an array's elements has at most, and how many leaves the node above; each takes a `CELL`.
@@ -54,6 +53,12 @@ impl Layout {
     pub const CLOSURE_FUNC: usize = core::mem::offset_of!(Closure<'static>, func);
     pub const CLOSURE_ENV: usize = core::mem::offset_of!(Closure<'static>, env);
     pub const STR_UNITS: usize = crate::JsStr::UNITS_OFFSET;
+
+    /// Where property `slot` lies in the store of an object with more than `FLAT_PROPS` of them, when that is one node with leaves.
+    pub fn node_path(slot: usize) -> Option<StorePath> {
+        crate::Store::path_in_node(slot.checked_sub(Self::INLINE_PROPS)?)
+    }
+
     /// Of a symbol: the number of the private name it is, or else 0.
     pub const SYMBOL_PRIVATE: usize = crate::SymbolData::PRIVATE_OFFSET;
 }

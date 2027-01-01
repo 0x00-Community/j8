@@ -147,6 +147,12 @@ impl<'scope> Store<'scope> {
     pub(crate) const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
     pub(crate) const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
 
+    /// The path to the cell `i` in a store of as many leaves as one node holds.
+    pub fn path_in_node(i: usize) -> Option<StorePath> {
+        let kid = core::mem::size_of::<usize>() + (i >> FAN_BITS) * core::mem::size_of::<GcSlot<'scope, Erased>>();
+        (i < FAN * FAN).then(|| StorePath { head: NODE + 1, kids: alloc::vec![kid], cell: core::mem::size_of::<usize>() + (i & (FAN - 1)) * core::mem::size_of::<ValueCell<'scope>>() })
+    }
+
     pub fn path(self, i: usize) -> Option<StorePath> {
         let head = self.head();
         let mut kids = Vec::new();

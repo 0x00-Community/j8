@@ -868,7 +868,7 @@ impl Executor<'_> {
             return Ok(v);
         }
         if let Some(o) = o {
-            ic.fill_private(o, key, None);
+            ic.fill_private(a.mc, o, key, None);
         }
         a.private_get(obj, key)
     }
@@ -879,7 +879,7 @@ impl Executor<'_> {
             if ic.get_private(o, key).is_some() {
                 return Ok(true);
             }
-            ic.fill_private(o, key, None);
+            ic.fill_private(a.mc, o, key, None);
         }
         a.private_has(obj, key)
     }
@@ -890,7 +890,7 @@ impl Executor<'_> {
             if ic.set_private(a.mc, o, key, v) {
                 return Ok(());
             }
-            ic.fill_private(o, key, None);
+            ic.fill_private(a.mc, o, key, None);
         }
         a.private_set(obj, key, v)
     }
@@ -904,7 +904,7 @@ impl Executor<'_> {
         let before = o.map(ic::Before::from);
         a.private_define(obj, key, Property::data(v))?;
         if let Some(o) = o {
-            ic.fill_private(o, key, before);
+            ic.fill_private(a.mc, o, key, before);
         }
         Ok(())
     }

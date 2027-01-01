@@ -879,16 +879,17 @@ impl<'e, 'p> JsSource<'e, 'p> {
         slot < Layout::INLINE_PROPS || shape.is_none_or(|s| unsafe { s.shape() }.len() <= Layout::FLAT_PROPS)
     }
 
-    /// The path to property `slot` of the global object in its store, when the shape is the one it has now.
-    fn global_path(&self, shape: Option<ShapeKey>, slot: usize) -> Option<StorePath> {
-        if shape == self.u.realm.global { (self.u.realm.paths)(true, slot) } else { None }
+    /// The path to property `slot` of an object of the shape in its store, which is not one leaf. The global object's is as it is
+    /// now; no other object has more properties under a shape than one node holds.
+    fn path(&self, shape: Option<ShapeKey>, slot: usize) -> Option<StorePath> {
+        if shape == self.u.realm.global { (self.u.realm.paths)(true, slot) } else { Layout::node_path(slot) }
     }
 
     /// Whether it can be told where the property lies that `fb` tells of. The store of the global object has as many levels as
     /// its properties once took, which no shape tells.
     fn is_placed(&self, fb: &PropertyFeedback) -> bool {
         let shape = if fb.depth == 0 { fb.shape } else { fb.chain.last().copied() };
-        Self::is_flat(shape, fb.slot) || self.global_path(shape, fb.slot).is_some()
+        Self::is_flat(shape, fb.slot) || self.path(shape, fb.slot).is_some()
     }
 
     /// Where property `slot` of the object of the shape is, which `is_placed` was asked of.
@@ -896,7 +897,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         if Self::is_flat(shape, slot) {
             return Self::cell(h, p, slot);
         }
-        let path = self.global_path(shape, slot).expect("a property that is placed");
+        let path = self.path(shape, slot).expect("a property that is placed");
         let fs = h.state();
         Self::stored(h, p, &path, fs)
     }
