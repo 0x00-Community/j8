@@ -53,7 +53,7 @@ impl Typed {
     }
 
     fn create<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, proto: JsObject<'scope>, len: usize) -> Result<JsObject<'scope>, Error> {
-        let Some(bytes) = len.checked_mul(kind.size()) else { return Err(a.throw(ErrorKind::Range, "Invalid typed array length")) };
+        let Some(bytes) = len.checked_mul(kind.size()) else { return Err(a.throw(ErrorKind::Range, &alloc::format!("Invalid typed array length: {len}"))) };
         let buffer = Buffers::allocate(a, a.context.array_buffer_proto, bytes, None, false)?;
         Ok(ObjectData { kind: ObjectKind::TypedArray(kind, ViewData { buffer, offset: 0, length: Some(len) }), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc))
     }
@@ -106,7 +106,7 @@ impl Typed {
             let length = match new_len {
                 None if max.is_some() => {
                     if offset > buf_len {
-                        return Err(a.throw(ErrorKind::Range, "Start offset is outside the bounds of the buffer"));
+                        return Err(a.throw(ErrorKind::Range, &alloc::format!("Start offset {offset} is outside the bounds of the buffer")));
                     }
                     None
                 }
@@ -115,13 +115,13 @@ impl Typed {
                         return Err(a.throw(ErrorKind::Range, &alloc::format!("byte length of {} should be a multiple of {size}", kind.name())));
                     }
                     if offset > buf_len {
-                        return Err(a.throw(ErrorKind::Range, "Start offset is outside the bounds of the buffer"));
+                        return Err(a.throw(ErrorKind::Range, &alloc::format!("Start offset {offset} is outside the bounds of the buffer")));
                     }
                     Some((buf_len - offset) / size)
                 }
                 Some(n) => {
                     if offset + n * size > buf_len {
-                        return Err(a.throw(ErrorKind::Range, "Invalid typed array length"));
+                        return Err(a.throw(ErrorKind::Range, &alloc::format!("Invalid typed array length: {n}")));
                     }
                     Some(n)
                 }
@@ -230,7 +230,7 @@ impl Typed {
         let (source, mapper, this_arg) = (args.at(0), args.at(1), args.at(2));
         let mapping = mapper != Value::Undefined;
         if mapping && !a.is_callable(mapper) {
-            return Err(a.throw(ErrorKind::Type, "TypedArray.from: mapFn is not a function"));
+            return Err(a.not_callable(mapper));
         }
         let using = if source.is_nullish() { Value::Undefined } else { a.get_symbol(source, a.context.symbols.iterator, source)? };
         let values = if using.is_nullish() {
@@ -338,8 +338,7 @@ impl Typed {
         let (o, kind, _, len) = Self::validate(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(f))));
         }
         let out = Self::species_create(a, o, kind, &[Self::usize_value(len)], true)?;
         for k in 0..len {
@@ -355,8 +354,7 @@ impl Typed {
         let (o, kind, _, len) = Self::validate(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.not_callable(f));
         }
         let mut kept = Vec::new();
         let backward = matches!(how, Visit::FindLast | Visit::FindLastIndex);
@@ -417,8 +415,7 @@ impl Typed {
         let (o, _, _, len) = Self::validate(a, this)?;
         let f = args.at(0);
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.not_callable(f));
         }
         let index = |i: usize| if right { len - 1 - i } else { i };
         let mut i = 0;
@@ -674,7 +671,7 @@ impl Typed {
 
     fn comparator<'scope>(a: &Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
         if f != Value::Undefined && !a.is_callable(f) {
-            return Err(a.throw(ErrorKind::Type, "The comparison function must be either a function or undefined"));
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("The comparison function must be either a function or undefined: {}", a.describe(f))));
         }
         Ok(())
     }

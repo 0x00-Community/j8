@@ -46,7 +46,7 @@ struct Intl;
 
 impl Intl {
     fn get_canonical_locales<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let list: Vec<String> = Tags::list(a, args.at(0))?.iter().map(alloc::string::ToString::to_string).collect();
+        let list: Vec<String> = Tags::list(a, args.at(0))?.iter().map(locale::Tag::to_string).collect();
         Ok(Tags::strings(a, &list))
     }
 

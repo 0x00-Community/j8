@@ -30,6 +30,7 @@ mod meter;
 mod module;
 mod source;
 mod wasm;
+mod words;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
@@ -821,6 +822,7 @@ pub struct Executor<'p> {
     safe_next: Cell<bool>,
     collectible: Cell<bool>,
     resolving: Cell<bool>,
+    kept_words: words::Kept,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
     /// Whether functions go to the tier: machine code has one realm's pointers in it, so not once a second realm of an agent has code.
@@ -1116,6 +1118,7 @@ impl Executor<'_> {
         usize::from(slot).saturating_sub(Context::MIN_SLOTS as usize)
     }
 
+    /// `regs` are of the frame that calls; a native caller has none.
     fn resolve<'a, 'scope>(
         &self,
         a: &mut Scope<'scope, '_>,
@@ -1126,6 +1129,7 @@ impl Executor<'_> {
         level: usize,
     ) -> Result<Callee<'a, 'scope>, Error> {
         let mut args = Argv::Same(args);
+        let mut here = !regs.is_empty();
         while let ValueKind::Object(o) = callee.kind() {
             let step = if let Some(c) = o.closure() {
                 CallStep::Closure(c)
@@ -1157,6 +1161,7 @@ impl Executor<'_> {
                     _ => rest.collect(),
                 };
                 (callee, args) = (target, Argv::Owned(list));
+                here = false;
                 continue;
             }
             let r = match step {
@@ -1180,8 +1185,7 @@ impl Executor<'_> {
             };
             return r.map(Callee::Done);
         }
-        let what = a.describe(callee);
-        Err(a.throw(ErrorKind::Type, &alloc::format!("{what} is not a function")))
+        Err(self.not_called(a, callee, here))
     }
 
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
@@ -1245,8 +1249,7 @@ impl Executor<'_> {
                 CallStep::Resolver | CallStep::Forward(_) => unreachable!("not built for construction"),
             };
         }
-        let what = a.describe(callee);
-        Err(a.throw(ErrorKind::Type, &alloc::format!("{what} is not a constructor")))
+        Err(self.not_constructed(a, callee, dispatched))
     }
 
     fn create_this<'scope>(a: &mut Scope<'scope, '_>, ctor: &Loaded, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
@@ -2169,7 +2172,7 @@ impl Executor<'_> {
     }
 
     fn spread<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
-        a.to_list(v)
+        a.spread(v)
     }
 
     /// The `arguments` object of the running frame; a sloppy one aliases the parameters held in `env`.
@@ -2190,7 +2193,7 @@ impl Executor<'_> {
         let mut dd = o.borrow_mut(a.mc);
         o.define(a.mc, "length", hidden(len.into()));
         if strict {
-            let thrower = a.context.named_native(a.mc, Self::throw_type_error, "", 0);
+            let thrower = a.context.throw_type_error;
             o.define(a.mc, "callee", Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false });
         } else {
             o.define(a.mc, "callee", hidden(callee));
@@ -2215,10 +2218,6 @@ impl Executor<'_> {
             }
         }
         slots.iter().any(Option::is_some).then_some(j8framework::ArgumentsMap { env, slots })
-    }
-
-    fn throw_type_error<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn define_class<'scope>(a: &mut Scope<'scope, '_>, b: &j8bytecode::ClassBoilerplate, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -2286,9 +2285,10 @@ impl Executor<'_> {
             Intrinsic::CopyDataPropertiesWithExcludedPropertiesOnStack => {
                 let src = arg(0);
                 if src.is_nullish() {
-                    return Err(a.throw(ErrorKind::Type, "Cannot destructure 'undefined' or 'null'"));
+                    let text = self.taken_apart_text(a, src);
+                    return Err(a.throw(ErrorKind::Type, &text));
                 }
-                let exclude = args.iter().skip(1).filter(|k| !matches!(k.kind(), ValueKind::Symbol(_))).map(|&k| a.property_key(k)).collect::<Result<Vec<_>, _>>()?;
+                let exclude = args.iter().skip(1).map(|&k| a.to_property_key(k)).collect::<Result<Vec<_>, _>>()?;
                 let ob = a.object();
                 Ok(a.copy_data(ob, src, &exclude)?.into())
             }
@@ -2444,7 +2444,7 @@ impl Executor<'_> {
             ),
             Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => a.super_get(arg(1), arg(2), arg(0)),
             Runtime::StoreToSuper | Runtime::StoreKeyedToSuper => {
-                a.super_set(arg(1), arg(2), arg(3), arg(0))?;
+                a.super_set(arg(1), arg(2), arg(3), arg(0), a.to_boolean(arg(4)))?;
                 Ok(arg(3))
             }
             Runtime::ThrowUnsupportedSuperError => Err(a.throw(ErrorKind::Reference, "Unsupported reference to 'super'")),
@@ -2473,8 +2473,8 @@ impl Executor<'_> {
                 Err(a.throw(ErrorKind::Type, &alloc::format!("Iterator result {what} is not an object")))
             }
             Runtime::ThrowPatternAssignmentNonCoercible => {
-                let what = a.describe(arg(0));
-                Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot destructure '{what}' as it is undefined or null.")))
+                let text = self.taken_apart_text(a, arg(0));
+                Err(a.throw(ErrorKind::Type, &text))
             }
             Runtime::ResolvePossiblyDirectEval => {
                 let (callee, source) = (arg(0), arg(1));
@@ -2791,8 +2791,16 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
-        let (line, column) = loaded.body().code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
+        let (line, column) = loaded.body().code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.place()));
         j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded).into(), line, column, constructor: frame.constructor }
+    }
+
+    fn taken_apart(&self, a: &Scope<'scope, '_>, value: Value<'scope>) -> Option<alloc::string::String> {
+        self.not_taken_apart(a, value)
+    }
+
+    fn iterated(&self, a: &Scope<'scope, '_>, _: Value<'scope>) -> Option<alloc::string::String> {
+        self.not_iterated(a)
     }
 
     fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
@@ -2801,7 +2809,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn source_text(&self, a: &Scope<'scope, '_>, closure: &Closure<'scope>) -> Option<alloc::string::String> {
         let loaded = self.code(closure);
-        if self.module_index(loaded.base).is_some_and(|m| a.modules()[m as usize].kind == j8framework::ModuleKind::Entry) {
+        if self.keeps_source(a, loaded) {
             return None;
         }
         let range = loaded.func.source.clone()?;
@@ -2819,6 +2827,11 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
+    }
+
+    fn is_sloppy_function(&self, closure: &Closure<'scope>) -> bool {
+        let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
+        loaded.constructs && loaded.wraps_this
     }
 
     fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {

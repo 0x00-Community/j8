@@ -108,7 +108,7 @@ impl DisplayNames {
         if !variants.is_empty() && Subtags::variants(&variants.join("-")).is_none() {
             return None;
         }
-        Some(Tags::parse(code).map_or_else(|| code.to_ascii_lowercase(), |l| l.id.to_string()))
+        Some(Tags::parse(code).map_or_else(|| code.to_ascii_lowercase(), |l| l.base_name()))
     }
 
     fn canonical(&self, code: &str) -> Option<String> {

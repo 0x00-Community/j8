@@ -385,7 +385,7 @@ pub fn compile_direct_unit(src: &Source<'_>, strict: bool, hidden: bool, debug: 
 }
 
 /// Code that nests no deeper is compiled on the stack of the caller.
-const LEVELS_HERE: usize = 100;
+pub(crate) const LEVELS_HERE: usize = 100;
 
 /// Code that nests deeper is refused.
 pub(crate) const MAX_LEVELS: usize = 20_000;

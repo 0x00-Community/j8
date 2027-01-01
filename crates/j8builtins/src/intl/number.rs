@@ -16,7 +16,7 @@ use writeable::Part;
 
 use super::affix::{Affixes, Around, CurrencyName, Mark, Quantity};
 use super::cldr::Cldr;
-use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
+use super::locale::{ExtKey, LocaleData, Options, Tag, Tags, choices};
 
 use super::service::{Hosted, LITERAL, Pieces, RangePieces, Service, Source, TARGET_SLOT};
 use crate::Args;
@@ -447,7 +447,7 @@ impl NumberFormat {
         Self::with_options(a, &requested, options)
     }
 
-    fn with_options<'scope>(a: &mut Scope<'scope, '_>, requested: &[Locale], options: Options<'scope>) -> Result<Self, Error> {
+    fn with_options<'scope>(a: &mut Scope<'scope, '_>, requested: &[Tag], options: Options<'scope>) -> Result<Self, Error> {
         options.matcher(a)?;
         let nu = options.text(a, "numberingSystem")?;
         if nu.as_deref().is_some_and(|n| !Self::valid_numbering(n)) {

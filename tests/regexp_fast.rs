@@ -48,7 +48,7 @@ const CASES: &[(&str, &str)] = &[
     ("let r = /a/g; let order = []; r.lastIndex = { valueOf() { order.push('li'); return 0; } }; let arg = { toString() { order.push('s'); return 'a'; } }; r.test(arg); order.join(',')", "s,li"),
     (
         "function grab(fn) { try { fn(); return 'no'; } catch (e) { return e.name + ':' + e.message; } } let r = /a/g; Object.freeze(r); let t = grab(() => r.test('a')); let u = grab(() => 'a'.replace(r, 'b')); let q = /a/; Object.freeze(q); [t, u, q.test('a')].join('|')",
-        "TypeError:Cannot assign to read only property 'lastIndex'|TypeError:Cannot assign to read only property 'lastIndex'|true",
+        "TypeError:Cannot assign to read only property 'lastIndex' of object '[object RegExp]'|TypeError:Cannot assign to read only property 'lastIndex' of object '[object RegExp]'|true",
     ),
     ("RegExp.prototype.exec = function() { return null; }; let r = /a/g; [r.test('a'), 'a'.replace(r, 'b'), r.lastIndex].join('|')", "false|a|0"),
     (

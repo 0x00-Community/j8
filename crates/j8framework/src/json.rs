@@ -62,9 +62,58 @@ struct Parser<'s, 'a, 'scope, 'x> {
 }
 
 impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
+    fn units(text: &str) -> Vec<u16> {
+        HiddenSurrogates::reveal(text).unwrap_or_else(|| text.encode_utf16().collect())
+    }
+
+    /// What is wrong at this position, by line and column too.
+    #[cold]
+    #[inline(never)]
     fn error(&self, what: &str) -> Error {
-        let found = self.text[self.pos..].chars().next().map_or_else(|| String::from("end of JSON input"), |c| alloc::format!("token '{}'", HiddenSurrogates::shown(c.encode_utf8(&mut [0; 4]))));
-        Error::Syntax(alloc::format!("Unexpected {found} in JSON at position {} ({what})", self.pos))
+        self.placed(&alloc::format!("{what} in JSON"))
+    }
+
+    #[cold]
+    fn placed(&self, what: &str) -> Error {
+        const NEW_LINE: [u16; 2] = [0x0a, 0x0d];
+        let before = Self::units(&self.text[..self.pos]);
+        let breaks = before.iter().enumerate().filter(|&(i, u)| NEW_LINE.contains(u) && !(*u == NEW_LINE[1] && before.get(i + 1) == Some(&NEW_LINE[0])));
+        let line = 1 + breaks.count();
+        let column = 1 + before.iter().rev().take_while(|u| !NEW_LINE.contains(u)).count();
+        Error::Syntax(alloc::format!("{what} at position {} (line {line} column {column})", before.len()))
+    }
+
+    /// The text goes on in a way that it cannot, or ends where a value has to be.
+    #[cold]
+    #[inline(never)]
+    fn unexpected(&self) -> Error {
+        const AROUND: usize = 10;
+        const NOT_JSON: [&str; 4] = ["undefined", "NaN", "Infinity", "[object Object]"];
+        let found = match self.text[self.pos..].chars().next() {
+            None => return Error::Syntax(String::from("Unexpected end of JSON input")),
+            Some('0'..='9' | '-') => return self.error("Unexpected number"),
+            Some('"') => return self.error("Unexpected string"),
+            Some(c) => c,
+        };
+        if NOT_JSON.contains(&self.text) {
+            return Error::Syntax(alloc::format!("\"{}\" is not valid JSON", self.text));
+        }
+        let (all, at) = (Self::units(self.text), Self::units(&self.text[..self.pos]).len());
+        let long = all.len() > 2 * AROUND;
+        let from = if long { at.saturating_sub(AROUND) } else { 0 };
+        let to = if long && at + AROUND < all.len() { at + AROUND } else { all.len() };
+        let (cut_before, cut_after) = (if from > 0 || (long && at == AROUND) { "..." } else { "" }, if to < all.len() { "..." } else { "" });
+        let part = HiddenSurrogates::hide(all[from..to].iter().copied());
+        let found = String::from(found);
+        let (found, part) = (HiddenSurrogates::shown(&found), HiddenSurrogates::shown(&part));
+        Error::Syntax(alloc::format!("Unexpected token '{found}', {cut_before}\"{part}\"{cut_after} is not valid JSON"))
+    }
+
+    /// The first byte that is not what `literal` has there.
+    #[cold]
+    fn not_literal(&mut self, literal: &str) -> Error {
+        self.pos += literal.bytes().zip(self.text[self.pos..].bytes()).take_while(|(a, b)| a == b).count();
+        self.unexpected()
     }
 
     fn skip_ws(&mut self) {
@@ -106,7 +155,10 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             Some(b't') if self.eat(b"true") => true.into(),
             Some(b'f') if self.eat(b"false") => false.into(),
             Some(b'n') if self.eat(b"null") => Value::Null,
-            _ => return Err(self.error("expected a value")),
+            Some(b't') => return Err(self.not_literal("true")),
+            Some(b'f') => return Err(self.not_literal("false")),
+            Some(b'n') => return Err(self.not_literal("null")),
+            _ => return Err(self.unexpected()),
         };
         self.skip_ws();
         Ok(v)
@@ -125,11 +177,11 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(self.error("expected a property name"));
+                return Err(self.error(if pairs.is_empty() { "Expected property name or '}'" } else { "Expected double-quoted property name" }));
             }
             let k = self.string()?;
             self.skip_ws();
-            self.expect(b':', "expected ':'")?;
+            self.expect(b':', "Expected ':' after property name")?;
             let v = self.value()?;
             pairs.push((k, v));
             match self.peek() {
@@ -141,7 +193,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                     self.spare_pairs.push(pairs);
                     return Ok(o.into());
                 }
-                _ => return Err(self.error("expected ',' or '}'")),
+                _ => return Err(self.error("Expected ',' or '}' after property value")),
             }
         }
     }
@@ -190,15 +242,19 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                     self.spare_items.push(items);
                     return Ok(o.into());
                 }
-                _ => return Err(self.error("expected ',' or ']'")),
+                _ => return Err(self.error("Expected ',' or ']' after array element")),
             }
         }
     }
 
     fn hex4(&mut self) -> Result<u16, Error> {
-        let digits = self.text.get(self.pos..self.pos + 4).filter(|d| d.bytes().all(|c| c.is_ascii_hexdigit())).ok_or_else(|| self.error("bad \\u escape"))?;
-        self.pos += 4;
-        u16::from_str_radix(digits, 16).map_err(|_| self.error("bad \\u escape"))
+        let mut unit = 0;
+        for _ in 0..4 {
+            let digit = self.peek().and_then(|b| char::from(b).to_digit(16)).ok_or_else(|| self.error("Bad Unicode escape"))?;
+            self.pos += 1;
+            unit = unit << 4 | u16::try_from(digit).unwrap_or(0);
+        }
+        Ok(unit)
     }
 
     /// A property name of the text, which is read as [`crate::JsStr::name`] gives it, so names in it are names already.
@@ -239,7 +295,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     fn escaped(&mut self, out: &mut String) -> Result<(), Error> {
         let mut units: Vec<u16> = Vec::new();
         loop {
-            let b = self.peek().ok_or_else(|| self.error("unterminated string"))?;
+            let b = self.peek().ok_or_else(|| self.error("Unterminated string"))?;
             if b != b'\\' && !units.is_empty() {
                 out.push_str(&HiddenSurrogates::hide(units.iter().copied()));
                 units.clear();
@@ -249,10 +305,10 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                     self.pos += 1;
                     return Ok(());
                 }
-                0..=0x1f => return Err(self.error("bad control character in string")),
+                0..=0x1f => return Err(self.error("Bad control character in string literal")),
                 b'\\' => {
                     self.pos += 1;
-                    let e = self.peek().ok_or_else(|| self.error("unterminated string"))?;
+                    let e = self.peek().ok_or_else(|| self.unexpected())?;
                     self.pos += 1;
                     let simple = match e {
                         b'"' => Some('"'),
@@ -266,7 +322,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                         b'u' => None,
                         _ => {
                             self.pos -= 1;
-                            return Err(self.error("bad escape"));
+                            return Err(self.error("Bad escaped character"));
                         }
                     };
                     match simple {
@@ -304,9 +360,14 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(self.error("bad number")),
+            _ => return Err(self.error("No number after minus sign")),
         }
         let digits_end = self.pos;
+        if self.text.as_bytes()[digits_at] == b'0'
+            && let Some(b'0'..=b'9') = self.peek()
+        {
+            return Err(self.error("Unexpected number"));
+        }
         let mut plain = true;
         if self.peek() == Some(b'.') {
             plain = false;
@@ -316,7 +377,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 self.pos += 1;
             }
             if self.pos == frac {
-                return Err(self.error("bad number"));
+                return Err(self.error("Unterminated fractional number"));
             }
         }
         if let Some(b'e' | b'E') = self.peek() {
@@ -330,13 +391,13 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 self.pos += 1;
             }
             if self.pos == exp {
-                return Err(self.error("bad number"));
+                return Err(self.error("Exponent part is missing a number"));
             }
         }
         if plain && digits_end - digits_at <= 15 {
             return Ok(int_f64(&self.text.as_bytes()[digits_at..digits_end], neg).into());
         }
-        let x: f64 = self.text[start..self.pos].parse().map_err(|_| self.error("bad number"))?;
+        let x: f64 = self.text[start..self.pos].parse().map_err(|_| self.error("Unexpected number"))?;
         Ok(x.into())
     }
 }
@@ -365,7 +426,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn read_json(&mut self, text: &str) -> Result<Value<'scope>, Error> {
         let mut p = Parser { a: self, text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new() };
         let v = p.value()?;
-        if p.pos == text.len() { Ok(v) } else { Err(p.error("unexpected trailing input")) }
+        if p.pos == text.len() { Ok(v) } else { Err(p.placed("Unexpected non-whitespace character after JSON")) }
     }
 }
 

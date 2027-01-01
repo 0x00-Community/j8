@@ -165,7 +165,7 @@ impl Executor<'_> {
             Op::ToString => st.regs[d] = a.to_string_safe(st.regs[x])?.into(),
             Op::ToName => {
                 let v = st.regs[x];
-                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.to_string_safe(v)?.into() };
+                st.regs[d] = a.to_property_key_safe(v)?.into();
             }
             Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
             _ => return Ok(None),
@@ -308,7 +308,7 @@ impl Executor<'_> {
             Op::NewArray => st.regs[d] = Self::array_literal(a, loaded, w.imm32() as usize)?,
             Op::NewArrayEmpty => st.regs[d] = a.array(Vec::new()).into(),
             Op::NewRegExp => st.regs[d] = Self::regexp_literal(a, loaded, k, w.a())?,
-            Op::GetTemplateObject => st.regs[d] = Self::template_object(a, loaded, f.func, w.imm32() as usize).into(),
+            Op::GetTemplateObject => st.regs[d] = Self::template_object(a, loaded, f.func, w.imm32() as usize)?.into(),
             Op::NewMappedArguments => {
                 let env = st.regs[x].as_context();
                 st.regs[d] = self.arguments(a, st, env, false)?;
@@ -349,7 +349,7 @@ impl Executor<'_> {
             Op::DeleteStrict | Op::DeleteSloppy => {
                 let ok = a.delete_keyed_safe(st.regs[x], st.regs[y])?;
                 if op == Op::DeleteStrict && !ok {
-                    return Err(a.throw(ErrorKind::Type, "Cannot delete a non-configurable property"));
+                    return Err(a.delete_failure(st.regs[x], st.regs[y]));
                 }
                 st.regs[d] = Value::Bool(ok);
             }
@@ -844,23 +844,25 @@ impl Executor<'_> {
         Ok(arr.into())
     }
 
-    fn template_object<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, func: FuncId, k: usize) -> j8framework::JsObject<'scope> {
+    fn template_object<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, func: FuncId, k: usize) -> Result<j8framework::JsObject<'scope>, Error> {
         let key = (func.0, u32::try_from(k).unwrap_or(u32::MAX));
         if let Some(t) = a.context.templates.get().get(&key).copied() {
-            return t;
+            return Ok(t);
         }
         let Some(Constant::Template(t)) = loaded.body().code.constants.get(k) else { unreachable!("a template description") };
         let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.name_string(s).into())).collect();
         let raw: Vec<Value<'scope>> = t.raw.iter().map(|s| a.string(s).into()).collect();
         let cooked = a.array(cooked);
         let raw = a.array(raw);
+        a.set_integrity_level(raw, j8framework::Integrity::Frozen)?;
         cooked.define(a.mc, "raw", Property::fixed(raw.into()));
+        a.set_integrity_level(cooked, j8framework::Integrity::Frozen)?;
         a.context.templates.update(a.mc, |m| {
             let mut m = m.clone();
             m.insert(key, cooked);
             m
         });
-        cooked
+        Ok(cooked)
     }
 
     /// The arguments `first…first + argc`, the last one spread.

@@ -106,7 +106,7 @@ impl Objects {
         let Some(o) = target.as_object() else { return Ok(target) };
         let mut held = [target];
         if !a.keeping(&mut held, |a| a.set_prototype_of_safe(o, proto))? {
-            return Err(a.throw(ErrorKind::Type, "Cannot set prototype: object is not extensible or the chain would be cyclic"));
+            return Err(a.prototype_failure(held[0].as_object().expect("an object stays one")));
         }
         Ok(held[0])
     }
@@ -149,8 +149,7 @@ impl Objects {
         if a.keeping(&mut held, |a| a.define_own_property_safe(o, key.key(), desc))? {
             return Ok(held[0]);
         }
-        let k = a.key_text(PropertyKey::held(held[1]).key());
-        Err(a.throw(ErrorKind::Type, &alloc::format!("Cannot redefine property: {k}")))
+        Err(a.define_failure(held[0].as_object().expect("an object stays one"), PropertyKey::held(held[1]).key()))
     }
 
     fn get_own_property_descriptor<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -250,7 +249,7 @@ impl Objects {
     fn from_entries<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let iterable = args.at(0);
         if iterable.is_nullish() {
-            return Err(a.throw(ErrorKind::Type, "Object.fromEntries requires an iterable"));
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not iterable", a.describe(iterable))));
         }
         // The object, and what goes through the entries
         let mut held = [a.object().into(), Value::Undefined, Value::Undefined];
@@ -291,7 +290,7 @@ impl Objects {
             return Err(a.throw(ErrorKind::Type, "groupBy called on null or undefined"));
         }
         if !a.is_callable(callback) {
-            return Err(a.throw(ErrorKind::Type, "groupBy callback is not a function"));
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(callback))));
         }
         let mut groups: Vec<(Value<'scope>, Vec<Value<'scope>>)> = Vec::new();
         let it = a.get_iterator(items)?;
@@ -397,7 +396,7 @@ impl Objects {
         };
         let Some(o) = this.as_object() else { return Ok(Value::Undefined) };
         if !a.set_prototype_of(o, proto)? {
-            return Err(a.throw(ErrorKind::Type, "Cyclic __proto__ value or object is not extensible"));
+            return Err(a.prototype_failure(o));
         }
         Ok(Value::Undefined)
     }
@@ -453,14 +452,14 @@ impl Objects {
 
     fn call<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if !a.is_callable(this) {
-            return Err(a.throw(ErrorKind::Type, "Function.prototype.call called on a non-function"));
+            return Err(a.not_applicable("call", this));
         }
         a.call(this, args.at(0), args.get(1..).unwrap_or(&[]))
     }
 
     fn apply<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if !a.is_callable(this) {
-            return Err(a.throw(ErrorKind::Type, "Function.prototype.apply was called on a non-function"));
+            return Err(a.not_applicable("apply", this));
         }
         let list = match args.at(1).kind() {
             ValueKind::Undefined | ValueKind::Null => Vec::new(),

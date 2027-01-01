@@ -98,12 +98,7 @@ impl Arrays {
     }
 
     fn callback<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
-        if a.is_callable(f) {
-            Ok(())
-        } else {
-            let t = a.describe(f);
-            Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")))
-        }
+        if a.is_callable(f) { Ok(()) } else { Err(a.not_callable(f)) }
     }
 
     fn array<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1510,7 +1505,7 @@ impl Arrays {
 
     fn comparator<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
         if f != Value::Undefined && !a.is_callable(f) {
-            return Err(a.throw(ErrorKind::Type, "The comparison function must be either a function or undefined"));
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("The comparison function must be either a function or undefined: {}", a.describe(f))));
         }
         Ok(())
     }

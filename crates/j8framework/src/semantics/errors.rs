@@ -1,10 +1,6 @@
 //! Errors: making them, throwing them, and what they say.
 
-use super::numbers::number_text;
-use crate::ValueKind;
-use crate::{Error, HiddenSurrogates, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Value};
-use alloc::format;
-use alloc::string::String;
+use crate::{Error, JsObject, ObjectData, ObjectKind, Property, Scope, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -69,49 +65,5 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn take_exception(&self) -> Value<'scope> {
         self.mc.take_exception().unwrap_or_default()
-    }
-
-    pub(super) fn nullish_error(&self, target: Value<'scope>, verb: &str, key: &str) -> Error {
-        let what = if target == Value::Undefined { "undefined" } else { "null" };
-        self.throw(ErrorKind::Type, &format!("Cannot {verb} properties of {what} (reading '{key}')"))
-    }
-
-    pub(super) fn set_failure(&self, target: Value<'scope>, key: &str) -> Error {
-        if let Some(o) = target.as_object() {
-            let d = o.borrow();
-            if d.object().non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
-                return self.throw(ErrorKind::Type, &format!("Cannot add property {}, object is not extensible", HiddenSurrogates::shown(key)));
-            }
-        }
-        self.read_only(key)
-    }
-
-    pub(super) fn read_only(&self, key: &str) -> Error {
-        self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{}'", HiddenSurrogates::shown(key)))
-    }
-
-    pub fn describe(&self, v: Value<'scope>) -> String {
-        match v.kind() {
-            ValueKind::Undefined | ValueKind::Uninit => String::from("undefined"),
-            ValueKind::Null => String::from("null"),
-            ValueKind::Bool(b) => String::from(if b { "true" } else { "false" }),
-            ValueKind::Number(x) => String::from(&*number_text(x)),
-            ValueKind::String(s) => format!("\"{}\"", &**s),
-            ValueKind::Symbol(s) => String::from(&**self.symbol_descriptive(s)),
-            ValueKind::BigInt(b) => format!("{}n", b.0),
-            ValueKind::Object(o) => {
-                let d = o.borrow();
-                if d.kind.is_callable() {
-                    match d.object().get_own(self.mc, "name").and_then(|p| p.value()).map(Value::kind) {
-                        Some(ValueKind::String(n)) if !n.is_empty() => String::from(&**n),
-                        _ => String::from("function"),
-                    }
-                } else if matches!(d.kind, ObjectKind::Array) {
-                    String::from("[object Array]")
-                } else {
-                    String::from("#<Object>")
-                }
-            }
-        }
     }
 }

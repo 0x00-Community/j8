@@ -41,7 +41,8 @@ enum Found {
     Nothing,
     /// The property is in `slot` of the object.
     Own,
-    /// The property is in `slot` of the prototype `depth` levels up.
+    /// The property is in `slot` of the prototype `depth` levels up. An object without properties has no shape, as one with a
+    /// dictionary, which may have the property itself: this and [`Self::Absent`] hold for the former only.
     Inherited,
     /// Neither the object nor its `depth` prototypes, which are all it has, have the property.
     Absent,
@@ -103,9 +104,9 @@ impl Entry {
         }
         match self.found.get() {
             Found::Own => d.props().read_data(self.slot.get() as usize),
-            Found::Inherited => self.holder(d.proto())?.props().read_data(self.slot.get() as usize),
+            Found::Inherited if !d.props().is_dict() => self.holder(d.proto())?.props().read_data(self.slot.get() as usize),
             Found::Absent => (!d.props().is_dict() && self.chain_intact(d.proto())).then_some(Value::Undefined),
-            Found::Nothing | Found::Adds => None,
+            Found::Nothing | Found::Inherited | Found::Adds => None,
         }
     }
 

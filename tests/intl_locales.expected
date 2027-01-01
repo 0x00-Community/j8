@@ -1,0 +1,211 @@
+default
+default
+en-US
+1.234,5
+one
+-1
+de
+i
+default default default    default default
+gregory h23 latn {"firstDay":1,"weekend":[6,7]}
+defaul-US
+defaul-US
+en-US
+1.234,5
+one
+-1
+de
+i
+defaul-US defaul-US defaul  US  defaul-US defaul-US
+gregory h12 latn {"firstDay":7,"weekend":[6,7]}
+abcde
+abcde
+en-US
+1.234,5
+one
+-1
+de
+i
+abcde abcde abcde    abcde abcde
+gregory h23 latn {"firstDay":1,"weekend":[6,7]}
+abcdefgh
+abcdefgh
+en-US
+1.234,5
+one
+-1
+de
+i
+abcdefgh abcdefgh abcdefgh    abcdefgh abcdefgh
+gregory h23 latn {"firstDay":1,"weekend":[6,7]}
+abcdefghi
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+abcd
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+DEFAULT
+default
+en-US
+1.234,5
+one
+-1
+de
+i
+default default default    default default
+gregory h23 latn {"firstDay":1,"weekend":[6,7]}
+default-Latn-US-u-ca-buddhist
+default-Latn-US-u-ca-buddhist
+en-US
+1.234,5
+one
+-1
+de
+i
+default-Latn-US-u-ca-buddhist default-Latn-US default Latn US buddhist default-Latn-US-u-ca-buddhist default-Latn-US-u-ca-buddhist
+buddhist h12 latn {"firstDay":7,"weekend":[6,7]}
+default-BU
+default-MM
+en-US
+1.234,5
+one
+-1
+de
+i
+default-MM default-MM default  MM  default-MM default-MM
+gregory h23 latn {"firstDay":7,"weekend":[6,7]}
+default-US-abcde-x-Foo
+default-US-abcde-x-foo
+en-US
+1.234,5
+one
+-1
+de
+i
+default-US-abcde-x-foo default-US-abcde default  US  default-US-abcde-x-foo default-US-abcde-x-foo
+gregory h12 latn {"firstDay":7,"weekend":[6,7]}
+default-t-en-h0-hybrid
+default-t-en-h0-hybrid
+en-US
+1.234,5
+one
+-1
+de
+i
+default-t-en-h0-hybrid default default    default-t-en-h0-hybrid default-t-en-h0-hybrid
+gregory h23 latn {"firstDay":1,"weekend":[6,7]}
+default-abcde-abcde
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+abcde-u-nu-arab
+abcde-u-nu-arab
+en-US
+1.234,5
+one
+-1
+de
+i
+abcde-u-nu-arab abcde abcde    abcde-u-nu-arab abcde-u-nu-arab
+gregory h23 arab {"firstDay":1,"weekend":[6,7]}
+abc1e
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+root
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+und
+und
+en-US
+1.234,5
+one
+-1
+de
+i
+und und und    en-Latn-US en
+gregory h12 latn {"firstDay":7,"weekend":[6,7]}
+und-US
+und-US
+en-US
+1.234,5
+one
+-1
+de
+i
+und-US und-US und  US  en-Latn-US en
+gregory h12 latn {"firstDay":7,"weekend":[6,7]}
+x-foo
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+i-default
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+zh-min-nan
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+default-US
+default-Latn-US-u-ca-buddhist
+de
+RangeError
+default-US-u-kn
+default,defaults,und
+1/1/1970
+January
+1,234.5
+1
+default

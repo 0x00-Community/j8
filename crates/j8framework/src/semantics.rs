@@ -15,6 +15,7 @@ mod private;
 mod promise;
 mod property;
 mod proxy;
+mod shown;
 mod strings;
 mod typed;
 

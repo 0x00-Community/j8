@@ -178,6 +178,21 @@ const TYPED_ARRAY_ABRUPT_COMPLETIONS: &[(&str, &str)] = &[
          const d = Object.getOwnPropertyDescriptor(Symbol, 'for'); return [names.length, kept, names.every((k, i) => Symbol[k] === before[i]), d.writable, d.configurable, d.enumerable].join(); })()",
         "15,true,true,true,true,false",
     ),
+    // `caller` and `arguments` are of `Function.prototype`, by the one function of the realm that throws
+    (
+        "(() => { const t = Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get, name = (f) => { try { return f(); } catch (e) { return e.name; } }; \
+         const callee = Object.getOwnPropertyDescriptor((function () { 'use strict'; return arguments; })(), 'callee'); class C {} \
+         return [t === callee.get, t === callee.set, t === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').set, Object.isFrozen(t), t.length, t.name === '', \
+         ...[function () {}, function () { 'use strict'; }, () => {}, C, Math.max, C.bind()].map((f) => name(() => f.caller)), name(() => { C.arguments = 1; }), \
+         Object.hasOwn(C, 'caller')].join(); })()",
+        "true,true,true,true,0,true,,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,false",
+    ),
+    // What a tag gets is frozen; `BigInt` can be extended but not constructed
+    (
+        "(() => { const t = ((s) => s)`a${1}b`, name = (f) => { try { return f(); } catch (e) { return e.message; } }; \
+         return [Object.isFrozen(t), Object.isFrozen(t.raw), name(() => new BigInt(1)), name(() => { class B extends BigInt {} return 'ok'; })].join(); })()",
+        "true,true,BigInt is not a constructor,ok",
+    ),
     // Typed array element loads and stores with a Number: conversions, rounding, bounds, -0 and
     // fractional indices, detached and immutable buffers, BigInt arrays still converting (and throwing)
     (
@@ -543,6 +558,60 @@ fn intl_host_locale_and_time_zone() {
 #[test]
 fn dates_are_read_from_many_texts() {
     as_in_v8(include_str!("date_texts.js"), include_str!("date_texts.expected"));
+}
+
+/// A language may be five to eight letters long, which no data is for: `default` is what pages write.
+#[test]
+fn locales_of_long_languages() {
+    as_in_v8(include_str!("intl_locales.js"), include_str!("intl_locales.expected"));
+}
+
+/// Its functions run often enough for caches to hold what they saw first.
+#[test]
+fn iteration_and_names_that_are_missing() {
+    as_in_v8(include_str!("iteration.js"), include_str!("iteration.expected"));
+}
+
+/// `RegExp.$1`, `RegExp.lastMatch` and the like after every way to match.
+#[test]
+fn what_the_last_match_was() {
+    as_in_v8(include_str!("regexp_last.js"), include_str!("regexp_last.expected"));
+}
+
+/// What an error says: which expression of the source could not be called, iterated, taken apart or changed.
+#[test]
+fn messages_as_in_v8() {
+    as_in_v8(include_str!("messages.js"), include_str!("messages.expected"));
+}
+
+/// An error whose message is the error itself is shown without looking into it for ever.
+#[test]
+fn an_error_in_its_own_message() {
+    let text = "(() => { const e = new Error('x'); e.message = e; try { null[e]; } catch (f) { return f.message; } })()";
+    as_in_v8(text, "Cannot read properties of null (reading 'Error: [object Object]')\n");
+}
+
+#[test]
+fn switches_over_integers() {
+    as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));
+}
+
+#[test]
+fn elements_of_typed_arrays_and_rounding() {
+    as_in_v8(include_str!("elements.js"), include_str!("elements.expected"));
+}
+
+/// An object a property was deleted from has no shape, and neither has an empty one: what a cache found for the one says nothing of the other.
+#[test]
+fn caches_tell_an_empty_object_from_one_without_a_shape() {
+    let text = "(() => { const get = (o) => o.toString, empty = {}; for (let i = 0; i < 5; i++) get(empty); \
+                const o = { a: 1, b: 2 }; delete o.a; o.toString = 1; return get(o); })()";
+    as_in_v8(text, "1\n");
+}
+
+#[test]
+fn random_programs() {
+    as_in_v8(include_str!("programs.js"), include_str!("programs.expected"));
 }
 
 /// Evaluates `J8_EVAL` and prints the completion: `J8_EVAL='1+1' cargo test --test semantics eval -- --ignored --nocapture`
