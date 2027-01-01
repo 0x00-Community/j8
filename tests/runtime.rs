@@ -2003,9 +2003,14 @@ fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
     });
 }
 
-/// What a thread's CPU clock ticks by: Windows counts thread times in scheduler ticks of about 15.6 ms, so there one slice's CPU time can
-/// read a tick over its wall time: the check over many slices runs where the clock counts nanoseconds, and a task of one slice bounds it everywhere.
-const CPU_TICK: std::time::Duration = std::time::Duration::from_millis(if cfg!(windows) { 16 } else { 1 });
+/// What a thread's CPU clock may read over the wall time of the slices it ran in: a tick of the clock, and on Windows a share of that wall time,
+/// since the clock there is the thread's cycle count over a rate of the time stamp counter measured once, not counted in nanoseconds.
+const CPU_TICK: std::time::Duration = std::time::Duration::from_millis(1);
+const CPU_SHARE: f64 = if cfg!(windows) { 0.05 } else { 0.0 };
+
+fn cpu_within(cpu: std::time::Duration, wall: std::time::Duration, ticks: u32) -> bool {
+    cpu <= wall + wall.mul_f64(CPU_SHARE) + CPU_TICK * ticks
+}
 
 #[test]
 fn a_busy_reader_tells_the_cpu_time_of_a_runtime_and_of_its_unfinished_task_from_any_thread() {
@@ -2038,9 +2043,7 @@ fn a_busy_reader_tells_the_cpu_time_of_a_runtime_and_of_its_unfinished_task_from
         let (spent, rested) = (reader.total(), resting.total());
         assert!(spent >= std::time::Duration::from_millis(20), "ran for {spent:?}");
         assert!(rested <= spent / 4 + CPU_TICK, "idle for {rested:?} against {spent:?}");
-        if !cfg!(windows) {
-            assert!(spent <= busy.busy() + CPU_TICK * 4, "each slice's CPU time is read inside its wall time, so it is no more: {spent:?} against {:?}", busy.busy());
-        }
+        assert!(cpu_within(spent, busy.busy(), 4), "each slice's CPU time is read inside its wall time, so it is no more: {spent:?} against {:?}", busy.busy());
         for _ in 0..20 {
             busy.eval("{ let n = 0; for (let i = 0; i < 2e5; i++) n += i; n }", "short.js").unwrap();
             assert_eq!(reader.turn(), std::time::Duration::ZERO, "each short task starts its turn again");
@@ -2067,7 +2070,7 @@ fn an_unsliced_task_reads_no_more_cpu_time_than_its_one_slice_of_wall_time_and_a
         spun.take().unwrap();
         let (spent, took) = (reader.total().saturating_sub(cpu), rt.busy().saturating_sub(wall));
         assert!(spent > std::time::Duration::ZERO, "the closure ran on the loop's thread: {spent:?}");
-        assert!(spent <= took + CPU_TICK, "a closure runs in one slice, so its CPU time is within that slice's wall time and one clock tick: {spent:?} against {took:?}");
+        assert!(cpu_within(spent, took, 1), "a closure runs in one slice, so its CPU time is within that slice's wall time: {spent:?} against {took:?}");
     });
 }
 

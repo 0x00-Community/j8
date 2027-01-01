@@ -467,8 +467,8 @@ impl<'b> Busy<'b> {
 
     fn of(bell: &'b Bell, turn: Option<&Arc<Turn>>) -> Self {
         let at = Instant::now();
-        let mut cpu = bell.cpu();
         let clock = ThreadClock::here();
+        let mut cpu = bell.cpu();
         let timed = cpu.running.is_none() && clock.is_some();
         if let Some(clock) = clock.filter(|_| timed)
             && let Some(from) = clock.now()

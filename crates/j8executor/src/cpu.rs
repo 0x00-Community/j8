@@ -64,8 +64,15 @@ impl Inner {
     }
 }
 
+/// On Windows a thread's CPU time is its cycle count (`QueryThreadCycleTime`) over the rate of the time stamp counter, as Chromium's
+/// `base::ThreadTicks` reads it: `GetThreadTimes` charges a whole scheduler tick of about 15.6 ms to the thread that runs when the tick comes,
+/// so a thread that keeps losing the CPU before the tick reads nothing, however long it ran. Where the counter does not run at a constant
+/// rate, or on Arm, where the cycle count is not in counter ticks, it falls back to `GetThreadTimes`, as Chromium does.
 #[cfg(windows)]
-struct Inner(*mut core::ffi::c_void);
+struct Inner {
+    thread: *mut core::ffi::c_void,
+    counter: Option<f64>,
+}
 
 #[cfg(windows)]
 unsafe impl Send for Inner {}
@@ -95,6 +102,7 @@ unsafe extern "system" {
         inherit: i32,
         options: u32,
     ) -> i32;
+    fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
     fn GetThreadTimes(thread: *mut core::ffi::c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
@@ -108,12 +116,25 @@ impl Inner {
         let mut thread = core::ptr::null_mut();
         let process = unsafe { GetCurrentProcess() };
         let made = unsafe { DuplicateHandle(process, GetCurrentThread(), process, &raw mut thread, 0, 0, DUPLICATE_SAME_ACCESS) };
-        if made != 0 && !thread.is_null() { Some(Self(thread)) } else { None }
+        (made != 0 && !thread.is_null()).then(|| Self { thread, counter: counter_rate() })
     }
 
     fn now(&self) -> Option<Duration> {
+        match self.counter {
+            Some(rate) => {
+                let mut cycles = 0;
+                if unsafe { QueryThreadCycleTime(self.thread, &raw mut cycles) } == 0 {
+                    return None;
+                }
+                Duration::try_from_secs_f64(cycles as f64 / rate).ok()
+            }
+            None => self.thread_times(),
+        }
+    }
+
+    fn thread_times(&self) -> Option<Duration> {
         let (mut creation, mut exit, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
-        if unsafe { GetThreadTimes(self.0, &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user) } == 0 {
+        if unsafe { GetThreadTimes(self.thread, &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user) } == 0 {
             return None;
         }
         let ticks = |t: &FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
@@ -124,8 +145,61 @@ impl Inner {
 #[cfg(windows)]
 impl Drop for Inner {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.thread) };
     }
+}
+
+/// The ticks per second of the time stamp counter, measured once per process against `Instant`, which is `QueryPerformanceCounter` on
+/// Windows: its frequency is not the counter's (Chromium's `TSCTicksPerSecond`). None where the counter does not run at a constant rate.
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+fn counter_rate() -> Option<f64> {
+    static RATE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| constant_rate_counter().then(measure_counter).filter(|rate| rate.is_finite() && *rate > 0.0))
+}
+
+#[cfg(all(windows, not(any(target_arch = "x86", target_arch = "x86_64"))))]
+fn counter_rate() -> Option<f64> {
+    None
+}
+
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+fn constant_rate_counter() -> bool {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{__cpuid, CpuidResult};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{__cpuid, CpuidResult};
+    // Some releases make it safe and others do not: through an unsafe pointer it is called the same way in all of them
+    let cpuid: unsafe fn(u32) -> CpuidResult = __cpuid;
+    const INVARIANT_TSC: u32 = 1 << 8;
+    let highest = unsafe { cpuid(0x8000_0000) }.eax;
+    highest >= 0x8000_0007 && unsafe { cpuid(0x8000_0007) }.edx & INVARIANT_TSC != 0
+}
+
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+fn measure_counter() -> f64 {
+    const OVER: Duration = Duration::from_millis(10);
+    let (from, at) = counter_at();
+    std::thread::sleep(OVER);
+    let (to, now) = counter_at();
+    to.saturating_sub(from) as f64 / now.duration_since(at).as_secs_f64()
+}
+
+/// The counter and `Instant` read together: of a few tries, the one with the least counter ticks around the `Instant`, so that a thread
+/// switched out between the two reads does not skew the rate.
+#[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+fn counter_at() -> (u64, std::time::Instant) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::_rdtsc;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::_rdtsc;
+    let read = || {
+        let before = unsafe { _rdtsc() };
+        let at = std::time::Instant::now();
+        let after = unsafe { _rdtsc() };
+        (after.saturating_sub(before), before + after.saturating_sub(before) / 2, at)
+    };
+    let (_, counter, at) = (0..5).map(|_| read()).min_by_key(|(gap, ..)| *gap).expect("five tries");
+    (counter, at)
 }
 
 #[cfg(not(any(unix, windows)))]

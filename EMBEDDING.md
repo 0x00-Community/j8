@@ -360,6 +360,12 @@ loops on its thread while they do.
   `total()` is the thread CPU time the event loop has run, and `turn()` the CPU time of its longest unfinished task, zero
   once that task finishes. Both count a slice running now as far as it has got, and neither counts time the thread waits
   for the CPU or spends on other event loops, so a host can tell an isolate stuck in a task from one starved of CPU.
+  The thread's CPU clock is `clock_gettime` of `pthread_getcpuclockid` on Linux and other Unix systems, `thread_info` on
+  macOS, and on Windows the thread's cycle count (`QueryThreadCycleTime`) over the rate of the time stamp counter, which
+  each process measures once against `QueryPerformanceCounter` (10 ms, the first time a thread's clock is made), as
+  Chromium's `base::ThreadTicks` does. `GetThreadTimes` charges whole scheduler ticks of about 15.6 ms to the thread
+  running when the tick comes, so under load it can read nothing for a thread that ran; it is used only where the
+  counter does not run at a constant rate, and on Arm, and there a read may be a tick off.
 
 Many runtimes run the same preludes and import the same modules: give their executors one `CodeCache`, and each such
 source is parsed and compiled once (preludes run as `ScriptKind::Shared`; one-off scripts are not kept).
