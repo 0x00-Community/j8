@@ -361,14 +361,14 @@ j8builtins = { version = "=0.8.0-stage.1", path = "crates/j8builtins" }
 j8bytecode = { version = "=0.8.0-stage.1", path = "crates/j8bytecode" }
 j8executor = { version = "=0.8.0-stage.1", path = "crates/j8executor" }
 j8jit = { version = "=0.8.0-stage.1", path = "crates/j8jit" }
-jellygas = "0.3.0"
+jellygas = "0.3.1"
 dunce = "1"
 j8macros = { version = "=0.8.0-stage.1", path = "crates/j8macros" }
 j8binding = { version = "=0.8.0-stage.1", path = "crates/j8binding" }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
-paragc = "0.9.1"
-functable = { version = "0.4", default-features = false }
+paragc = "0.9.2"
+functable = { version = "0.4.1", default-features = false }
 j8lockfree = { version = "=0.8.0-stage.1", path = "crates/j8lockfree" }
 hashbrown = { version = "0.17", default-features = false }
 rustc-hash = { version = "2", default-features = false }
