@@ -1,0 +1,70 @@
+thrown in a function that is called: 240 nothing
+thrown in a function that is called: 160 Error: boom fails@21:42 around@22:33 one@23:73
+a property of null: 58 TypeError: Cannot read properties of null (reading 'b') deep@25:35 middle@26:80 two@27:56
+a property of null: 342 nothing
+what is no function: 134 TypeError: x.q is not a function calls@29:34 three@30:59
+what is no function: 266 nothing
+a variable that is no function: 134 TypeError: f is not a function three@31:109
+a variable that is no function: 266 nothing
+a constructor: 100 Error: x new Base@34:54 new Derived@35:51 constructs@33:37 four@36:80
+a constructor: 300 nothing
+what is no constructor: 100 TypeError: C is not a constructor constructs@33:37 four@37:61
+what is no constructor: 300 nothing
+a class over null: 400 TypeError: Super constructor null of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over null that says so: 400 TypeError: Super constructor null of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class over object: 400 TypeError: Super constructor #<Object> of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over object that says so: 400 TypeError: Super constructor #<Object> of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class over array: 400 TypeError: Super constructor [object Array] of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over array that says so: 400 TypeError: Super constructor [object Array] of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class over arrow: 400 TypeError: Super constructor arrow of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over arrow that says so: 400 TypeError: Super constructor arrow of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class over native: 400 TypeError: Super constructor parseInt of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over native that says so: 400 TypeError: Super constructor parseInt of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class over async: 400 TypeError: Super constructor foo of Implicit is not a constructor new Implicit@40:9 four@44:59
+a class over async that says so: 400 TypeError: Super constructor foo of Explicit is not a constructor new Explicit@41:55 four@45:72
+a class without a name: 400 TypeError: Super constructor null of anonymous class is not a constructor new <anonymous>@47:65 four@47:60
+super within an arrow: 400 ReferenceError: Super constructor may only be called once f@48:117 new <anonymous>@48:132 four@48:59
+super twice: 400 ReferenceError: Super constructor may only be called once new Twice@49:107 four@49:49
+a method: 400 Error: boom fails@21:42 check@34:101 five@50:58
+a getter: 400 Error: boom fails@21:42 check@34:101 get bad@34:146 five@51:58
+a getter of a base: 400 Error: boom fails@21:42 check@34:101 get bad@34:146 get bad@35:113 five@52:71
+a setter: 400 Error: boom fails@21:42 check@34:101 set bad@34:175 five@53:69
+what a native calls: 400 made Error: in 1 @55:77 six@55:66
+a comparison: 400 Error: boom fails@21:42 around@22:33 compare@56:96 six@56:59
+a replacement: 400 TypeError: x.q is not a function calls@29:34 found@57:84 replaces@57:43 seven@58:52
+a loop: 200 nothing
+a loop: 200 made Error: at 11325 loops@60:96 eight@61:46
+caught and thrown again: 400 Error: boom fails@21:42 catches@62:40 nine@63:61
+another is thrown: 400 TypeError: not boom wraps@64:68 nine@65:55
+a recursion: 400 Error: boom fails@21:42 down@67:53 down@67:35 down@67:35 down@67:35 down@67:35 ten@68:48
+a recursion that is deeper than is shown: 400 Error: boom fails@21:42 down@67:53 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35 down@67:35
+two that call each other: 200 made Error: odd pong@71:49 ping@70:35 pong@71:35 ping@70:35 ten@72:62
+two that call each other: 200 made Error: end ping@70:49 pong@71:35 ping@70:35 pong@71:35 ping@70:35 ten@72:62
+spread: 134 TypeError: list is not iterable (cannot read property null) spreads@74:40 eleven@75:47
+spread: 266 nothing
+spread into what throws: 400 Error: boom fails@21:42 around@22:33 spreads@74:40 eleven@76:63
+more arguments than registers: 400 Error: boom fails@21:42 many@77:46 twelve@78:69
+apply: 400 Error: boom fails@21:42 around@22:33 twelve@79:52
+bind: 400 Error: boom fails@21:42 around@22:33 twelve@80:64
+a global there is not: 200 ReferenceError: missing is not defined reads@82:48 thirteen@83:64
+a global there is not: 200 nothing
+a variable before its declaration: 400 ReferenceError: Cannot access 'later' before initialization reads@84:58 thirteen@85:83
+a conversion: 45 Error: boom fails@21:42 valueOf@87:97 converts@86:37 fourteen@87:55
+a conversion: 355 nothing
+a symbol: 45 TypeError: Cannot convert a Symbol value to a number converts@86:37 fourteen@88:51
+a symbol: 355 nothing
+a key: 23 TypeError: Cannot read properties of undefined (reading '0') fourteen@89:98
+a key: 355 nothing
+a key: 22 TypeError: Cannot read properties of undefined (reading '1') fourteen@89:98
+a store: 45 TypeError: Cannot assign to read only property 'k' of object '#<Object>' fourteen@90:109
+a store: 355 nothing
+taken apart: 40 TypeError: number 1 is not iterable (cannot read property Symbol(Symbol.iterator)) parts@91:28 fifteen@92:53
+taken apart: 320 nothing
+taken apart: 40 TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined. parts@91:22 fifteen@92:53
+a generator: 400 Error: boom fails@21:42 gives@93:60 sixteen@94:111
+a function in a function: 400 Error: boom fails@21:42 @95:45 seventeen@96:78
+JSON: 400 Error: boom fails@21:42 around@22:33 toJSON@97:81 eighteen@97:51
+captureStackTrace: 400 made Error: x nineteen@99:59
+captureStackTrace of what does not run: 400 made 1
+captureStackTrace in a recursion: 400 made Error: x within@102:40 within@102:40 within@102:40 nineteen@103:74
+with what is collected: 400 Error: boom fails@21:42 down@67:53 twenty@105:90

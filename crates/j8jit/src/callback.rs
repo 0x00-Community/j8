@@ -2,6 +2,7 @@
 //! there: no frame of the interpreter is opened, and one context serves all the calls.
 
 use alloc::boxed::Box;
+use core::ptr::NonNull;
 
 use j8executor::Executor;
 use j8framework::{Callback, Error, FuncId, Scope, Value, ValueBits};
@@ -77,10 +78,11 @@ impl NativeCallback {
         let words = [word(0), word(1), word(2)];
         let r = exe.jit_call(a, me.func, safe, |a| {
             ctx.again(a);
-            unsafe {
+            let context: *mut Ctx = &raw mut **ctx;
+            exe.jit_running(NonNull::from(&mut **ctx).cast(), false, || unsafe {
                 let code: NativeFn = core::mem::transmute::<usize, NativeFn>(code);
-                code(&raw mut **ctx, cb.callee.bits(), cb.this.bits(), words[0], words[1], words[2])
-            }
+                code(context, cb.callee.bits(), cb.this.bits(), words[0], words[1], words[2])
+            })
         });
         let r = match r {
             Ok(r) => r,

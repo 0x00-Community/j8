@@ -140,6 +140,7 @@ impl Ctx {
     /// Readies the context for one more call from a native, in `a`.
     pub fn again(&mut self, a: &mut Scope<'_, '_>) {
         self.scope = core::ptr::from_mut(a).cast();
+        self.held = 0;
         self.grant();
         self.pending = 0;
         self.miss = 0;
@@ -187,15 +188,20 @@ impl Ctx {
 
     /// What the machine code that waits has written down, innermost first ([`Record`]).
     fn records(&self) -> impl Iterator<Item = *const u64> {
-        let record = |at: u64| (at > Shared::UNKNOWN).then_some(at as usize as *const u64);
+        let record = |at: u64| (at != 0).then_some(at as usize as *const u64);
         // SAFETY: what machine code wrote down is on its stack until the call it waits for is over
         core::iter::successors(record(self.held), move |r| record(unsafe { r.byte_offset(Record::OUTER as isize).read() }))
     }
 
-    /// Whether all the machine code that waits has written down its frames, as far as the innermost `most` pieces tell.
-    pub fn knows(&self, most: usize) -> bool {
+    /// The numbers of the places it waits at.
+    pub fn places(&self) -> impl Iterator<Item = u64> {
         // SAFETY: as in `records`
-        self.held != Shared::UNKNOWN && self.records().take(most).all(|r| unsafe { r.byte_offset(Record::OUTER as isize).read() } != Shared::UNKNOWN)
+        self.records().map(|r| unsafe { r.byte_offset(Record::PLACE as isize).read() })
+    }
+
+    /// Whether all the machine code that waits has written down what its frames hold, as far as the innermost `most` pieces tell.
+    pub fn knows(&self, most: usize) -> bool {
+        self.places().take(most).all(|place| place & Record::KNOWN != 0)
     }
 
     /// The frames that the machine code wrote down, innermost last.
@@ -265,6 +271,9 @@ impl Ctx {
     /// Calls `f` for machine code, which `waits`: see [`Self::wait`].
     fn call<'a>(&mut self, f: Value<'a>, this: Value<'a>, args: &[Value<'a>], waits: bool) -> u64 {
         let (exe, a) = unsafe { self.parts() };
+        if !a.is_callable(f) {
+            return self.fail(exe.jit_not_called(a, f, false));
+        }
         let entry = (!self.entry.is_null()).then(|| unsafe { self.entry() });
         let r = self.wait(a, waits, |a, safe| match entry {
             Some(e) => e.call(f, this, args, safe),
@@ -396,9 +405,6 @@ fn call(at: *mut Ctx, n: usize, [a, b, c, d]: [u64; 4], waits: bool) -> u64 {
     if let Some((code, [callee, this, a0, a1, a2])) = compiled(ctx, n, [a, b, c, d]) {
         // As `Op::CallJit` does it: the callee charges what it runs, and says in the context when it throws
         let held = ctx.held;
-        if !waits {
-            ctx.held = Shared::UNKNOWN;
-        }
         let v = unsafe { passed(core::mem::transmute::<usize, NativeFn>(code)(at, callee, this, a0, a1, a2)) }.bits();
         unsafe { &mut *at }.held = held;
         return v;
@@ -426,7 +432,9 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         jit.reach(ctx.epoch);
         let words: Vec<u64> = if n > 4 { ctx.args[..n].to_vec() } else { [a, b, c, d][..n].to_vec() };
         let (&last, given) = words.split_last().expect("what is spread");
-        let more = match unsafe { ctx.parts() }.1.spread(unsafe { passed(last) }) {
+        let (exe, a) = unsafe { ctx.parts() };
+        let last = unsafe { passed(last) };
+        let more = match if last.is_nullish() { Err(exe.not_spread(a, last)) } else { a.spread(last) } {
             Ok(more) => more,
             Err(err) => return ctx.fail(err),
         };
@@ -479,6 +487,9 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         Helper::Construct => {
             // SAFETY: what it takes are values: a value is its word
             let v = unsafe { core::slice::from_raw_parts(ops.as_ptr().cast::<Value<'_>>(), ops.len()) };
+            if !a.is_constructor(v[0]) {
+                return ctx.fail(exe.jit_not_called(a, v[0], true));
+            }
             ctx.wait(a, waits, |a, safe| if safe { a.construct_safe(v[0], &v[2..], v[1]) } else { a.construct(v[0], &v[2..], v[1]) }).map(Value::bits)
         }
         _ => helper(jit, exe, a, h, ops, ctx.epoch, &mut keep),
@@ -715,6 +726,11 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let d = jit.left(ctx);
+    if d.is_linked() {
+        // Its frames are the interpreter's from here on
+        // SAFETY: the code is on the stack until this returns, and who it called has set its record again
+        ctx.held = unsafe { (ctx.held as usize as *const u64).byte_offset(Record::OUTER as isize).read() };
+    }
     let mut entry = (!ctx.entry.is_null()).then(|| unsafe { ctx.entry() });
     let handed = entry.as_ref().map_or(!ctx.over.is_empty(), |e| e.has_handed());
     // In the order the machine code leaves: nothing else of this context runs before all that waited has left
@@ -763,7 +779,7 @@ fn deopt(ctx: *mut Ctx, frame: u64) -> u64 {
         Some(other) => return ctx.fail(other),
         None => None,
     };
-    let r = ctx.wait(a, !d.is_quiet(), |a, _| match entry {
+    let r = ctx.wait(a, true, |a, _| match entry {
         Some(e) => e.resume_called(frames, thrown),
         None => exe.resume_frames(a, frames, thrown).map(Some),
     });
@@ -860,9 +876,7 @@ fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u
         jit.native_hot(exe, a, c.func);
     }
     let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
-    // Who calls a quiet function may have written nothing down
-    let waits = f.as_object().and_then(|o| o.closure()).is_some_and(|c| !jit.is_quiet(c.func));
-    ctx.call(f, t, &args[..n], waits)
+    ctx.call(f, t, &args[..n], true)
 }
 
 #[cfg(windows)]

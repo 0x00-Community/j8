@@ -9,7 +9,7 @@ use j8bytecode::SourcePosition;
 use j8framework::{Error, ErrorKind, HiddenSurrogates, ModuleKind, Scope, Value};
 
 use crate::compiler::{Wanted, Worded, wording};
-use crate::{Executor, FuncId, Loaded};
+use crate::{Executor, FuncId, Loaded, RunsAt};
 
 /// The stack that reading code again can take.
 const ROOM: usize = 512 << 10;
@@ -37,9 +37,8 @@ impl Executor<'_> {
 
     /// How the code that runs words what its instruction is about.
     fn worded(&self, a: &Scope<'_, '_>, wanted: Wanted) -> Option<Worded> {
-        let (_, frame) = self.frames().next()?;
-        let loaded: &Loaded = unsafe { frame.loaded.0.get() };
-        let at = u32::try_from(frame.insn).ok()?;
+        let RunsAt { loaded, at, .. } = self.runs(0)?;
+        let at = u32::try_from(at).ok()?;
         let SourcePosition { offset, source } = loaded.body().code.position_at(at)?;
         let pattern = source & SourcePosition::PATTERN != 0;
         if pattern != (wanted == Wanted::TakenApart) || (pattern && offset != at) || self.keeps_source(a, loaded) || !a.has_stack(ROOM) {
@@ -60,6 +59,11 @@ impl Executor<'_> {
         }
         kept.push(KeptWords { code: loaded.id, at, wanted, words: words.clone() });
         words
+    }
+
+    /// The error of machine code that calls `callee`, or constructs with it, which cannot be.
+    pub fn jit_not_called<'scope>(&self, a: &Scope<'scope, '_>, callee: Value<'scope>, constructs: bool) -> Error {
+        if constructs { self.not_constructed(a, callee, true) } else { self.not_called(a, callee, true) }
     }
 
     #[cold]
@@ -103,7 +107,7 @@ impl Executor<'_> {
     /// The error of a call with `...v` last, `v` being null or undefined.
     #[cold]
     #[inline(never)]
-    pub(crate) fn not_spread<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>) -> Error {
+    pub fn not_spread<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>) -> Error {
         let what = a.describe(v);
         let text = self.worded(a, Wanted::Spread).and_then(|w| w.text).unwrap_or_else(|| what.clone());
         a.throw(ErrorKind::Type, &format!("{text} is not iterable (cannot read property {what})"))
