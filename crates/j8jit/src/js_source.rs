@@ -9,7 +9,7 @@ use core::cell::{Cell, RefCell};
 
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, LiteralValue, Op as Bc};
 use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction, PropertyFeedback, StringFeedback, TypeHistory};
-use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
+use j8framework::{BinaryOp, CompareOp, FastInline, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
 use crate::js_flow::About;
@@ -36,7 +36,7 @@ pub struct Direct {
     index: u32,
     arity: u8,
     out: FastOut,
-    inline_push: bool,
+    inline: Option<FastInline>,
 }
 
 /// What is read of the realm a function runs in.
@@ -53,7 +53,7 @@ pub struct Realm<'e> {
 
 impl Realm<'_> {
     pub fn directs(a: &j8framework::Scope<'_, '_>) -> Vec<Direct> {
-        a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline_push: e.inline_push }).collect()
+        a.context.fast_builtins.get().iter().map(|(index, e)| Direct { native: e.native as usize as u64, index, arity: e.call.arity(), out: e.out, inline: e.inline }).collect()
     }
 }
 
@@ -511,6 +511,19 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Some(i)
     }
 
+    /// As bitwise operators take it.
+    fn as_low_int(&self, h: &mut At<'_, 'e, 'p>, v: V) -> Option<V> {
+        if Self::rep(h, v) == Rep::I32 {
+            return Some(v);
+        }
+        if Self::rep(h, v) != Rep::F64 && self.hint(h.pc()) & HINT_FLOAT == 0 {
+            return self.as_int(h, v);
+        }
+        let f = self.as_float(h, v)?;
+        let fs = h.state();
+        Some(Self::js(h, JsNode::LowInt(f, fs), Rep::I32))
+    }
+
     fn as_float(&self, h: &mut At<'_, 'e, 'p>, v: V) -> Option<V> {
         if self.is_generic(h) || Self::is_virtual(h, v) {
             return None;
@@ -561,11 +574,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
             _ => None,
         };
         if let Some(bitwise) = bitwise {
-            let Some(a) = self.as_int(h, l) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
+            let Some(a) = self.as_low_int(h, l) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
             let r = if l == r { a } else { r };
-            let Some(b) = self.as_int(h, r) else { return Self::helper(h, Helper::Binary(op), &[a, r]) };
+            let Some(b) = self.as_low_int(h, r) else { return Self::helper(h, Helper::Binary(op), &[l, r]) };
             let v = Self::binary(h, bitwise, a, b);
             let above = match bitwise {
+                Binary::ShrU if self.hint(h.pc()) & HINT_FLOAT != 0 => return Ok(h.push(Op::Convert(Convert::UintToFloat, v), Rep::F64)),
                 Binary::ShrU => {
                     Self::not_negative(h, v);
                     true
@@ -1061,7 +1075,15 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 let native = Self::object(h, h.get(base));
                 let fs = h.state();
                 Self::js(h, JsNode::CheckNative(native, d.native, fs), Rep::None);
-                let what = if d.inline_push && d.arity == 1 { Helper::InlinePush(d.index) } else { Helper::Direct(d.index, d.out) };
+                if d.inline == Some(FastInline::Imul)
+                    && let Some(a) = self.as_low_int(h, h.get(base + 2))
+                    && let Some(b) = self.as_low_int(h, h.get(base + 3))
+                {
+                    let v = Self::binary(h, Binary::Mul, a, b);
+                    h.set(dest, v);
+                    return Ok(Flow::Next);
+                }
+                let what = if d.inline == Some(FastInline::Push) && d.arity == 1 { Helper::InlinePush(d.index) } else { Helper::Direct(d.index, d.out) };
                 return Self::call_helper(h, what, base, args, dest);
             }
             if let Some(tf) = self.known_target(pc) {
@@ -1394,7 +1416,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 }
                 None => Self::helper(h, Helper::Unary(UnaryOp::Neg), &[h.get(a)])?,
             },
-            Bc::Not => match if self.is_generic(h) { None } else { self.as_int(h, h.get(a)) } {
+            Bc::Not => match if self.is_generic(h) { None } else { self.as_low_int(h, h.get(a)) } {
                 Some(i) => {
                     let ones = Self::int(h, -1);
                     Self::binary(h, Binary::Xor, i, ones)

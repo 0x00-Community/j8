@@ -152,6 +152,8 @@ pub enum JsNode {
     UnboxInt(V, Fs),
     UnboxFloat(V, Fs),
     FloatToInt(V, Fs),
+    /// The `i32` with the low bits of a float without its fraction, as bitwise operators take it; goes back when it is too large for this, or no number.
+    LowInt(V, Fs),
     CheckObject(V, Fs),
     CheckString(V, Fs),
     CheckNotHole(V, Fs),
@@ -186,6 +188,7 @@ macro_rules! operands {
             | JsNode::UnboxInt(a, _)
             | JsNode::UnboxFloat(a, _)
             | JsNode::FloatToInt(a, _)
+            | JsNode::LowInt(a, _)
             | JsNode::CheckObject(a, _)
             | JsNode::CheckString(a, _)
             | JsNode::CheckNotHole(a, _)
@@ -226,6 +229,7 @@ impl Node for JsNode {
             | Self::UnboxInt(_, fs)
             | Self::UnboxFloat(_, fs)
             | Self::FloatToInt(_, fs)
+            | Self::LowInt(_, fs)
             | Self::CheckObject(_, fs)
             | Self::CheckString(_, fs)
             | Self::CheckNotHole(_, fs)
@@ -245,6 +249,7 @@ impl Node for JsNode {
             Self::UnboxInt(_, fs)
             | Self::UnboxFloat(_, fs)
             | Self::FloatToInt(_, fs)
+            | Self::LowInt(_, fs)
             | Self::CheckObject(_, fs)
             | Self::CheckString(_, fs)
             | Self::CheckNotHole(_, fs)
@@ -261,7 +266,9 @@ impl Node for JsNode {
         match self {
             Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) => Effect::Pure,
             Self::ContextCell(..) => Effect::Read(STRUCTURE),
-            Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => Effect::Guard,
+            Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::LowInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => {
+                Effect::Guard
+            }
             Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) => Effect::Look(STRUCTURE),
             Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
@@ -666,6 +673,14 @@ impl Expansion {
                 let (i, exact) = Ops::whole(c, raw, Rep::I32);
                 Ops::check(c, exact, true, fs, Reason::Int);
                 Some(i)
+            }
+            JsNode::LowInt(f, fs) => {
+                let i = Ops::convert(c, Convert::Truncate, f, Rep::I64);
+                // What does not fit gives the largest or the smallest one
+                let fits = Ops::with(c, Binary::Add, i, 1 << 62);
+                let far = Ops::is(c, Compare::Lt, fits, 0);
+                Ops::check(c, far, false, fs, Reason::Number);
+                Some(Ops::convert(c, Convert::Bits, i, Rep::I32))
             }
             JsNode::CheckObject(v, fs) => Some(Ops::pointer(c, v, OBJECT_TAG, fs)),
             JsNode::CheckString(v, fs) => Some(Ops::pointer(c, v, STRING_TAG, fs)),

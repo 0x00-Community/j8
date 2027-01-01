@@ -12,7 +12,7 @@ mod scope;
 mod stack;
 mod terminate;
 
-pub use context::{Agent, Context, FastBuiltin, FastCall, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
+pub use context::{Agent, Context, FastBuiltin, FastCall, FastInline, FastOut, FastTable, Intrinsics, RegExpCompiled, RegExpLiteral, RegExpLiteralEntry, RegExpPristine, Rejection, WellKnown};
 pub use engine::{ScriptKind, Source};
 pub use error::Error;
 pub(crate) use isolate::HeapLimit;
