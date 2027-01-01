@@ -1,12 +1,13 @@
 name: release
 
 # Publishes the workspace's crates to crates.io, nothing else: no tests, no GitHub releases, no binaries. There is no CI:
-# run Clippy and all tests on the commit yourself before you start this. Run by hand on an annotated tag vX.Y.Z of
-# the line's branch, whose version the workspace has: gh workflow run release.yml --ref vX.Y.Z
+# run Clippy and all tests on the commit yourself before you start this. Run by hand on an annotated tag vX.Y.Z, or
+# vX.Y.Z-stage.N, of the line's branch, whose version the workspace has: gh workflow run release.yml --ref vX.Y.Z
 # scripts/release/crates.sh checks the tag, packages and verify-builds the crates, publishes those crates.io lacks and
 # compares what it serves with them. The job gets a short-lived token through crates.io trusted publishing in the
 # environment crates-io, which admits only release tags. Versions already published are skipped, so a failed run is
-# simply run again. Every release is a final one: no alpha/beta/rc tags or versions.
+# simply run again. A stage comes before its release, and cargo takes one only where it is named; there are no alpha,
+# beta or rc versions.
 on:
   workflow_dispatch:
 
