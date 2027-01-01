@@ -10,7 +10,7 @@ use core::convert::Infallible;
 
 use j8framework::paragc::WORD_POINTER_MIN;
 use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, ShapeId, ShapeKey, UnaryOp, Value, ValueBits};
-use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Miss, Node, Op, Rep, V};
+use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Memory, Miss, Node, Op, Rep, V};
 
 use crate::shared::{ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, STRING_TAG, Shared};
 
@@ -161,14 +161,14 @@ pub enum JsNode {
     CheckShape(V, Option<ShapeKey>, Fs),
     /// Where slot `.1` of the context `.0` is.
     ContextCell(V, u32),
-    /// Stores a value in a cell of the heap.
-    StoreCell(V, i32, V),
+    /// Stores a value in a cell of the heap, of this memory.
+    StoreCell(V, i32, V, Memory),
     /// A state only when it can throw.
     Call(Helper, Vec<V>, Option<Fs>),
     /// Calls a function by the address of the address of its code: the callee, `this` and arguments.
     CallJit(FuncId, u64, Vec<V>, Fs),
-    /// By the number and the address of its cache.
-    Global(Global, (u32, u64), Fs),
+    /// By the number and the address of its cache; what it is read from.
+    Global(Global, (u32, u64), Memory, Fs),
     /// A global was stored in place: what is cached of globals no longer holds.
     GlobalStored,
 }
@@ -194,7 +194,7 @@ macro_rules! operands {
             | JsNode::CheckNative(a, ..)
             | JsNode::CheckShape(a, ..)
             | JsNode::ContextCell(a, _) => $f(a),
-            JsNode::StoreCell(a, _, b) => {
+            JsNode::StoreCell(a, _, b, _) => {
                 $f(a);
                 $f(b);
             }
@@ -260,11 +260,14 @@ impl Node for JsNode {
     fn effect(&self) -> Effect {
         match self {
             Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) => Effect::Pure,
-            Self::ContextCell(..) => Effect::Read,
+            Self::ContextCell(..) => Effect::Read(STRUCTURE),
             Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => Effect::Guard,
-            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::Global(..) => Effect::Look,
+            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) => Effect::Look(STRUCTURE),
+            Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
-            Self::Enter(_) | Self::StoreCell(..) | Self::Call(..) | Self::CallJit(..) | Self::GlobalStored => Effect::Write,
+            Self::StoreCell(.., memory) => Effect::Write(*memory),
+            Self::GlobalStored => Effect::Write(GLOBALS),
+            Self::Enter(_) | Self::Call(..) | Self::CallJit(..) => Effect::Write(Memory::ALL),
         }
     }
 }
@@ -288,8 +291,17 @@ pub struct Expansion {
     calls: Vec<(Helper, usize)>,
 }
 
-/// The word at an address, wherever that is at hand.
-pub const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true, lasting: false };
+/// What objects, functions and contexts are made of, besides the values in them: shapes, prototypes, where their cells are. Only the runtime writes it.
+const STRUCTURE: Memory = Memory::of(0);
+/// The variables in contexts, a script's `let` among them.
+pub const VARIABLES: Memory = Memory::of(1);
+/// The properties of objects, those of the global object among them.
+pub const PROPERTIES: Memory = Memory::of(2);
+/// What is cached of globals.
+pub const GLOBALS: Memory = Memory::of(3);
+
+/// A word of an object, a function or a context that is no value a program stores, wherever its address is at hand.
+pub const FIELD: Access = Access { anywhere: true, memory: STRUCTURE, ..Access::WORD };
 
 type Cursor<'c, 'g> = &'c mut jellygas::Cursor<'g, Js>;
 
@@ -321,7 +333,7 @@ impl Ops {
     }
 
     fn narrow(c: Cursor, base: V, off: usize, bytes: u8) -> V {
-        c.push(Op::Load(Access { bytes, signed: false, anywhere: false, lasting: false }, base, i32::try_from(off).expect("a field")), Rep::I32)
+        c.push(Op::Load(Access { bytes, ..Access::WORD }, base, i32::try_from(off).expect("a field")), Rep::I32)
     }
 
     fn context(c: Cursor) -> V {
@@ -340,7 +352,7 @@ impl Ops {
 
     fn call(c: Cursor, f: u64, args: Vec<V>) -> V {
         let f = Self::bits(c, f, Rep::I64);
-        c.push(Op::Call(f, args), Rep::I64)
+        c.push(Op::Call(f, args, Memory::ALL), Rep::I64)
     }
 
     /// The 64 bits of a word or a float.
@@ -613,7 +625,7 @@ impl Expansion {
                     },
                 )
             }
-            JsNode::Realm(cx, field) => Some(c.push(Op::Load(Access { lasting: true, ..FIELD }, cx, field), Rep::I64)),
+            JsNode::Realm(cx, field) => Some(c.push(Op::Load(Access { memory: Memory::NONE, ..FIELD }, cx, field), Rep::I64)),
             JsNode::Plain(w) => {
                 let raw = Ops::raw(c, w);
                 let int = Ops::has_tag(c, raw, INT_TAG);
@@ -688,7 +700,7 @@ impl Expansion {
                 None
             }
             JsNode::ContextCell(cx, i) => Some(Ops::context_cell(c, cx, i)),
-            JsNode::StoreCell(base, off, v) => {
+            JsNode::StoreCell(base, off, v, _) => {
                 let cell = if off == 0 { base } else { Ops::with(c, Binary::Add, base, i64::from(off).cast_unsigned()) };
                 let w = Ops::boxed(c, v);
                 self.store(c, cell, w);
@@ -703,11 +715,11 @@ impl Expansion {
                 }
                 let at = Ops::bits(c, at, Rep::I64);
                 let f = Ops::load(c, at, 0);
-                let w = c.push(Op::Call(f, words), Rep::Word);
+                let w = c.push(Op::Call(f, words, Memory::ALL), Rep::Word);
                 Self::pending(c, fs);
                 Some(w)
             }
-            JsNode::Global(_, (k, cache), fs) => {
+            JsNode::Global(_, (k, cache), _, fs) => {
                 let cache = Ops::bits(c, cache, Rep::I64);
                 let epoch = Ops::shared(c, Shared::EPOCH);
                 let seen = Ops::load(c, cache, 0);
@@ -863,3 +875,7 @@ impl Expansion {
         r.expect("a value")
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/js_nodes.rs"]
+mod tests;

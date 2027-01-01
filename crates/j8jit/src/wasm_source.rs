@@ -16,7 +16,7 @@ use core::convert::Infallible;
 
 use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmValType};
 use j8executor::{WasmCtx, WasmJitFunction};
-use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Op, Rep, Source, Step, Unary, V};
+use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Memory, Op, Rep, Source, Step, Unary, V};
 
 const DIVIDE_BY_ZERO: u64 = 1;
 const OVERFLOW: u64 = 2;
@@ -245,7 +245,7 @@ fn access(op: Bc) -> Option<(Access, Rep, bool)> {
         Bc::I64Store32 => (4, false, Rep::I64, true),
         _ => return None,
     };
-    Some((Access { bytes, signed, anywhere: false, lasting: false }, rep, store))
+    Some((Access { bytes, signed, ..Access::WORD }, rep, store))
 }
 
 /// A function and the registers it has here besides its own.
@@ -542,7 +542,7 @@ impl<'e> WasmSource<'e> {
     fn callback(h: &mut At<'_, 'e>, address: u64, args: &[V]) -> V {
         let at = Self::bits(h, Rep::I64, address);
         let cx = Self::ctx(h);
-        h.push(Op::Call(at, [&[cx], args].concat()), Rep::I64)
+        h.push(Op::Call(at, [&[cx], args].concat(), Memory::ALL), Rep::I64)
     }
 
     /// Leaves with the status of a callback unless it returned.
@@ -623,7 +623,7 @@ impl<'e> WasmSource<'e> {
             let mut args = vec![Self::ctx(h), self.file(h, from)?];
             // The callee reads no more parameter registers than the window has words.
             args.extend(window.clone().take(WasmCtx::PARAMS).map(|r| Self::read(h, r, Rep::I64)));
-            let s = h.push(Op::Call(entry, args), Rep::I64);
+            let s = h.push(Op::Call(entry, args, Memory::ALL), Rep::I64);
             h.set(status, s);
             Ok(())
         };

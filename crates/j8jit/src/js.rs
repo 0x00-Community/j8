@@ -238,10 +238,16 @@ pub struct Jit {
     /// Told of every graph before it is built.
     #[cfg(test)]
     building: Option<Building>,
+    /// Sees each graph before it is compiled.
+    #[cfg(test)]
+    pub(crate) drawn: Option<Drawn>,
 }
 
 #[cfg(test)]
 type Building = Box<dyn Fn(FuncId, Kind)>;
+
+#[cfg(test)]
+pub(crate) type Drawn = Box<dyn Fn(&mut Graph<Js>)>;
 
 impl Default for Jit {
     /// Compiles in the background.
@@ -266,6 +272,8 @@ impl From<u32> for Jit {
             background: None,
             #[cfg(test)]
             building: None,
+            #[cfg(test)]
+            drawn: None,
         }
     }
 }
@@ -583,6 +591,8 @@ impl Jit {
         if self.debug.ir {
             std::eprintln!("== {f:?} {kind:?}\n{}", graph.dump());
         }
+        #[cfg(test)]
+        self.drawn.iter().for_each(|see| see(&mut graph));
         exe.jit_keep(f, &shapes, &codes);
         let mut st = self.st.borrow_mut();
         self.number(&mut st, &mut graph)?;
@@ -598,7 +608,7 @@ impl Jit {
         for v in outer {
             match g.node_mut(v) {
                 Some(JsNode::CallJit(f, at, ..)) => *at = core::ptr::from_ref(Self::cell(st, *f)) as usize as u64,
-                Some(JsNode::Global(global, at, _)) => {
+                Some(JsNode::Global(global, at, ..)) => {
                     let cache = Box::new([0u64; 2]);
                     *at = (u32::try_from(st.sites.len()).ok()?, cache.as_ptr() as usize as u64);
                     st.sites.push(Site { global: *global, cache });
