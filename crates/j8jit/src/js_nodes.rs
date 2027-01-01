@@ -10,8 +10,10 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 
 use j8framework::paragc::WORD_POINTER_MIN;
-use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, ShapeId, ShapeKey, UnaryOp, Value, ValueBits};
+use j8framework::{BinaryOp, CompareOp, ElementKind, FastOut, FuncId, Layout, ShapeId, ShapeKey, UnaryOp, Value, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Memory, Miss, Node, Op, Rep, V};
+
+mod typed;
 
 use crate::shared::{ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, Shared};
 
@@ -72,6 +74,8 @@ pub enum Element {
     /// It has not run yet: machine code looks, and records what else it meets.
     Unknown,
     Seen,
+    /// Of a typed array of this kind.
+    Typed(ElementKind),
     Never,
 }
 
@@ -224,6 +228,10 @@ pub enum JsNode {
     CheckFunc(V, FuncId, Fs),
     CheckNative(V, u64, Fs),
     CheckShape(V, Option<ShapeKey>, Fs),
+    /// Where the elements of the typed array `.0` start, of this kind and all in its buffer, to write them or not.
+    TypedBytes(V, ElementKind, bool, Fs),
+    /// How many elements the typed array `.0` has, of which `.1` is where they start.
+    TypedLength(V, V),
     /// Where slot `.1` of the context `.0` is.
     ContextCell(V, u32),
     /// Stores a value in a cell of the heap, of this memory.
@@ -259,8 +267,9 @@ macro_rules! operands {
             | JsNode::CheckFunc(a, ..)
             | JsNode::CheckNative(a, ..)
             | JsNode::CheckShape(a, ..)
+            | JsNode::TypedBytes(a, ..)
             | JsNode::ContextCell(a, _) => $f(a),
-            JsNode::StoreCell(a, _, b, _) => {
+            JsNode::StoreCell(a, _, b, _) | JsNode::TypedLength(a, b) => {
                 $f(a);
                 $f(b);
             }
@@ -300,6 +309,7 @@ impl Node for JsNode {
             | Self::CheckFunc(.., fs)
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
+            | Self::TypedBytes(.., fs)
             | Self::CallJit(.., fs)
             | Self::Global(.., fs) => Some(*fs),
             Self::Call(.., fs) => *fs,
@@ -320,6 +330,7 @@ impl Node for JsNode {
             | Self::CheckFunc(.., fs)
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
+            | Self::TypedBytes(.., fs)
             | Self::Global(.., fs) => *fs = to,
             _ => {}
         }
@@ -328,11 +339,11 @@ impl Node for JsNode {
     fn effect(&self) -> Effect {
         match self {
             Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) => Effect::Pure,
-            Self::ContextCell(..) => Effect::Read(STRUCTURE),
+            Self::ContextCell(..) | Self::TypedLength(..) => Effect::Read(STRUCTURE),
             Self::UnboxInt(..) | Self::UnboxFloat(..) | Self::FloatToInt(..) | Self::LowInt(..) | Self::CheckObject(..) | Self::CheckString(..) | Self::CheckNotHole(..) | Self::CheckNotLazy(..) => {
                 Effect::Guard
             }
-            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) => Effect::Look(STRUCTURE),
+            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
             Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
             Self::StoreCell(.., memory) => Effect::Write(*memory),
@@ -427,9 +438,17 @@ pub const VARIABLES: Memory = Memory::of(1);
 pub const PROPERTIES: Memory = Memory::of(2);
 /// What is cached of globals.
 pub const GLOBALS: Memory = Memory::of(3);
+/// The bytes of buffers.
+const BYTES: Memory = Memory::of(4);
 
 /// A word of an object, a function or a context that is no value a program stores, wherever its address is at hand.
 pub const FIELD: Access = Access { anywhere: true, memory: STRUCTURE, ..Access::WORD };
+
+/// How an element of a typed array of the kind is read or written.
+pub fn element_access(kind: ElementKind) -> Access {
+    let bytes = u8::try_from(kind.size()).expect("at most 8");
+    Access { bytes, signed: matches!(kind, ElementKind::Int8 | ElementKind::Int16), anywhere: false, memory: BYTES }
+}
 
 type Cursor<'c, 'g> = &'c mut jellygas::Cursor<'g, Js>;
 
@@ -590,6 +609,16 @@ impl Ops {
         (i, c.push(Op::Compare(Compare::Eq, back, raw), Rep::Bool))
     }
 
+    /// The `i32` with the low bits of the float without its fraction, and whether the float is small enough for that.
+    fn low_int(c: Cursor, f: V) -> (V, V) {
+        let i = Self::convert(c, Convert::Truncate, f, Rep::I64);
+        // What does not fit gives the largest or the smallest one
+        let above = Self::with(c, Binary::Add, i, 1 << 62);
+        let none = Self::bits(c, 0, Rep::I64);
+        let fits = c.push(Op::Compare(Compare::Le, none, above), Rep::Bool);
+        (Self::convert(c, Convert::Bits, i, Rep::I32), fits)
+    }
+
     /// The number with the bits `raw` as an `i32`; goes back when it is none.
     fn unbox_int(c: Cursor, raw: V, fs: Fs) -> V {
         let (i, exact) = Self::whole(c, raw, Rep::I32);
@@ -671,29 +700,36 @@ impl Ops {
         Self::with(c, Binary::Add, at, Layout::STORE_CELLS as u64)
     }
 
+    /// The address of the object `o`; `miss` when it is none.
+    fn object_or(c: Cursor, o: V, miss: Miss) -> V {
+        if c.graph().inst(o).rep == Rep::I64 {
+            return o;
+        }
+        let raw = Self::received(c, o);
+        let object = Self::has_tag(c, raw, OBJECT_TAG);
+        c.unless(object, true, miss);
+        Self::untag(c, raw)
+    }
+
+    /// The integer `k` in 64 bits, one below 0 past every length; `miss` when it is none.
+    fn index_or(c: Cursor, k: V, miss: Miss) -> V {
+        if c.graph().inst(k).rep == Rep::I32 {
+            return Self::convert(c, Convert::Bits, k, Rep::I64);
+        }
+        let raw = Self::received(c, k);
+        let (i, whole) = Self::whole(c, raw, Rep::I64);
+        c.unless(whole, true, miss);
+        i
+    }
+
     /// The address of the cell of element `k` of `o`; `miss` when `o` is no array, has no such element or so many that they are in more than two levels.
     fn element(c: Cursor, o: V, k: V, miss: Miss) -> V {
         const FAN: u64 = Layout::STORE_FAN as u64;
         const NODE: u64 = Layout::STORE_NODE as u64;
-        let at = if c.graph().inst(o).rep == Rep::I64 {
-            o
-        } else {
-            let raw = Self::received(c, o);
-            let object = Self::has_tag(c, raw, OBJECT_TAG);
-            c.unless(object, true, miss);
-            Self::untag(c, raw)
-        };
+        let at = Self::object_or(c, o, miss);
         let array = Self::has_bit(c, at, Layout::OBJECT_CLASS, Layout::OBJECT_ARRAY_BIT);
         c.unless(array, true, miss);
-        let i = if c.graph().inst(k).rep == Rep::I32 {
-            // A negative one is past every length
-            Self::convert(c, Convert::Bits, k, Rep::I64)
-        } else {
-            let raw = Self::received(c, k);
-            let (i, whole) = Self::whole(c, raw, Rep::I64);
-            c.unless(whole, true, miss);
-            i
-        };
+        let i = Self::index_or(c, k, miss);
         let len = Self::narrow(c, at, Layout::ARRAY_LEN, 4);
         let len = Self::convert(c, Convert::Bits, len, Rep::I64);
         let there = c.push(Op::Compare(Compare::LtU, i, len), Rep::Bool);
@@ -866,12 +902,9 @@ impl Expansion {
                 Some(i)
             }
             JsNode::LowInt(f, fs) => {
-                let i = Ops::convert(c, Convert::Truncate, f, Rep::I64);
-                // What does not fit gives the largest or the smallest one
-                let fits = Ops::with(c, Binary::Add, i, 1 << 62);
-                let far = Ops::is(c, Compare::Lt, fits, 0);
-                Ops::check(c, far, false, fs, Reason::Number);
-                Some(Ops::convert(c, Convert::Bits, i, Rep::I32))
+                let (i, fits) = Ops::low_int(c, f);
+                Ops::check(c, fits, true, fs, Reason::Number);
+                Some(i)
             }
             JsNode::CheckObject(v, fs) => Some(Ops::pointer(c, v, OBJECT_TAG, fs)),
             JsNode::CheckString(v, fs) => Some(Ops::pointer(c, v, STRING_TAG, fs)),
@@ -901,6 +934,8 @@ impl Expansion {
                 Ops::check(c, right, true, fs, Reason::Shape);
                 None
             }
+            JsNode::TypedBytes(p, kind, write, fs) => Some(Ops::typed_bytes(c, p, kind, write, fs)),
+            JsNode::TypedLength(p, _) => Some(Ops::typed_length(c, p)),
             JsNode::CheckShape(p, shape, fs) => {
                 Ops::check_shape(c, p, shape, fs);
                 None
@@ -1045,6 +1080,29 @@ impl Expansion {
                     let w = self.call(c, h, words);
                     Self::pending(c, fs);
                     Some(w)
+                },
+            ),
+            (Helper::GetKeyed(.., Element::Typed(kind)), &[o, k], Some(fs)) => c.attempt(
+                Rep::Word,
+                |c, miss| Some(Ops::typed_get(c, o, k, kind, miss)),
+                |c| {
+                    let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
+                    let w = self.call(c, h, words);
+                    Self::pending(c, fs);
+                    Some(w)
+                },
+            ),
+            (Helper::SetKeyed(.., Element::Typed(kind)), &[o, k, x], Some(fs)) => c.attempt(
+                Rep::None,
+                |c, miss| {
+                    Ops::typed_set(c, [o, k, x], kind, miss);
+                    None
+                },
+                |c| {
+                    let words = args.iter().map(|&x| Ops::boxed(c, x)).collect();
+                    self.call(c, h, words);
+                    Self::pending(c, fs);
+                    None
                 },
             ),
             (Helper::SetKeyed(.., Element::Unknown | Element::Seen), &[o, k, x], Some(fs)) => {

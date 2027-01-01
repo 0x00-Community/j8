@@ -1,6 +1,6 @@
 //! Objects.
 
-use super::buffer::{ArgumentsMap, BufferData, ElementKind, ViewData};
+use super::buffer::{ArgumentsMap, BufferData, ElementKind, ViewData, WindowPtr};
 use super::collection::{Collection, Shift};
 use super::coroutine::{Coroutine, Reaction, Settled};
 use super::function::{Bound, Closure, Native, NativeClosure};
@@ -278,7 +278,47 @@ impl fmt::Debug for ObjectState<'_> {
 #[collect(no_drop)]
 pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
 
-/// What machine code looks at to call an object, and the body of a regular expression.
+/// A typed array without the way through its buffer.
+#[derive(Clone, Copy, Collect)]
+#[collect(require_static)]
+#[repr(C)]
+pub(crate) struct TypedView {
+    pub(crate) kind: ElementKind,
+    window: WindowPtr,
+    /// Where it starts in the buffer, in bytes.
+    offset: usize,
+    /// How many elements it has as long as they are in the buffer. None when it is as long as the buffer has room, which is asked of the buffer.
+    length: usize,
+}
+
+impl TypedView {
+    pub(crate) const KIND: usize = core::mem::offset_of!(TypedView, kind);
+    pub(crate) const WINDOW: usize = core::mem::offset_of!(TypedView, window);
+    pub(crate) const OFFSET: usize = core::mem::offset_of!(TypedView, offset);
+    pub(crate) const LENGTH: usize = core::mem::offset_of!(TypedView, length);
+
+    fn of(kind: ElementKind, view: &ViewData<'_>) -> Option<Self> {
+        let buffer = view.buffer.get().try_borrow()?;
+        let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
+        Some(Self { kind, window: b.window(), offset: view.offset, length: view.length.unwrap_or(0) })
+    }
+
+    /// Where element `i` is, when it is one that can be read, or else written.
+    #[inline]
+    pub(crate) fn at(&self, i: usize, write: bool) -> Option<*mut u8> {
+        // SAFETY: the typed array keeps its buffer, and that the window
+        let window = unsafe { self.window.get() };
+        let size = self.kind.size();
+        // The length was checked with the buffer's when the typed array was made: neither overflows
+        if i >= self.length || self.offset + self.length * size > window.len(write) {
+            return None;
+        }
+        // SAFETY: the window tells how many bytes there are
+        Some(unsafe { window.bytes().add(self.offset + i * size) })
+    }
+}
+
+/// What machine code looks at to call an object or to reach into a typed array, and the body of a regular expression.
 #[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
 #[repr(C, u8)]
@@ -287,6 +327,7 @@ enum Fast<'scope> {
     Native(Native),
     RegExp(RegExpData<'scope>),
     None,
+    Typed(TypedView),
 }
 
 impl<'scope> Fast<'scope> {
@@ -310,6 +351,7 @@ impl<'scope> Fast<'scope> {
             ObjectKind::Function(c) => Self::Closure(*c),
             ObjectKind::Native(n) => Self::Native(*n),
             ObjectKind::RegExp(r) => Self::RegExp(*r),
+            ObjectKind::TypedArray(kind, view) => TypedView::of(*kind, view).map_or(Self::None, Self::Typed),
             _ => Self::None,
         }
     }
@@ -607,6 +649,7 @@ impl<'scope> Object<'scope> {
     pub(crate) const ARRAY_BIT: u8 = Class::ARRAY;
     pub const FAST_NATIVE_TAG: u8 = 1;
     pub const FAST_NATIVE_FN: usize = 8;
+    pub(crate) const FAST_TYPED_TAG: u8 = 4;
 
     pub fn borrow(&self) -> ObjRef<'_, 'scope> {
         ObjRef { obj: self, data: core::cell::OnceCell::new() }
@@ -721,6 +764,26 @@ impl<'scope> Object<'scope> {
     pub fn regexp(&self) -> Option<RegExpData<'scope>> {
         match self.fast_ref()? {
             Fast::RegExp(r) => Some(*r),
+            _ => None,
+        }
+    }
+
+    /// The kind of the elements of a typed array.
+    pub fn element_kind(&self) -> Option<ElementKind> {
+        if self.is_plain() {
+            return None;
+        }
+        if let Some(view) = self.typed_view() {
+            return Some(view.kind);
+        }
+        if let ObjectKind::TypedArray(kind, _) = self.borrow().kind { Some(kind) } else { None }
+    }
+
+    /// The elements of a typed array; `None` also of one that has to be asked itself.
+    #[inline]
+    pub(crate) fn typed_view(&self) -> Option<&'scope TypedView> {
+        match self.fast_ref()? {
+            Fast::Typed(t) => Some(t),
             _ => None,
         }
     }

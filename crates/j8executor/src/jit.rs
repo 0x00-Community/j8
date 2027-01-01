@@ -201,12 +201,17 @@ impl<'e> Function<'e> {
         self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)).map_or(0, TypeHistory::seen)
     }
 
+    /// The kind of elements of the typed arrays the keyed access at `pc` was of, when all were of one.
+    pub fn element_kind(self, pc: usize) -> Option<j8framework::ElementKind> {
+        self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i))?.element_kind()
+    }
+
     /// Records for the keyed access at `pc`, which machine code runs, what it is of.
     #[cold]
     #[inline(never)]
     pub fn record_element(self, pc: usize, target: Value<'_>, key: Value<'_>) {
         if let Some(t) = self.feedback_of(pc, &Self::KEYED).and_then(|i| self.0.prepared.get()?.types.get(i)) {
-            t.record(Elements::of(target, key));
+            t.record_element(target, key);
         }
     }
 

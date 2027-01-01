@@ -1,3 +1,4 @@
+use crate::values::{TypedView, Window};
 use crate::{Cells, Closure, Env, Object, ValueArray, ValueCell};
 
 pub struct Layout;
@@ -36,6 +37,15 @@ impl Layout {
     pub const FAST_CLOSURE: usize = 8;
     pub const FAST_NATIVE_TAG: u8 = Object::FAST_NATIVE_TAG;
     pub const FAST_NATIVE_FN: usize = Object::FAST_NATIVE_FN;
+    pub const FAST_TYPED_TAG: u8 = Object::FAST_TYPED_TAG;
+    /// Of a typed array: the kind of its elements, the window of its buffer, where it starts there in bytes and how many elements it has.
+    pub const TYPED_KIND: usize = 8 + TypedView::KIND;
+    pub const TYPED_WINDOW: usize = 8 + TypedView::WINDOW;
+    pub const TYPED_OFFSET: usize = 8 + TypedView::OFFSET;
+    pub const TYPED_LENGTH: usize = 8 + TypedView::LENGTH;
+    pub const WINDOW_BYTES: usize = Window::BYTES;
+    pub const WINDOW_LEN: usize = Window::LEN;
+    pub const WINDOW_ROOM: usize = Window::ROOM;
     pub const CLOSURE_FUNC: usize = core::mem::offset_of!(Closure<'static>, func);
     pub const CLOSURE_ENV: usize = core::mem::offset_of!(Closure<'static>, env);
     pub const STR_UNITS: usize = crate::JsStr::UNITS_OFFSET;

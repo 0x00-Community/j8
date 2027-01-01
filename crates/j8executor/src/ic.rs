@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{Env, FuncId, JsObject, Mutation, Object, ObjectKind, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{ElementKind, Env, FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -517,6 +517,8 @@ impl GlobalIc {
 #[derive(Default)]
 pub struct TypeHistory {
     seen: Cell<u8>,
+    /// Of a keyed access of typed arrays: the kind of their elements, by its place among [`ElementKind::ALL`] from 1 on, or `SEVERAL`.
+    kind: Cell<u8>,
     /// How often in a row it recorded nothing new.
     same: Cell<u16>,
 }
@@ -532,6 +534,7 @@ impl TypeHistory {
     pub const OTHER: u8 = 16;
     /// An int32 operation whose result was not an int32.
     pub const OVERFLOW: u8 = 32;
+    const SEVERAL: u8 = u8::MAX;
     /// After as many times nothing new is expected: about as many as it takes to be compiled.
     const SETTLED: u16 = 1000;
 
@@ -565,6 +568,27 @@ impl TypeHistory {
             self.seen.set(old | seen);
             self.same.set(0);
         }
+    }
+
+    /// Records a keyed access of `target`.
+    pub fn record_element(&self, target: Value<'_>, key: Value<'_>) {
+        let seen = Elements::of(target, key);
+        if seen == Elements::TYPED
+            && let Some(kind) = target.as_object().and_then(|o| o.get().element_kind())
+        {
+            let now = kind as u8 + 1;
+            match self.kind.get() {
+                0 => self.kind.set(now),
+                had if had != now => self.kind.set(Self::SEVERAL),
+                _ => {}
+            }
+        }
+        self.record(seen);
+    }
+
+    /// The kind of the typed arrays a keyed access was of, when all were of one.
+    pub(crate) fn element_kind(&self) -> Option<ElementKind> {
+        ElementKind::ALL.get(usize::from(self.kind.get()).checked_sub(1)?).copied()
     }
 
     pub fn seen(&self) -> u8 {
@@ -603,7 +627,7 @@ impl Elements {
                 let present = key.as_number().is_some_and(|i| i >= 0.0 && i < o.elements().len() as f64);
                 if present { Self::PRESENT } else { Self::ARRAY }
             }
-            ValueKind::Object(o) if !o.is_plain() && matches!(o.borrow().kind, ObjectKind::TypedArray(..)) => Self::TYPED,
+            ValueKind::Object(o) if o.get().element_kind().is_some() => Self::TYPED,
             ValueKind::String(_) => Self::STRING,
             _ => Self::OTHER,
         }

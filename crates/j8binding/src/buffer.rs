@@ -91,7 +91,7 @@ impl<'scope> BufferRef<'scope> {
 
     pub fn with<R>(&self, a: &Scope<'scope, '_>, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         let ObjectKind::ArrayBuffer(b) = &mut self.buffer.borrow_mut(a.mc).kind else { return None };
-        let bytes = b.bytes_mut().map(core::ops::DerefMut::deref_mut)?;
+        let bytes = b.bytes_mut()?;
         let end = self.len.map_or(bytes.len(), |n| self.offset + n);
         bytes.get_mut(self.offset..end).map(f)
     }

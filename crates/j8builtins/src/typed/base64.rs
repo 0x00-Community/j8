@@ -1,6 +1,6 @@
 use alloc::{string::String, vec::Vec};
 
-use j8framework::{Backing, ElementKind, Error, ErrorKind, JsString, ObjectKind, Property, Scope, Value, ValueKind, ViewData};
+use j8framework::{ElementKind, Error, ErrorKind, JsString, ObjectKind, Property, Scope, Value, ValueKind, ViewData};
 
 use super::Typed;
 use crate::Args;
@@ -193,13 +193,12 @@ fn write<'scope>(a: &Scope<'scope, '_>, view: ViewData<'scope>, bytes: &[u8]) {
     let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
         unreachable!("typed array backing");
     };
-    let backing = buffer.bytes_mut().expect("validated attached buffer");
-    if backing.shared().is_some() {
+    if buffer.bytes().is_some_and(|b| b.shared().is_some()) {
         for (i, &byte) in bytes.iter().enumerate() {
-            backing.update(view.offset + i, 1, |_| Some(u64::from(byte)));
+            buffer.update(view.offset + i, 1, |_| Some(u64::from(byte)));
         }
     } else {
-        backing[view.offset..view.offset + bytes.len()].copy_from_slice(bytes);
+        buffer.bytes_mut().expect("validated attached buffer")[view.offset..view.offset + bytes.len()].copy_from_slice(bytes);
     }
 }
 
@@ -299,8 +298,8 @@ fn encoded<'scope>(a: &Scope<'scope, '_>, view: &ViewData<'scope>, f: impl FnOnc
     let ObjectKind::ArrayBuffer(buffer) = &mut view.buffer.borrow_mut(a.mc).kind else {
         unreachable!("typed array backing");
     };
-    if let Some(backing @ Backing::Shared(_)) = buffer.bytes_mut() {
-        f(&mut |i| u8::try_from(backing.update(view.offset + i, 1, |_| None)).expect("one byte"))
+    if buffer.bytes().is_some_and(|b| b.shared().is_some()) {
+        f(&mut |i| buffer.update(view.offset + i, 1, |_| None).and_then(|b| u8::try_from(b).ok()).expect("one byte"))
     } else {
         let backing = buffer.bytes().expect("validated attached buffer");
         f(&mut |i| backing[view.offset + i])

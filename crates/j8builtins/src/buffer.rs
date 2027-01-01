@@ -185,7 +185,7 @@ impl Buffers {
 
     fn update<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         match &mut o.borrow_mut(a.mc).kind {
-            ObjectKind::ArrayBuffer(b) => b.bytes_mut().map_or(0, |bytes| bytes.update(at, size, f)),
+            ObjectKind::ArrayBuffer(b) => b.update(at, size, f).unwrap_or(0),
             _ => 0,
         }
     }
