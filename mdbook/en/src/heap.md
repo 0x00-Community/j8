@@ -12,7 +12,7 @@ A standalone Rust GC library from the same community:
 - young collection plus reference counting of old objects (LXR-style), evacuation of sparse blocks;
 - parallel marking and sweeping, lock-free inside;
 - collector threads of its own (as many as the platform's pool);
-- public heaps and cross-process heaps ([jumpheap](workerd.md#jumpheap) uses them).
+- public heaps and cross-process heaps.
 
 ## Lifetimes
 

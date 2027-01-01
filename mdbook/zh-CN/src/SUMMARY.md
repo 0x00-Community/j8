@@ -36,7 +36,6 @@
 # 运行时与样例
 
 - [dune 与 dunx](dune.md)
-- [workerd 与 jumpheap](workerd.md)
 - [调试与基准工具](tools.md)
 
 # 质量与路线

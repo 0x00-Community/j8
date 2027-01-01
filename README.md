@@ -78,7 +78,6 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.a
 ## Quick start
 
 ```sh
-cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
 J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # benchmarks against V8
 ```
