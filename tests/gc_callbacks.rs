@@ -355,6 +355,8 @@ for (let i = 0; i < 3; i++) {
   is('repeat', () => 'ab'.repeat(num(3)), 'ababab', '3'); is('padStart', () => 'a'.padStart(num(3), 'xy'), 'xya', '3'); is('concat', () => 'a'.concat(str('b'), 1, str('c')), 'ab1c', 'b,c'); is('fromCharCode', () => String.fromCharCode(num(72), num(105)), 'Hi', '72,105');
   const self = (f, ...a) => String.prototype[f].call(str('Self' + i), ...a);
   is('receivers', () => [self('slice', num(1), num(4)), self('indexOf', str('f')), self('toUpperCase'), self('concat', str('!')), self('at', num(0)), self('trim'), self('includes', str('lf'))].join(), 'elf,3,SELF' + i + ',Self' + i + '!,S,Self' + i + ',true', ['1,4', 'f', null, '!', '0', null, 'lf'].map((x) => 'Self' + i + (x === null ? '' : ',' + x)).join());
+  const none = { valueOf() { churn(); }, toString() { churn(); } };
+  expect('undefined is not left out ' + i, text.slice(0, none) === '' && text.substring(2, none) === 'h\u00e9' && text.endsWith('', none) && !text.endsWith('w' + i, none) && list.slice(0, none).length === 0 && list.splice(0, none).length === 0 && throws(() => 'a'.normalize(none)) instanceof RangeError && 'undefined'.indexOf(none) === 0);
   expect('Array.at ' + i, list.at(num(-2)) === list[4] && list.at(num(9)) === undefined);
   expect('Array.slice ' + i, all(list.slice(num(0), num(6)), 6) && list.slice(num(2), num(4)).map((v) => v.i).join() === '2,3');
   expect('Array.indexOf and includes ' + i, list.indexOf(list[3], num(1)) === 3 && list.indexOf(list[0], num(1)) === -1 && list.includes(list[3], num(-3)) && !list.includes(one, num(0)));

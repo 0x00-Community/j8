@@ -176,7 +176,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// The receiver and the arguments of a native that begins by converting them in this order, each to what its hint says (without one it is left as it
-    /// is): the objects among them are primitive values already, and what they ran could be collected in.
+    /// is): the objects among them are texts and numbers already, and what they ran could be collected in.
     ///
     /// For a native that has nothing yet. What cannot be converted ends it, and is left for the native to refuse: nothing after it may run.
     pub fn primed<'a>(&mut self, this: Value<'scope>, args: &'a [Value<'scope>], receiver: Option<Hint>, hints: &[Hint]) -> Result<Primed<'a, 'scope>, Error> {
@@ -202,9 +202,13 @@ impl<'scope> Scope<'scope, '_> {
                 break;
             }
             let v = held[i];
-            let v = self.keeping(&mut held, |a| a.to_primitive_safe(v, hint))?;
-            held[i] = v;
-            if matches!(v.kind(), ValueKind::Symbol(_)) || (hint == Hint::Number && matches!(v.kind(), ValueKind::BigInt(_))) {
+            if v.as_object().is_some() {
+                // All the way: a primitive value of undefined is not an argument left out
+                held[i] = self.keeping(&mut held, |a| match hint {
+                    Hint::String => a.to_string_safe(v).map(Value::from),
+                    _ => a.to_number_safe(v).map(Value::from),
+                })?;
+            } else if matches!(v.kind(), ValueKind::Symbol(_)) || (hint == Hint::Number && matches!(v.kind(), ValueKind::BigInt(_))) {
                 break;
             }
         }

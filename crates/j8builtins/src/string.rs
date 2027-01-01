@@ -258,7 +258,7 @@ impl Strings {
         Ok(found.map_or(Value::Number(-1.0), Self::count))
     }
 
-    /// The receiver, the text looked for and the position, which is a primitive value.
+    /// The receiver, the text looked for and the position, which is no object any more.
     fn needle<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], method: &str) -> Result<(JsString<'scope>, JsString<'scope>, Value<'scope>), Error> {
         let primed = a.primed(this, args, Some(Hint::String), &[])?;
         let s = Self::this(a, primed.this)?;
@@ -269,7 +269,7 @@ impl Strings {
         let mut held = [s.into(), position];
         let n = a.keeping(&mut held, |a| a.to_string_safe(what))?;
         let mut kept = [held[0], n.into()];
-        let position = a.keeping(&mut kept, |a| a.to_primitive_safe(held[1], Hint::Number))?;
+        let position = a.keeping(&mut kept, |a| if held[1].as_object().is_some() { a.to_number_safe(held[1]).map(Value::from) } else { Ok(held[1]) })?;
         Ok((a.to_string(kept[0])?, a.to_string(kept[1])?, position))
     }
 
