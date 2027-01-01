@@ -104,7 +104,8 @@ J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # write re
 
 `tests/wasm-testsuite` is the [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) submodule; its top-level
 `.wast` files are WebAssembly 3.0 core (65,244 directives). The interpreter (#70) passes all of them: SIMD and relaxed SIMD, GC
-(structs, arrays, i31, casts, recursive type groups) and exception handling.
+(structs, arrays, i31, casts, recursive type groups) and exception handling. The atomic operators of the threads proposal
+work on memories that are not shared (`proposals/threads/atomic.wast`, all but the two waits); a shared memory is refused.
 
 ```sh
 cargo test --release --test wasmspec                         # the baseline (tests/wasmspec.passing), fails on any drop

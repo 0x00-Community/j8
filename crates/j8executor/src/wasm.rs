@@ -2,6 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod atomic;
 mod entity;
 mod gc;
 mod jit;
@@ -33,6 +34,9 @@ pub enum WasmTrap {
     IntegerOverflow,
     InvalidConversion,
     OutOfBoundsMemory,
+    UnalignedAtomic,
+    /// a wait on memory that no other agent could wake
+    UnsharedWait,
     OutOfBoundsTable,
     UndefinedElement,
     UninitializedElement,
@@ -58,6 +62,8 @@ impl WasmTrap {
             Self::IntegerOverflow => "integer overflow",
             Self::InvalidConversion => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
+            Self::UnalignedAtomic => "unaligned atomic",
+            Self::UnsharedWait => "expected shared memory",
             Self::OutOfBoundsTable => "out of bounds table access",
             Self::UndefinedElement => "undefined element",
             Self::UninitializedElement => "uninitialized element",
@@ -1240,6 +1246,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 b if b.page_prefix().is_none() && (b as u16) >> 8 == 1 => {
                     simd::Vector { store: self, fp: f.fp, instance: f.instance }.run(d, &f.code.bits)?;
                 }
+                b if (b as u16) >> 8 == 2 => atomic::Atomic { store: self, fp: f.fp, instance: f.instance }.run(d)?,
                 WasmBytecode::StructNew
                 | WasmBytecode::StructNewDefault
                 | WasmBytecode::StructGet

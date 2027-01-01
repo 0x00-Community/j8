@@ -1190,6 +1190,14 @@ impl ModuleBuilder<'_> {
         u32::try_from(self.module.inits.len() - 1).unwrap_or(0)
     }
 
+    /// Atomic operators work on any memory. One that several agents share is refused: an agent has its memories for itself.
+    fn memory(m: MemoryType, offset: u64) -> Result<WasmMemoryType, WasmError> {
+        if m.shared {
+            return Err(WasmError { kind: WasmErrorKind::Invalid, message: "shared memories are not supported".into(), offset: usize::try_from(offset).unwrap_or(usize::MAX) });
+        }
+        Ok(m.convert())
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per module section")]
     fn payload(&mut self, validator: &mut Validator, payload: Payload<'_>) -> Result<(), WasmError> {
         if let ValidPayload::Func(func, body) = validator.payload(&payload)? {
@@ -1214,12 +1222,12 @@ impl ModuleBuilder<'_> {
                 }
             }
             Payload::ImportSection(r) => {
-                for imp in r.into_imports() {
-                    let imp = imp?;
+                for imp in r.into_imports_with_offsets() {
+                    let (offset, imp) = imp?;
                     let kind = match imp.ty {
                         TypeRef::Func(t) | TypeRef::FuncExact(t) => WasmImportKind::Func(t),
                         TypeRef::Table(t) => WasmImportKind::Table(t.convert()),
-                        TypeRef::Memory(m) => WasmImportKind::Memory(m.convert()),
+                        TypeRef::Memory(m) => WasmImportKind::Memory(Self::memory(m, offset)?),
                         TypeRef::Global(g) => WasmImportKind::Global(g.convert()),
                         TypeRef::Tag(t) => WasmImportKind::Tag(t.func_type_idx),
                     };
@@ -1246,8 +1254,9 @@ impl ModuleBuilder<'_> {
                 }
             }
             Payload::MemorySection(r) => {
-                for m in r {
-                    self.module.memories.push(m?.convert());
+                for m in r.into_iter_with_offsets() {
+                    let (offset, m) = m?;
+                    self.module.memories.push(Self::memory(m, offset)?);
                 }
             }
             Payload::TagSection(r) => {
@@ -1315,7 +1324,7 @@ impl ModuleBuilder<'_> {
 
 impl CompileWasm for WasmModule {
     fn compile_wasm(bytes: &[u8]) -> Result<Self, WasmError> {
-        let mut validator = Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::LEGACY_EXCEPTIONS);
+        let mut validator = Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::LEGACY_EXCEPTIONS | WasmFeatures::THREADS);
         let mut b = ModuleBuilder { bytes, module: WasmModule::default(), functions: Vec::new() };
         for payload in Parser::new(0).parse_all(bytes) {
             b.payload(&mut validator, payload?)?;

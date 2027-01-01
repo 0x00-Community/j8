@@ -77,6 +77,34 @@ fn memory_grow_past_the_limit_returns_minus_one() {
 }
 
 #[test]
+fn atomic_operators_work_on_a_memory_of_ones_own() {
+    let module = wasm(
+        r#"(module
+            (memory (export "m") 1)
+            (func (export "add") (param i32 i32) (result i32) (i32.atomic.rmw.add offset=4 (local.get 0) (local.get 1)))
+            (func (export "swap") (param i32 i32 i32) (result i32) (i32.atomic.rmw8.cmpxchg_u (local.get 0) (local.get 1) (local.get 2)))
+            (func (export "load") (param i32) (result i32) (atomic.fence) (i32.atomic.load (local.get 0)))
+            (func (export "notify") (result i32) (memory.atomic.notify (i32.const 0) (i32.const 1)))
+            (func (export "wait") (result i32) (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const 0))))"#,
+    );
+    let text = format!(
+        "const {{ add, swap, load, notify, wait }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports; \
+         const trap = (f, ...a) => {{ try {{ return f(...a) }} catch (e) {{ return e.constructor === WebAssembly.RuntimeError && e.message }} }}; \
+         [add(0, 7), add(0, -9), load(4), swap(4, 0x1fe, 5), swap(4, 1, 6), load(4), notify(), trap(load, 2), trap(load, 65536), trap(wait)].join()"
+    );
+    both(&text, "0,7,-2,254,5,-251,0,unaligned atomic,out of bounds memory access,expected shared memory");
+}
+
+#[test]
+fn a_module_with_a_shared_memory_is_refused() {
+    for memory in ["(memory 1 1 shared)", r#"(import "a" "b" (memory 1 1 shared))"#] {
+        let module = wasm(&format!("(module {memory})"));
+        both(&throws(&format!("new WebAssembly.Module({module})")), "CompileError");
+        both(&format!("WebAssembly.validate({module})"), "false");
+    }
+}
+
+#[test]
 fn a_module_memory_too_large_to_allocate_fails_to_instantiate() {
     for declared in ["i64 68719476736", "i64 262145"] {
         let module = wasm(&format!("(module (memory {declared}))"));

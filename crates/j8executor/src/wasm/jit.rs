@@ -123,12 +123,14 @@ pub trait WasmTier {
     fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine>;
 }
 
-const TRAPS: [WasmTrap; 19] = [
+const TRAPS: [WasmTrap; 21] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
     WasmTrap::InvalidConversion,
     WasmTrap::OutOfBoundsMemory,
+    WasmTrap::UnalignedAtomic,
+    WasmTrap::UnsharedWait,
     WasmTrap::OutOfBoundsTable,
     WasmTrap::UndefinedElement,
     WasmTrap::UninitializedElement,

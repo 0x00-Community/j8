@@ -19,6 +19,9 @@ use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, Wast
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm-testsuite");
 
+/// The one file of the threads proposal whose operators work on memories that are not shared
+const ATOMICS: &str = "proposals/threads/atomic.wast";
+
 const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmspec.passing");
 
 const UPDATE_ENV: &str = "J8_WASMSPEC_UPDATE";
@@ -518,6 +521,8 @@ impl<'p> Spec<'p> {
         let mut text = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
         if rel.starts_with("legacy") {
             text = Unfolded::from(text.as_str()).0;
+        } else if rel == ATOMICS {
+            text = text.replace(" shared)", ")");
         }
         let mut lexer = Lexer::new(&text);
         lexer.allow_confusing_unicode(true);
@@ -545,6 +550,7 @@ impl<'p> Spec<'p> {
             .flatten()
             .flatten()
             .map(|e| e.path())
+            .chain(std::iter::once(Path::new(ROOT).join(ATOMICS)).filter(|p| p.exists()))
             .filter(|p| p.extension().is_some_and(|x| x == "wast"))
             .filter_map(|p| {
                 let rel = p.strip_prefix(ROOT).ok()?.to_string_lossy().into_owned();
