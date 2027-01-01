@@ -154,4 +154,11 @@ pub trait Platform: Sync + Pool {
     fn unhandled_rejection<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, promise: crate::JsObject<'scope>, reason: crate::Value<'scope>) {
         let _ = (scope, promise, reason);
     }
+
+    /// A rejected promise that had no handler got one (the "handle" operation of HTML's HostPromiseRejectionTracker). It is
+    /// called for every such promise, also one not yet passed to `unhandled_rejection`: a host that reports late handling
+    /// (Node's `rejectionHandled`, the Web's `rejectionhandled`) keeps the promises it reported and looks this one up.
+    fn rejection_handled<'scope>(&self, scope: &mut crate::Scope<'scope, '_>, promise: crate::JsObject<'scope>) {
+        let _ = (scope, promise);
+    }
 }

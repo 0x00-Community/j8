@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::thread::Thread;
+use std::time::Instant;
 
 use j8lockfree::{Fifo, OnceBox, OnceVec, Oneshot, Receiver, SegVec, Sender};
 
@@ -113,6 +114,7 @@ pub(crate) struct Bell {
     idle: Fifo<Thread>,
     weight: AtomicUsize,
     spent: AtomicU64,
+    busy_nanos: AtomicU64,
     units: Units,
     handle: IsolateHandle,
 }
@@ -126,6 +128,10 @@ impl Bell {
 
     fn door(&self) -> &Door {
         self.doors.get(self.home.load(Ordering::Acquire))
+    }
+
+    fn busy(&self) -> Duration {
+        Duration::from_nanos(self.busy_nanos.load(Ordering::Relaxed))
     }
 
     pub(crate) fn units(&self) -> &Units {
@@ -317,7 +323,7 @@ impl<'p> JsState<'p> {
     /// Has `start` run after all JavaScript that already waits.
     fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Queued<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
         let after = self.last.take().into_iter().collect();
-        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, reply, keep_alive })));
+        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, held: None, reply, keep_alive })));
     }
 
     fn take_timers(&mut self) {
@@ -375,10 +381,11 @@ impl<'p> JsState<'p> {
         }
     }
 
+    /// Polls the woken jobs in the order they were woken, as an event loop handles ready I/O in the order it became ready; a job woken again
+    /// before it was polled is polled once, at its first place.
     fn take_woken(&mut self, js: &Arc<Js<'p>>, mut add: impl FnMut(Queued<'p>)) {
-        let mut woken: Vec<usize> = core::iter::from_fn(|| self.bell.woken.pop()).collect();
-        woken.sort_unstable();
-        woken.dedup();
+        let mut seen = BTreeSet::new();
+        let woken = core::iter::from_fn(|| self.bell.woken.pop()).filter(|job| seen.insert(*job));
         for job in woken {
             add(Box::new(PollTask { js: Arc::clone(js), job }));
         }
@@ -396,10 +403,34 @@ fn add_to<'p>(poll: &mut dyn ITaskPoll<'p>) -> impl FnMut(Queued<'p>) -> TaskId<
     }
 }
 
-/// How a task enters JavaScript.
+/// A closure submitted to run once, unsliced, with the isolate's scope; it answers what it returns.
+type Native<'p> = Box<dyn for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p>;
+
+/// A closure submitted to pick a function and its arguments, which then run in slices as a call.
+type CallTarget<'p> = Box<dyn for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p>;
+
+/// How a task enters JavaScript. `Native` and `Call` are deferred: the loop's thread runs their closure when the task's turn comes, never the thread that
+/// submitted it, so submitting does not wait for the isolate and keeps its place in the order.
 enum Start<'p> {
     Source { text: String, file: String, kind: ScriptKind },
     Job(Job<'p>),
+    Native(Native<'p>),
+    Call(CallTarget<'p>),
+}
+
+struct Busy<'b>(&'b Bell, Instant);
+
+impl<'b> Busy<'b> {
+    fn start(bell: &'b Bell) -> Self {
+        Self(bell, Instant::now())
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let nanos = u64::try_from(self.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.busy_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
 }
 
 /// All JavaScript of an event loop runs in one of these, one after the other.
@@ -408,6 +439,7 @@ struct JsTask<'p> {
     after: Vec<TaskId<'p>>,
     start: Option<Start<'p>>,
     job: Option<Job<'p>>,
+    held: Option<ScopeGlobal<'p, ValueBrand>>,
     reply: Option<Answer<'p>>,
     /// The loop is not quiet before this task ends.
     keep_alive: bool,
@@ -431,12 +463,32 @@ impl<'p> ITask<'p> for JsTask<'p> {
             quota.spend(quota.left());
             return Flow::Yield;
         }
+        let _busy = Busy::start(&bell);
+        // A closure of a deferred start may only call natives and never reach a check of its own, so an exit is seen before anything starts
+        if self.start.is_some() && bell.handle.has_exited() {
+            self.start = None;
+            return self.finish(st, Err(Error::Terminated));
+        }
         match self.start.take() {
             Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
                 Err(e) => return self.finish(st, Err(e)),
             },
             Some(Start::Job(job)) => self.job = Some(job),
+            Some(Start::Native(native)) => match st.enter(|a| native(a).map(|v| a.global(v))) {
+                Ok(value) => {
+                    self.held = Some(value);
+                    self.job = Some(Executor::checkpoint());
+                }
+                Err(e) => return self.finish(st, Err(e)),
+            },
+            Some(Start::Call(target)) => match st.enter(|a| {
+                let (callee, args) = target(a)?;
+                Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
+            }) {
+                Ok(job) => self.job = Some(job),
+                Err(e) => return self.finish(st, Err(e)),
+            },
             None => {}
         }
         let Some(job) = &mut self.job else { return Flow::Done };
@@ -450,7 +502,10 @@ impl<'p> ITask<'p> for JsTask<'p> {
         st.fire_due(&self.js, &mut add);
         match r {
             Ok(None) => Flow::Yield,
-            Ok(Some(g)) => self.finish(st, Ok(g)),
+            Ok(Some(g)) => {
+                let answer = self.held.take().unwrap_or(g);
+                self.finish(st, Ok(answer))
+            }
             Err(e) => self.finish(st, Err(e)),
         }
     }
@@ -484,6 +539,7 @@ impl<'p> ITask<'p> for PollTask<'p> {
         let st = unsafe { self.js.state() };
         let bell = Arc::clone(&st.bell);
         let _serving = Serving(bell.door());
+        let _busy = Busy::start(&bell);
         let Some(Some(p)) = st.pending.get_mut(self.job) else { return Flow::Done };
         let ready = p.future.as_mut().poll(&mut Context::from_waker(&p.waker));
         if let Poll::Ready(settle) = ready
@@ -529,6 +585,7 @@ impl<'p> Lane<'p> {
             idle: Fifo::default(),
             weight: AtomicUsize::new(1),
             spent: AtomicU64::new(0),
+            busy_nanos: AtomicU64::new(0),
             units: Units::default(),
             handle: isolate.handle(),
         });
@@ -576,6 +633,8 @@ impl<'p> Lane<'p> {
 
     fn turn(&mut self, budget: NonZeroUsize, check: NonZeroUsize) {
         if self.bell.handle.0.has_interrupt() {
+            let bell = Arc::clone(&self.bell);
+            let _busy = Busy::start(&bell);
             let st = unsafe { self.js.state() };
             let JsState { isolate, engine, cx, .. } = st;
             isolate.enter(cx, engine, |a| engine.serve_interrupts(a));
@@ -594,6 +653,8 @@ impl<'p> Lane<'p> {
     }
 
     fn enter<R>(&mut self, f: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> R) -> R {
+        let bell = Arc::clone(&self.bell);
+        let _busy = Busy::start(&bell);
         let st = unsafe { self.js.state() };
         let r = st.enter(f);
         self.entered();
@@ -991,6 +1052,10 @@ impl<'p> Ticket<'p> {
             Poll::Pending => None,
         }
     }
+
+    pub fn take(self) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        block_on(self.0).expect(GONE)
+    }
 }
 
 /// Asks an event loop's isolate, from any thread, for a full collection: running code collects at its next safe point, and an idle loop is woken to
@@ -1023,6 +1088,13 @@ impl<'p> EventLoop<'p> {
         self.queue(Start::Source { text: src.text.into(), file: src.file.into(), kind })
     }
 
+    /// The submitting twin of [`EventLoop::enter`]: queues `f`, which runs once, unsliced, on the loop's thread with the isolate's scope when its turn
+    /// comes after what was submitted before it, and returns at once. The ticket answers what `f` returns once the microtasks it left have run. To run a
+    /// JavaScript function in slices use [`EventLoop::submit_call`].
+    pub fn submit_enter(&self, f: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) -> Result<Value<'scope>, Error> + Send + 'p) -> Ticket<'p> {
+        self.queue(Start::Native(Box::new(f)))
+    }
+
     fn queue(&self, start: Start<'p>) -> Ticket<'p> {
         let (reply, rx) = Reply::new();
         self.bell.begin();
@@ -1044,14 +1116,16 @@ impl<'p> EventLoop<'p> {
         self.wait(ticket)
     }
 
-    /// Calls the function `target` gives with the arguments it gives. The call is on a par with [`EventLoop::eval`]: it waits for what runs, runs in
-    /// slices, and returns when its microtasks have run.
-    pub fn call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
-        let job = self.enter(|a| {
-            let (callee, args) = target(a)?;
-            Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
-        })?;
-        self.wait(self.queue(Start::Job(job)))
+    /// Queues a call of the function `target` gives with the arguments it gives, and returns at once. The call is on a par with
+    /// [`EventLoop::submit`]: it runs after what was submitted before it, in slices, and its answer comes once its microtasks have run. `target`
+    /// itself runs on the loop's thread when the call's turn comes, so submitting never waits for the isolate, even one that is busy or stuck.
+    pub fn submit_call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p) -> Ticket<'p> {
+        self.queue(Start::Call(Box::new(target)))
+    }
+
+    /// [`EventLoop::submit_call`], waiting for the answer.
+    pub fn call(&self, target: impl for<'scope> FnOnce(&mut Scope<'scope, '_>) -> Result<(Value<'scope>, Vec<Value<'scope>>), Error> + Send + 'p) -> Result<ScopeGlobal<'p, ValueBrand>, Error> {
+        self.wait(self.submit_call(target))
     }
 
     pub fn run(&self) -> Result<(), Error> {
@@ -1080,6 +1154,10 @@ impl<'p> EventLoop<'p> {
 
     pub fn spent(&self) -> u64 {
         self.bell.spent.load(Ordering::Relaxed)
+    }
+
+    pub fn busy(&self) -> Duration {
+        self.bell.busy()
     }
 
     pub fn thread(&self) -> usize {
