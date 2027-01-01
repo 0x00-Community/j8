@@ -498,6 +498,11 @@ calls `Platform::rejection_handled(scope, promise)` (Node's `rejectionHandled`, 
 that reports these keeps the promises it passed to `unhandled_rejection` (a `WeakSet` in its prelude, say) and checks
 the promise against them.
 
+Whenever a handler is attached to a promise that is already rejected and had none, `Platform::rejection_handled` gets
+that promise, once (ECMA-262 HostPromiseRejectionTracker with `"handle"`). It also comes for a promise handled before
+the microtasks drained, which was never reported; a host that keeps the promises it reported can match against them
+to emit Node's `rejectionHandled` or the Web's `rejectionhandled`. The default does nothing.
+
 ### 5.7 Running code on the JS thread from another thread
 
 `EventLoop::interrupter()` (or `Runtime::interrupter()`) gives an `Interrupter`, `Clone + Send`. `interrupt(f)` runs
