@@ -171,7 +171,8 @@ pub const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
 pub struct StringTooLong;
 
 /// The text of a new JS string built piece by piece in Rust. A piece that would make it longer than [`MAX_STRING_LENGTH`] code units is refused
-/// before the text grows, so a builder never holds much more than the longest string it may return.
+/// before the text grows, so a builder never holds much more than the longest string it may return. What it holds is the string's name
+/// ([`JsStr::name`]), in which the halves of a surrogate pair that meet are kept until [`crate::Scope::try_name_string`] makes them one.
 #[derive(Default)]
 pub struct TextBuilder {
     text: String,
@@ -186,21 +187,19 @@ impl TextBuilder {
     pub fn push_str(&mut self, piece: &str) -> Result<(), StringTooLong> {
         let units = if piece.is_ascii() { piece.len() } else { piece.encode_utf16().count() };
         self.grow(units)?;
-        self.text.push_str(piece);
+        self.text.push_str(&HiddenSurrogates::name(piece));
         Ok(())
     }
 
     /// A JS string's text: its code units are already counted.
     pub fn push_js(&mut self, piece: &JsStr<'_>) -> Result<(), StringTooLong> {
         self.grow(piece.utf16_len())?;
-        self.text.push_str(piece.as_str());
+        self.text.push_str(piece.name());
         Ok(())
     }
 
     pub fn push(&mut self, c: char) -> Result<(), StringTooLong> {
-        self.grow(c.len_utf16())?;
-        self.text.push(c);
-        Ok(())
+        self.push_str(c.encode_utf8(&mut [0; 4]))
     }
 
     fn grow(&mut self, units: usize) -> Result<(), StringTooLong> {
@@ -208,7 +207,7 @@ impl TextBuilder {
         Ok(())
     }
 
-    pub fn as_str(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.text
     }
 
@@ -216,7 +215,7 @@ impl TextBuilder {
         self.units
     }
 
-    pub fn into_string(self) -> String {
+    pub fn into_name(self) -> String {
         self.text
     }
 }
@@ -583,10 +582,19 @@ impl<'scope> JsStr<'scope> {
 
     /// The string whose name is `name`: the way back from [`JsStr::name`].
     pub(crate) fn named_by(mc: &Mutation<'scope>, name: &str) -> ScopeLocal<'scope, Self> {
+        Self::of_name(mc, name, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", name.len()))
+    }
+
+    /// As [`JsStr::named_by`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
+    pub(crate) fn try_named_by(mc: &Mutation<'scope>, name: &str) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        Self::of_name(mc, name, MAX_STRING_LENGTH)
+    }
+
+    fn of_name(mc: &Mutation<'scope>, name: &str, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         let (units, hidden) = if name.is_ascii() { (name.len(), false) } else { HiddenSurrogates::scan(name) };
         match hidden.then(|| HiddenSurrogates::reveal(name)).flatten() {
-            Some(units) => Self::alloc_units(mc, &units),
-            None => Self::plain(mc, name, units, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", name.len())),
+            Some(units) => Self::units_text(mc, &units, max_units),
+            None => Self::plain(mc, name, units, max_units),
         }
     }
 
@@ -883,6 +891,32 @@ impl HiddenSurrogates {
         Self::reveal(name).map_or(name.into(), |units| String::from_utf16_lossy(&units).into())
     }
 
+    /// The code units of the string whose name is `name`.
+    pub fn units(name: &str) -> alloc::vec::Vec<u16> {
+        Self::reveal(name).unwrap_or_else(|| name.encode_utf16().collect())
+    }
+
+    /// `map` over the text of a string, around its lone surrogates.
+    pub fn map(name: &str, map: impl Fn(&str) -> String) -> String {
+        if !Self::any(name) {
+            return map(name);
+        }
+        let mut out = String::with_capacity(name.len());
+        let mut run = String::new();
+        for c in char::decode_utf16(Self::units(name)) {
+            match c {
+                Ok(c) => run.push(c),
+                Err(e) => {
+                    out.push_str(&Self::name(&map(&run)));
+                    run.clear();
+                    out.push_str(&Self::hide(core::iter::once(e.unpaired_surrogate())));
+                }
+            }
+        }
+        out.push_str(&Self::name(&map(&run)));
+        out
+    }
+
     pub fn reveal(text: &str) -> Option<alloc::vec::Vec<u16>> {
         if !Self::any(text) {
             return None;
@@ -905,6 +939,19 @@ pub enum Units<'a> {
 }
 
 impl Units<'_> {
+    /// The order of two strings, unit by unit.
+    pub fn compare(self, other: Units<'_>) -> core::cmp::Ordering {
+        match (self, other) {
+            (Units::Ascii(a), Units::Ascii(b)) => a.cmp(b),
+            (Units::Wide(a), Units::Wide(b)) => {
+                let same = a.chunks(8).zip(b.chunks(8)).take_while(|(x, y)| x == y).count() * 8;
+                a.get(same..).unwrap_or_default().cmp(b.get(same..).unwrap_or_default())
+            }
+            (Units::Ascii(a), Units::Wide(b)) => a.iter().map(|&c| u16::from(c)).cmp(b.iter().copied()),
+            (Units::Wide(a), Units::Ascii(b)) => a.iter().copied().cmp(b.iter().map(|&c| u16::from(c))),
+        }
+    }
+
     pub fn len(self) -> usize {
         match self {
             Units::Ascii(b) => b.len(),

@@ -1,0 +1,38 @@
+()=>[].values().take(-1) RangeError: -1 must be positive
+()=>[].values().take(NaN) RangeError: NaN must be positive
+()=>[1,2,3].values().take(2.9).toArray() [1,2]
+()=>Iterator.concat(1) TypeError: Iterator.concat called on non-object
+()=>Iterator.concat({}) TypeError: #<Object> is not iterable
+()=>Iterator.zip(1) TypeError: Iterator.zip called on non-object
+()=>Iterator.zip([[1]],1) TypeError: options called on non-object
+()=>Iterator.zip([[1]],{mode:'x'}) TypeError: Iterator.zip mode must be 'shortest', 'longest', or 'strict'
+()=>Iterator.zip([[1]],{mode:'longest',padding:1}) TypeError: padding called on non-object
+()=>Iterator.zipKeyed(1) TypeError: Iterator.zipKeyed called on non-object
+()=>Iterator.zip([1]) TypeError: 1 is not iterable
+()=>[...Iterator.zip([[1],[1,2]],{mode:'strict'})] TypeError: Iterators passed to Iterator.zip in 'strict' mode must have the same length
+()=>[...Iterator.zip([[1,2],[1]],{mode:'strict'})] TypeError: Iterators passed to Iterator.zip in 'strict' mode must have the same length
+()=>[].values().includes(1,-1) RangeError: -1 must be positive
+()=>[].values().includes(1,'1') TypeError: skippedElements argument must be undefined or an integer
+()=>[].values().includes(1,1.5) TypeError: skippedElements argument must be undefined or an integer
+()=>[].values().includes(1,2**53) RangeError: 9007199254740992 must be positive
+()=>Iterator.prototype.join.call(1) TypeError: Iterator.prototype.join called on non-object
+()=>Iterator.prototype.includes.call(1) TypeError: Iterator.prototype.includes called on non-object
+()=>[1,null,'a'].values().join('-') "1--a"
+()=>[...Iterator.zipKeyed({a:[1,2],b:[3]},{mode:'longest',padding:{b:9}})] [{"a":1,"b":3},{"a":2,"b":9}]
+()=>[...Iterator.zip([[1,2],'ab'.split('').values()])] [[1,"a"],[2,"b"]]
+()=>Object.getPrototypeOf(Iterator.concat())===Object.getPrototypeOf([].values().map(x=>x)) true
+()=>[1,2,3].values().includes(2,1) true
+()=>[NaN].values().includes(NaN) true
+()=>[0].values().includes(-0) true
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.map called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.take called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.reduce called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.some called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.every called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.find called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.forEach called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.toArray called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.join called on non-object
+() => Iterator.prototype[name].call(1) TypeError: Iterator.prototype.includes called on non-object
+() => { const log = []; const it = n => ({ next() { log.push('next' + n); return { value: n, done: n > 1 }; }, return() { log.push('return' + n); return {}; } }); const z = Iterator.zip([it(0), it(1), it(2)]); z.next(); const y = Iterator.zip([it(0), it(1)]); y.next(); y.return(); Iterator.zip([it(0), it(1)]).return(); return log; } ["next0","next1","next2","return1","return0","next0","next1","return1","return0","return1","return0"]
+() => { const g = Iterator.concat({ *[Symbol.iterator]() { yield g.next(); } }); return g.next(); } TypeError: Generator is already running

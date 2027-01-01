@@ -1,4 +1,4 @@
-use j8framework::{Error, ErrorKind, Key, ObjectKind, Property, Scope, Slot, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, Key, ObjectKind, Property, Scope, Slot, Value};
 
 use crate::helpers::Helpers;
 use crate::{Args, Installer};
@@ -64,7 +64,7 @@ impl Errors {
         let target = args.at(0);
         let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, "Invalid argument")) };
         let header = a.error_text(target)?;
-        let text = a.string(&alloc::format!("{}{}", &**header, a.stack_frames(&a.capture())));
+        let text = a.try_name_string(&alloc::format!("{}{}", header.name(), HiddenSurrogates::name(&a.stack_frames(&a.capture()))))?;
         o.define(a.mc, STACK, Property::hidden(text.into()));
         Ok(Value::Undefined)
     }

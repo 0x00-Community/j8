@@ -21,7 +21,7 @@ pub use dispose::{Disposal, DisposeStack, Resource};
 pub use env::{ContextKind, ContextName, ContextShape, Env, JsEnv, ShapeId};
 pub use function::{Bound, BoundName, Closure, ClosureFn, Code, Forward, FunctionInfo, Native, NativeClosure, NativeFn};
 pub use host::{Host, HostData, HostObject};
-pub use iterator::{HelperKind, HelperState, IterKind, IteratorHelper, IteratorState};
+pub use iterator::{HelperKind, HelperState, IterKind, IteratorHelper, IteratorState, Joint, JointIterator, JointMode};
 pub use object::{Few, JsObject, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, ProxyData, RegExpShared};
 pub use primitive::{BigIntData, JsBigInt, JsString, JsSymbol, RegExpData, SymbolData};
 pub use property::{Accessor, Property, Slot};

@@ -30,6 +30,13 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::try_alloc(self.mc, s).map_err(|crate::StringTooLong| self.string_too_long())
     }
 
+    /// As [`Scope::try_string`] for text put together from names, see [`crate::JsStr::name`]: halves of a surrogate pair that meet are
+    /// one character again.
+    pub fn try_name_string(&self, name: &str) -> Result<JsString<'scope>, Error> {
+        self.work_on(name.len())?;
+        crate::JsStr::try_named_by(self.mc, name).map_err(|crate::StringTooLong| self.string_too_long())
+    }
+
     /// As [`Scope::try_string`] for UTF-16 code units.
     pub fn try_string_units(&self, units: &[u16]) -> Result<JsString<'scope>, Error> {
         self.work_on(size_of_val(units))?;

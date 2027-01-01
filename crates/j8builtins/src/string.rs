@@ -378,6 +378,8 @@ impl Strings {
                             put(a, Self::from_units(a, &[c]))?;
                         }
                     }
+                } else if s.lone_surrogates() || sep.lone_surrogates() {
+                    Self::split_units(a, s, sep, limit, &mut put)?;
                 } else {
                     Self::split_by(a, s, &sep, limit, &mut put)?;
                 }
@@ -385,6 +387,28 @@ impl Strings {
         }
         let (items, _charge) = items.into_parts();
         Ok(a.array(items).into())
+    }
+
+    /// As [`Strings::split_by`] where a half of a surrogate pair may be cut from its other half.
+    fn split_units<'scope>(
+        a: &Scope<'scope, '_>,
+        s: JsString<'scope>,
+        sep: JsString<'scope>,
+        limit: usize,
+        put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        a.work_on(s.byte_len())?;
+        let sep: Vec<u16> = sep.encode_utf16().collect();
+        let mut from = 0;
+        for _ in 0..limit {
+            a.check_stop()?;
+            let Some(at) = s.wide().and_then(|text| Self::find(text, &sep, from)) else {
+                return put(a, a.slice_units(s, from..s.utf16_len()).into());
+            };
+            put(a, a.slice_units(s, from..at).into())?;
+            from = at + sep.len();
+        }
+        Ok(())
     }
 
     // UTF-8 on both sides: every byte match starts and ends on a char boundary, as str::split finds them
@@ -425,7 +449,7 @@ impl Strings {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked non-negative and the product within the string limit")]
-        Ok(a.try_string(&s.repeat(n as usize))?.into())
+        Ok(a.try_name_string(&s.name().repeat(n as usize))?.into())
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
