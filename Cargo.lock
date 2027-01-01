@@ -844,6 +844,7 @@ dependencies = [
  "hashbrown",
  "j8lockfree",
  "j8macros",
+ "libc",
  "libm",
  "memchr",
  "num-bigint 0.5.1",

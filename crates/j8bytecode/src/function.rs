@@ -25,6 +25,8 @@ pub enum Constant {
     V128(u128),
     /// The memory argument of `mem.ld` / `mem.st` and the lane loads and stores.
     MemArg(WasmMemArg),
+    /// What `mem.atomic` does.
+    Atomic(WasmAtomic),
     /// `call.ind`: the table and the signature's type index.
     Indirect {
         table: u32,
@@ -63,6 +65,60 @@ pub struct WasmMemArg {
     pub memory: u32,
     pub offset: u64,
     pub lane: u8,
+}
+
+/// An operator of the WebAssembly threads proposal: what it does to how many bytes, the memory and the static offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WasmAtomic {
+    pub op: WasmAtomicOp,
+    pub size: u8,
+    pub memory: u32,
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmAtomicOp {
+    Notify,
+    Wait,
+    Fence,
+    Load,
+    Store,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange,
+}
+
+impl WasmAtomicOp {
+    /// What the operator `code` of the prefix `0xfe` does, and to how many bytes.
+    pub fn from_wasm(code: u32) -> Option<(Self, u8)> {
+        /// From the first load on there are seven of a kind: of an `i32`, an `i64`, and the narrower ones of both.
+        const KINDS: [WasmAtomicOp; 9] = [
+            WasmAtomicOp::Load,
+            WasmAtomicOp::Store,
+            WasmAtomicOp::Add,
+            WasmAtomicOp::Sub,
+            WasmAtomicOp::And,
+            WasmAtomicOp::Or,
+            WasmAtomicOp::Xor,
+            WasmAtomicOp::Exchange,
+            WasmAtomicOp::CompareExchange,
+        ];
+        const SIZES: [u8; 7] = [4, 8, 1, 2, 1, 2, 4];
+        match code {
+            0 => Some((Self::Notify, 4)),
+            1 => Some((Self::Wait, 4)),
+            2 => Some((Self::Wait, 8)),
+            3 => Some((Self::Fence, 0)),
+            _ => {
+                let i = code.checked_sub(0x10)? as usize;
+                Some((*KINDS.get(i / SIZES.len())?, SIZES[i % SIZES.len()]))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

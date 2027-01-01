@@ -113,6 +113,11 @@ impl BufferData {
         Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, charge: None }
     }
 
+    /// As [`BufferData::for_wasm_memory`], of one that several agents may share.
+    pub fn for_shared_wasm_memory(bytes: alloc::sync::Arc<crate::SharedMemory>) -> Self {
+        Self { shared: true, ..Self::for_wasm_memory(bytes.into()) }
+    }
+
     pub fn is_detachable(&self) -> bool {
         !self.shared && !self.immutable && !self.wasm_memory
     }

@@ -259,8 +259,10 @@ impl<'p> Spec<'p> {
                 let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0).expect("room for a table");
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Table(t)));
             }
-            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 }).expect("a page of memory");
-            spectest.insert("memory", Stashed::stash(mc, WasmExtern::Memory(m)));
+            for (name, shared) in [("memory", false), ("shared_memory", true)] {
+                let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared, page_size_log2: 16 }).expect("a page of memory");
+                spectest.insert(name, Stashed::stash(mc, WasmExtern::Memory(m)));
+            }
             mc.stash(types)
         }));
     }
@@ -535,7 +537,7 @@ impl<'p> Spec<'p> {
     }
 
     fn files(filters: &[String]) -> Vec<(PathBuf, String)> {
-        let mut out: Vec<(PathBuf, String)> = ["", "legacy"]
+        let mut out: Vec<(PathBuf, String)> = ["", "legacy", "proposals/threads"]
             .iter()
             .flat_map(|dir| std::fs::read_dir(Path::new(ROOT).join(dir)))
             .flatten()

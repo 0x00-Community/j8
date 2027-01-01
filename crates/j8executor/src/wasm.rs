@@ -1,7 +1,9 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration;
 
+mod atomic;
 mod entity;
 mod gc;
 mod jit;
@@ -19,11 +21,11 @@ use j8bytecode::{
     Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
-use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
-pub use js::{WasmModuleHandle, WebAssembly};
+pub use js::{WasmMemoryHandle, WasmModuleHandle, WebAssembly};
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,11 @@ pub enum WasmTrap {
     IntegerOverflow,
     InvalidConversion,
     OutOfBoundsMemory,
+    UnalignedAtomic,
+    /// A wait on memory that no other agent could wake.
+    UnsharedWait,
+    /// A wait of an agent that may not block.
+    BlockedWait,
     OutOfBoundsTable,
     UndefinedElement,
     UninitializedElement,
@@ -60,6 +67,9 @@ impl WasmTrap {
             Self::IntegerOverflow => "integer overflow",
             Self::InvalidConversion => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
+            Self::UnalignedAtomic => "unaligned atomic",
+            Self::UnsharedWait => "expected shared memory",
+            Self::BlockedWait => "Atomics.wait cannot be called in this context",
             Self::OutOfBoundsTable => "out of bounds table access",
             Self::UndefinedElement => "undefined element",
             Self::UninitializedElement => "uninitialized element",
@@ -223,6 +233,16 @@ pub trait WasmHost<'scope> {
         Some(mc.gc_scope().charge_external(bytes))
     }
 
+    /// The bytes of a shared memory: `len`, which may become `most`.
+    fn shared_memory(&self, len: usize, most: usize) -> Option<Arc<SharedMemory>> {
+        SharedMemory::new(len, Some(most))
+    }
+
+    /// Blocks until another agent wakes who waits at `at`, if the number of `size` bytes there is the one expected.
+    fn wait(&mut self, memory: &SharedMemory, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<WaitResult, WasmTrap> {
+        memory.wait(at, size, expected, timeout, &Termination::default()).map_err(|_| WasmTrap::Unsupported)
+    }
+
     /// Whether the host's heap limit has room for `bytes` more in its objects.
     fn has_room(&self, _bytes: usize) -> bool {
         true
@@ -345,7 +365,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// A memory of type `ty`, or None when the host refuses its bytes or there is no memory for them.
     pub fn host_memory(&mut self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
         let charge = self.host.charge(self.mc, WasmMemory::initial_bytes(ty)?)?;
-        Some(self.mc.alloc(WasmMemory::new(ty, charge)?))
+        let host = &*self.host;
+        Some(self.mc.alloc(WasmMemory::new(ty, charge, |len, most| host.shared_memory(len, most))?))
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -431,7 +452,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
-                have.ty.memory64 == t.memory64 && have.ty.page_size_log2 == t.page_size_log2 && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
+                have.ty.memory64 == t.memory64
+                    && have.ty.shared == t.shared
+                    && have.ty.page_size_log2 == t.page_size_log2
+                    && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Global(t), WasmExtern::Global(g)) => {
                 let have = *g.get().ty;
@@ -721,11 +745,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
         let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(WasmMemory::most_pages(memory.ty.0));
+        let limit = WasmMemory::most_pages_of(memory.ty.0);
         match old.checked_add(delta) {
             Some(n) if n <= limit => {
                 let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };
                 let Some(more) = charge(more) else { return u64::MAX };
+                if memory.shared().is_some() {
+                    return memory.bytes.grow_shared(more).and_then(|before| u64::try_from(before).ok()).map_or(u64::MAX, |before| before / page);
+                }
                 if !memory.bytes.grow(len, more) {
                     return u64::MAX;
                 }
@@ -1274,6 +1301,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 | Op::I64Store32 => {
                     let inst = f.instance;
                     self.access(inst, op, 0, u64::from(w.b()), d, a)?;
+                }
+                Op::MemoryAtomic => {
+                    let Some(&Constant::Atomic(does)) = f.code.code.constants.get(usize::from(w.d())) else { return Err(WasmTrap::Unsupported) };
+                    let instance = f.instance;
+                    atomic::Atomic { store: self, base: b, instance }.run(does)?;
                 }
                 Op::MemLoad | Op::MemStore => {
                     let m = Self::memarg(&f.code, w.b())?;

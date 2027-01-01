@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, Fmt, Op, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
+use j8bytecode::{Arg, Constant, Fmt, Op, WasmAtomic, WasmAtomicOp, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
 use wasmparser::{BlockType, Catch, CompositeInnerType, FuncValidator, FunctionBody, Operator, RefType, ValType, ValidatorResources, WasmModuleResources};
 
 use super::emit::{Emitter, Label};
@@ -885,6 +885,12 @@ impl<'a, 'm> Body<'a, 'm> {
     /// An operator that is one instruction of the shape its `#[op]` declares.
     fn generic(&mut self, op: &Operator<'_>, at: usize, h: u32) -> Result<(), WasmError> {
         let (code, mut imm) = self.raw(at);
+        if code >> 16 == ATOMIC_PREFIX
+            && let Some(does) = WasmAtomicOp::from_wasm(code & 0xffff)
+        {
+            self.atomic(does, imm, h);
+            return Ok(());
+        }
         let mut o = Op::from_wasm(code).ok_or_else(|| WasmError::unsupported(at, format!("{op:?}")))?;
         let reads = Self::reads(o);
         let m = u32::from(!Self::stores(o));
@@ -892,17 +898,8 @@ impl<'a, 'm> Body<'a, 'm> {
         // The `b` / `imm` field: a memory argument or a lane.
         let mut third = 0u32;
         if let Some(lane) = Self::memory_access(o) {
-            let (align, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
-            let memory = if align & 0x40 != 0 {
-                let (v, k) = Leb::u64(&self.module[imm..]);
-                imm += k;
-                u32::try_from(v).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            let (offset, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
+            let (memory, offset);
+            (memory, offset, imm) = self.memory_argument(imm);
             if lane || memory != 0 || offset > u64::from(u16::MAX) {
                 let lane = if lane { self.module[imm] } else { 0 };
                 third = self.e.constant(Constant::MemArg(WasmMemArg { op: o, memory, offset, lane }));
@@ -959,6 +956,31 @@ impl<'a, 'm> Body<'a, 'm> {
             }
         }
         Ok(())
+    }
+
+    /// The memory and the offset of a memory argument at `at`, and where it ends.
+    fn memory_argument(&self, mut at: usize) -> (u32, u64, usize) {
+        const HAS_MEMORY: u64 = 0x40;
+        let mut next = || {
+            let (v, n) = Leb::u64(&self.module[at..]);
+            at += n;
+            v
+        };
+        let memory = if next() & HAS_MEMORY == 0 { 0 } else { u32::try_from(next()).unwrap_or(u32::MAX) };
+        let offset = next();
+        (memory, offset, at)
+    }
+
+    /// An operator of the threads proposal.
+    fn atomic(&mut self, (op, size): (WasmAtomicOp, u8), imm: usize, h: u32) {
+        let (memory, offset, _) = if op == WasmAtomicOp::Fence { (0, 0, imm) } else { self.memory_argument(imm) };
+        let results = u32::from(!matches!(op, WasmAtomicOp::Fence | WasmAtomicOp::Store));
+        let first = self.height() - results;
+        for s in first..h {
+            self.own(s);
+        }
+        let k = self.e.constant(Constant::Atomic(WasmAtomic { op, size, memory, offset }));
+        self.e.op(Op::MemoryAtomic, k, 0, self.at[first as usize]);
     }
 
     /// Instructions that read their `d`.
@@ -1094,6 +1116,9 @@ fn lane_access(op: Op) -> bool {
     use Op as O;
     matches!(op, O::S128Load8Lane | O::S128Load16Lane | O::S128Load32Lane | O::S128Load64Lane | O::S128Store8Lane | O::S128Store16Lane | O::S128Store32Lane | O::S128Store64Lane)
 }
+
+/// The byte before the operators of the threads proposal.
+const ATOMIC_PREFIX: u32 = 0xfe;
 
 /// The message of the error that asks for a compilation in long mode.
 const LONG: &str = "branches out of 16-bit range";
