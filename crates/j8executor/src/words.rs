@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use j8bytecode::SourcePosition;
-use j8framework::{Error, ErrorKind, ModuleKind, Scope, Value};
+use j8framework::{Error, ErrorKind, HiddenSurrogates, ModuleKind, Scope, Value};
 
 use crate::compiler::{Wanted, Worded, wording};
 use crate::{Executor, FuncId, Loaded};
@@ -76,6 +76,22 @@ impl Executor<'_> {
     pub(crate) fn not_constructed<'scope>(&self, a: &Scope<'scope, '_>, callee: Value<'scope>, here: bool) -> Error {
         let text = self.worded(a, Wanted::Constructed).filter(|_| here).and_then(|w| w.text).unwrap_or_else(|| a.describe(callee));
         a.throw(ErrorKind::Type, &format!("{text} is not a constructor"))
+    }
+
+    /// The error of `super(…)` in `class` when the class extends `base`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn not_super<'scope>(&self, a: &Scope<'scope, '_>, base: Value<'scope>, class: &Loaded) -> Error {
+        let base = match base.as_object().filter(|o| o.is_callable()) {
+            Some(f) => f.get_own(a.mc, "name").and_then(|p| p.value()).and_then(Value::as_string).map_or_else(String::new, |s| String::from(&**s)),
+            None => a.describe(base),
+        };
+        let of = match HiddenSurrogates::shown(&class.func.name) {
+            name if name.is_empty() => "anonymous class".into(),
+            name => name,
+        };
+        let base = if base.is_empty() { "null" } else { &base };
+        a.throw(ErrorKind::Type, &format!("Super constructor {base} of {of} is not a constructor"))
     }
 
     pub(crate) fn not_iterated(&self, a: &Scope<'_, '_>) -> Option<String> {

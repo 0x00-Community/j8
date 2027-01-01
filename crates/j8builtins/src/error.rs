@@ -64,7 +64,9 @@ impl Errors {
         let target = args.at(0);
         let Some(o) = target.as_object() else { return Err(a.throw(ErrorKind::Type, "Invalid argument")) };
         let header = a.error_text(target)?;
-        let text = a.try_name_string(&alloc::format!("{}{}", header.name(), HiddenSurrogates::name(&a.stack_frames(&a.capture()))))?;
+        let function = args.at(1);
+        let frames = if a.is_callable(function) { a.capture_above(function) } else { a.capture() };
+        let text = a.try_name_string(&alloc::format!("{}{}", header.name(), HiddenSurrogates::name(&a.stack_frames(&frames))))?;
         o.define(a.mc, STACK, Property::hidden(text.into()));
         Ok(Value::Undefined)
     }

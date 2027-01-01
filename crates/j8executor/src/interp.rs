@@ -500,8 +500,7 @@ impl Executor<'_> {
             Op::CheckSuperConstructor => {
                 let c = st.regs[d];
                 if !a.is_constructor(c) {
-                    let what = a.describe(c);
-                    return Err(a.throw(ErrorKind::Type, &alloc::format!("Super constructor {what} of anonymous class is not a constructor")));
+                    return Err(self.not_super(a, c, loaded));
                 }
             }
             _ => return Ok(None),

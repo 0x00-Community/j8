@@ -286,6 +286,7 @@ impl<'a> Compiler<'a, '_> {
         let (n, _) = self.argument_count(&c.arguments, c.span)?;
         let w = self.temps(n + 2);
         let laid = self.arguments(&c.arguments, w)?;
+        self.at(c.span.start);
         self.e().wide(Op::CheckSuperConstructor, instance, 0);
         match laid {
             Spread::Array => self.reflect(NativeContextIndex::ReflectConstruct, &[instance, w.offset(2), new_target], instance),

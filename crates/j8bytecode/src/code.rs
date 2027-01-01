@@ -58,10 +58,10 @@ impl Code {
         }
     }
 
-    /// The source position of the instruction `pc`.
+    /// The source position of the instruction `pc`; before the first one that has any, the position of that.
     pub fn position_at(&self, pc: u32) -> Option<SourcePosition> {
         let i = self.positions.partition_point(|p| p.offset <= pc);
-        i.checked_sub(1).map(|i| self.positions[i])
+        self.positions.get(i.saturating_sub(1)).copied()
     }
 
     /// The source position of what the call `pc` reads to call it.

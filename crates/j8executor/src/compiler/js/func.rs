@@ -260,8 +260,9 @@ impl<'a> Compiler<'a, '_> {
                 self.release(v);
             }
             Body::Fields { class, statik } => self.fields(class, statik)?,
-            Body::DefaultConstructor { derived } => {
+            Body::DefaultConstructor { derived, class } => {
                 if derived {
+                    self.at(class);
                     self.super_call_forward();
                 }
             }

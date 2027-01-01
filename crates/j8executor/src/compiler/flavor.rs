@@ -86,5 +86,5 @@ pub enum Body<'a> {
     Statements(&'a [Statement<'a>]),
     Expression(&'a Expression<'a>),
     Fields { class: &'a Class<'a>, statik: bool },
-    DefaultConstructor { derived: bool },
+    DefaultConstructor { derived: bool, class: u32 },
 }
