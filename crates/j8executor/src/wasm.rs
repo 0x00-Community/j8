@@ -16,8 +16,8 @@ pub use entity::{
 use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
-    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode, WasmStorageType,
-    WasmTableType, WasmValType,
+    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExport, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode,
+    WasmStorageType, WasmTableType, WasmValType,
 };
 use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot};
 use j8lockfree::AtomicRefCell;
@@ -284,14 +284,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn host_table(&self, ty: WasmTableType, init: u64) -> ScopeLocal<'scope, WasmTable<'scope>> {
         let n = usize::try_from(ty.limits.min).unwrap_or(0);
         let cells = WasmCells::alloc(self.mc, core::iter::repeat_n(init, n));
-        self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) })
+        self.mc.alloc(WasmTable::new(ty, cells))
     }
 
     /// As [`WasmStore::host_table`]; None when there is no room for it.
     pub fn try_host_table(&self, ty: WasmTableType, init: u64) -> Option<ScopeLocal<'scope, WasmTable<'scope>>> {
         let n = usize::try_from(ty.limits.min).ok()?;
         let cells = WasmCells::try_alloc(self.mc, self.limits.as_ref(), n, core::iter::repeat_n(init, n))?;
-        Some(self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) }))
+        Some(self.mc.alloc(WasmTable::new(ty, cells)))
     }
 
     pub fn host_memory(&self, ty: WasmMemoryType) -> ScopeLocal<'scope, WasmMemory<'scope>> {
@@ -329,7 +329,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn export(instance: &WasmInstance<'scope>, name: &str) -> Option<WasmExtern<'scope>> {
-        let e = instance.module.module.export(name)?;
+        Self::exported(instance, instance.module.module.export(name)?)
+    }
+
+    /// What `e`, one of the exports of `instance`'s module, is in `instance`.
+    pub fn exported(instance: &WasmInstance<'scope>, e: &WasmExport) -> Option<WasmExtern<'scope>> {
         let i = e.index as usize;
         Some(match e.kind {
             WasmExternKind::Func => WasmExtern::Func(instance.funcs[i].get()?),
@@ -688,17 +692,13 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn table_grown(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, limits: Option<&Limits<'_>>) -> u64 {
-        let words = table.cells();
-        let old = u64::try_from(words.len()).unwrap_or(0);
+        let old = u64::try_from(table.cells().len()).unwrap_or(0);
         let limit = table.ty.limits.max.unwrap_or(u64::from(u32::MAX)).min(MAX_TABLE);
         match old.checked_add(delta) {
             Some(_) if delta == 0 => old,
             Some(n) if n <= limit => {
-                let extra = usize::try_from(delta).unwrap_or(0);
-                let cells = words.iter().map(WordSlot::get).chain(core::iter::repeat_n(init, extra));
-                let Some(cells) = WasmCells::try_alloc(mc, limits, words.len() + extra, cells) else { return u64::MAX };
-                table.cells.set(mc.gc_scope(), Some(cells));
-                old
+                let (Ok(len), Ok(most)) = (usize::try_from(n), usize::try_from(limit)) else { return u64::MAX };
+                if table.grow(mc, limits, len, most, init) { old } else { u64::MAX }
             }
             _ => u64::MAX,
         }

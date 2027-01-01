@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
@@ -178,13 +178,38 @@ pub struct WasmFunc<'scope> {
 #[collect(no_drop)]
 pub struct WasmTable<'scope> {
     pub ty: Static<WasmTableType>,
-    pub cells: GcSlot<'scope, WasmCells<'scope>>,
+    /// As many as the table is long, and room to grow into: a module that adds its functions one by one would copy it each time.
+    cells: GcSlot<'scope, WasmCells<'scope>>,
+    len: Static<AtomicUsize>,
     pub js: WordSlot<'scope>,
 }
 
 impl<'scope> WasmTable<'scope> {
+    pub fn new(ty: WasmTableType, cells: ScopeLocal<'scope, WasmCells<'scope>>) -> Self {
+        Self { ty: Static(ty), len: Static(AtomicUsize::new(cells.get().0.len())), cells: GcSlot::from(cells), js: WordSlot::new(0) }
+    }
+
     pub fn cells(&self) -> &'scope [WordSlot<'scope>] {
-        self.cells.get().map_or(&[], |c| &c.get().0)
+        self.cells.get().and_then(|c| c.get().0.get(..self.len.0.load(Ordering::Relaxed))).unwrap_or(&[])
+    }
+
+    /// Makes it `len` long, which it was not yet; the new cells hold `init`. False when `limits` or the system has no room for them.
+    pub(super) fn grow(&self, mc: &Mutation<'scope>, limits: Option<&Limits<'_>>, len: usize, most: usize, init: u64) -> bool {
+        let old = self.cells();
+        let room: &[WordSlot<'scope>] = self.cells.get().map_or(&[], |c| &c.get().0);
+        if let Some(fresh) = room.get(old.len()..len) {
+            for cell in fresh {
+                cell.set(mc.gc_scope(), init);
+            }
+        } else {
+            let words = |room: usize| old.iter().map(WordSlot::get).chain(core::iter::repeat_n(init, len - old.len())).chain(core::iter::repeat_n(0, room - len));
+            let roomy = len.max(old.len() + old.len() / 2).min(most.max(len));
+            let larger = WasmCells::try_alloc(mc, limits, roomy, words(roomy)).or_else(|| WasmCells::try_alloc(mc, limits, len, words(len)));
+            let Some(cells) = larger else { return false };
+            self.cells.set(mc.gc_scope(), Some(cells));
+        }
+        self.len.0.store(len, Ordering::Relaxed);
+        true
     }
 
     pub fn index(&self, v: u64) -> u64 {

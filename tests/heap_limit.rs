@@ -538,6 +538,22 @@ fn compiled_modules_count() {
     });
 }
 
+/// A table that functions are added to one by one is not copied for each of them, which would take all the time there is to collect what that leaves.
+#[test]
+fn a_table_grows_in_few_steps() {
+    limited_wasm(false, None, |js| {
+        let text = "{ const t = new WebAssembly.Table({ initial: 50000, maximum: 80010, element: 'externref' }, 'a'); for (let i = 0; i < 30000; i++) if (t.grow(1, i) !== 50000 + i) throw i;
+            let past; try { t.grow(11) } catch (e) { past = e }
+            if (!(past instanceof RangeError) || t.grow(10, 'z') !== 80000 || t.length !== 80010) throw t.length;
+            if (t.get(0) + t.get(49999) + t.get(50000) + t.get(79999) + t.get(80000) + t.get(80009) !== 'aa029999zz') throw 'cells' }";
+        let collections = |js: &EventLoop<'_>| js.enter(|a| a.mc.gc_scope().stats().collections);
+        let before = collections(js);
+        let r = run(js, text, ScriptKind::Classic);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(collections(js) - before < 10, "{}", collections(js) - before);
+    });
+}
+
 /// Where buffers have room of their own a module takes of it, so that one larger than the heap may become compiles, and one larger than the room does not.
 #[test]
 fn a_module_takes_the_room_of_buffers() {
@@ -588,6 +604,7 @@ fn types_and_instances_count() {
 }
 
 /// Nothing is collected inside a call into WebAssembly, so what it makes and drops counts: one that would take the heap past twice the limit is refused.
+/// A table that grows leaves little behind.
 #[test]
 fn large_garbage_made_in_one_long_wasm_call_is_refused() {
     let module = wasm(
@@ -609,7 +626,7 @@ fn large_garbage_made_in_one_long_wasm_call_is_refused() {
                 let said = '';
                 try {{ arrays(2000) }} catch (e) {{ said = e.name + ': ' + e.message }}
                 if (said !== 'RuntimeError: no memory for an object') throw 'arrays: ' + said;
-                globalThis.after = () => {{ if (tables(900) !== 0) throw 'the tables were not refused' }};"
+                globalThis.after = () => {{ if (tables(900) !== 1) throw 'the steps of a table were kept until it was refused' }};"
             );
             let r = run(js, &text, ScriptKind::Module);
             assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
