@@ -66,8 +66,8 @@ fn a_guard_stays_in_the_loop_when_its_memory_is_written_or_a_script_may_run() {
     for (what, f, guards) in [
         ("a script may run", "function f(o, q, n) { let s = 0; for (let i = 0; i < n; i++) { q[i & 1 ? 'y' : 'z'] = i; s += o.x; } return s; }", &["shape", "global"][..]),
         (
-            "a function is called",
-            "function h(n) { try { return n; } finally { H; } } function f(o, q, n) { let s = 0; for (let i = 0; i < n; i++) { h(i); s += o.x + G.x; } return s; }",
+            "a function that is not gone into is called",
+            "function h(n) { return arguments.length + n; } function f(o, q, n) { let s = 0; for (let i = 0; i < n; i++) { h(i); s += o.x + G.x; } return s; }",
             &["shape", "global"],
         ),
         ("a global is stored, a global looked at", "function f(o, q, n) { let s = 0; for (let i = 0; i < n; i++) { H = i; s += G.x; } return s; }", &["global"]),

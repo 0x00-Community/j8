@@ -198,7 +198,7 @@ impl<'scope> Scope<'scope, '_> {
         let (array, iterator) = (self.context.array_proto, self.context.array_iterator_proto);
         let found = [(iterator, Key::Str("next"), next), (array, Key::Sym(self.context.symbols.iterator), values)];
         for (o, key, want) in found {
-            let has = self.get_own_property(o, key)?.and_then(|p| p.value()).and_then(|v| v.as_object());
+            let has = self.get_own_property(o, key)?.and_then(|p| p.value()).and_then(Value::as_object);
             if !matches!((has, want), (Some(a), Some(b)) if ScopeLocal::ptr_eq(a, b)) {
                 return Ok(false);
             }
