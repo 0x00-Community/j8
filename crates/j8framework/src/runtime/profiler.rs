@@ -23,6 +23,11 @@ impl Profiler {
     }
 
     #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
     pub fn enter(&mut self, f: FuncId) {
         if self.enabled {
             self.counter_mut(f).calls += 1;

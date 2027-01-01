@@ -218,6 +218,8 @@ pub struct Context<'scope> {
     pub host: Cow<'scope, Option<JsObject<'scope>>>,
     /// The embedder's word (`Scope::realm_host`).
     pub(crate) host_word: AtomicU64,
+    /// The shape of what an iterator's `next` returns: `value`, then `done`.
+    pub(crate) iter_result: crate::ShapeRef<'scope>,
     pub indexed_cache: AtomicU64,
     pub async_evaluation_order: AtomicU64,
 }
@@ -460,6 +462,7 @@ impl<'scope> Context<'scope> {
             web_assembly: Cow::new(mc, None),
             host: Cow::new(mc, None),
             host_word: AtomicU64::new(0),
+            iter_result: Self::iter_result_shape(mc, object_proto),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
             modules: GcCell::new(mc, alloc::vec::Vec::new()),
@@ -477,6 +480,13 @@ impl<'scope> Context<'scope> {
             boolean_proto: derived(object_proto),
             error_protos,
         }
+    }
+
+    fn iter_result_shape(mc: &crate::Mutation<'scope>, object_proto: JsObject<'scope>) -> crate::ShapeRef<'scope> {
+        let o = ObjectData::ordinary(mc, Some(object_proto), 2);
+        o.set(mc, "value", Value::Undefined);
+        o.set(mc, "done", Value::Undefined);
+        o.get().props().shape().expect("an object with two properties has a shape")
     }
 
     fn wide(o: JsObject<'scope>) -> JsObject<'scope> {

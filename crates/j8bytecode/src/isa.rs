@@ -1075,6 +1075,9 @@ pub enum Op {
     /// Copy data segment `s` into memory `m`: destination, source and length from `base`.
     #[op(code = 0x81d, fmt = R, ext = M, wasm = 0xfc_0008, asm = "mem.init", args = [count, count, reg])]
     MemoryInit,
+    /// An atomic operator, a fence or a wait, `#k`: its operands from `base`, where the result goes.
+    #[op(code = 0x829, fmt = R, ext = M, asm = "mem.atomic", args = [pool, none, reg])]
+    MemoryAtomic,
     /// Drop data segment `s`.
     #[op(code = 0x81e, fmt = U, ext = M, wasm = 0xfc_0009, asm = "data.drop", args = [none, count])]
     DataDrop,

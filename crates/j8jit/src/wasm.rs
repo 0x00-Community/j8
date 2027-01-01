@@ -39,9 +39,12 @@ fn graphs(f: &WasmJitFunction<'_>) -> Result<Vec<Graph<Wasm>>, String> {
     Ok(graphs)
 }
 
+/// No code of JavaScript has this number, so none has this one for an exit, of which there are none here.
+const FIRST: u64 = (u32::MAX as u64) << u32::BITS;
+
 /// They never go back to the interpreter and ask it themselves whether to go on, so the host is asked for nothing.
 fn compile(backend: &Backend, graphs: &[Graph<Wasm>], function: u64) -> Machine {
-    let host = Host { resume: 0, poll: 0, first: 0, values: <jellygas::Context>::AT };
+    let host = Host { resume: 0, poll: 0, first: FIRST, values: <jellygas::Context>::AT };
     (0..).zip(graphs).map(|(i, g): (u32, _)| backend.compile(g, &format!("wasm {function:x} {i}"), 2 + WasmCtx::PARAMS, &host)).collect()
 }
 

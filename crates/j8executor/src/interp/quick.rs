@@ -1,13 +1,21 @@
-//! Quick handlers: the common case of an operation (numbers, plain values, a branch) without a call, a frame access or
-//! a check of what preparing the code has settled. Anything else jumps to the operation's [`handler`], which has the
-//! one full implementation. Only code whose operands [`fits`] accepted gets them, and only with tail calls: they never
-//! return, so nothing keeps the frame's `pc` for them.
+//! The common case of an operation (numbers, plain values, a branch) without a call, a frame access or a check of what
+//! preparing the code has settled. Anything else is for the operation's [`handler`], which has the one full
+//! implementation. Only code whose operands [`fits`] accepted runs so. With tail calls each is a handler that jumps to
+//! the next; without, [`run`] goes from one to the next in a loop. Nothing keeps the frame's `pc` for them.
 
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Op};
-use j8framework::{BinaryOp, CompareOp, Error, Numbers, Scope, Value, ValueKind};
+#[cfg(tail_calls)]
+use j8framework::Error;
+use j8framework::{BinaryOp, CompareOp, Env, Numbers, Scope, Value, ValueKind};
 
-use super::{Handler, Step, handler};
-use crate::{Budget, ExecutionData, Executor, Flow, Loaded, State, ic};
+use super::Step;
+#[cfg(tail_calls)]
+use super::{Handler, handler};
+#[cfg(tail_calls)]
+use crate::Flow;
+use crate::{Budget, ExecutionData, Executor, Loaded, State, ic};
+#[cfg(not(tail_calls))]
+use crate::{Frame, LoadedRef};
 
 /// Whether every register `w` names is below `registers` and its branch lands in the code, whose steps are `at`
 /// (this one) of `len` and one more for the end.
@@ -24,91 +32,214 @@ pub(super) fn fits(w: Insn, at: usize, len: usize, registers: usize) -> bool {
     })
 }
 
+/// Calls the macro `$then` with every operation that has a common case.
+macro_rules! with_common {
+    ($then:ident) => {
+        $then! {
+            Mov, LoadInt, LoadConst, LoadUndefined, LoadNull, LoadTrue, LoadFalse, LoadHole, Add, Sub, Mul, Div, Mod, And,
+            Or, Xor, Shl, Sar, Shr, AddImm, AndImm, OrImm, XorImm, ShlImm, SarImm, ShrImm, Neg, Seq, Sne, Slt, Sle, Sgt, Sge,
+            Jump, JumpLong, JumpLoop, LoopInc, JumpIfEq, JumpIfNe, JumpIfLt, JumpIfLe, JumpIfGt, JumpIfGe, JumpIfNotLt,
+            JumpIfNotLe, JumpIfNotGt, JumpIfNotGe, JumpIfEqImm, JumpIfNeImm, JumpIfLtImm, JumpIfLeImm, JumpIfGtImm,
+            JumpIfGeImm, JumpIfNotLtImm, JumpIfNotLeImm, JumpIfNotGtImm, JumpIfNotGeImm, JumpIfTrue, JumpIfFalse,
+            JumpIfUndefined, JumpIfNotUndefined, JumpIfNull, JumpIfNotNull, JumpIfNullish, JumpIfNotNullish, LogicalNot,
+            ToNumber, ToNumeric, CheckHole, ContextOf, ContextUp, LoadContext, StoreContext,
+            LoadGlobal, GetNamed, SetNamed, SetNamedSloppy, GetKeyed, SetKeyed, SetKeyedSloppy,
+        }
+    };
+}
+
+/// The code of every operation with a common case, to match an instruction's against.
+#[cfg(not(tail_calls))]
+#[expect(non_upper_case_globals, reason = "named as the operations are")]
+mod code {
+    use super::Op;
+
+    macro_rules! codes {
+        ($($op:ident,)*) => { $(pub(super) const $op: u16 = Op::$op.code();)* };
+    }
+    with_common!(codes);
+}
+
 /// The quick handler of `op`, if it has one; `record`: a tier reads the type histories.
+#[cfg(tail_calls)]
 pub(super) fn of(op: Op, record: bool) -> Option<Handler> {
     if record { pick::<true>(op) } else { pick::<false>(op) }
 }
 
+#[cfg(tail_calls)]
 fn pick<const RECORD: bool>(op: Op) -> Option<Handler> {
-    let h: Handler = match op {
-        Op::Mov => quick::<{ Op::Mov.code() }, RECORD>,
-        Op::LoadInt => quick::<{ Op::LoadInt.code() }, RECORD>,
-        Op::LoadConst => quick::<{ Op::LoadConst.code() }, RECORD>,
-        Op::LoadUndefined => quick::<{ Op::LoadUndefined.code() }, RECORD>,
-        Op::LoadNull => quick::<{ Op::LoadNull.code() }, RECORD>,
-        Op::LoadTrue => quick::<{ Op::LoadTrue.code() }, RECORD>,
-        Op::LoadFalse => quick::<{ Op::LoadFalse.code() }, RECORD>,
-        Op::LoadHole => quick::<{ Op::LoadHole.code() }, RECORD>,
-        Op::Add => quick::<{ Op::Add.code() }, RECORD>,
-        Op::Sub => quick::<{ Op::Sub.code() }, RECORD>,
-        Op::Mul => quick::<{ Op::Mul.code() }, RECORD>,
-        Op::Div => quick::<{ Op::Div.code() }, RECORD>,
-        Op::Mod => quick::<{ Op::Mod.code() }, RECORD>,
-        Op::And => quick::<{ Op::And.code() }, RECORD>,
-        Op::Or => quick::<{ Op::Or.code() }, RECORD>,
-        Op::Xor => quick::<{ Op::Xor.code() }, RECORD>,
-        Op::Shl => quick::<{ Op::Shl.code() }, RECORD>,
-        Op::Sar => quick::<{ Op::Sar.code() }, RECORD>,
-        Op::Shr => quick::<{ Op::Shr.code() }, RECORD>,
-        Op::AddImm => quick::<{ Op::AddImm.code() }, RECORD>,
-        Op::AndImm => quick::<{ Op::AndImm.code() }, RECORD>,
-        Op::OrImm => quick::<{ Op::OrImm.code() }, RECORD>,
-        Op::XorImm => quick::<{ Op::XorImm.code() }, RECORD>,
-        Op::ShlImm => quick::<{ Op::ShlImm.code() }, RECORD>,
-        Op::SarImm => quick::<{ Op::SarImm.code() }, RECORD>,
-        Op::ShrImm => quick::<{ Op::ShrImm.code() }, RECORD>,
-        Op::Neg => quick::<{ Op::Neg.code() }, RECORD>,
-        Op::Seq => quick::<{ Op::Seq.code() }, RECORD>,
-        Op::Sne => quick::<{ Op::Sne.code() }, RECORD>,
-        Op::Slt => quick::<{ Op::Slt.code() }, RECORD>,
-        Op::Sle => quick::<{ Op::Sle.code() }, RECORD>,
-        Op::Sgt => quick::<{ Op::Sgt.code() }, RECORD>,
-        Op::Sge => quick::<{ Op::Sge.code() }, RECORD>,
-        Op::Jump => quick::<{ Op::Jump.code() }, RECORD>,
-        Op::JumpLong => quick::<{ Op::JumpLong.code() }, RECORD>,
-        Op::JumpLoop => quick::<{ Op::JumpLoop.code() }, RECORD>,
-        Op::LoopInc => quick::<{ Op::LoopInc.code() }, RECORD>,
-        Op::JumpIfEq => quick::<{ Op::JumpIfEq.code() }, RECORD>,
-        Op::JumpIfNe => quick::<{ Op::JumpIfNe.code() }, RECORD>,
-        Op::JumpIfLt => quick::<{ Op::JumpIfLt.code() }, RECORD>,
-        Op::JumpIfLe => quick::<{ Op::JumpIfLe.code() }, RECORD>,
-        Op::JumpIfGt => quick::<{ Op::JumpIfGt.code() }, RECORD>,
-        Op::JumpIfGe => quick::<{ Op::JumpIfGe.code() }, RECORD>,
-        Op::JumpIfNotLt => quick::<{ Op::JumpIfNotLt.code() }, RECORD>,
-        Op::JumpIfNotLe => quick::<{ Op::JumpIfNotLe.code() }, RECORD>,
-        Op::JumpIfNotGt => quick::<{ Op::JumpIfNotGt.code() }, RECORD>,
-        Op::JumpIfNotGe => quick::<{ Op::JumpIfNotGe.code() }, RECORD>,
-        Op::JumpIfEqImm => quick::<{ Op::JumpIfEqImm.code() }, RECORD>,
-        Op::JumpIfNeImm => quick::<{ Op::JumpIfNeImm.code() }, RECORD>,
-        Op::JumpIfLtImm => quick::<{ Op::JumpIfLtImm.code() }, RECORD>,
-        Op::JumpIfLeImm => quick::<{ Op::JumpIfLeImm.code() }, RECORD>,
-        Op::JumpIfGtImm => quick::<{ Op::JumpIfGtImm.code() }, RECORD>,
-        Op::JumpIfGeImm => quick::<{ Op::JumpIfGeImm.code() }, RECORD>,
-        Op::JumpIfNotLtImm => quick::<{ Op::JumpIfNotLtImm.code() }, RECORD>,
-        Op::JumpIfNotLeImm => quick::<{ Op::JumpIfNotLeImm.code() }, RECORD>,
-        Op::JumpIfNotGtImm => quick::<{ Op::JumpIfNotGtImm.code() }, RECORD>,
-        Op::JumpIfNotGeImm => quick::<{ Op::JumpIfNotGeImm.code() }, RECORD>,
-        Op::JumpIfTrue => quick::<{ Op::JumpIfTrue.code() }, RECORD>,
-        Op::JumpIfFalse => quick::<{ Op::JumpIfFalse.code() }, RECORD>,
-        Op::JumpIfUndefined => quick::<{ Op::JumpIfUndefined.code() }, RECORD>,
-        Op::JumpIfNotUndefined => quick::<{ Op::JumpIfNotUndefined.code() }, RECORD>,
-        Op::JumpIfNull => quick::<{ Op::JumpIfNull.code() }, RECORD>,
-        Op::JumpIfNotNull => quick::<{ Op::JumpIfNotNull.code() }, RECORD>,
-        Op::JumpIfNullish => quick::<{ Op::JumpIfNullish.code() }, RECORD>,
-        Op::JumpIfNotNullish => quick::<{ Op::JumpIfNotNullish.code() }, RECORD>,
-        Op::LogicalNot => quick::<{ Op::LogicalNot.code() }, RECORD>,
-        Op::ToNumber => quick::<{ Op::ToNumber.code() }, RECORD>,
-        Op::ToNumeric => quick::<{ Op::ToNumeric.code() }, RECORD>,
-        Op::CheckHole => quick::<{ Op::CheckHole.code() }, RECORD>,
-        Op::ContextOf => quick::<{ Op::ContextOf.code() }, RECORD>,
-        Op::ContextUp => quick::<{ Op::ContextUp.code() }, RECORD>,
-        Op::LoadContext => quick::<{ Op::LoadContext.code() }, RECORD>,
-        _ => return None,
-    };
+    macro_rules! handlers {
+        ($($op:ident,)*) => {
+            match op {
+                $(Op::$op => quick::<{ Op::$op.code() }, RECORD>,)*
+                _ => return None,
+            }
+        };
+    }
+    let h: Handler = with_common!(handlers);
     Some(h)
 }
 
+/// Whether [`run`] can run code with `w` in it: it does not run `w`, or `w` names only registers below `registers` and
+/// places in the code (see [`fits`]).
+#[cfg(not(tail_calls))]
+pub(super) fn runs(w: Insn, at: usize, len: usize, registers: usize) -> bool {
+    let (d, a, b) = (usize::from(w.d()), usize::from(w.a()), usize::from(w.b()));
+    match w.code() {
+        // The callee, the receiver and the arguments
+        CALL => d < registers && b + 2 + a <= registers,
+        RETURN => a < registers,
+        _ => !has(w) || fits(w, at, len, registers),
+    }
+}
+
+/// Whether `w` has a common case.
+#[cfg(not(tail_calls))]
+fn has(w: Insn) -> bool {
+    macro_rules! known {
+        ($($op:ident,)*) => { matches!(w.code(), $(code::$op)|*) };
+    }
+    with_common!(known)
+}
+
+/// Where the running frame is: its code, its next step and its registers.
+#[cfg(not(tail_calls))]
+#[derive(Clone, Copy)]
+pub(super) struct At<'e, 'scope> {
+    pub(super) loaded: &'e Loaded,
+    pub(super) prepared: &'e ExecutionData,
+    pub(super) pc: *const Step,
+    pub(super) regs: *mut Value<'scope>,
+}
+
+/// Runs instructions in their common case from `at` on, through plain calls and returns, and is back at the first that
+/// is not: nothing of it is done, and the running frame's `pc` is at it. One loop for all of them is what stable Rust
+/// has in place of the jumps from handler to handler.
+///
+/// `None`: another frame runs than the one it began in.
+///
+/// # Safety
+/// `at` is the running frame's, and [`runs`] holds for every instruction of its code.
+#[cfg(not(tail_calls))]
+#[inline(never)]
+pub(super) unsafe fn run<'scope, const RECORD: bool>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, at: At<'_, 'scope>, budget: &mut Budget<'_>) -> Option<*const Step> {
+    let mut now = at;
+    let level = st.frames.len();
+    loop {
+        macro_rules! step {
+            ($($op:ident,)*) => {
+                // SAFETY: the next step or the branch's target is a step too, at worst the last, which no arm takes
+                match unsafe { (*now.pc).insn.code() } {
+                    $(code::$op => unsafe { common::<{ Op::$op.code() }, RECORD>(exe, a, now.loaded, now.prepared, now.pc, budget, now.regs) },)*
+                    CALL => {
+                        if !RECORD && let Some(to) = unsafe { called(exe, a, st, now, budget) } {
+                            now = to;
+                            budget.tick -= 1;
+                            continue;
+                        }
+                        None
+                    }
+                    RETURN => {
+                        if !RECORD && let Some(to) = unsafe { returned(exe, a, st, now, budget) } {
+                            now = to;
+                            budget.tick -= 1;
+                            continue;
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            };
+        }
+        let Some(by) = with_common!(step) else { break };
+        // SAFETY: as above
+        now.pc = unsafe { now.pc.offset(by) };
+        budget.tick -= 1;
+    }
+    // Calls and returns in equal number may have led to another frame of the same height, of the same code or not
+    if st.frames.len() == level && core::ptr::eq(now.loaded, at.loaded) && now.regs == at.regs {
+        return Some(now.pc);
+    }
+    st.f_mut().pc = unsafe { now.pc.offset_from_unsigned(now.prepared.steps.as_ptr()) };
+    None
+}
+
+#[cfg(not(tail_calls))]
+const CALL: u16 = Op::Call.code();
+#[cfg(not(tail_calls))]
+const RETURN: u16 = Op::Return.code();
+
+/// A call of a plain function of the same realm, with its arguments in place: the start of its code, in a frame of its
+/// own. `None`, with nothing done, for any other callee and when a check is due.
+///
+/// # Safety
+/// As in [`run`], and `at.pc` is a `Call`.
+#[cfg(not(tail_calls))]
+#[inline]
+unsafe fn called<'e, 'scope>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, at: At<'e, 'scope>, budget: &Budget<'_>) -> Option<At<'e, 'scope>> {
+    let (w, pc) = unsafe { ((*at.pc).insn, at.pc.offset_from_unsigned(at.prepared.steps.as_ptr())) };
+    let (argc, window) = (usize::from(w.a()), usize::from(w.b()));
+    let callee = unsafe { *at.regs.add(window) };
+    let closure = callee.as_object()?.closure()?;
+    // SAFETY: the code of a function that is reachable is alive, and nothing here collects
+    let loaded: &'e Loaded = unsafe { closure.code?.get() };
+    let (code, prepared) = (&loaded.body.get()?.code, loaded.prepared.get()?);
+    if loaded.class_constructor
+        || loaded.wraps_this && unsafe { *at.regs.add(window + 1) }.as_object().is_none()
+        || prepared.keeps_args
+        || !prepared.fits
+        || prepared.mode.get() != at.prepared.mode.get()
+        || a.is_foreign(loaded.realm)
+        || a.profiler.is_enabled()
+        || st.level() + 1 >= crate::STACK_LIMIT
+        || exe.owed.get() != 0
+        || !budget.runs_on()
+    {
+        return None;
+    }
+    let f = st.f_mut();
+    (f.insn, f.pc) = (pc, pc + 1);
+    let (base, ret) = (f.base + window, f.base + usize::from(w.d()));
+    let (top, had) = (base + prepared.registers, st.regs.len());
+    if had < top {
+        crate::grow(&mut st.regs, top);
+    } else {
+        st.regs.truncate(top);
+    }
+    let passed = argc.min(usize::from(code.params));
+    if let Some(stale) = st.regs.get_mut(base + 2 + passed..had.min(top)) {
+        crate::clear(stale);
+    }
+    let side = st.side.len();
+    st.side.extend_from_slice(&[Value::Undefined, Value::Uninit]);
+    st.frames.push(Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: false });
+    Some(At { loaded, prepared, pc: prepared.steps.as_ptr(), regs: st.window() })
+}
+
+/// The return to a caller that waits in the same execution, for which nothing else is to be done: where it goes on.
+/// `None`, with nothing done, when there is.
+///
+/// # Safety
+/// As in [`run`], and `at.pc` is a `Return`.
+#[cfg(not(tail_calls))]
+#[inline]
+unsafe fn returned<'e, 'scope>(exe: &Executor<'_>, a: &Scope<'scope, '_>, st: &mut State<'scope>, at: At<'e, 'scope>, budget: &Budget<'_>) -> Option<At<'e, 'scope>> {
+    let [.., caller, f] = st.frames.as_slice() else { return None };
+    // SAFETY: a waiting frame's code is alive, and nothing here collects
+    let loaded: &'e Loaded = unsafe { caller.loaded.get() };
+    let prepared = loaded.prepared.get()?;
+    let next = caller.pc;
+    if next >= prepared.steps.len() || f.construct || !prepared.fits || prepared.mode.get() != at.prepared.mode.get() || a.is_foreign(loaded.realm) || exe.owed.get() != 0 || !budget.runs_on() {
+        return None;
+    }
+    let v = unsafe { *at.regs.add(usize::from((*at.pc).insn.a())) };
+    let done = st.pop_frame()?;
+    st.regs[done.ret] = v;
+    Some(At { loaded, prepared, pc: prepared.step(next), regs: st.window() })
+}
+
 /// Runs the instruction at `pc` in its common case and jumps to the next one, else to the operation's [`handler`].
+#[cfg(tail_calls)]
 fn quick<'scope, const OP: u16, const RECORD: bool>(
     exe: &Executor<'_>,
     a: &mut Scope<'scope, '_>,
@@ -122,14 +253,14 @@ fn quick<'scope, const OP: u16, const RECORD: bool>(
     // SAFETY: `pc` is a step of `prepared` whose operands `fits` accepted: the registers are in the running frame's
     // window at `regs`, and the next step or the branch's target is a step too, at worst the last, which ends the code
     unsafe {
-        if let Some(by) = common::<OP, RECORD>(exe, loaded, prepared, pc, budget, regs) {
+        if let Some(by) = common::<OP, RECORD>(exe, a, loaded, prepared, pc, budget, regs) {
             let pc = pc.offset(by);
             budget.tick -= 1;
             let h = (*pc).handler.get();
-            become h(exe, a, st, loaded, prepared, pc, budget, regs)
+            tail!(h(exe, a, st, loaded, prepared, pc, budget, regs))
         }
     }
-    become handler::<OP, RECORD>(exe, a, st, loaded, prepared, pc, budget, regs)
+    tail!(handler::<OP, RECORD>(exe, a, st, loaded, prepared, pc, budget, regs))
 }
 
 /// Runs the instruction in its common case: how many steps to go on by, or `None` with nothing changed.
@@ -140,6 +271,7 @@ fn quick<'scope, const OP: u16, const RECORD: bool>(
 #[inline(always)]
 unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
     exe: &Executor<'_>,
+    a: &Scope<'scope, '_>,
     loaded: &Loaded,
     prepared: &ExecutionData,
     pc: *const Step,
@@ -157,11 +289,14 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
     };
     let types = if history {
         let t = prepared.types.get(feedback()?)?;
-        if t.settled() {
+        if !t.settled() {
+            Some(t)
+        } else if cfg!(tail_calls) {
             // The operation's own handler sees to it
             return None;
+        } else {
+            None
         }
-        Some(t)
     } else {
         None
     };
@@ -361,6 +496,36 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
         Op::LoadContext => {
             let e = get(w.a()).as_context()?;
             set(w.d(), e.load(Executor::env_index(w.b())));
+            1
+        }
+        Op::StoreContext => {
+            let e = get(w.a()).as_context()?;
+            Env::set(e, a.mc, Executor::env_index(w.b()), get(w.d()));
+            1
+        }
+        Op::LoadGlobal => {
+            set(w.d(), prepared.global_ic(at()).get(a.context.script_scope, a.context.global)?);
+            1
+        }
+        Op::GetNamed => {
+            set(w.d(), prepared.property_ic(at()).get(get(w.a()).as_object()?)?);
+            1
+        }
+        Op::SetNamed | Op::SetNamedSloppy => {
+            if !prepared.property_ic(at()).set(a.mc, get(w.a()).as_object()?, get(w.d()), true) {
+                return None;
+            }
+            1
+        }
+        // What a tier reads of them their own handler records
+        Op::GetKeyed if !RECORD => {
+            set(w.d(), a.element(get(w.a()).as_object()?, number(w.b())?)?);
+            1
+        }
+        Op::SetKeyed | Op::SetKeyedSloppy if !RECORD => {
+            if !a.put_element(get(w.a()).as_object()?, number(w.b())?, get(w.d())) {
+                return None;
+            }
             1
         }
         _ => return None,

@@ -364,6 +364,18 @@ impl<'scope> Scope<'scope, '_> {
         self.get_keyed_in(target, key, false)
     }
 
+    /// Element `i` of an array or of a typed array of numbers, where it has one.
+    #[inline]
+    pub fn element(&self, o: JsObject<'scope>, i: f64) -> Option<Value<'scope>> {
+        if o.is_array() { o.elements().get(index_of_number(i)? as usize) } else { Self::typed_number(o, i).map(Value::Number) }
+    }
+
+    /// Makes `v` element `i` of an array or of a typed array; false, with nothing changed, when it takes more than that.
+    #[inline]
+    pub fn put_element(&self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> bool {
+        if o.is_array() { index_of_number(i).is_some_and(|i| o.write_index(self.mc, i, v)) } else { v.as_number().is_some_and(|x| self.typed_put_number(o, i, x)) }
+    }
+
     /// [`Self::get_keyed`] for a caller that uses nothing it had once this returns: values may have moved.
     pub fn get_keyed_safe(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
         if key.as_object().is_some() && !target.is_nullish() {
@@ -391,6 +403,9 @@ impl<'scope> Scope<'scope, '_> {
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some((k, view)) = Self::typed_array(o)
         {
+            if let Some(v) = Self::typed_number(o, x) {
+                return Ok(v.into());
+            }
             return Ok(self.typed_load(k, &view, x + 0.0).unwrap_or_default());
         }
         if let (ValueKind::String(s), ValueKind::Number(x)) = (target.kind(), key.kind())
@@ -453,6 +468,9 @@ impl<'scope> Scope<'scope, '_> {
             if let ValueKind::Number(v) = value.kind()
                 && !k.is_bigint()
             {
+                if self.typed_put_number(o, x, v) {
+                    return Ok(true);
+                }
                 return Ok(self.typed_store_number(k, &view, x + 0.0, v));
             }
             if Self::typed_is_immutable(o) {

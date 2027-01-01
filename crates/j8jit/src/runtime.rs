@@ -7,7 +7,7 @@ use j8framework::{Error, ObjectData, Scope, Slot as PropSlot, Value, ValueBits};
 use jellygas::{Context, Frame, Language, Rep, Slot};
 
 use crate::js::{Exit, Jit};
-use crate::js_nodes::{Element, Helper, Js, Store, Made};
+use crate::js_nodes::{Element, Helper, Js, Made, Store};
 use crate::shared::{ARGS_WORDS, INT_TAG, OBJECT_TAG, Reason, Shared};
 use crate::sysv::sysv;
 
@@ -450,7 +450,11 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::ArrayIterator => iterator(a, v(0), v(1)).bits(),
         Helper::ArrayNext => next(a).bits(),
         Helper::Step => {
-            if v(1).as_number().unwrap_or(0.0) < a.length_of_array_like(v(0))? { a.get_keyed(v(0), v(1))?.bits() } else { ValueBits::UNINIT }
+            if v(1).as_number().unwrap_or(0.0) < a.length_of_array_like(v(0))? {
+                a.get_keyed(v(0), v(1))?.bits()
+            } else {
+                ValueBits::UNINIT
+            }
         }
         Helper::Next(string) => {
             let o = v(0).as_object().expect("the receiver is checked");

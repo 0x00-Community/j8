@@ -1,5 +1,6 @@
 use crate::ScopeLocal;
 use crate::ValueKind;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::{Collect, Mutation};
@@ -179,6 +180,13 @@ impl<'scope> Callback<'scope> {
     }
 }
 
+/// What a native goes on with once the script it calls returns, when a collection may run under it. The collector reads the values and writes back where they
+/// are after it, so that they cost nothing while none runs.
+pub trait Kept<'scope> {
+    /// Calls `f` with each of them, always in the same order.
+    fn each(&mut self, f: &mut dyn FnMut(&mut Value<'scope>));
+}
+
 pub struct Scope<'scope, 'x> {
     pub mc: &'x Mutation<'scope>,
     pub platform: &'x dyn Platform,
@@ -192,12 +200,15 @@ pub struct Scope<'scope, 'x> {
     pub parked: &'x core::cell::RefCell<crate::Parked<'x>>,
     pub(crate) async_waits: &'x crate::backing::wait_async::AsyncWaits<'x>,
     pub spare_regs: Vec<Vec<Value<'scope>>>,
+    pub(crate) addresses: &'x alloc::sync::Arc<crate::backing::AddressRoom>,
     pub(crate) heap_limit: Option<&'x crate::HeapLimit<'x>>,
     pub(crate) stack_limit: usize,
     pub(crate) allow_atomics_wait: bool,
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
     pub handles: Vec<Value<'scope>>,
+    /// What natives go on with that are in [`Scope::with_kept`], the innermost last.
+    pub kept: Vec<Box<dyn Kept<'scope> + 'scope>>,
     pub(crate) realms: &'x crate::Realms<'x>,
     /// Whether there are several, so that code that runs in the only one need not look which it is.
     pub(crate) several_realms: bool,
@@ -296,6 +307,16 @@ impl<'scope> Scope<'scope, '_> {
     /// As [`Scope::charge_external`], refusing with None (and no exception), for an operation that reports failure itself (a WebAssembly memory's grow).
     pub fn try_charge_external(&self, bytes: usize) -> Option<crate::ExternalCharge> {
         self.charge_or_refuse(bytes, true)
+    }
+
+    /// A shared memory made here. None when there is no room for it: one that may grow takes addresses for all it may have, and an isolate's memories get so
+    /// many together. No other count shows those, so the heap is collected soon once half of them are taken.
+    pub fn shared_memory(&self, len: usize, max: Option<usize>) -> Option<alloc::sync::Arc<crate::SharedMemory>> {
+        let memory = crate::SharedMemory::made(len, max, Some(self.addresses));
+        if self.addresses.is_crowded() {
+            self.stop.request_full_collect();
+        }
+        memory
     }
 
     /// As [`Scope::charge_external`], for a native called straight from running code whose only live values are `held`: when the bytes are refused, the
@@ -526,6 +547,17 @@ impl<'scope> Scope<'scope, '_> {
         held.copy_from_slice(&self.handles[mark..mark + held.len()]);
         self.handles.truncate(mark);
         r
+    }
+
+    /// Runs `f`, which calls a script, and gives `kept` back: what it names is alive then, and may have moved.
+    pub fn with_kept<K: Kept<'scope> + 'scope, R>(&mut self, kept: Box<K>, f: impl FnOnce(&mut Self) -> R) -> (R, Box<K>) {
+        let depth = self.kept.len();
+        self.kept.push(kept);
+        let r = f(self);
+        self.kept.truncate(depth + 1);
+        let Some(kept) = self.kept.pop() else { unreachable!("pushed above") };
+        // SAFETY: it is the box pushed above, as whoever pushes another takes it away again.
+        (r, unsafe { Box::from_raw(Box::into_raw(kept).cast::<K>()) })
     }
 
     /// [`Self::call`] for a caller that uses nothing it had once this returns: values may have moved.

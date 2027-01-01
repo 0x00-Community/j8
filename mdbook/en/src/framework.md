@@ -120,7 +120,9 @@ long-running native builtin (a big `sort`, regular expression backtracking, a bi
 interrupt waits until it returns.
 
 WebAssembly looks at the byte at every call and every back edge, interpreted or compiled, and stops for both. No
-`catch_all` catches a termination. A collection waits until the outermost WebAssembly call has returned.
+`catch_all` catches a termination. The heap is collected in the JS that it calls (but not under
+the start function of an instance), never in its own code: the frames of the interpreter and of machine code then hand
+their references to the collector, and go on with where it moved them.
 
 The termination byte has two uses: its low bits hold the termination state (requested, unwinding) and one more bit is
 the pending interrupt. Termination only reads and changes its own bits, so it works as before alongside an interrupt.

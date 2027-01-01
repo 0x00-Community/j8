@@ -8,6 +8,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{Compiled, Tier};
@@ -44,8 +45,12 @@ pub struct WasmCtx<'a, 'scope> {
     limit: u64,
     osr: u64,
     globals: u64,
+    /// The innermost `Held` of a call that waits in machine code, 0 for none.
+    held: u64,
     store: *mut WasmStore<'a, 'scope>,
     instance: *const WasmInstance<'scope>,
+    /// The instances whose machine code waits for that of another, the innermost last.
+    callers: Vec<*const WasmInstance<'scope>>,
     /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
     /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
     cells: Vec<u64>,
@@ -53,7 +58,55 @@ pub struct WasmCtx<'a, 'scope> {
     granted: i64,
 }
 
-const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, globals) == 56);
+const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, globals) == 56 && core::mem::offset_of!(WasmCtx<'_, '_>, held) == 64);
+
+/// What machine code leaves behind the registers in its frame while a call of it waits that has others hold references (`WasmReferences`), which it
+/// wrote to their places there and reads from them again afterwards.
+#[repr(C)]
+struct Held {
+    /// That of the call around it.
+    outer: u64,
+    pc: u64,
+    code: *const Code,
+}
+
+/// What of the heap the machine code that waits for a call of the host's goes on with.
+pub struct Suspended<'scope> {
+    instance: *const WasmInstance<'scope>,
+    callers: Vec<*const WasmInstance<'scope>>,
+    held: u64,
+}
+
+impl Default for Suspended<'_> {
+    fn default() -> Self {
+        Self { instance: core::ptr::null(), callers: Vec::new(), held: 0 }
+    }
+}
+
+impl<'scope> Suspended<'scope> {
+    /// As `Kept::each`.
+    pub(super) fn each(&mut self, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+        for instance in core::iter::once(&mut self.instance).chain(&mut self.callers) {
+            // SAFETY: it was alive when its code was entered, and every collection since has come by here
+            if let Some(mut at) = unsafe { instance.as_ref() } {
+                super::WasmRunning::object(&mut at, f);
+                *instance = at;
+            }
+        }
+        let mut next = self.held;
+        while let Some(held) = NonNull::new(next as usize as *mut Held) {
+            // SAFETY: the frames of the machine code are on the native stack, with their registers right before this
+            let (Held { outer, pc, code }, registers) = unsafe { (held.read(), held.cast::<u64>()) };
+            let code = unsafe { &*code };
+            let filed = code.filed();
+            for r in code.references.during(u32::try_from(pc).unwrap_or(u32::MAX)) {
+                let word = unsafe { registers.sub(filed - r).as_mut() };
+                super::WasmRunning::word(word, f);
+            }
+            next = outer;
+        }
+    }
+}
 
 /// The layout of `WasmCtx` and the statuses machine code returns.
 impl WasmCtx<'_, '_> {
@@ -64,10 +117,17 @@ impl WasmCtx<'_, '_> {
     pub const LIMIT: i32 = 40;
     pub const OSR: i32 = 48;
     pub const GLOBALS: i32 = 56;
+    pub const HELD: i32 = 64;
+    /// The words of a `Held`: that of the call around it, the instruction, and its code.
+    pub const HELD_WORDS: usize = size_of::<Held>() / size_of::<u64>();
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
+    pub const DIVIDE_BY_ZERO: u64 = WasmTrap::IntegerDivideByZero as u64;
+    pub const OVERFLOW: u64 = WasmTrap::IntegerOverflow as u64;
+    pub const INVALID_CONVERSION: u64 = WasmTrap::InvalidConversion as u64;
     pub const OUT_OF_BOUNDS: u64 = WasmTrap::OutOfBoundsMemory as u64;
+    pub const NULL_REFERENCE: u64 = WasmTrap::NullReference as u64;
     pub const UNSUPPORTED: u64 = WasmTrap::Unsupported as u64;
     /// How much native stack machine code may take below the outermost entry before calls go through the
     /// interpreter.
@@ -94,8 +154,10 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
             limit: 0,
             osr: 0,
             globals: 0,
+            held: 0,
             store: core::ptr::null_mut(),
             instance: core::ptr::null(),
+            callers: Vec::new(),
             cells: Vec::new(),
             granted: Self::CHUNK,
         }
@@ -115,6 +177,12 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     #[inline]
     pub(super) fn is_spent(&self) -> bool {
         self.budget <= 0
+    }
+
+    /// Whether it is after `n` more instructions.
+    #[inline]
+    pub(super) fn is_spent_by(&self, n: usize) -> bool {
+        self.budget <= i64::try_from(n).unwrap_or(i64::MAX)
     }
 
     /// Charges work worth `n` instructions.
@@ -154,8 +222,22 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     }
 
     fn enter(&mut self, instance: &WasmInstance<'scope>) {
+        self.callers.push(self.instance);
         self.instance = core::ptr::from_ref(instance);
         self.refresh();
+    }
+
+    /// Goes back to what the last `enter` left.
+    fn leave(&mut self) {
+        self.instance = self.callers.pop().unwrap_or(core::ptr::null());
+        self.refresh();
+    }
+
+    /// Exchanges what the machine code on the stack holds of the heap with `s`.
+    pub(super) fn suspend(&mut self, s: &mut Suspended<'scope>) {
+        core::mem::swap(&mut self.instance, &mut s.instance);
+        core::mem::swap(&mut self.callers, &mut s.callers);
+        core::mem::swap(&mut self.held, &mut s.held);
     }
 
     /// Reloads memory 0's base and length, which a call may have grown, and where the globals are.
@@ -180,7 +262,7 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     }
 
     /// Whether the native stack is too deep to enter machine code.
-    fn deep(&self) -> bool {
+    pub(super) fn deep(&self) -> bool {
         self.limit != 0 && here() < self.limit
     }
 
@@ -230,12 +312,18 @@ pub struct WasmJitFunction<'a> {
     pub results: u32,
     pub registers: u32,
     pub memory64: Option<bool>,
+    /// Memory 0 is shared: another thread may make it longer than `WasmCtx::MEM_LEN` says, which `length` gives anew.
+    pub shared: bool,
     /// Imported functions: function `i` below this is called through `call`, at or above it through
     /// `entries[i]`, a word holding its machine entry once it has one.
     pub imports: u32,
     pub entries: u64,
     /// The type of each global of the module.
     pub globals: &'a [j8bytecode::WasmValType],
+    pub handlers: &'a [j8bytecode::WasmHandler],
+    /// The registers it has in its frame during a call, `filed` words before a `Held` that it has `WasmCtx::HELD` name meanwhile.
+    pub references: &'a j8bytecode::WasmReferences,
+    pub filed: usize,
     /// The function's `Code`, which `step` takes.
     pub this: u64,
     pub step: u64,
@@ -244,6 +332,8 @@ pub struct WasmJitFunction<'a> {
     pub indirect: u64,
     pub call_ref: u64,
     pub poll: u64,
+    pub length: u64,
+    pub caught: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -254,12 +344,15 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-const TRAPS: [WasmTrap; 20] = [
+const TRAPS: [WasmTrap; 23] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
     WasmTrap::InvalidConversion,
     WasmTrap::OutOfBoundsMemory,
+    WasmTrap::UnalignedAtomic,
+    WasmTrap::UnsharedWait,
+    WasmTrap::BlockedWait,
     WasmTrap::OutOfBoundsTable,
     WasmTrap::UndefinedElement,
     WasmTrap::UninitializedElement,
@@ -298,19 +391,45 @@ impl WasmJit {
     }
 
     native! {
+        /// How long memory 0 is now.
+        fn length<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            ctx.refresh();
+            ctx.mem_len
+        }
+    }
+
+    native! {
+        /// What was thrown at instruction `pc` of `code`: the instruction that catches it, and one more, with what that gets in the registers at `regs`; 0 when
+        /// none does.
+        fn caught<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            let (store, instance, code) = unsafe { (ctx.store(), ctx.instance(), &*code) };
+            let Some(c) = store.landing(instance, code, u32::try_from(pc).unwrap_or(u32::MAX)) else { return 0 };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, code.registers as usize) };
+            let (land, words) = (c.land as usize, store.landed(c));
+            regs[land..land + words.len()].copy_from_slice(&words);
+            u64::from(c.target) + 1
+        }
+    }
+
+    native! {
         /// Runs instruction `pc` of `code` over the registers at `regs`.
         fn step<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
             let ctx = unsafe { &mut *ctx };
             let store = unsafe { ctx.store() };
+            let (n, at) = unsafe { ((*code).registers as usize, usize::try_from(pc).unwrap_or(usize::MAX)) };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
+            if let Some(r) = unsafe { WasmStore::vector_at(regs, ctx.instance(), &*code, at) } {
+                return ctx.status(r);
+            }
             let code = unsafe {
                 Arc::increment_strong_count(code);
                 Arc::from_raw(code)
             };
-            let n = code.registers as usize;
             let fp = store.stack.len();
-            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
             store.stack.extend_from_slice(regs);
-            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: usize::try_from(pc).unwrap_or(usize::MAX) };
+            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: at };
             let r = store.step(act);
             regs.copy_from_slice(&store.stack[fp..fp + n]);
             store.truncate(fp);
@@ -385,16 +504,15 @@ impl WasmJit {
     /// `args` holds `callee`'s parameter words and room for its result words.
     unsafe fn invoke<'scope>(ctx: &mut WasmCtx<'_, 'scope>, callee: &'scope WasmFunc<'scope>, args: *mut u64) -> u64 {
         let store = unsafe { ctx.store() };
-        let caller = ctx.instance;
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
+            let ready = instance.module.defined(callee.index).filter(|_| !ctx.deep()).and_then(|code| Some((code, *code.machine.get()?)));
+            if let Some((code, m)) = ready.filter(|(_, m)| m.call != 0) {
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
+            }
             let code = instance.module.code(callee.index);
             if let Some(m) = Self::jitted(store, &code) {
-                ctx.enter(instance);
-                let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
-                ctx.instance = caller;
-                ctx.refresh();
-                return status;
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
             }
         }
         let ty = store.func_type(callee);
@@ -411,6 +529,21 @@ impl WasmJit {
         ctx.status(r)
     }
 
+    /// Runs the machine code `m` of a function of `instance`, of so many parameter words.
+    ///
+    /// # Safety
+    /// As `invoke`.
+    unsafe fn pass<'scope>(ctx: &mut WasmCtx<'_, 'scope>, instance: &'scope WasmInstance<'scope>, m: WasmMachine, params: usize, args: *mut u64) -> u64 {
+        // What the context says of an instance stays right while only it runs.
+        if core::ptr::eq(ctx.instance, instance) {
+            return unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        }
+        ctx.enter(instance);
+        let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        ctx.leave();
+        status
+    }
+
     /// `code`'s machine code, compiling it once it is hot from calls.
     pub fn jitted(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
         Self::hot(store, code, &code.calls)
@@ -423,7 +556,7 @@ impl WasmJit {
 
     fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
-        if !code.handlers.is_empty() || store.ctx.deep() {
+        if store.ctx.deep() {
             return None;
         }
         if let Some(&m) = code.machine.get() {
@@ -439,9 +572,13 @@ impl WasmJit {
             results: code.outputs,
             registers: code.registers,
             memory64: code.memory64,
+            shared: code.shared,
             imports: code.imports,
             entries: code.entries,
             globals: &code.globals,
+            handlers: &code.handlers,
+            references: &code.references,
+            filed: code.filed(),
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
             call: Self::call as *const () as usize as u64,
@@ -449,6 +586,8 @@ impl WasmJit {
             indirect: Self::indirect as *const () as usize as u64,
             call_ref: Self::call_ref as *const () as usize as u64,
             poll: Self::poll as *const () as usize as u64,
+            length: Self::length as *const () as usize as u64,
+            caught: Self::caught as *const () as usize as u64,
         };
         let m = match tier.wasm(&f) {
             Compiled::Ready(m) => m,
@@ -477,9 +616,9 @@ impl WasmJit {
         let (instance, fp, n, results) = (f.instance, f.fp, f.code.registers as usize, f.code.outputs as usize);
         store.ctx.osr = u64::try_from(f.pc).unwrap_or(u64::MAX);
         store.reserve(fp + results);
-        Self::run(store, m.osr, instance, fp, [n, results])?;
+        // Its registers go there, and its handlers are asked there
         frames.pop();
-        Ok(())
+        store.leaving(frames, |s| Self::run(s, m.osr, instance, fp, [n, results]))
     }
 
     fn run<'scope>(store: &mut WasmStore<'_, 'scope>, entry: u64, instance: &'scope WasmInstance<'scope>, fp: usize, [inputs, outputs]: [usize; 2]) -> Result<(), WasmTrap> {
@@ -493,7 +632,6 @@ impl WasmJit {
             &mut heap
         };
         io[..inputs].copy_from_slice(&store.stack[fp..fp + inputs]);
-        let caller = store.ctx.instance;
         let this = core::ptr::from_mut(store);
         store.ctx.store = this;
         store.ctx.status = WasmCtx::RETURNED;
@@ -506,8 +644,7 @@ impl WasmJit {
         if outer {
             store.ctx.limit = 0;
         }
-        store.ctx.instance = caller;
-        store.ctx.refresh();
+        store.ctx.leave();
         match status {
             WasmCtx::RETURNED => {
                 store.stack[fp..fp + outputs].copy_from_slice(&io[..outputs]);
@@ -528,7 +665,6 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     /// Boxed: machine code keeps its address while the store moves.
-    #[expect(clippy::unnecessary_box_returns, reason = "the context needs a stable address")]
     pub(super) fn new_ctx() -> alloc::boxed::Box<WasmCtx<'a, 'scope>> {
         alloc::boxed::Box::new(WasmCtx::new())
     }

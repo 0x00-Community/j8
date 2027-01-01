@@ -14,14 +14,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 
-use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmValType};
+use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmAtomicOp, WasmValType};
 use j8executor::{WasmCtx, WasmJitFunction};
-use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Memory, Op, Rep, Source, Step, Unary, V};
+mod lanes;
 
-const DIVIDE_BY_ZERO: u64 = 1;
-const OVERFLOW: u64 = 2;
-const INVALID_CONVERSION: u64 = 3;
-const NULL_REFERENCE: u64 = 9;
+use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Memory, Op, Rep, Source, Step, Unary, V};
 
 /// The most runs of a jump table compared one by one whatever its targets.
 const SEARCHED: usize = 16;
@@ -303,11 +300,24 @@ impl<'e> WasmSource<'e> {
         let w = self.insn(pc);
         let Some(op) = w.op() else { return Vec::new() };
         match op {
+            _ if Self::throws(op) => self.landings(pc).0,
             Bc::JumpLong => vec![Self::at(pc, w.imm32().cast_signed())],
             Bc::JumpTable32 => self.cases(w).iter().filter(|&&o| o != u32::MAX).map(|o| Self::at(pc, o.cast_signed())).collect(),
             _ if op.spec().fmt() == Fmt::B && op.spec().args()[2] == Arg::Off => vec![Self::at(pc, i32::from(w.off()))],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether something may be thrown at the instruction that its own function catches.
+    fn throws(op: Bc) -> bool {
+        matches!(op, Bc::CallFunction | Bc::CallIndirect | Bc::CallRef | Bc::ThrowTag | Bc::ThrowRef)
+    }
+
+    /// Where what is thrown at `pc` may be caught, in order, and the first register that may get something of it.
+    fn landings(&self, pc: u32) -> (Vec<u32>, usize) {
+        let catches = || self.f.handlers.iter().filter(|h| h.start <= pc && pc < h.end).flat_map(|h| h.catches.iter());
+        let targets: BTreeSet<_> = catches().map(|c| c.target).collect();
+        (targets.into_iter().collect(), catches().map(|c| c.land as usize).min().unwrap_or(self.n).min(self.n))
     }
 
     /// Whether the next instruction can come after this one.
@@ -369,9 +379,27 @@ impl<'e> WasmSource<'e> {
         }
     }
 
-    /// The access of a load or a store machine code does itself (memory 0, a known index width).
-    fn access(&self, op: Bc) -> Option<(Access, Rep, bool)> {
-        self.f.memory64.and_then(|_| access(op))
+    /// The registers an atomic operator takes its operands from, and whether the first of them gets a result.
+    fn atomic(&self, op: Bc, w: Insn) -> Option<(core::ops::Range<usize>, bool)> {
+        let Some(Constant::Atomic(does)) = (op == Bc::MemoryAtomic).then(|| self.f.code.constants.get(usize::from(w.d())))? else { return None };
+        let n = match does.op {
+            WasmAtomicOp::Fence => 0,
+            WasmAtomicOp::Load => 1,
+            WasmAtomicOp::Wait | WasmAtomicOp::CompareExchange => 3,
+            _ => 2,
+        };
+        let base = usize::from(w.b());
+        Some((base..base + n, !matches!(does.op, WasmAtomicOp::Fence | WasmAtomicOp::Store)))
+    }
+
+    /// The access of a load or a store machine code does itself (memory 0, a known index width), and its offset.
+    fn access(&self, op: Bc, w: Insn) -> Option<(Access, Rep, bool, u64)> {
+        self.f.memory64?;
+        let (op, offset) = match (op, self.f.code.constants.get(usize::from(w.b()))) {
+            (Bc::MemLoad | Bc::MemStore, Some(Constant::MemArg(m))) if m.memory == 0 => (m.op, m.offset),
+            _ => (op, w.b().into()),
+        };
+        access(op).map(|(access, rep, store)| (access, rep, store, offset))
     }
 
     // ---- values ----
@@ -474,7 +502,7 @@ impl<'e> WasmSource<'e> {
     /// The address of a register in the register file.
     fn file(&self, h: &mut At<'_, 'e>, r: usize) -> R<V> {
         let index = |r: usize| u32::try_from(r).map_err(|e| format!("r{r}: {e}"));
-        h.reserve(index(self.n + 2)?);
+        h.reserve(index(self.f.filed + WasmCtx::HELD_WORDS)?);
         Ok(h.push(Op::Reserved(index(r)?), Rep::I64))
     }
 
@@ -552,14 +580,24 @@ impl<'e> WasmSource<'e> {
         h.return_unless(ok, |_| Ok(status))
     }
 
-    /// Hands the instruction to the interpreter over the register file.
-    fn step_out(&self, h: &mut At<'_, 'e>) -> R<()> {
-        self.spill(h, 0..self.n)?;
+    /// The interpreter runs the instruction over the register file.
+    fn interpret(&self, h: &mut At<'_, 'e>) -> R<()> {
+        let s = self.stepped(h)?;
+        Self::check(h, s)
+    }
+
+    /// The same; the status.
+    fn stepped(&self, h: &mut At<'_, 'e>) -> R<V> {
         let pc = Self::bits(h, Rep::I64, h.pc().into());
         let regs = self.file(h, 0)?;
         let code = Self::bits(h, Rep::I64, self.f.this);
-        let s = Self::callback(h, self.f.step, &[pc, regs, code]);
-        Self::check(h, s)?;
+        Ok(Self::callback(h, self.f.step, &[pc, regs, code]))
+    }
+
+    /// Hands the instruction to the interpreter with all registers.
+    fn step_out(&self, h: &mut At<'_, 'e>) -> R<()> {
+        self.spill(h, 0..self.n)?;
+        self.interpret(h)?;
         self.reload(h, false)?;
         self.unspill(h, 0..self.n)
     }
@@ -573,7 +611,32 @@ impl<'e> WasmSource<'e> {
         Ok(())
     }
 
-    fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<()> {
+    /// Has the collector find the references there are during the call the instruction makes: in the register file, which a `Held` behind it says of.
+    fn hold(&self, h: &mut At<'_, 'e>, held: &[usize]) -> R<()> {
+        self.spill(h, held.iter().copied())?;
+        let (outer, pc, code) = (Self::context(h, WasmCtx::HELD), Self::bits(h, Rep::I64, h.pc().into()), Self::bits(h, Rep::I64, self.f.this));
+        for (i, word) in (0..WasmCtx::HELD_WORDS).zip([outer, pc, code]) {
+            let at = self.file(h, self.f.filed + i)?;
+            Self::store_word(h, at, 0, word);
+        }
+        let (cx, here) = (Self::ctx(h), self.file(h, self.f.filed)?);
+        Self::store_word(h, cx, WasmCtx::HELD, here);
+        Ok(())
+    }
+
+    /// Ends it once the call is over, and takes the references from where the collector may have written others.
+    fn let_go(&self, h: &mut At<'_, 'e>, held: &[usize]) -> R<()> {
+        let here = self.file(h, self.f.filed)?;
+        let (outer, cx) = (h.push(Op::Load(Access::WORD, here, 0), Rep::I64), Self::ctx(h));
+        Self::store_word(h, cx, WasmCtx::HELD, outer);
+        self.unspill(h, held.iter().copied())
+    }
+
+    fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<Flow<Self>> {
+        let held: Vec<usize> = self.f.references.during(h.pc()).collect();
+        if !held.is_empty() {
+            self.hold(h, &held)?;
+        }
         let window = Self::window(op, w).ok_or("no call")?;
         let from = window.start;
         let s = if op == Bc::CallFunction {
@@ -590,10 +653,77 @@ impl<'e> WasmSource<'e> {
             let args = self.file(h, from)?;
             Self::callback(h, address, &[what, callee, args])
         };
-        Self::check(h, s)?;
-        self.reload(h, false)?;
+        if !held.is_empty() {
+            self.let_go(h, &held)?;
+        }
         // What lies above the window belongs to the callee; the results are at its start.
-        self.unspill(h, from..self.n)
+        let (targets, first) = self.landings(h.pc());
+        if targets.is_empty() {
+            Self::check(h, s)?;
+            self.reload(h, false)?;
+            self.unspill(h, from..self.n)?;
+            return Ok(Flow::Next);
+        }
+        let (status, returned) = (self.status(), Self::bits(h, Rep::I64, WasmCtx::RETURNED));
+        let returned = Self::is(h, Compare::Eq, s, returned);
+        // A register that a handler gets something in may hold what is of another type when nothing is thrown, and both ways come together below.
+        for r in first..from {
+            let word = Self::read(h, r, Rep::Word);
+            h.set(r, word);
+        }
+        let goes_on = |h: &mut At<'_, 'e>| {
+            self.reload(h, false)?;
+            self.unspill(h, from..self.n)?;
+            let none = Self::bits(h, Rep::I64, 0);
+            h.set(status, none);
+            Ok(())
+        };
+        let lands = |h: &mut At<'_, 'e>| {
+            let to = self.catch(h, s, from)?;
+            h.set(status, to);
+            Ok(())
+        };
+        h.either(returned, goes_on, lands)?;
+        let next = h.pc() + 1;
+        Ok(Self::landed(h, h.get(status), (0, next), &targets))
+    }
+
+    /// Which handler gets what the instruction threw, by the number of its first instruction and one more, with the registers as it finds them; the function ends
+    /// with `status` when none does, or when that is another than `THREW`. The registers from `filed` on are in the register file.
+    fn catch(&self, h: &mut At<'_, 'e>, status: V, filed: usize) -> R<V> {
+        let thrown = Self::bits(h, Rep::I64, WasmCtx::THREW);
+        let thrown = Self::is(h, Compare::Eq, status, thrown);
+        h.return_unless(thrown, |_| Ok(status))?;
+        // One handler may get registers that another one has its values in.
+        let (_, first) = self.landings(h.pc());
+        self.spill(h, first..filed.max(first))?;
+        let (pc, regs, code) = (Self::bits(h, Rep::I64, h.pc().into()), self.file(h, 0)?, Self::bits(h, Rep::I64, self.f.this));
+        let to = Self::callback(h, self.f.caught, &[pc, regs, code]);
+        let some = Self::is_not_zero(h, to);
+        h.return_unless(some, |_| Ok(status))?;
+        self.reload(h, false)?;
+        self.unspill(h, first..self.n)?;
+        Ok(to)
+    }
+
+    /// Goes where `to`, as `catch` gives it, says, and by `zero` when that is 0.
+    fn landed(h: &mut At<'_, 'e>, to: V, zero: (u32, u32), targets: &[u32]) -> Flow<Self> {
+        if let &[target] = targets {
+            let some = Self::is_not_zero(h, to);
+            return Flow::Branch(some, target, zero.1);
+        }
+        let to = Self::cast(h, to, Rep::I32);
+        Flow::Switch(to, core::iter::once(zero).chain(targets.iter().map(|&t| (t + 1, t))).collect())
+    }
+
+    /// Throws by the interpreter.
+    fn throw(&self, h: &mut At<'_, 'e>) -> R<Flow<Self>> {
+        self.spill(h, 0..self.n)?;
+        let status = self.stepped(h)?;
+        let (targets, _) = self.landings(h.pc());
+        let Some(&first) = targets.first() else { return Ok(Flow::Return(status)) };
+        let to = self.catch(h, status, 0)?;
+        Ok(if targets.len() == 1 { Flow::Jump(first) } else { Self::landed(h, to, (0, first), &targets) })
     }
 
     /// A call of function `index` through `call`, the arguments in the register file.
@@ -668,7 +798,7 @@ impl<'e> WasmSource<'e> {
             Does::NotNull => {
                 let zero = Self::bits(h, from, 0);
                 let null = Self::is(h, Compare::Eq, a, zero);
-                h.stop_if(null, NULL_REFERENCE)?;
+                h.stop_if(null, WasmCtx::NULL_REFERENCE)?;
                 a
             }
         })
@@ -683,7 +813,7 @@ impl<'e> WasmSource<'e> {
         if known.is_none_or(|k| k == 0) {
             let zero = Self::bits(h, rep, 0);
             let zero = Self::is(h, Compare::Eq, b, zero);
-            h.stop_if(zero, DIVIDE_BY_ZERO)?;
+            h.stop_if(zero, WasmCtx::DIVIDE_BY_ZERO)?;
         }
         // A known divisor other than -1 cannot overflow.
         if matches!(op, Binary::DivU | Binary::RemU) || known.is_some_and(|k| k != Self::narrow(rep, u64::MAX)) {
@@ -700,7 +830,7 @@ impl<'e> WasmSource<'e> {
         let least = Self::is(h, Compare::Eq, a, min);
         let no = Self::bits(h, Rep::Bool, 0);
         let over = h.push(Op::Select(minus, least, no), Rep::Bool);
-        h.stop_if(over, OVERFLOW)?;
+        h.stop_if(over, WasmCtx::OVERFLOW)?;
         Ok(b)
     }
 
@@ -723,32 +853,48 @@ impl<'e> WasmSource<'e> {
             min - 1.0
         };
         let nan = Self::is(h, Compare::Ne, x, x);
-        h.stop_if(nan, INVALID_CONVERSION)?;
+        h.stop_if(nan, WasmCtx::INVALID_CONVERSION)?;
         let bits = |v: f64| if single { u64::from(narrow(v).to_bits()) } else { v.to_bits() };
         let (low, high) = (Self::bits(h, from, bits(low)), Self::bits(h, from, bits(high)));
         let under = Self::is(h, Compare::Le, x, low);
-        h.stop_if(under, OVERFLOW)?;
+        h.stop_if(under, WasmCtx::OVERFLOW)?;
         let over = Self::is(h, Compare::Le, high, x);
-        h.stop_if(over, OVERFLOW)
+        h.stop_if(over, WasmCtx::OVERFLOW)
+    }
+
+    /// Traps when `end` is above the `limit` that a length of memory 0 gives. A shared one may have become longer than it was here.
+    fn within(&self, h: &mut At<'_, 'e>, end: V, [above, within]: [Compare; 2], limit: impl Fn(&mut At<'_, 'e>, V) -> V) -> R<()> {
+        let most = limit(h, h.get(self.mem_len()));
+        if !self.f.shared {
+            let out = Self::is(h, above, most, end);
+            return h.stop_if(out, WasmCtx::OUT_OF_BOUNDS);
+        }
+        let fits = Self::is(h, within, end, most);
+        h.unless(fits, |h| {
+            let len = Self::callback(h, self.f.length, &[]);
+            h.set(self.mem_len(), len);
+            let most = limit(h, len);
+            let out = Self::is(h, above, most, end);
+            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)
+        })
     }
 
     /// The base and offset of an access of `size` bytes at `[a + offset]`, bounds checked.
-    fn address(&self, h: &mut At<'_, 'e>, a: usize, offset: u16, size: u8) -> R<(V, i32)> {
-        let (base, len) = (h.get(self.mem_base()), h.get(self.mem_len()));
+    fn address(&self, h: &mut At<'_, 'e>, a: usize, offset: u64, size: u8) -> R<(V, i32)> {
+        let base = h.get(self.mem_base());
         if self.f.memory64 == Some(true) {
             // The sums may overflow.
             let i = Self::read(h, a, Rep::I64);
             let mut end = i;
             let mut at = i;
-            for n in [u64::from(offset), u64::from(size)] {
+            for n in [offset, u64::from(size)] {
                 at = end;
                 let n = Self::bits(h, Rep::I64, n);
                 end = Self::binary(h, Binary::Add, at, n);
                 let wraps = Self::is(h, Compare::LtU, end, at);
                 h.stop_if(wraps, WasmCtx::OUT_OF_BOUNDS)?;
             }
-            let out = Self::is(h, Compare::LtU, len, end);
-            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)?;
+            self.within(h, end, [Compare::LtU, Compare::LeU], |_, len| len)?;
             return Ok((Self::binary(h, Binary::Add, base, at), 0));
         }
         // A 32-bit index: `index + offset + size` cannot overflow and the length is below 2^63, so
@@ -756,17 +902,20 @@ impl<'e> WasmSource<'e> {
         let index = h.get(a);
         let i = Self::cast(h, index, Rep::I32);
         let i = Self::cast(h, i, Rep::I64);
-        let reach = u64::from(offset) + u64::from(size);
+        let reach = offset + u64::from(size);
         if !h.facts().iter().any(|k| k.0 == index && k.1 >= reach) {
             let k = Self::bits(h, Rep::I64, reach);
-            let limit = Self::binary(h, Binary::Sub, len, k);
-            let out = Self::is(h, Compare::Lt, limit, i);
-            h.stop_if(out, WasmCtx::OUT_OF_BOUNDS)?;
+            self.within(h, i, [Compare::Lt, Compare::Le], |h, len| Self::binary(h, Binary::Sub, len, k))?;
             let oldest = h.facts().first().copied().filter(|_| h.facts().len() >= CHECKS);
             h.forget(|k| k.0 != index && Some(*k) != oldest);
             h.learn(Within(index, reach));
         }
-        Ok((Self::binary(h, Binary::Add, base, i), offset.into()))
+        let at = Self::binary(h, Binary::Add, base, i);
+        if let Ok(offset) = offset.try_into() {
+            return Ok((at, offset));
+        }
+        let offset = Self::bits(h, Rep::I64, offset);
+        Ok((Self::binary(h, Binary::Add, at, offset), 0))
     }
 
     fn global_get(&self, h: &mut At<'_, 'e>, d: usize, g: u32) -> R<()> {
@@ -874,13 +1023,30 @@ impl<'e> Source for WasmSource<'e> {
             Bc::ReturnN => s.reads.extend(a..a + b),
             Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => {
                 let window = Self::window(op, w).unwrap_or_default();
-                s.writes.extend(window.start..self.registers());
-                s.reads.extend(window);
+                // What a handler gets below the window is there as it was when nothing is thrown.
+                let kept = self.landings(pc).1.min(window.start)..window.start;
+                let held: Vec<usize> = self.f.references.during(pc).filter(|&r| r < kept.start).collect();
+                s.writes.extend(held.iter().copied().chain(kept.start..self.registers()));
+                s.reads.extend(held.into_iter().chain(kept).chain(window));
             }
             _ => {
-                if let Some((_, _, store)) = self.access(op) {
+                if let Some((words, result)) = self.atomic(op, w) {
+                    s.writes.extend(result.then_some(words.start));
+                    s.reads.extend(words);
+                } else if let Some((_, _, store, _)) = self.access(op, w) {
                     s.reads.extend([a, self.mem_base(), self.mem_len()]);
+                    if self.f.shared {
+                        s.writes.push(self.mem_len());
+                    }
                     if store { s.reads.push(d) } else { s.writes.push(d) }
+                } else if let Some(t) = self.touched(op, w) {
+                    (s.reads, s.writes) = (t.reads, t.writes);
+                    if t.memory {
+                        s.reads.extend([self.mem_base(), self.mem_len()]);
+                        if self.f.shared {
+                            s.writes.push(self.mem_len());
+                        }
+                    }
                 } else if scalar(op).is_some() {
                     let [_, q, r] = op.spec().args();
                     s.reads.extend([(q, a), (r, b)].into_iter().filter(|x| x.0 == Arg::Reg).map(|x| x.1));
@@ -1006,7 +1172,8 @@ impl<'e> Source for WasmSource<'e> {
             }
             Bc::GlobalGet => self.global_get(h, d, w.imm32())?,
             Bc::GlobalSet => self.global_set(h, d, w.imm32())?,
-            Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => self.call(h, op, w)?,
+            Bc::CallFunction | Bc::CallIndirect | Bc::CallRef => return self.call(h, op, w),
+            Bc::ThrowTag | Bc::ThrowRef => return self.throw(h),
             Bc::ReturnCall | Bc::ReturnCallIndirect | Bc::ReturnCallRef => {
                 self.step_out(h)?;
                 let io = Self::io(h);
@@ -1018,9 +1185,13 @@ impl<'e> Source for WasmSource<'e> {
                 return Ok(Self::returned(h));
             }
             _ => {
-                if let Some((access, rep, store)) = self.access(op) {
+                if let Some((words, result)) = self.atomic(op, w) {
+                    self.spill(h, words.clone())?;
+                    self.interpret(h)?;
+                    self.unspill(h, words.take(result.into()))?;
+                } else if let Some((access, rep, store, offset)) = self.access(op, w) {
                     let v = store.then(|| Self::read(h, d, rep));
-                    let (p, off) = self.address(h, a, w.b(), access.bytes)?;
+                    let (p, off) = self.address(h, a, offset, access.bytes)?;
                     if let Some(v) = v {
                         h.push(Op::Store(access, p, off, v), Rep::None);
                     } else {
@@ -1038,7 +1209,7 @@ impl<'e> Source for WasmSource<'e> {
                     Self::put(h, d, v);
                 } else if op.spec().fmt() == Fmt::B {
                     return Err(format!("{op:?} is not machine code"));
-                } else {
+                } else if !self.vector(h, op, w)? {
                     self.step_out(h)?;
                     if !Self::falls(op) {
                         return Ok(Flow::Return(Self::context(h, WasmCtx::STATUS)));

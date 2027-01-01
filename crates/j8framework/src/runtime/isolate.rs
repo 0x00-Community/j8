@@ -190,6 +190,7 @@ pub struct Isolate<'p> {
     exception: Option<ScopeGlobal<'p, ValueBrand>>,
     parked: core::cell::RefCell<Parked<'p>>,
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
+    addresses: Arc<crate::backing::AddressRoom>,
     heap_limit: Option<HeapLimit<'p>>,
     heap_room: Option<HeapRoomCallback<'p>>,
     ran: bool,
@@ -219,6 +220,7 @@ impl<'p> Isolate<'p> {
             exception: None,
             parked: core::cell::RefCell::default(),
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
+            addresses: Arc::default(),
             heap_limit: None,
             heap_room: None,
             ran: false,
@@ -269,6 +271,7 @@ impl<'p> Isolate<'p> {
         let timers = self.timers.as_ref();
         let parked = &self.parked;
         let async_waits = &self.async_waits;
+        let addresses = &self.addresses;
         let heap_limit = self.heap_limit.as_ref();
         let realms = &self.realms;
         self.ran = true;
@@ -295,12 +298,14 @@ impl<'p> Isolate<'p> {
                 parked: unsafe { rebrand_ref(parked) },
                 async_waits: unsafe { rebrand_ref(async_waits) },
                 spare_regs: Vec::new(),
+                addresses,
                 heap_limit: heap_limit.map(|l| unsafe { rebrand_ref(l) }),
                 stack_limit: Scope::stack_limit_here(stack_size),
                 allow_atomics_wait,
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
                 handles: Vec::new(),
+                kept: Vec::new(),
                 several_realms: realms.are_several(),
                 realms: unsafe { rebrand_ref(realms) },
             });

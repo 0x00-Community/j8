@@ -42,7 +42,8 @@ pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFu
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmModuleHandle, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmStore, WasmTable, WasmTag, WasmThrow,
+    WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -102,6 +103,9 @@ struct ExecutionData {
     steps: Box<[interp::Step]>,
     /// How many registers a frame has.
     registers: usize,
+    /// Every instruction with a common case names only registers and places the code has.
+    #[cfg(not(tail_calls))]
+    fits: bool,
     /// The mode the handlers are for: an executor sets its own before it interprets the code
     /// ([`ExecutionData::set_mode`]).
     mode: Cell<interp::Mode>,
@@ -154,6 +158,8 @@ impl ExecutionData {
             generator,
             armed: code.insns.iter().map(|_| Cell::new(false)).collect(),
             steps: interp::Step::all(code, registers, mode),
+            #[cfg(not(tail_calls))]
+            fits: interp::Step::fit(code, registers),
             registers,
             mode: Cell::new(mode),
         }
@@ -539,6 +545,35 @@ impl Frame {
     }
 }
 
+/// Makes `regs` undefined. Most frames have few registers, for which the library's fill, which a loop of plain writes
+/// is compiled to, takes longer than the call it is for.
+#[inline]
+fn clear(regs: &mut [Value<'_>]) {
+    const FEW: usize = 24;
+    if regs.len() > FEW {
+        return regs.fill(Value::Undefined);
+    }
+    for r in regs {
+        // SAFETY: a valid place, and `Value` needs no drop
+        unsafe { core::ptr::write_volatile(r, Value::Undefined) };
+    }
+}
+
+/// Makes `regs` longer, `top` registers in all.
+#[inline]
+fn grow(regs: &mut Vec<Value<'_>>, top: usize) {
+    let had = regs.len();
+    if regs.capacity() < top {
+        return regs.resize(top, Value::Undefined);
+    }
+    for r in &mut regs.spare_capacity_mut()[..top - had] {
+        // SAFETY: a valid place
+        unsafe { core::ptr::write_volatile(r, core::mem::MaybeUninit::new(Value::Undefined)) };
+    }
+    // SAFETY: they are written
+    unsafe { regs.set_len(top) };
+}
+
 #[derive(Collect, Default)]
 #[collect(no_drop)]
 struct State<'scope> {
@@ -578,9 +613,15 @@ impl<'scope> State<'scope> {
     fn pop_frame(&mut self) -> Option<Frame> {
         let done = self.frames.pop()?;
         self.side.truncate(done.side);
-        let caller = self.frames.last()?;
-        self.regs.truncate(done.base);
-        self.regs.resize(caller.top, Value::Undefined);
+        let top = self.frames.last()?.top;
+        if self.regs.len() < top {
+            grow(&mut self.regs, top);
+        } else {
+            self.regs.truncate(top);
+        }
+        if let Some(window) = self.regs.get_mut(done.base..) {
+            clear(window);
+        }
         Some(done)
     }
 
@@ -770,7 +811,6 @@ impl<'s> Budget<'s> {
     }
 
     /// Whether the execution may run on without a check.
-    #[cfg(tail_calls)]
     #[inline]
     fn runs_on(&self) -> bool {
         self.tick > 0 && !self.interrupted
@@ -825,7 +865,7 @@ pub struct Executor<'p> {
     kept_words: words::Kept,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
-    /// Whether functions go to the tier: machine code has one realm's pointers in it, so not once a second realm of an agent has code.
+    /// Whether functions of JavaScript go to the tier: their machine code has one realm's pointers in it, so not once a second realm of an agent has code.
     tiering: Cell<bool>,
     /// The tier's threshold.
     warm: u32,
@@ -905,6 +945,11 @@ impl Executor<'_> {
 
     pub(crate) fn tier(&self) -> Option<&dyn Tier> {
         self.tier.as_deref().filter(|_| self.tiering.get()).map(|t| t as &dyn Tier)
+    }
+
+    /// The tier for WebAssembly, whose machine code has nothing of a realm in it.
+    pub(crate) fn wasm_tier(&self) -> Option<&dyn Tier> {
+        self.tier.as_deref().map(|t| t as &dyn Tier)
     }
 
     #[must_use]
@@ -1098,8 +1143,9 @@ impl Executor<'_> {
         let params = usize::from(code.params);
         let top = base + ExecutionData::registers(code);
         let passed = argc.min(params);
-        if st.regs.len() < top {
-            st.regs.resize(top, Value::Undefined);
+        let had = st.regs.len();
+        if had < top {
+            grow(&mut st.regs, top);
         }
         // Before the rest is written or cut off: the arguments may be in it
         match args {
@@ -1110,7 +1156,9 @@ impl Executor<'_> {
         st.regs.truncate(top);
         st.regs[base] = callee;
         st.regs[base + 1] = receiver;
-        st.regs[base + 2 + passed..top].fill(Value::Undefined);
+        if let Some(stale) = st.regs.get_mut(base + 2 + passed..had.min(top)) {
+            clear(stale);
+        }
         Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) }
     }
 
@@ -1834,18 +1882,33 @@ impl Executor<'_> {
             let generation = a.mc.generation();
             let prepared = loaded.prepared();
             prepared.set_mode(self.mode());
+            #[cfg(not(tail_calls))]
+            let quick = self.debug.is_none();
             loop {
                 let f = st.f_mut();
                 let at = f.pc;
                 f.insn = at;
                 f.pc = at + 1;
-                let Some(h) = prepared.steps.get(at).map(interp::Step::handler) else { return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
+                if at >= prepared.steps.len() {
+                    return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code"));
+                }
                 if self.debug.is_some() && prepared.is_armed(at) {
                     self.debug_break(a, st, st.level(), false);
                 }
-                budget.tick -= 1;
                 let regs = st.window();
-                match h(self, a, st, loaded, prepared, prepared.step(at), budget, regs)? {
+                let pc = prepared.step(at);
+                #[cfg(not(tail_calls))]
+                let pc = if quick && prepared.fits {
+                    // SAFETY: `at` is a step of the running frame's code
+                    let Some(pc) = (unsafe { interp::Step::ahead(self, a, st, loaded, at, budget, regs) }) else { break };
+                    pc
+                } else {
+                    pc
+                };
+                budget.tick -= 1;
+                // SAFETY: as above
+                let h = unsafe { (*pc).handler() };
+                match h(self, a, st, loaded, prepared, pc, budget, regs)? {
                     Flow::Next if a.mc.generation() == generation => {}
                     Flow::Next | Flow::Switched | Flow::Frame => break,
                     Flow::Pause => return Ok(None),
@@ -1875,6 +1938,11 @@ impl Executor<'_> {
 
     #[inline]
     fn halts(&self, a: &mut Scope<'_, '_>, budget: &mut Budget<'_>) -> Halt {
+        if self.owed.get() == 0 && budget.runs_on() { Halt::Go } else { self.serves(a, budget) }
+    }
+
+    #[inline(never)]
+    fn serves(&self, a: &mut Scope<'_, '_>, budget: &mut Budget<'_>) -> Halt {
         self.charge_owed(a, budget);
         while budget.interrupted || budget.spent() {
             if !core::mem::take(&mut budget.interrupted) {
@@ -1970,6 +2038,9 @@ impl Executor<'_> {
             values.push(st.message);
         }
         values.extend_from_slice(&a.handles);
+        for k in &mut a.kept {
+            k.each(&mut |v| values.push(*v));
+        }
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
         values.extend(a.joining().entries().iter().map(|&o| Value::from(o)));
@@ -1996,6 +2067,9 @@ impl Executor<'_> {
         }
         for h in &mut a.handles {
             *h = back.next().unwrap_or_default();
+        }
+        for k in &mut a.kept {
+            k.each(&mut |v| *v = back.next().unwrap_or_default());
         }
         a.new_target = back.next().unwrap_or_default();
         let thrown = back.next().unwrap_or_default();
@@ -2125,12 +2199,23 @@ impl Executor<'_> {
         a: &mut Scope<'scope, '_>,
         st: &mut State<'scope>,
         callee: Value<'scope>,
-        args: Vec<Value<'scope>>,
+        args: Args<'_, 'scope>,
         new_target: Value<'scope>,
         base: usize,
         ret: usize,
     ) -> Result<Flow<'scope>, Error> {
         let level = Self::within(a, st.level() + 1)?;
+        if let Some(closure) = callee.as_object().and_then(|o| o.closure()) {
+            let loaded = self.code(&closure);
+            if (loaded.constructs || loaded.class_constructor) && !loaded.derived {
+                self.ready(a, loaded)?;
+                let this = Self::create_this(a, loaded, new_target)?;
+                let next = Self::open(a, st, loaded, closure, callee, this.into(), args, Opening::Construct(new_target), base, ret);
+                st.frames.push(next);
+                return Ok(Flow::Switched);
+            }
+        }
+        let args = args.slice(&st.regs).to_vec();
         match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
             Prepared::Frame(next) => {
                 st.frames.push(next);
