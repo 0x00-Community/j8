@@ -15,7 +15,7 @@ const LINEAR: usize = 8;
 
 const INDEX_AFTER: u32 = 4;
 
-const MAX_FAST: usize = 64;
+pub(crate) const MAX_FAST: usize = 64;
 
 /// The most properties of a wide object (`Object::widen`) that a removed or redefined one leaves fast.
 const MAX_WIDE: usize = 1024;
