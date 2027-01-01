@@ -3,6 +3,7 @@
 use super::primitive::JsString;
 use crate::Collect;
 use crate::Value;
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
 #[collect(require_static)]
