@@ -10,10 +10,10 @@ use core::cell::{Cell, RefCell};
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, LiteralValue, Op as Bc};
 use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction, PropertyFeedback, StringFeedback, TypeHistory};
 use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
-use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Op, Overflowing, Rep, Source, Step, V};
+use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
 use crate::js_flow::About;
-use crate::js_nodes::{Element, FIELD, Func, Global, Helper, Js, JsNode, Store};
+use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, PROPERTIES, Store, VARIABLES};
 use crate::shared::{ARGS_WORDS, Kind, Reason, STRING_TAG, Shared};
 
 /// What leaving machine code has taught, by function and instruction.
@@ -739,7 +739,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         }
         self.part(h, c, i, false)?;
         let cell = Self::js(h, JsNode::ContextCell(c, i.cast_unsigned()), Rep::I64);
-        let v = h.push(Op::Load(FIELD, cell, 0), Rep::Word);
+        let v = h.push(Op::Load(Access { memory: VARIABLES, ..FIELD }, cell, 0), Rep::Word);
         h.seen(c, i, v);
         Ok(v)
     }
@@ -782,8 +782,8 @@ impl<'e, 'p> JsSource<'e, 'p> {
     /// Where property `slot` of the object is: an address and an offset, and how the cell there is read.
     fn cell(h: &mut At<'_, 'e, 'p>, p: V, slot: usize) -> (V, i32, Access) {
         match slot.checked_sub(Layout::INLINE_PROPS) {
-            None => (p, Self::off(Layout::OBJECT_INLINE + slot * Layout::CELL), FIELD),
-            Some(i) => (Self::address(h, FIELD, p, Layout::OBJECT_STORE), Self::off(Layout::STORE_CELLS + i * Layout::CELL), Access::WORD),
+            None => (p, Self::off(Layout::OBJECT_INLINE + slot * Layout::CELL), Access { memory: PROPERTIES, ..FIELD }),
+            Some(i) => (Self::address(h, FIELD, p, Layout::OBJECT_STORE), Self::off(Layout::STORE_CELLS + i * Layout::CELL), Access { memory: PROPERTIES, ..Access::WORD }),
         }
     }
 
@@ -888,7 +888,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let obj = Self::boxed(h, obj);
         let fs = h.state();
         let p = Self::js(h, JsNode::CheckString(obj, fs), Rep::I64);
-        let n = h.push(Op::Load(Access { bytes: 4, signed: false, anywhere: true, lasting: true }, p, Self::off(Layout::STR_UNITS)), Rep::I32);
+        let n = h.push(Op::Load(Access { bytes: 4, memory: Memory::NONE, ..FIELD }, p, Self::off(Layout::STR_UNITS)), Rep::I32);
         // Its use of 32 bits
         let zero = Self::int(h, 0);
         let below = Self::is(h, Compare::Lt, n, zero);
@@ -937,7 +937,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 self.check_shape(h, p, fb.shape);
                 let v = h.real(v)?;
                 let (base, at, _) = Self::cell(h, p, fb.slot);
-                Self::js(h, JsNode::StoreCell(base, at, v), Rep::None);
+                Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
                 h.forget(|f| !matches!(f, Fact::Property(..)));
                 if fb.shape == self.u.realm.global {
                     Self::global_stored(h);
@@ -1249,7 +1249,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let same = Self::is(h, Compare::Eq, head, want);
         Self::check(h, same, true, fs, Reason::Shape);
         let p = path.kids.iter().fold(store, |p, &kid| Self::address(h, Access::WORD, p, kid));
-        Some((p, Self::off(path.cell), Access::WORD))
+        Some((p, Self::off(path.cell), Access { memory: PROPERTIES, ..Access::WORD }))
     }
 
     fn global_stored(h: &mut At<'_, 'e, 'p>) {
@@ -1264,9 +1264,10 @@ impl<'e, 'p> JsSource<'e, 'p> {
             Self::helper(h, Helper::StoreGlobal(self.f.id(), h.pc()), &[v])?;
             return Ok(());
         };
-        Self::js(h, JsNode::StoreCell(base, off, v), Rep::None);
+        let binding = self.f.global(h.pc() as usize).is_some_and(|g| g.binding.is_some());
+        Self::js(h, JsNode::StoreCell(base, off, v, if binding { VARIABLES } else { PROPERTIES }), Rep::None);
         h.forget(|f| !matches!(f, Fact::Property(..)));
-        if self.f.global(h.pc() as usize).is_some_and(|g| g.binding.is_some()) {
+        if binding {
             if self.u.binds_script() {
                 h.forget_places(|_, _| false);
             }
@@ -1294,7 +1295,9 @@ impl<'e, 'p> JsSource<'e, 'p> {
                     h.flush()?;
                 }
                 let fs = h.state();
-                let v = Self::js(h, JsNode::Global(Global { func: id, pc, expect: None }, (0, 0), fs), Rep::Word);
+                // One nothing is known of may be a script's binding, which is stored as a variable
+                let memory = if fb.is_some() { GLOBALS } else { GLOBALS.and(VARIABLES) };
+                let v = Self::js(h, JsNode::Global(Global { func: id, pc, expect: None }, (0, 0), memory, fs), Rep::Word);
                 h.learn(Fact::Global(id.0, name, v));
                 return Ok(v);
             }
@@ -1589,7 +1592,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
         let (window, header) = (h.push(Op::Param(1), Rep::I64), h.push(Op::Param(2), Rep::I64));
         for r in (0..self.registers()).filter(|&r| h.is_live(r)).collect::<Vec<_>>() {
             let (base, i) = if r < n { (window, r) } else { (header, r - n) };
-            let v = h.push(Op::Load(FIELD, base, Self::off(i * 8)), Rep::Word);
+            let v = h.push(Op::Load(Access { anywhere: true, ..Access::WORD }, base, Self::off(i * 8)), Rep::Word);
             h.set(r, v);
         }
         Ok(())
@@ -1662,7 +1665,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
 
     fn write(&self, h: &mut At<'_, 'e, 'p>, context: V, slot: i32, v: V) -> Result<(), String> {
         let cell = Self::js(h, JsNode::ContextCell(context, slot.cast_unsigned()), Rep::I64);
-        Self::js(h, JsNode::StoreCell(cell, 0, v), Rep::None);
+        Self::js(h, JsNode::StoreCell(cell, 0, v, VARIABLES), Rep::None);
         Ok(())
     }
 

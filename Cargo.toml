@@ -321,6 +321,11 @@ path = "tests/debugger.rs"
 
 
 [[test]]
+name = "jit_memory"
+path = "tests/jit_memory.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_mod"
 path = "tests/jit_mod.rs"
 required-features = ["jit"]
@@ -359,7 +364,7 @@ j8builtins = { version = "=0.7.3", path = "crates/j8builtins" }
 j8bytecode = { version = "=0.7.3", path = "crates/j8bytecode" }
 j8executor = { version = "=0.7.3", path = "crates/j8executor" }
 j8jit = { version = "=0.7.3", path = "crates/j8jit" }
-jellygas = "0.2.0"
+jellygas = "0.3.0"
 dunce = "1"
 j8macros = { version = "=0.7.3", path = "crates/j8macros" }
 j8binding = { version = "=0.7.3", path = "crates/j8binding" }
