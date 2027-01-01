@@ -1,11 +1,11 @@
 # Event loops and the task queue
 
-j8 has no async runtime (no tokio). Its event loop is its own: `j8executor::EventLoop` is built on a `j8taskqueue`
-queue, and an `EventLoopSet` pins thousands of event loops onto a few loop threads.
+j8 has no async runtime (no tokio). Its event loop is its own: `j8executor::EventLoop` is built on a
+`j8framework::Queue`, and an `EventLoopSet` pins thousands of event loops onto a few loop threads.
 
 ## One event loop
 
-An `EventLoop` is one JS event loop: its own isolate, executor and context, and a j8taskqueue queue. **The queue is the
+An `EventLoop` is one JS event loop: its own isolate, executor and context, and a task queue. **The queue is the
 event loop.** It holds three kinds of tasks:
 
 1. **scripts**, which run a check interval of steps at a time (about a thousand instructions by default; V8's interrupt
@@ -46,16 +46,16 @@ j8::EventLoopSet::scope(&platform, NonZeroUsize::new(8).unwrap(), |set| {
 
 How hosts write async bindings on it: [Async and promises](async.md).
 
-## j8taskqueue
+## The task queue
 
-`crates/j8taskqueue`: a lock-free dataflow task queue (`no_std` + `alloc`, depending on nothing but j8lockfree).
+`j8framework::Queue` (`crates/j8framework/src/tasks.rs`): a lock-free dataflow task queue.
 
 | Name | Role |
 |---|---|
 | `ITask` | a task: `recursable` (may it add tasks or ask to run again), `depend` (what must finish first), `exec` (run with a bytecode quota) |
 | `ITaskPoll` / `TaskQueue` | the queue: `add` a task for a `TaskId`, `run` to start |
 | `Queue` | the queue without threads, kept by the host (one per event loop): `run` on the calling thread, `run_on` spread over a pool |
-| `Pool` | a thread pool (some threads; runs a batch of closures and returns when all are done), implemented by the host; j8framework's `Pool` is this one |
+| `Pool` | a thread pool (some threads; runs a batch of closures and returns when all are done), implemented by the host |
 | `TaskId` | a task handle; `family` finds the family's root (union-find), `cancel` cancels the whole family |
 | `Quota` | a bytecode quota: the executor `spend`s one per instruction |
 

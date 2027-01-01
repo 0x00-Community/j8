@@ -5,7 +5,7 @@ into a **speculative SSA graph** from the inline caches' feedback, optimized, an
 runs directly on the interpreter's frames; when a speculation fails, it **deoptimizes** back to the interpreter.
 
 ```text
-hot function / loop ─ build (bytecode + inline caches ⇒ speculative graph) ─ opt ─ lower (llvm.func) ─ mliruno ─▶ machine code, on the interpreter's frame
+hot function / loop ─ js_source (bytecode + inline caches ⇒ speculative graph) ─ jellygas: optimize, expand, mliruno ─▶ machine code, on the interpreter's frame
 a guard fails ─▶ j8_deopt rebuilds the interpreter frames; the hint it leaves shapes the next compilation
 ```
 
@@ -31,69 +31,54 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 |---|---|---|
 | `Enter` | the interpreter calls a hot function | on the frame the interpreter built for it |
 | `Osr(at)` | loop header `at` has jumped back often enough | on the current frame, entering mid-loop |
-| `Native(n)` | compiled code calls compiled code | straight through the callee's trampoline, **no interpreter frame** |
+| `Native(n)` | compiled code calls compiled code | straight to the callee's code, **no interpreter frame** |
 
 Plain functions (not class constructors, not called with `new`, at most 3 formals) get a native entry: arguments in
-registers, int32 results back unboxed through a second return register. Every function has a trampoline
-`jmp [rip + cell]` (AArch64: `ldr x16, cell; br x16`): its machine code when it has some, otherwise the interpreter.
+registers, an int32 argument or result in a word with a tag of its own. Compiled code calls through a cell of the callee's
+that has the address of its machine code, or that of the interpreter while there is none.
 
 Script and eval top-level code runs once: it isn't compiled on entry, only its hot loops are (OSR).
 
+## Whose work is what
+
+[jellygas](https://github.com/Jabberwocky238/jellygas) is the engine: the graph and its builder, frame states, the
+optimizer, machine code through mliruno, and the exits. `j8jit` tells it what the languages mean:
+
+| File | What it says |
+|---|---|
+| `js_flow.rs` | where an instruction goes, and which registers it reads and writes |
+| `js_source.rs` | what a JavaScript instruction becomes, by what the inline caches have seen (`Source`) |
+| `js_nodes.rs` | the nodes only JavaScript has (`Language`), and what they are in the engine's operations (`Expansion`) |
+| `wasm_source.rs` | what a WebAssembly instruction becomes |
+| `js.rs`, `runtime.rs` | when something is compiled, what is learnt, what machine code calls, and the way back |
+
 ## build: bytecode ⇒ speculative graph
 
-`j8graph` is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the IR value it
-holds, speculating on what the inline caches saw.
+The builder is an **abstract interpretation** of the bytecode: for every interpreter register it keeps the value it
+holds; `js_source.rs` speculates on what the inline caches saw.
 
 - **Numbers start as int32**, guarded; a failed guard records a hint, and the next compilation uses doubles there;
-- **small functions are inlined** (depth at most 4, bodies of at most 80 instructions, recursion unrolled at most 2
-  levels), their frames rebuilt on a deopt; other calls go to compiled code or the runtime;
+- **small functions are inlined** (depth at most 3, bodies of at most 80 instructions, recursion at most 2 levels),
+  their frames rebuilt on a deopt; other calls go to compiled code or the runtime;
 - **objects stay virtual**: fields of objects made here are only tracked by the compiler until something needs the
   object itself (escape analysis);
 - **context slots** read and written here are kept in values and written back only when someone else could look;
 - **a loop entered on-stack is peeled once**: what one iteration allocates and the next replaces never exists.
 
-The bytecode is walked region by region (`Region`), each region's blocks in order: forward edges always go to blocks
-not walked yet, so a block's state is the merge of its predecessors'; a loop header speculates on its back edges (phis
-for everything live), and the walk restarts with a hint when a back edge disagrees (at most 12 times).
-
-`cfg.rs` gives the blocks, loops and liveness over the frame's registers (`r0 … r(R-1)`, the same window the
-interpreter uses), from the uses and definitions each instruction's operand kinds declare.
-
-## The IR
-
-`ir.rs`: basic blocks in SSA form, each instruction one value with a representation (`Rep`: int32, double, word …).
-
-```text
-Block { phis…, insts…, terminator }      a terminator is Jump / Branch / Return / Deopt
-Inst  { op, rep }                        operands are value ids
-FrameState { func, pc, slots…, parent }  what each interpreter register holds at a guard (virtual objects too)
-```
-
-Typical `Op`s:
+## The nodes of JavaScript
 
 | Kind | Examples |
 |---|---|
-| constants and parameters | `I32`, `F64`, `Word`, `Param`, `Callee`, `Phi` |
-| arithmetic | `Int(op, a, b, fs)` (with a frame state when it can overflow), `Float`, `IntToFloat` |
-| boxing | `BoxInt`, `BoxFloat`, `UnboxInt(v, fs)` (guard: an int32, not −0), `UnboxFloat` |
+| boxing | `Box`, `Untag`, `UnboxInt(v, fs)` (guard: an int32, not −0), `UnboxFloat` |
 | guards | `CheckObject`, `CheckShape`, `CheckFunc` (the closure runs a given function), `CheckNotHole` |
-| memory | `LoadWord`, `LoadPtr`, `StoreCell` (with a write barrier when needed), `ContextCell` |
+| memory | `ContextCell`, `StoreCell` (with a write barrier when needed), `Global` |
 | calls | `Call(helper, …)` (runtime functions), `CallJit` (compiled code) |
 
-Every guard carries a `FrameState`: which instruction, and which register contents, the interpreter resumes with.
+Every guard carries a `FrameState`: which instruction, and which register contents, the interpreter resumes with. The
+optimizer works on these nodes; only then does `Expansion` turn them into loads, compares and branches.
 
-## opt and lowering
-
-- `opt.rs`: phis that pick one value go away, so does whatever nothing needs, and checks that don't change in a loop
-  move before it;
-- `j8codegen/src/lower.rs`: **graph ⇒ `llvm.func`**. Every node is an SSA value, a phi an argument of its block; the
-  nodes only JavaScript has (speculation, values, runtime calls) are in `lower/js.rs`;
-- `j8codegen/src/native.rs`: [mliruno](https://crates.io/crates/mliruno) compiles the whole function: canonicalization,
-  common subexpressions, loop hoisting, then instruction selection, register allocation (x86-64 or AArch64) and
-  encoding. A graph it can't compile stays in the interpreter.
-
-Guards that fail go to an exit block at the end of the function that stores the frame state's values into `Shared::buf`
-and calls `j8_deopt`. No collection runs below machine code, so nothing records which registers hold pointers at a call.
+A guard that fails goes to an exit at the end of the function that stores the frame state's values into the context and
+calls `j8_deopt`. No collection runs below machine code, so nothing records which registers hold pointers at a call.
 
 ## In the background
 
@@ -109,11 +94,8 @@ of its own and makes it anew after 1000 functions, as mliruno keeps every consta
 
 `runtime.rs`: what machine code calls and reads.
 
-```text
-Ctx  +0 budget  +8 pending  +16 global  +24 script scope  +32 Object.prototype  +40 ret  +48 ret pc
-     +64 depth  +72 depth limit  +80 epoch  +88 miss  +96 stack floor  +120 String.prototype
-     +144 ARGS (16 words)  +272 BUF (deopt values)
-```
+The context (`shared.rs`) begins with the budget and the number of the exit taken last, then come j8's own fields (the
+global object, prototypes, the epoch of the globals, the stack floor …) and the values an exit stores.
 
 - `j8_helper`: slow-path runtime functions (property access, allocation, generic operators);
 - `j8_poll`: loops check the budget, termination and interrupt requests; a set request deoptimizes at the check and
@@ -122,7 +104,8 @@ Ctx  +0 budget  +8 pending  +16 global  +24 script scope  +32 Object.prototype  
 - `j8_enter`: a frame below the stack floor asks it whether that is too deep. Before the interpreter enters machine code
   it sets the floor to the maximum, so the outermost function always asks once and its frame is noted: when that one
   deoptimizes its frames go back to the interpreter, while an inner one's are interpreted inside `j8_deopt`;
-- executable memory comes from `mmap` on Unix and `VirtualAlloc` on Windows.
+- a deep recursion that is handed back to the interpreter is still held to the interpreter's limit: it is checked each time
+  machine code is entered.
 
 ## Deopts and learning
 
@@ -141,11 +124,6 @@ the JIT gives up on it, and it is interpreted from then on.
 
 ## WebAssembly
 
-WebAssembly compiles to the same bytecode and goes through **the same graph builder** (`j8graph`'s `Builder`): blocks,
-loops, merges and back edges are shared, and only the translation of single instructions is separate (JavaScript's in
-`build.rs`, WebAssembly's in `wasm.rs`). Its types are known, so nothing is speculated or deoptimized; the IR carries
-the scalar bytecode instructions as they are (`Op::Scalar`). Memory 0's base and length, and the address and value of
-number globals, are registers the builder adds behind the function's own.
-
-Its graphs go through the same `lower.rs` and mliruno pipeline as JavaScript's. On x86-64 mliruno doesn't select square
-roots, rounding, minimum and maximum yet; functions that use them stay interpreted.
+WebAssembly goes through the same builder, optimizer and back end; only the translation of single instructions is
+separate (`wasm_source.rs`). Its types are known, so nothing is speculated or deoptimized. Functions that use
+`br_on_cast` stay interpreted.

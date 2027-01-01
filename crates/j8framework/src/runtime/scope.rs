@@ -408,6 +408,11 @@ impl<'scope> Scope<'scope, '_> {
         Self::stack_address().saturating_sub(size)
     }
 
+    /// Below this address of the native stack [`Self::check_stack`] throws.
+    pub fn stack_limit(&self) -> usize {
+        self.stack_limit
+    }
+
     #[inline]
     pub fn check_stack(&self) -> Result<(), Error> {
         if Self::stack_address() < self.stack_limit {

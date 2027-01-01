@@ -34,7 +34,7 @@ native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u6
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
     /// The instructions left to run until the next look at what was used; below zero when more ran. First, as in
-    /// `j8ir::Shared`.
+    /// `jellygas::Context`.
     budget: i64,
     mem_base: u64,
     mem_len: u64,

@@ -1,6 +1,6 @@
 [package]
 name = "j8lockfree"
-description = "Hand-written lock-free building blocks of j8 (no_std): a once-published lazy value, a cross-thread RefCell, a segmented MPMC queue, an append-only segmented vector, a push-only sealable Treiber stack, a Chase–Lev work-stealing deque"
+description = "Hand-written lock-free building blocks of j8 (no_std): a once-published lazy value, a cross-thread RefCell, a segmented MPMC queue, an append-only segmented vector, a push-only sealable Treiber stack"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

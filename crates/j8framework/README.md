@@ -10,6 +10,7 @@ implements and the structs / enums they share; it depends on no other j8 layer.
 | Item | Role |
 | --- | --- |
 | `Platform` / `Pool` | Threads and clocks lent by the embedder (`j8platform` implements them) |
+| `Queue` / `TaskQueue` | The lock-free dataflow task queue every event loop is one of: an `ITask` names what it waits for (`depend`) and runs with a bytecode `Quota`; `TaskId::family` / `cancel` act on a whole family |
 | `Isolate` | An independent JS world: a GC heap ([paragc](https://crates.io/crates/paragc)) plus a profiler |
 | `Scope` | One entry into an isolate with a `Context` and the executor; values in it carry the `'scope` brand and cannot leave it; all JS operation semantics hang off it, calls back into JS go through `Invoke` |
 | `ScopeGlobal<'p, B>` | Roots that live across `enter` calls; `B` names the type (`ValueBrand`, `ContextBrand`) |

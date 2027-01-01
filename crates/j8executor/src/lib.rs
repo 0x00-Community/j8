@@ -10,8 +10,8 @@ use core::any::TypeId;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 
+use crate::compiler::{Deferred, Program};
 use j8bytecode::{Constant, Context, EvalDeclaration, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
-use j8compiler::Compile;
 use j8framework::{
     Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
     Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
@@ -19,6 +19,7 @@ use j8framework::{
 use j8lockfree::SegVec;
 
 mod cache;
+mod compiler;
 mod debug;
 mod event_loop;
 mod ic;
@@ -32,6 +33,7 @@ mod wasm;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
+pub use compiler::{Compile, CompileWasm, DebugInfo, WasmError, WasmErrorKind};
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
@@ -229,15 +231,13 @@ struct Loaded {
     id: FuncId,
     /// The realm it runs in, whoever calls it.
     realm: u32,
-    func: j8bytecode::Function,
+    /// Set by the first call of a function that was put off.
+    body: OnceCell<Body>,
     prepared: OnceCell<ExecutionData>,
     function_shape: Cell<Option<ShapeKey>>,
     prototype_shape: Cell<Option<ShapeKey>>,
     this: Cell<usize>,
     unit: Cell<Option<Code>>,
-    shapes: Box<[(usize, ShapeId, u32)]>,
-    scope: Option<ShapeId>,
-    extension: bool,
     constructs: bool,
     class_constructor: bool,
     derived: bool,
@@ -257,11 +257,57 @@ struct Loaded {
     jit_codes: RefCell<Vec<Code>>,
     /// What the function takes outside the heap counts in its use: a script can make functions without end.
     charge: RefCell<ExternalCharge>,
+    /// Its code is in `body`.
+    func: j8bytecode::Function,
+    later: Option<Arc<Deferred>>,
+}
+
+/// What of a function is known once it is compiled.
+struct Body {
+    code: j8bytecode::Code,
+    shapes: Box<[(usize, ShapeId, u32)]>,
+    scope: Option<ShapeId>,
+    extension: bool,
+    /// Its function constants count from here.
+    functions: u32,
+    /// Those of a function that was put off.
+    unit: Option<Code>,
+}
+
+impl Body {
+    fn new(code: j8bytecode::Code, scope: Option<&ScopeInfo>, table: &SegVec<ContextShape>, functions: u32, unit: Option<Code>) -> Self {
+        let shapes = code
+            .constants
+            .iter()
+            .enumerate()
+            .filter_map(|(index, c)| {
+                let Constant::Scope(info) = c else { return None };
+                let shape = Loaded::shape(info);
+                let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
+                let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
+                Some((index, id, slots))
+            })
+            .collect();
+        let extension = scope.is_some_and(|s| s.has_extension);
+        let scope = scope.map(|s| Loaded::add_shape(table, s));
+        Self { code, shapes, scope, extension, functions, unit }
+    }
 }
 
 impl Loaded {
+    /// Of a function that has run, or is about to: see `Executor::ready`.
+    #[inline]
+    fn body(&self) -> &Body {
+        self.body.get().expect("a compiled function")
+    }
+
     fn script(&self) -> Option<&source::Script> {
-        self.unit.get().map(|u| &unsafe { u.get::<Unit>() }.script)
+        self.unit.get().map(|u| &*unsafe { u.get::<Unit>() }.script)
+    }
+
+    /// None when it was put off: that is only done without a debugger.
+    fn statements(&self) -> &[j8bytecode::SourcePosition] {
+        self.body.get().map_or(&[], |b| b.code.statements())
     }
 
     fn note_instance(&self, o: JsObject<'_>) {
@@ -272,22 +318,7 @@ impl Loaded {
         unsafe { Code::from_id(self.this.get()) }
     }
 
-    fn new(base: u32, id: FuncId, realm: u32, func: j8bytecode::Function, table: &SegVec<ContextShape>, charge: ExternalCharge) -> Self {
-        let shapes = func
-            .code
-            .constants
-            .iter()
-            .enumerate()
-            .filter_map(|(index, c)| {
-                let Constant::Scope(info) = c else { return None };
-                let shape = Self::shape(info);
-                let slots = u32::try_from(shape.names.len()).expect("fewer than 2^32 slots");
-                let id = ShapeId(u32::try_from(table.push(shape)).expect("fewer than 2^32 context shapes"));
-                Some((index, id, slots))
-            })
-            .collect();
-        let scope = func.scope.as_ref().map(|s| Self::add_shape(table, s));
-        let extension = func.scope.as_ref().is_some_and(|s| s.has_extension);
+    fn new(base: u32, id: FuncId, realm: u32, func: j8bytecode::Function, body: Option<Body>, later: Option<Arc<Deferred>>, charge: ExternalCharge) -> Self {
         let k = func.kind;
         use FunctionKind as F;
         let generator = matches!(
@@ -317,9 +348,8 @@ impl Loaded {
             prototype_shape: Cell::new(None),
             this: Cell::new(0),
             unit: Cell::new(None),
-            shapes,
-            scope,
-            extension,
+            body: body.map_or_else(OnceCell::new, OnceCell::from),
+            later,
             constructs: !generator && !asynchronous && (normal || matches!(k, F::BaseConstructor | F::DefaultBaseConstructor)),
             class_constructor,
             derived,
@@ -340,7 +370,7 @@ impl Loaded {
 
     #[cold]
     fn prepare(&self) -> ExecutionData {
-        let data = ExecutionData::new(&self.func.code);
+        let data = ExecutionData::new(&self.body().code);
         self.charge.borrow_mut().grow(data.bytes());
         data
     }
@@ -352,8 +382,9 @@ impl Loaded {
 
     #[inline]
     fn scope_shape(&self, k: usize) -> Option<(ShapeId, u32)> {
-        let found = self.shapes.binary_search_by_key(&k, |&(key, _, _)| key).ok()?;
-        let (_, shape, slots) = self.shapes[found];
+        let shapes = &self.body().shapes;
+        let found = shapes.binary_search_by_key(&k, |&(key, _, _)| key).ok()?;
+        let (_, shape, slots) = shapes[found];
         Some((shape, slots))
     }
 
@@ -455,6 +486,9 @@ unsafe impl j8framework::Trace for Loaded {
         if let Some(u) = self.unit.get() {
             u.trace(t);
         }
+        if let Some(u) = self.body.get().and_then(|b| b.unit) {
+            u.trace(t);
+        }
         self.jit_shapes.borrow().iter().for_each(|k| k.trace(t));
         self.jit_codes.borrow().iter().for_each(|c| c.trace(t));
     }
@@ -468,7 +502,7 @@ struct Unit {
     codes: Box<[Code]>,
     /// The realm it was loaded in lives as long as any of its functions.
     realm: Code,
-    script: source::Script,
+    script: Arc<source::Script>,
 }
 
 unsafe impl j8framework::Trace for Unit {
@@ -916,27 +950,83 @@ impl Executor<'_> {
 
     /// Loads code into the running realm.
     pub fn load(&self, a: &Scope<'_, '_>, unit: CodeUnit, text: Arc<str>) -> FuncId {
+        self.load_program(a, unit.into(), text)
+    }
+
+    pub(crate) fn load_program(&self, a: &Scope<'_, '_>, code: Program, text: Arc<str>) -> FuncId {
         if a.realm() != a.context.agent.first_realm {
             self.tiering.set(false);
         }
+        let base = self.next_function();
+        // The first is there as long as any of them, and so is the text
+        let held = text.len();
+        let script = Arc::new(source::Script::new(text));
+        self.load_unit(a, base, base, (a.realm(), a.context.handle()), code.unit.functions, code.later, script, held);
+        FuncId(base + CodeUnit::MAIN)
+    }
+
+    fn next_function(&self) -> u32 {
+        u32::try_from(self.code.len()).expect("fewer than 2^32 functions")
+    }
+
+    /// Loads `functions`, whose function constants count from `first`, for the script at `base`. The first of them answers for `held` bytes too.
+    #[expect(clippy::too_many_arguments, reason = "the parts of a unit")]
+    fn load_unit(
+        &self,
+        a: &Scope<'_, '_>,
+        base: u32,
+        first: u32,
+        (realm, context): (u32, Code),
+        functions: impl IntoIterator<Item = j8bytecode::Function>,
+        later: Vec<Arc<Deferred>>,
+        script: Arc<source::Script>,
+        mut held: usize,
+    ) -> Code {
         let m = a.mc.gc_scope();
-        let base = u32::try_from(self.code.len()).expect("fewer than 2^32 functions");
-        let mut codes = Vec::with_capacity(unit.functions.len());
-        for func in unit.functions {
-            let id = FuncId(u32::try_from(self.code.len()).expect("fewer than 2^32 functions"));
-            // The first is there as long as any of them, and so is the text
-            let text = if codes.is_empty() { text.len() } else { 0 };
-            let charge = m.charge_held(text + func.code.bytes());
-            let h = m.alloc_handle(Loaded::new(base, id, a.realm(), func, &self.context_shapes, charge));
+        let mut codes = Vec::new();
+        let mut later = later.into_iter().peekable();
+        for mut func in functions {
+            let id = FuncId(self.next_function());
+            let put_off = later.next_if(|d| first + d.index == id.0);
+            let body = put_off.is_none().then(|| Body::new(core::mem::take(&mut func.code), func.scope.as_ref(), &self.context_shapes, first, None));
+            let charge = m.charge_held(core::mem::take(&mut held) + body.as_ref().map_or(0, |b| b.code.bytes()));
+            let h = m.alloc_handle(Loaded::new(base, id, realm, func, body, put_off, charge));
             h.this.set(h.id());
             codes.push(Code::new(h));
             self.code.push((a.mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
         }
-        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), realm: a.context.handle(), script: source::Script::new(text) }));
+        let unit = Code::new(m.alloc_handle(Unit { codes: codes.clone().into_boxed_slice(), realm: context, script }));
         for c in &codes {
             unsafe { c.get::<Loaded>() }.unit.set(Some(unit));
         }
-        FuncId(base + CodeUnit::MAIN)
+        unit
+    }
+
+    /// Makes the code of a function that was put off, before a frame of it is opened.
+    #[inline]
+    fn ready(&self, a: &Scope<'_, '_>, l: &Loaded) -> Result<(), Error> {
+        if l.body.get().is_some() { Ok(()) } else { self.make(a, l) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make(&self, a: &Scope<'_, '_>, l: &Loaded) -> Result<(), Error> {
+        let unit: &Unit = unsafe { l.unit.get().expect("a loaded function's unit").get() };
+        let later = l.later.as_ref().expect("a function without code was put off");
+        let Program { unit: made, later } = later.compile(unit.script.whole(), &self.referrer(a, l), &l.func.name).map_err(|e| match e {
+            // A script may catch it now that it runs
+            Error::Unsupported(m) => a.throw(ErrorKind::Syntax, &m),
+            e => a.raise(e),
+        })?;
+        let mut functions = made.functions.into_iter();
+        let own = functions.next().expect("the function itself");
+        // It is the first of those its constants count, and keeps the number it has
+        let first = self.next_function() - 1;
+        let inner = (functions.len() > 0).then(|| self.load_unit(a, l.base, first, (l.realm, unit.realm), functions, later, Arc::clone(&unit.script), 0));
+        l.charge.borrow_mut().grow(own.code.bytes());
+        let body = Body::new(own.code, own.scope.as_ref(), &self.context_shapes, first, inner);
+        assert!(l.body.set(body).is_ok(), "a function is made once");
+        Ok(())
     }
 
     fn context_shape(&self, id: ShapeId) -> &ContextShape {
@@ -981,7 +1071,7 @@ impl Executor<'_> {
         ret: usize,
     ) -> Frame {
         a.profiler.enter(closure.func);
-        let code = &loaded.func.code;
+        let code = &loaded.body().code;
         let receiver = match this.kind() {
             _ if !loaded.wraps_this => this,
             // `OrdinaryCallBindThis` takes both from the callee's realm
@@ -1133,6 +1223,7 @@ impl Executor<'_> {
                     if !(loaded.constructs || loaded.class_constructor) {
                         break;
                     }
+                    self.ready(a, loaded)?;
                     let this = if loaded.derived { Value::Uninit } else { Value::Object(Self::create_this(a, loaded, new_target)?) };
                     Ok(Prepared::Frame(Self::open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
@@ -1208,8 +1299,8 @@ impl Executor<'_> {
 
     #[inline]
     fn create_closure<'scope>(&self, a: &Scope<'scope, '_>, loaded: &Loaded, k: usize, env: Option<JsEnv<'scope>>) -> JsObject<'scope> {
-        let Some(Constant::Function(n)) = loaded.func.code.constants.get(k) else { unreachable!("a function constant") };
-        self.function_object(a, Closure::new(FuncId(loaded.base + n), env))
+        let Some(Constant::Function(n)) = loaded.body().code.constants.get(k) else { unreachable!("a function constant") };
+        self.function_object(a, Closure::new(FuncId(loaded.body().functions + n), env))
     }
 
     fn function_object<'scope>(&self, a: &Scope<'scope, '_>, mut closure: Closure<'scope>) -> JsObject<'scope> {
@@ -1255,7 +1346,7 @@ impl Executor<'_> {
     }
 
     fn object_literal<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> JsObject<'scope> {
-        let Some(Constant::Object(b)) = loaded.func.code.constants.get(k) else { unreachable!("an object boilerplate") };
+        let Some(Constant::Object(b)) = loaded.body().code.constants.get(k) else { unreachable!("an object boilerplate") };
         let ob = a.object_with(b.properties.len());
         let cache = &loaded.prepared().literals[k];
         let value = |v: &Option<LiteralValue>| v.as_ref().map_or(Value::Undefined, |v| Self::literal(a, v));
@@ -1276,7 +1367,7 @@ impl Executor<'_> {
 
     fn regexp_literal<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, pattern: usize, bits: u16) -> Result<Value<'scope>, Error> {
         let k = pattern;
-        let lone = match loaded.func.code.constants.get(k) {
+        let lone = match loaded.body().code.constants.get(k) {
             Some(Constant::Utf16(u)) => Some(u.as_ref()),
             _ => None,
         };
@@ -1585,9 +1676,10 @@ impl Executor<'_> {
                 _ => {}
             }
         }
+        let global = a.context.global;
+        let mut new = Vec::new();
         for d in decls {
             let name = &*d.name;
-            let global = a.context.global;
             let existing = global.get_own(a.mc, name);
             let value = d.function.map(|n| {
                 let closure = Closure::new(FuncId(base + n), env);
@@ -1595,18 +1687,22 @@ impl Executor<'_> {
             });
             let fresh = Property { slot: Slot::Data(value.unwrap_or_default()), enumerable: true, writable: true, configurable: false };
             let prop = match (existing, value) {
-                (None, _) => fresh,
+                (None, _) => {
+                    new.push((j8framework::SmallStr::from(name), fresh));
+                    continue;
+                }
                 (Some(_), None) => continue,
                 (Some(p), Some(_)) if p.configurable => fresh,
                 (Some(p), Some(v)) => Property { slot: Slot::Data(v), ..p },
             };
             global.define(a.mc, name, prop);
         }
+        global.extend(a.mc, &new);
         Ok(())
     }
 
     fn script_context<'scope>(&self, a: &mut Scope<'scope, '_>, main: FuncId) -> Result<Option<JsEnv<'scope>>, Error> {
-        let Some(id) = self.function(main).scope else { return Ok(None) };
+        let Some(id) = self.function(main).body().scope else { return Ok(None) };
         let shape = self.context_shape(id);
         if shape.kind != ContextKind::Script {
             return Ok(None);
@@ -1649,7 +1745,7 @@ impl Executor<'_> {
         loop {
             let Some(f) = st.frames.last_mut() else { return false };
             let loaded = unsafe { f.loaded.get() };
-            if let Some(h) = loaded.func.code.handler_at(u32::try_from(f.insn).unwrap_or(u32::MAX)) {
+            if let Some(h) = loaded.body().code.handler_at(u32::try_from(f.insn).unwrap_or(u32::MAX)) {
                 f.pc = h.handler as usize;
                 let r = f.base + usize::try_from(h.context).unwrap_or(0);
                 st.regs[r] = v;
@@ -1967,6 +2063,7 @@ impl Executor<'_> {
                 let loaded = self.code(&closure);
                 if !loaded.class_constructor {
                     Self::within(a, st.level() + 1)?;
+                    self.ready(a, loaded)?;
                     let next = Self::open(a, st, loaded, closure, callee, this, args, Opening::Call, base, ret);
                     st.frames.push(next);
                     return Ok(Flow::Switched);
@@ -2006,6 +2103,7 @@ impl Executor<'_> {
         let level = Self::within(a, st.level() + 1)?;
         match self.resolve(a, &st.regs, callee, this, args, level)? {
             Callee::Closure { closure, callee, this, args } => {
+                self.ready(a, self.code(&closure))?;
                 let next = Self::open(a, st, self.code(&closure), closure, callee, this, args.args(), Opening::Call, base, ret);
                 st.frames.push(next);
                 Ok(Flow::Switched)
@@ -2064,7 +2162,7 @@ impl Executor<'_> {
     }
 
     fn name_at(loaded: &Loaded, k: usize) -> &str {
-        match loaded.func.code.constants.get(k) {
+        match loaded.body().code.constants.get(k) {
             Some(Constant::String(s)) => s,
             _ => "",
         }
@@ -2277,7 +2375,7 @@ impl Executor<'_> {
         match rt {
             Runtime::DeclareGlobals => {
                 let decls = loaded
-                    .func
+                    .body()
                     .code
                     .constants
                     .iter()
@@ -2323,7 +2421,7 @@ impl Executor<'_> {
             Runtime::DefineClass => {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a constant pool index")]
                 let k = arg(0).as_number().map_or(usize::MAX, |k| k as usize);
-                let Some(Constant::Class(b)) = loaded.func.code.constants.get(k) else { unreachable!("a class boilerplate") };
+                let Some(Constant::Class(b)) = loaded.body().code.constants.get(k) else { unreachable!("a class boilerplate") };
                 Self::define_class(a, b, args)
             }
             Runtime::CreatePrivateNameSymbol | Runtime::CreatePrivateBrandSymbol => {
@@ -2387,17 +2485,17 @@ impl Executor<'_> {
                 if !real {
                     return Ok(callee);
                 }
-                let (caller, strict) = j8compiler::EvalCaller::decode(arg(3).as_number());
+                let (caller, strict) = crate::compiler::EvalCaller::decode(arg(3).as_number());
                 let src = s.source_text();
                 let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the compiler emits a positive one-based index")]
-                    Some(index) => match loaded.func.code.constants.get(index as usize - 1) {
+                    Some(index) => match loaded.body().code.constants.get(index as usize - 1) {
                         Some(Constant::Scope(scope)) => scope.variables.as_slice(),
                         _ => &[],
                     },
                     None => &[],
                 };
-                let module = match j8compiler::compile_direct_unit(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
+                let module = match crate::compiler::compile_direct_unit(&j8framework::Source { text: &src, file: EVAL_FILE }, strict, s.lone_surrogates(), self.debug_info(), parameters, caller) {
                     Ok(m) => m,
                     Err(e) => return Err(a.raise(e)),
                 };
@@ -2446,7 +2544,7 @@ impl Executor<'_> {
         State { regs, side, frames, ..State::default() }
     }
 
-    /// An execution of `closure`, called (or resumed) with `this` and `args`.
+    /// An execution of `closure`, called (or resumed) with `this` and `args`; its code is `ready`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     fn state_for<'scope>(
         &self,
@@ -2544,6 +2642,7 @@ impl Executor<'_> {
             unreachable!("a generator's function")
         };
         let (this, args) = params.split_first().map_or((Value::Undefined, &[][..]), |(t, rest)| (*t, rest));
+        self.ready(a, self.function(closure.func))?;
         let st = self.state_for(a, self.function(closure.func), closure, callee, this, Args::Values(args), Opening::Resume(co));
         Self::coroutine_mut(a, co, |c| c.frame.params = params);
         Ok(Resumed::Frame(st, level))
@@ -2630,6 +2729,7 @@ impl Executor<'_> {
         match r? {
             Callee::Done(v) => Ok(v),
             Callee::Closure { closure, callee, this, args } => {
+                self.ready(a, self.code(&closure))?;
                 let mut st = self.state_for(a, self.code(&closure), closure, callee, this, args.args(), Opening::Call);
                 self.safe_next.set(safe);
                 self.run_frame(a, &mut st, level)
@@ -2643,11 +2743,11 @@ impl Executor<'_> {
         Executor::source_url(src).unwrap_or(EVAL_FILE)
     }
 
-    fn compile_eval(&self, a: &Scope<'_, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<CodeUnit, Error> {
-        CodeUnit::compile_eval(&j8framework::Source { text: src, file: Self::eval_file(src) }, kind, hidden, self.debug_info()).map_err(|e| a.raise(e))
+    fn compile_eval(&self, a: &Scope<'_, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Program, Error> {
+        CodeUnit::compile_eval(&j8framework::Source { text: src, file: Self::eval_file(src) }, kind, hidden, self.debug_info()).map(Program::from).map_err(|e| a.raise(e))
     }
 
-    fn run_eval<'scope>(&self, a: &mut Scope<'scope, '_>, unit: CodeUnit, src: &str, safe: bool) -> Result<Value<'scope>, Error> {
+    fn run_eval<'scope>(&self, a: &mut Scope<'scope, '_>, unit: Program, src: &str, safe: bool) -> Result<Value<'scope>, Error> {
         let main = self.load_script(a, unit, Self::eval_file(src), Arc::from(src));
         let level = self.deeper(a)?;
         self.deep(level, || self.run_script_from(a, main, safe))
@@ -2669,7 +2769,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         a.check_stack()?;
         match callee.as_object().and_then(|o| o.closure()).filter(|c| !self.code(c).class_constructor) {
             Some(closure) => {
-                let mut st = self.state_for(a, self.code(&closure), closure, callee, this, Args::Values(args), Opening::Call);
+                let loaded = self.code(&closure);
+                self.ready(a, loaded)?;
+                let mut st = self.state_for(a, loaded, closure, callee, this, Args::Values(args), Opening::Call);
                 self.safe_next.set(safe);
                 self.run_frame(a, &mut st, level)
             }
@@ -2679,7 +2781,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn callback(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>) -> j8framework::Callback<'scope> {
         // A debugger looks at frames of the interpreter, and machine code runs in the realm it is called in
-        let here = |c: Closure<'scope>| self.code(&c).realm == a.realm();
+        let here = |c: Closure<'scope>| self.code(&c).realm == a.realm() && self.ready(a, self.code(&c)).is_ok();
         let tier = self.tier().filter(|_| self.debug.is_none() && callee.as_object().and_then(|o| o.closure()).is_some_and(here));
         tier.and_then(|t| t.callback(self, a, callee, this)).unwrap_or_else(|| j8framework::Callback::from((callee, this)))
     }
@@ -2691,7 +2793,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         let loaded: &Loaded = unsafe { frame.code.get() };
-        let (line, column) = loaded.func.code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
+        let (line, column) = loaded.body().code.position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
         j8framework::CallSite { function: j8framework::HiddenSurrogates::shown(&loaded.func.name).into(), script: self.referrer(a, loaded).into(), line, column, constructor: frame.constructor }
     }
 
@@ -2857,7 +2959,7 @@ type Root<'p> = j8framework::ScopeGlobal<'p, j8framework::ValueBrand>;
 
 enum Work<'p> {
     Script {
-        module: CodeUnit,
+        module: Box<Program>,
         file: alloc::string::String,
         text: Arc<str>,
     },
@@ -2927,11 +3029,11 @@ impl<'p> Executor<'p> {
 
     pub fn start(&self, src: &j8framework::Source<'_>, kind: j8framework::ScriptKind) -> Result<Job<'p>, Error> {
         Ok(Job::from(match kind {
-            j8framework::ScriptKind::Classic => Work::Script { module: CodeUnit::compile(src, j8framework::CodeKind::Script, self.debug_info())?, file: src.file.into(), text: src.text.into() },
+            j8framework::ScriptKind::Classic => Work::Script { module: Box::new(Program::script(src, self.debug_info())?), file: src.file.into(), text: src.text.into() },
             j8framework::ScriptKind::Shared => Work::Script {
                 module: match &self.cache {
-                    Some(cache) => cache.script(src, self.debug_info())?,
-                    None => CodeUnit::compile(src, j8framework::CodeKind::Script, self.debug_info())?,
+                    Some(cache) => Box::new(cache.script(src, self.debug_info())?),
+                    None => Box::new(Program::script(src, self.debug_info())?),
                 },
                 file: src.file.into(),
                 text: src.text.into(),
@@ -3047,7 +3149,9 @@ impl<'p> Executor<'p> {
     fn opened<'scope>(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>]) -> Option<State<'scope>> {
         let closure = callee.as_object()?.closure()?;
         let loaded = self.code(&closure);
-        (!loaded.class_constructor).then(|| self.state_for(a, loaded, closure, callee, Value::Undefined, Args::Values(args), Opening::Call))
+        // One that does not compile throws where it is called as any other callee
+        let ready = !loaded.class_constructor && self.ready(a, loaded).is_ok();
+        ready.then(|| self.state_for(a, loaded, closure, callee, Value::Undefined, Args::Values(args), Opening::Call))
     }
 
     fn next_running<'scope>(&self, a: &mut Scope<'scope, '_>, job: &mut Job<'p>, budget: &mut Option<usize>) -> Result<Next<'scope>, Error> {
@@ -3065,7 +3169,7 @@ impl<'p> Executor<'p> {
             match &mut job.work {
                 Work::Script { .. } => {
                     let Work::Script { module, file, text } = core::mem::replace(&mut job.work, Work::Drain) else { unreachable!("a script") };
-                    let main = self.load_script(a, module, &file, text);
+                    let main = self.load_script(a, *module, &file, text);
                     return Ok(Next::Run(Execution { state: self.script_state(a, main)?, after: After::Value }));
                 }
                 Work::Module { .. } => {

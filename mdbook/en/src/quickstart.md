@@ -32,13 +32,12 @@ Real hosts rarely handle isolates directly; they declare a runtime with `j8::run
 |---|---|
 | `runtime` (default) | `executor` + `builtins` + `platform` |
 | `bytecode` | `j8::bytecode`: bytecode definitions, encoding / decoding |
-| `compiler` | `j8::compiler`: JS ⇒ bytecode (includes `bytecode`) |
-| `executor` | `j8::executor`: the bytecode executor (includes `compiler`) |
+| `executor` | `j8::executor`: JS ⇒ bytecode and its executor (includes `bytecode`) |
 | `builtins` / `platform` | built-in objects / the standard-library platform |
 | `jit` | `j8::jit`: the JIT (x86-64 Unix and Windows, includes `executor`) |
 | `json` | `j8::Json<T>`: Rust values crossing as JSON-shaped data through serde |
-| `napi` | `j8::napi`: Node-API |
-| `taskqueue` / `lockfree` | the task queue / lock-free building blocks |
+| `napi` | `j8::binding`: Node-API |
+| `lockfree` | lock-free building blocks |
 | `full` | all of the above |
 
 ## Running JS with dune
@@ -63,7 +62,7 @@ cargo build --release
 git submodule update --init                       # fetch test262
 cargo test --release --test test262               # the regression baseline
 cd dune && cargo run --release -- examples/node.js
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 ```
 
 `dune/` and `samples/*` are packages of their own, outside the workspace, and depend on the published `j8` by version,

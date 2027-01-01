@@ -1,14 +1,17 @@
-//! WebAssembly functions: a hot one's graphs (`j8graph`) are compiled and placed like a JavaScript function's, and the
-//! executor calls the code.
+//! WebAssembly functions: a hot one is compiled by jellygas (`wasm_source`) and placed, and the executor calls the code.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 use core::any::Any;
 
-use j8executor::{Compiled, WasmJitFunction, WasmMachine};
+use j8executor::{Compiled, WasmCtx, WasmJitFunction, WasmMachine};
+use jellygas::{Backend, Graph, Host};
 
-use crate::background::{Answer, guarded};
+use crate::background::{Answer, HOST, guarded};
 use crate::js::{Jit, Work};
+use crate::wasm_source::{Wasm, WasmSource};
 
 /// A function that is being compiled in the background.
 pub struct Pending {
@@ -19,7 +22,28 @@ pub struct Pending {
 }
 
 /// The machine code of a function's graphs.
-type Machine = Result<Vec<Vec<u8>>, alloc::string::String>;
+type Machine = Result<Vec<jellygas::Compiled>, String>;
+
+/// The graphs of a function: entered by a call and, when it has loops, at the head of the loop `WasmCtx::osr` names.
+fn graphs(f: &WasmJitFunction<'_>) -> Result<Vec<Graph<Wasm>>, String> {
+    if !HOST {
+        return Err(format!("no code is generated for {}", std::env::consts::ARCH));
+    }
+    let cells = WasmSource::cells(f);
+    let heads = WasmSource::new(f, &cells, true).heads();
+    let mut graphs = vec![Graph::build(&WasmSource::new(f, &cells, false), 0)?];
+    if !heads.is_empty() {
+        graphs.push(Graph::build_from(&WasmSource::new(f, &cells, true), &heads)?);
+    }
+    graphs.iter_mut().for_each(Graph::optimize);
+    Ok(graphs)
+}
+
+/// They never go back to the interpreter and ask it themselves whether to go on, so the host is asked for nothing.
+fn compile(backend: &Backend, graphs: &[Graph<Wasm>], function: u64) -> Machine {
+    let host = Host { resume: 0, poll: 0, first: 0, values: <jellygas::Context>::AT };
+    (0..).zip(graphs).map(|(i, g): (u32, _)| backend.compile(g, &format!("wasm {function:x} {i}"), 2 + WasmCtx::PARAMS, &host)).collect()
+}
 
 impl Jit {
     pub(crate) fn wasm_code(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
@@ -32,8 +56,13 @@ impl Jit {
                 }
             },
             None => {
-                let Some(graphs) = guarded(|| j8graph::wasm_graphs(f, self.logs())).flatten() else { return Compiled::Never };
-                match self.work(move |backend| backend.wasm(&graphs)) {
+                let graphs = match guarded(|| graphs(f)) {
+                    Some(Ok(graphs)) => graphs,
+                    Some(Err(e)) => return self.interpreted(&e),
+                    None => return Compiled::Never,
+                };
+                let this = f.this;
+                match self.work(move |c| compile(c.backend(), &graphs, this)) {
                     Work::Done(made) => made,
                     Work::Later(answer) => {
                         self.keep_wasm(f.this, Pending { owner: Arc::clone(&f.owner), answer });
@@ -42,21 +71,21 @@ impl Jit {
                 }
             }
         };
-        self.place_wasm(made).map_or(Compiled::Never, Compiled::Ready)
+        let placed = made.map(|codes| codes?.into_iter().map(|code| self.place(code)).collect::<Result<Vec<_>, _>>());
+        match placed {
+            Some(Ok(entries)) => {
+                let call = entries[0];
+                Compiled::Ready(WasmMachine { call, osr: entries.get(1).copied().unwrap_or(call) })
+            }
+            Some(Err(e)) => self.interpreted(&e),
+            None => Compiled::Never,
+        }
     }
 
-    fn place_wasm(&self, made: Option<Machine>) -> Option<WasmMachine> {
-        let codes = match made? {
-            Ok(codes) => codes,
-            Err(e) => {
-                if self.logs() {
-                    std::eprintln!("j8jit: wasm function did not compile: {e}");
-                }
-                return None;
-            }
-        };
-        let entries: Vec<u64> = codes.iter().map(|code| self.place(code)).collect::<Option<_>>()?;
-        let call = *entries.first()?;
-        Some(WasmMachine { call, osr: entries.get(1).copied().unwrap_or(call) })
+    fn interpreted(&self, why: &str) -> Compiled<WasmMachine> {
+        if self.logs() {
+            std::eprintln!("j8jit: a wasm function stays interpreted: {why}");
+        }
+        Compiled::Never
     }
 }

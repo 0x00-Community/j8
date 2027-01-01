@@ -5,35 +5,30 @@
 ```text
                        j8 (facade: re-exports by feature, binding macros and runtime!)
                                         │
-   ┌──────────────┬───────────────┬─────┴──────┬─────────────┬────────────┐
- j8jit        j8executor      j8builtins   j8platform    j8binding     j8napi
-   │   ╲          │   ╲            │            │             │            │
-   │    ╲     j8compiler ╲         │            │             │            │
-   │     ╲        │       ╲        │            │             │            │
-   │      └── j8bytecode ──┴───────┼────────────┼─────────────┼────────────┘
-   │                               │            │             │
-   └───────────────────────── j8framework ──────┴─────────────┘
+   ┌──────────────┬───────────────┬─────┴──────┬─────────────┐
+ j8jit ──────▶ j8executor      j8builtins   j8platform    j8binding
+   │              │                │            │             │
+   └─ j8bytecode ─┤                │            │             │
+                  │                │            │             │
+                  └────────── j8framework ──────┴─────────────┘
                                    │
-                    paragc · j8taskqueue · j8lockfree · j8macros
+                    paragc · j8lockfree · j8macros
 ```
 
 | crate | Role |
 |---|---|
-| `j8framework` | the core: the traits each layer implements (`Platform`, `Invoke`, `Intrinsics`) and the shared structs (`Isolate`, `Scope`, `Scope`, `Context`, `Value`, the object model, host objects). JS operation semantics hang off `Scope`. Depends on no other layer |
+| `j8framework` | the core: the traits each layer implements (`Platform`, `Invoke`, `Intrinsics`) and the shared structs (`Isolate`, `Scope`, `Scope`, `Context`, `Value`, the object model, host objects, the task queue). JS operation semantics hang off `Scope`. Depends on no other layer |
 | `j8bytecode` | the instruction set shared by JS and WebAssembly; the dependency root, depends on no other j8 crate |
-| `j8compiler` | JS / WebAssembly ⇒ bytecode (oxc parses JS; destination-driven code generation) |
-| `j8executor` | the bytecode executor `Executor<'p>` (`eval`, resumable `start` / `resume`), with inline caches, sliced execution, the JIT hook and the event loops that drive it |
+| `j8executor` | JS / WebAssembly ⇒ bytecode (oxc parses JS; destination-driven code generation), and the executor of it `Executor<'p>` (`eval`, resumable `start` / `resume`), with inline caches, sliced execution, the JIT hook and the event loops that drive it |
 | `j8jit` | the speculative JIT (x86-64 Unix and Windows): implements the executor's `Tier` |
 | `j8builtins` | the standard built-in objects: implements `Intrinsics` |
 | `j8platform` | the standard-library `Platform`: thread pool, clocks, module loading |
-| `j8binding` | the runtime side of Rust ⇄ JS bindings (`FromJs` / `IntoJs`, host objects) |
-| `j8napi` | Node-API: the C interface native addons link against |
-| `j8taskqueue` | a lock-free dataflow task queue (`no_std`); every event loop is one |
+| `j8binding` | the runtime side of Rust ⇄ JS bindings (`FromJs` / `IntoJs`, host objects), and Node-API, the C interface native addons link against |
 | `j8lockfree` | hand-written lock-free building blocks (`no_std`) |
 | `j8macros` | procedural macros: bytecode tables, heap types, binding macros |
 
-The rule for dependencies: **each layer depends only on `j8framework`** (the executor also on the compiler and the
-bytecode, the JIT on the executor), and `j8framework` depends on no layer, only on paragc and two building blocks. So
+The rule for dependencies: **each layer depends only on `j8framework`** (the executor also on the
+bytecode, the JIT on the executor), and `j8framework` depends on no layer, only on paragc and the lock-free building blocks. So
 the built-ins don't know the executor and the platform doesn't know the built-ins: they are all written against the
 traits in `j8framework`.
 
@@ -55,11 +50,12 @@ Take `dune -p 'let s = 0; for (let i = 0; i < 1e6; i++) s += i; s'`:
 1. **The host sets up.** The runtime dune declares with `j8::runtime!` creates an `Isolate` (one GC heap), an
    `Executor` and a `Context` (the global object installed by `Builtins`) on an event loop thread, and runs the JS
    preludes ([Building a host](embedding.md)).
-2. **Compile.** The executor hands the source to `j8compiler`: oxc parses and checks it (early errors are
+2. **Compile.** The executor hands the source to its compiler (`src/compiler`): oxc parses and checks it (early errors are
    `SyntaxError`s here), scope analysis decides whether each variable lives in a register, a context slot or on the
    global object, and the code generator emits three-address instructions. The result is a
    `j8bytecode::Unit` (a list of `Function`s, each with its `Code`). When many runtimes run the same
-   preludes, a `CodeCache` compiles each source once ([Executor](executor.md)).
+   preludes, a `CodeCache` compiles each source once ([Executor](executor.md)). Most functions are only compiled when
+   they are first called ([Compiler](compiler.md)).
 3. **Interpret.** The executor runs the instructions one 64-bit word at a time, reading registers from the frame's
    window. Property accesses hit inline caches keyed by shape. Every thousand or
    so instructions it checks the event queue, every ten thousand it yields (slicing), giving the heap a chance to

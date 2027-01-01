@@ -489,10 +489,6 @@ impl<'scope> Context<'scope> {
         });
     }
 
-    pub fn indexed_cache_addr(&self) -> u64 {
-        u64::try_from(core::ptr::from_ref(&self.indexed_cache).addr()).expect("a context field address fits in a machine word")
-    }
-
     pub fn indexed_fast(&self) -> bool {
         let stamp = crate::indexed_stamp();
         let cached = self.indexed_cache.load(Ordering::Relaxed);

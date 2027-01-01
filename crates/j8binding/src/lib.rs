@@ -5,6 +5,8 @@ mod class;
 mod convert;
 mod handles;
 mod module;
+#[cfg(feature = "napi")]
+mod napi;
 
 pub use buffer::{ArrayBuffer, BufferRef, Shared, Transfer};
 pub use class::{Class, ClassHandle, Member, Object};
@@ -13,6 +15,11 @@ pub use convert::{FromJs, IntoJs, Rest, This};
 pub use handles::Json;
 pub use handles::{Bytes, Function, Promise};
 pub use module::{Install, Module};
+#[cfg(feature = "napi")]
+pub use napi::{
+    AUTO_LENGTH, Attributes, Callback, CallbackInfo, CleanupHook, Env, ExtendedErrorInfo, Finalize, Finalizer, Handle, KeyConversion, KeyFilter, KeyMode, NAPI_VERSION, NodeVersion, Opaque, Pending,
+    PropertyDescriptor, RegisterFn, Status, TypeTag, TypedArrayType, ValueType,
+};
 
 #[doc(hidden)]
 pub use class::Glue;

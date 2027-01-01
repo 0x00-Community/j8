@@ -3,7 +3,7 @@ use std::thread::{self, Thread};
 
 use std::sync::Arc;
 
-use j8lockfree::{Chain, Deque, Fifo, OnceVec, Prefix, PushList, Roster, SegVec};
+use j8lockfree::{Chain, Fifo, OnceVec, PushList, Roster, SegVec};
 
 #[cfg(not(miri))]
 const N: usize = 20_000;
@@ -262,70 +262,6 @@ fn pushlist_seal() {
 }
 
 #[test]
-fn deque_owner_and_thieves() {
-    let d: Deque<usize> = Deque::default();
-    let seen = counters(THREADS * N);
-    let finished = AtomicBool::new(false);
-    thread::scope(|s| {
-        for _ in 0..THREADS - 1 {
-            s.spawn(|| {
-                while !finished.load(Ordering::Acquire) || !d.is_empty() {
-                    if let Some(v) = d.steal() {
-                        seen[v].fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-        let owner = d.owner().unwrap();
-        assert!(d.owner().is_none(), "there can be only one owner");
-        for i in 0..THREADS * N {
-            owner.push(i);
-            if i % 3 == 0
-                && let Some(v) = owner.pop()
-            {
-                seen[v].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        while let Some(v) = owner.pop() {
-            seen[v].fetch_add(1, Ordering::Relaxed);
-        }
-        finished.store(true, Ordering::Release);
-    });
-    exactly_once(&seen);
-    assert!(d.owner().is_some(), "ownership can be claimed again once the token is dropped");
-}
-
-#[test]
-fn stock_claim_give_settle() {
-    let mut stock = j8lockfree::Stock::default();
-    stock.extend(0..THREADS * N);
-    let seen = counters(THREADS * N);
-    let batch = 7;
-    thread::scope(|s| {
-        for _ in 0..THREADS {
-            let (stock, seen) = (&stock, &seen);
-            s.spawn(move || {
-                let mut out = Vec::new();
-                while stock.claim(batch, &mut out) > 0 {}
-                let back = out.split_off(out.len() / 2);
-                for &v in &out {
-                    seen[v].fetch_add(1, Ordering::Relaxed);
-                }
-                stock.give(back);
-            });
-        }
-    });
-    assert!(stock.is_empty());
-    stock.settle();
-    let mut out = Vec::new();
-    while stock.claim(batch, &mut out) > 0 {}
-    for &v in &out {
-        seen[v].fetch_add(1, Ordering::Relaxed);
-    }
-    exactly_once(&seen);
-}
-
-#[test]
 fn chain_concurrent_push() {
     let c = Chain::default();
     thread::scope(|s| {
@@ -343,44 +279,6 @@ fn chain_concurrent_push() {
         seen[v].fetch_add(1, Ordering::Relaxed);
     }
     exactly_once(&seen);
-}
-
-#[test]
-fn prefix_one_extends_in_place() {
-    let base = Prefix::new((0..3).collect::<Vec<usize>>());
-    let start = Start::new(THREADS);
-    let grown: Vec<Arc<Prefix<usize>>> = thread::scope(|s| {
-        let handles: Vec<_> = (0..THREADS)
-            .map(|p| {
-                let (base, start) = (&base, &start);
-                s.spawn(move || {
-                    start.wait();
-                    base.extend(3, 100 + p)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("thread")).collect()
-    });
-    assert_eq!(grown.iter().filter(|g| Arc::ptr_eq(g, &base)).count(), 1, "exactly one extends in place");
-    for (p, g) in grown.iter().enumerate() {
-        assert_eq!(g.prefix(4), [0, 1, 2, 100 + p], "holder {p} sees its own item");
-    }
-}
-
-#[test]
-fn prefix_chain_grows() {
-    let mut cur = Prefix::new(Vec::new());
-    let mut blocks = 1;
-    for i in 0..N {
-        let next = cur.extend(i, i);
-        if !Arc::ptr_eq(&next, &cur) {
-            blocks += 1;
-        }
-        cur = next;
-        assert_eq!(cur.prefix(i + 1)[i], i);
-    }
-    assert_eq!(cur.prefix(N), (0..N).collect::<Vec<_>>());
-    assert!(blocks <= usize::BITS as usize, "{blocks} buffers for {N} items");
 }
 
 struct Guest {

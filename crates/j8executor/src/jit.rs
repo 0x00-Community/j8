@@ -86,33 +86,34 @@ impl<'e> Function<'e> {
     }
 
     pub fn code(self) -> &'e Code {
-        &self.0.func.code
+        &self.0.body().code
     }
 
+    /// 0 for one that was never called, whose code is not made yet.
     pub fn len(self) -> usize {
-        self.0.func.code.insns.len()
+        self.0.body.get().map_or(0, |b| b.code.insns.len())
     }
 
     pub fn is_empty(self) -> bool {
-        self.0.func.code.insns.is_empty()
+        self.len() == 0
     }
 
     pub fn insn(self, pc: usize) -> Insn {
-        self.0.func.code.insns[pc]
+        self.0.body().code.insns[pc]
     }
 
     /// The number of declared parameters, `r2…`.
     pub fn params(self) -> usize {
-        usize::from(self.0.func.code.params)
+        usize::from(self.0.body.get().map_or_else(|| self.0.later.as_ref().map_or(0, |d| d.params), |b| b.code.params))
     }
 
     /// The number of registers of a frame, at least `r0`, `r1` and the parameters.
     pub fn registers(self) -> usize {
-        usize::from(self.0.func.code.registers).max(2 + self.params())
+        usize::from(self.0.body().code.registers).max(2 + self.params())
     }
 
     pub fn constant(self, k: usize) -> Option<&'e Constant> {
-        self.0.func.code.constants.get(k)
+        self.0.body().code.constants.get(k)
     }
 
     /// The name constant `k`, empty when it is not a string.
@@ -122,7 +123,7 @@ impl<'e> Function<'e> {
 
     fn feedback_of(self, pc: usize, ops: &[Op]) -> Option<usize> {
         let p = self.0.prepared.get()?;
-        let op = self.0.func.code.insns.get(pc)?.op()?;
+        let op = self.0.body().code.insns.get(pc)?.op()?;
         let i = *p.feedback.get(pc)?;
         (ops.contains(&op) && i != NO_IC).then_some(i as usize)
     }
@@ -202,7 +203,7 @@ impl<'e> Function<'e> {
     /// when it has none or never ran.
     pub fn types(self, pc: usize) -> u8 {
         let Some(p) = self.0.prepared.get() else { return 0 };
-        let Some(op) = self.0.func.code.insns.get(pc).and_then(|w| w.op()) else { return 0 };
+        let Some(op) = self.0.body().code.insns.get(pc).and_then(|w| w.op()) else { return 0 };
         if op.spec().feedback() != j8bytecode::FeedbackKind::TypeHistory {
             return 0;
         }
@@ -217,7 +218,7 @@ impl<'e> Function<'e> {
     /// The number of times the loop instruction at `pc` took its back edge.
     pub fn loop_count(self, pc: usize) -> u32 {
         let Some(p) = self.0.prepared.get() else { return 0 };
-        match self.0.func.code.insns.get(pc).and_then(|w| w.op()) {
+        match self.0.body().code.insns.get(pc).and_then(|w| w.op()) {
             Some(Op::JumpLoop | Op::LoopInc) => p.loop_counter(pc).get(),
             _ => 0,
         }
@@ -234,7 +235,7 @@ impl<'e> Function<'e> {
     }
 
     pub fn function_scope(self) -> Option<j8framework::ShapeId> {
-        self.0.scope
+        self.0.body.get()?.scope
     }
 
     /// The feedback of `prototype` loads from the function: what `new` reads.
@@ -257,15 +258,15 @@ impl<'e> Function<'e> {
     /// one).
     pub fn registers_only(self) -> bool {
         let l = self.0;
-        !(l.generator || l.asynchronous || l.extension || l.prepared().keeps_args) && l.func.code.handlers.is_empty()
+        !(l.generator || l.asynchronous || l.body().extension || l.prepared().keeps_args) && l.body().code.handlers.is_empty()
     }
 
     pub fn has_handlers(self) -> bool {
-        !self.0.func.code.handlers.is_empty()
+        !self.0.body().code.handlers.is_empty()
     }
 
     pub fn extension(self) -> bool {
-        self.0.extension
+        self.0.body().extension
     }
 
     pub fn constructs(self) -> bool {
@@ -381,7 +382,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     /// them again, so they are cleared: a collection before that instruction would keep what they refer to.
     pub fn returned(&mut self, pc: usize, v: Value<'scope>) {
         let f = *self.st.f();
-        let w = unsafe { f.loaded.get() }.func.code.insns[pc];
+        let w = unsafe { f.loaded.get() }.body().code.insns[pc];
         self.st.regs[f.base..f.top].fill(Value::Undefined);
         self.st.regs[f.base + usize::from(w.a())] = v;
         let top = self.st.f_mut();
@@ -410,6 +411,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         self.a.gc_safe.set(false);
         let level = exe.deeper(self.a)?;
         self.a.check_stack()?;
+        exe.ready(self.a, code)?;
         let mut st = exe.state_for(self.a, code, closure, callee, this, Args::Values(args), Opening::Call);
         self.run_lent(&mut st, level)
     }
@@ -511,7 +513,7 @@ impl Executor<'_> {
     /// Puts `frames` on top of `st`, whose running frame made the call.
     fn put_on<'scope>(st: &mut State<'scope>, regs: &[Value<'scope>], sides: &[Value<'scope>], frames: &[Frame]) {
         let f = *st.f();
-        let code = &unsafe { f.loaded.get() }.func.code;
+        let code = &unsafe { f.loaded.get() }.body().code;
         assert!(code.handlers.is_empty(), "machine code that catches would take the hand-over for an exception");
         let call = code.insns[f.pc];
         let (base, ret) = match call.op() {
@@ -538,7 +540,7 @@ impl Executor<'_> {
     /// before the caller's `pc`, and the callee's window starts at its `base`.
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
         let caller = *st.f();
-        let call = unsafe { caller.loaded.get() }.func.code.insns[caller.pc - 1];
+        let call = unsafe { caller.loaded.get() }.body().code.insns[caller.pc - 1];
         let (base, ret) = match call.op() {
             Some(Op::Call | Op::Construct) => (usize::from(call.b()), usize::from(call.d())),
             _ => (usize::from(call.b()), usize::from(call.b())),
@@ -551,7 +553,7 @@ impl Executor<'_> {
     fn push_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, base: usize, ret: usize, d: DeoptFrame<'scope>) {
         let l = self.function(d.func);
         a.profiler.enter(d.func);
-        let top = base + usize::from(l.func.code.registers).max(2 + usize::from(l.func.code.params));
+        let top = base + usize::from(l.body().code.registers).max(2 + usize::from(l.body().code.params));
         if st.regs.len() < top {
             st.regs.resize(top, Value::Undefined);
         }
@@ -657,7 +659,7 @@ impl Executor<'_> {
     }
 
     fn global_at(l: &Loaded, pc: usize) -> &str {
-        let w = l.func.code.insns[pc];
+        let w = l.body().code.insns[pc];
         Self::name_at(l, if w.op() == Some(Op::CallGlobal) { usize::from(w.d()) } else { w.imm32() as usize })
     }
 
@@ -669,13 +671,13 @@ impl Executor<'_> {
 
     /// Whether `f` is the top level of a script that binds names: what it does with them goes by slots, not by `StoreGlobal`.
     pub fn jit_binds_script(&self, f: FuncId) -> bool {
-        self.function(f).scope.is_some_and(|s| self.context_shape(s).kind == ContextKind::Script)
+        self.function(f).body().scope.is_some_and(|s| self.context_shape(s).kind == ContextKind::Script)
     }
 
     /// Stores `v` in the global that the store at `pc` of `f` names.
     pub fn jit_global_store<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, v: Value<'scope>) -> Result<(), Error> {
         let l = self.function(f);
-        let w = l.func.code.insns[pc];
+        let w = l.body().code.insns[pc];
         let name = Self::name_at(l, w.imm32() as usize);
         self.global_store(a, l.prepared().global_ic(pc), name, v, w.op() == Some(Op::StoreGlobal))
     }
@@ -701,6 +703,9 @@ impl Executor<'_> {
         if l.tier.get() == 0 && n < t.threshold() {
             return Ok(false);
         }
+        // Machine code that stops for the host's turn leaves its frames here, and goes on from the innermost with the native stack empty: only this
+        // sees how many there are
+        Self::within(a, st.level())?;
         let raw = self.raw_frame(a.stop);
         let r = t.enter(&mut Entry { exe: self, a, st, budget, handed: None });
         drop(raw);

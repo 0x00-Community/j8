@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use core::any::TypeId;
 use core::ptr::NonNull;
 
+use crate::compiler::{CompileWasm, WasmError};
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
-use j8compiler::{CompileWasm, WasmError};
 use j8framework::{
     Backing, BufferData, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, Trace, Tracer, Value,
     ValueCell, ValueKind, WordSlot,

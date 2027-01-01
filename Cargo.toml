@@ -23,11 +23,8 @@ j8executor = { workspace = true, optional = true }
 j8jit = { workspace = true, optional = true }
 j8builtins = { workspace = true, optional = true }
 j8platform = { workspace = true, optional = true }
-j8taskqueue = { workspace = true, optional = true }
 # Always used (the runtime's async queue); the `lockfree` feature only re-exports it
 j8lockfree.workspace = true
-j8compiler = { workspace = true, optional = true }
-j8napi = { workspace = true, optional = true }
 
 # The root package re-exports by feature; every sub-crate is also published on crates.io and can be depended on directly
 [features]
@@ -36,18 +33,14 @@ default = ["runtime"]
 runtime = ["executor", "builtins", "platform"]
 # j8::bytecode: the instruction set shared by JS and WebAssembly (Discussion #153), text assembler / printer
 bytecode = ["dep:j8bytecode"]
-# j8::compiler: JS ⇒ bytecode (oxc parses)
-compiler = ["dep:j8compiler", "bytecode"]
-# j8::executor: the bytecode executor, implements Engine
-executor = ["dep:j8executor", "compiler"]
+# j8::executor: JS and WebAssembly ⇒ bytecode (oxc parses), and the executor of it
+executor = ["dep:j8executor", "bytecode"]
 # j8::builtins: built-in objects (the Intrinsics implementation)
 builtins = ["dep:j8builtins"]
 # Intl (ECMA-402) on top of ICU4X compiled data: Collator, NumberFormat, DateTimeFormat and the toLocale* methods
 intl = ["builtins", "j8builtins/intl"]
 # j8::platform: the standard-library Platform
 platform = ["dep:j8platform"]
-# j8::taskqueue: lock-free dataflow task queue
-taskqueue = ["dep:j8taskqueue"]
 # j8::lockfree: lock-free building blocks
 lockfree = []
 # j8::jit: the speculative JIT, bytecode ⇒ machine code of the architecture this is built for, unless some are named below
@@ -60,9 +53,9 @@ arch-arm = ["j8jit?/arch-arm"]
 arch-riscv = ["j8jit?/arch-riscv"]
 # j8::Json<T>: Rust values crossing as JSON-shaped data through serde
 json = ["j8binding/json"]
-# j8::napi: Node-API (the C interface native addons link against)
-napi = ["dep:j8napi"]
-full = ["runtime", "taskqueue", "lockfree", "jit", "json", "napi", "intl"]
+# In j8::binding: Node-API (the C interface native addons link against)
+napi = ["j8binding/napi"]
+full = ["runtime", "lockfree", "jit", "json", "napi", "intl"]
 # Cross-process JS objects (Linux only): a paragc cross-heap as the old generation, objects shared by signature
 crossheap = ["j8framework/crossheap"]
 
@@ -72,7 +65,6 @@ j8executor.workspace = true
 j8builtins = { workspace = true, features = ["intl"] }
 j8platform.workspace = true
 j8bytecode.workspace = true
-j8compiler.workspace = true
 j8jit.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
@@ -242,6 +234,11 @@ path = "tests/jit_top_level.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "lazy_functions"
+path = "tests/lazy_functions.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_lazy"
 path = "tests/jit_lazy.rs"
 required-features = ["jit"]
@@ -347,7 +344,6 @@ workspace = true
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# The JIT reads the old bytecode: out of the build until it is ported to the new instruction set (branch 0.7)
 
 
 [workspace.package]
@@ -362,25 +358,16 @@ j8platform = { version = "=0.7.3", path = "crates/j8platform" }
 j8builtins = { version = "=0.7.3", path = "crates/j8builtins" }
 j8bytecode = { version = "=0.7.3", path = "crates/j8bytecode" }
 j8executor = { version = "=0.7.3", path = "crates/j8executor" }
-j8compiler = { version = "=0.7.3", path = "crates/j8compiler" }
 j8jit = { version = "=0.7.3", path = "crates/j8jit" }
-j8ir = { version = "=0.7.3", path = "crates/j8ir" }
-j8graph = { version = "=0.7.3", path = "crates/j8graph" }
-j8codegen = { version = "=0.7.3", path = "crates/j8codegen" }
-mliruno = { version = "=0.3.26", default-features = false }
-libc = "0.2"
-region = "3"
-clear-cache = "0.1"
+jellygas = "0.2.0"
 dunce = "1"
 j8macros = { version = "=0.7.3", path = "crates/j8macros" }
 j8binding = { version = "=0.7.3", path = "crates/j8binding" }
-j8napi = { version = "=0.7.3", path = "crates/j8napi" }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
 paragc = "0.8.5"
 functable = { version = "=0.3.2", default-features = false }
 j8lockfree = { version = "=0.7.3", path = "crates/j8lockfree" }
-j8taskqueue = { version = "=0.7.3", path = "crates/j8taskqueue" }
 hashbrown = { version = "0.17", default-features = false }
 rustc-hash = { version = "2", default-features = false }
 ryu-js = { version = "1", default-features = false }

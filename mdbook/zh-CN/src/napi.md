@@ -1,6 +1,6 @@
 # Node-API
 
-`crates/j8napi` 是 [Node-API](https://nodejs.org/api/n-api.html) 在 j8 上的实现：原生插件（包括
+`j8binding` 的 `napi` feature 是 [Node-API](https://nodejs.org/api/n-api.html) 在 j8 上的实现：原生插件（包括
 [napi-rs](https://napi.rs) 写的模块）链接的那套 C 接口。`napi_*` 函数按原名导出；嵌入方把它们链接进来（静态链接，或者从
 可执行文件导出给运行时加载的插件）。
 
@@ -8,7 +8,7 @@
 
 ```rust,ignore
 // 在某次 `Isolate::enter` 里，拿着插件所属 context 的 agent
-let exports = j8napi::Env::open(&mut scope, napi_register_module_v1)?;
+let exports = j8binding::Env::open(&mut scope, napi_register_module_v1)?;
 scope.set_named(scope.context.global.into(), "addon", exports)?;
 ```
 

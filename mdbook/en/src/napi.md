@@ -1,6 +1,6 @@
 # Node-API
 
-`crates/j8napi` implements [Node-API](https://nodejs.org/api/n-api.html) on j8: the C interface native addons (including
+The feature `napi` of `j8binding` implements [Node-API](https://nodejs.org/api/n-api.html) on j8: the C interface native addons (including
 modules written with [napi-rs](https://napi.rs)) link against. The `napi_*` functions are exported under their own names;
 embedders link them in (statically, or exported from the executable for addons loaded at run time).
 
@@ -8,7 +8,7 @@ embedders link them in (statically, or exported from the executable for addons l
 
 ```rust,ignore
 // inside an `Isolate::enter`, with the agent of the context the addon belongs to
-let exports = j8napi::Env::open(&mut scope, napi_register_module_v1)?;
+let exports = j8binding::Env::open(&mut scope, napi_register_module_v1)?;
 scope.set_named(scope.context.global.into(), "addon", exports)?;
 ```
 

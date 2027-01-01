@@ -242,7 +242,7 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
             1
         }
         Op::LoadConst => {
-            let Some(Constant::Number(x)) = loaded.func.code.constants.get(w.imm32() as usize) else { return None };
+            let Some(Constant::Number(x)) = loaded.body().code.constants.get(w.imm32() as usize) else { return None };
             set(w.d(), Value::Number(*x));
             1
         }

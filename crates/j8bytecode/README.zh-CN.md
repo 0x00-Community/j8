@@ -3,7 +3,7 @@
 [English](README.md) · **简体中文**
 
 [j8](https://github.com/0x00-Community/j8) 的指令集（Discussion #153），JavaScript 与 WebAssembly 共用。只定义代码，
-JavaScript / WebAssembly ⇒ 代码归 `j8compiler`。它是 j8 的依赖根：不依赖任何其他 j8 crate（只用 `j8macros` 过程宏）。
+JavaScript / WebAssembly ⇒ 代码归 `j8executor`。它是 j8 的依赖根：不依赖任何其他 j8 crate（只用 `j8macros` 过程宏）。
 
 - 一条指令是一个 64 位字 `[b:16][a:16][d:16][op:12][fmt:2][0:2]`（`Insn`）；格式有 R（`d, a, b`）、I（`d, a,
   imm16`）、B（`a, b, off16`）、U（`d, imm32`）

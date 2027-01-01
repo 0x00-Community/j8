@@ -79,7 +79,7 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.a
 
 ```sh
 cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # benchmarks against V8
 ```
 
@@ -90,14 +90,12 @@ cd samples/benchv8 && cargo run --release                   # benchmarks against
 | `j8` | Root package: re-exports the crates below by feature, plus the binding macros |
 | `j8framework` | Core types and traits: `Isolate`, `Scope`, `Context`, `Value`, `Platform`, `Intrinsics`, JS operation semantics |
 | `j8bytecode` | The instruction set shared by JS and WebAssembly, text assembler / printer |
-| `j8compiler` | JS ⇒ bytecode |
-| `j8executor` | Bytecode executor, event loops |
+| `j8executor` | JS / WebAssembly ⇒ bytecode, the bytecode executor, event loops |
 | `j8jit` | The JIT tier |
 | `j8builtins` | Built-in objects |
 | `j8platform` | `DefaultPlatform`: thread pool, clock |
-| `j8binding` / `j8macros` | Rust ⇄ JS bindings |
-| `j8napi` | Node-API |
-| `j8taskqueue` / `j8lockfree` | Lock-free task queue and data structures |
+| `j8binding` / `j8macros` | Rust ⇄ JS bindings, Node-API |
+| `j8lockfree` | Lock-free data structures |
 
 `samples/*` are separate packages that depend on the published `j8`. dune, the Node-compatible runtime built on j8, lives in its own repository: [0x00-Community/dune](https://github.com/0x00-Community/dune).
 

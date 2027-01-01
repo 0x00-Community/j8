@@ -2,8 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-The bytecode executor of [j8](https://github.com/0x00-Community/j8): it runs the three-address register
-bytecode of `j8bytecode` (`Executor<'p>`: `eval`, resumable `start` / `resume`) and drives the JS event loops
+The compiler and the bytecode executor of [j8](https://github.com/0x00-Community/j8): it turns JavaScript and
+WebAssembly into the three-address register bytecode of `j8bytecode`, runs it (`Executor<'p>`: `eval`, resumable `start` / `resume`) and drives the JS event loops
 (`EventLoop` / `EventLoopSet`).
 
 `WasmStore` runs WebAssembly: host functions / tables / memories / globals, `instantiate` (import linking, globals,
@@ -20,6 +20,27 @@ Instances, functions, tables, memories, globals and tags are heap objects too, r
 `Module`, `Instance`, `Memory` (its `buffer` aliases linear memory and is detached on growth), `Table`, `Global`, `Tag`,
 `Exception`, `JSTag`, `CompileError` / `LinkError` / `RuntimeError`, the `wasm:js-string` builtins and imported string
 constants. JS exceptions cross wasm as `JSTag` exceptions; wasm GC objects reach JS as opaque objects.
+
+## The compiler
+
+JavaScript is parsed with [oxc](https://oxc.rs). Every piece of JS goes through here before it runs — scripts, ES modules, and dynamic code
+(`eval`, `Function`); there is no AST interpreter.
+
+WebAssembly goes the same way: `CompileWasm::compile_wasm` validates a binary module with
+[wasmparser](https://crates.io/crates/wasmparser) (WebAssembly 3.0 features) and turns every function body into
+j8's WebAssembly register bytecode (`j8bytecode::WasmModule`). Each operand-stack slot is a fixed register above the
+locals, so block results already sit where they are expected; only branches move values. `local.get` pushes a
+reference to the local rather than a copy (materialized only before control flow, calls or a write to that local), and
+`local.set` right after an instruction retargets that instruction's destination to the local. Constant expressions
+(global / table initializers, segment offsets and elements) are compiled into small functions too. Types keep their
+recursive groups and declared supertypes; `try_table` becomes a handler table plus one landing stub per catch clause.
+
+```text
+source ─ oxc parser + semantic checks ─▶ AST ─ scope resolution ─ code generation ─ peephole fusion ─▶ Module
+```
+
+`Compile` and `CompileWasm` are for tools that want the bytecode itself; the executor calls them on its own.
+`DebugInfo::Record` also keeps statement positions and local variable names for a debugger (`Code::debug`).
 
 ## How it runs
 

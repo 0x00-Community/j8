@@ -3,7 +3,7 @@
 **English** · [简体中文](README.zh-CN.md)
 
 The instruction set of [j8](https://github.com/0x00-Community/j8) (Discussion #153), shared by JavaScript and
-WebAssembly. It only defines the code; JavaScript / WebAssembly ⇒ code is `j8compiler`. It is the dependency root of
+WebAssembly. It only defines the code; JavaScript / WebAssembly ⇒ code is `j8executor`. It is the dependency root of
 j8: it depends on no other j8 crate (only the `j8macros` procedural macros).
 
 - An instruction is one 64-bit word `[b:16][a:16][d:16][op:12][fmt:2][0:2]` (`Insn`); the formats are R (`d, a,

@@ -2,19 +2,19 @@
 
 ## Reading bytecode
 
-The `list` test of j8compiler prints the code of a script, function by function, in the text form of
+The `list` test of j8executor prints the code of a script, function by function, in the text form of
 [Bytecode](bytecode.md#the-text-form):
 
 ```sh
-J8_LIST=a.js cargo test -p j8compiler list -- --ignored --nocapture
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST=a.js cargo test -p j8executor list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 ```
 
 ## JIT switches
 
 | Variable | Effect |
 |---|---|
-| `J8_JIT_LOG=1` | prints every compilation (instructions, bytes, time) and every deopt (reason, place) |
+| `J8_JIT_LOG=1` | prints every compilation (bytes, time) and every deopt (reason, place) |
 | `J8_JIT_IR=1` | prints the compiled graph |
 | `J8_JIT_BIN=<dir>` | writes each piece of machine code to `f<function>-<entry>.bin`, for objdump |
 | `J8_NOJIT=1` | interpreter only, in the benchmark samples |

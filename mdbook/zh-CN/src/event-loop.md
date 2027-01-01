@@ -1,11 +1,11 @@
 # 事件循环与任务队列
 
-j8 不带异步运行时（没有 tokio）。事件循环是 j8 自己的：`j8executor::EventLoop` 建在 `j8taskqueue` 的队列上，
+j8 不带异步运行时（没有 tokio）。事件循环是 j8 自己的：`j8executor::EventLoop` 建在 `j8framework::Queue` 上，
 `EventLoopSet` 把成千上万个事件循环钉在少数几个 loop 线程上跑。
 
 ## 一个事件循环
 
-`EventLoop` 是一个 JS 事件循环：自己的 isolate、执行器、一个上下文，以及一个 j8taskqueue 队列。**队列就是事件循环**，
+`EventLoop` 是一个 JS 事件循环：自己的 isolate、执行器、一个上下文，以及一个任务队列。**队列就是事件循环**，
 里面有三种任务：
 
 1. **脚本**：每次跑一个检查间隔的步数（缺省约一千条指令，V8 在函数入口与回跳处的中断检查），然后让回队列；
@@ -40,16 +40,16 @@ j8::EventLoopSet::scope(&platform, NonZeroUsize::new(8).unwrap(), |set| {
 
 宿主怎么用它写异步绑定，见[异步与 Promise](async.md)。
 
-## j8taskqueue
+## 任务队列
 
-`crates/j8taskqueue`：无锁的数据流任务队列（`no_std` + `alloc`，除 j8lockfree 外不依赖别的）。
+`j8framework::Queue`（`crates/j8framework/src/tasks.rs`）：无锁的数据流任务队列。
 
 | 名字 | 作用 |
 |---|---|
 | `ITask` | 一个任务：`recursable`（执行时能不能塞新任务、能不能要求再跑）、`depend`（要等谁先做完）、`exec`（带字节码配额执行） |
 | `ITaskPoll` / `TaskQueue` | 队列：`add` 塞一个任务拿到 `TaskId`，`run` 启动 |
 | `Queue` | 不带线程的队列本体，宿主长期持有（每个事件循环一个）：`run` 在调用线程上跑，`run_on` 铺到线程池上 |
-| `Pool` | 线程池（几个线程、跑完一批闭包才返回），宿主实现；j8framework 的 `Pool` 就是它 |
+| `Pool` | 线程池（几个线程、跑完一批闭包才返回），宿主实现 |
 | `TaskId` | 任务句柄；`family` 找家族的根（并查集），`cancel` 取消整个家族 |
 | `Quota` | 字节码配额：执行器每跑一条字节码 `spend` 一次 |
 

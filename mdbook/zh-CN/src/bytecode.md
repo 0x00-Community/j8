@@ -97,7 +97,7 @@ for (let i = 0; i < 10; i++) s = add(s, i);
 s
 ```
 
-编译结果（用 `J8_LIST=<文件或源码> cargo test -p j8compiler list -- --ignored --nocapture` 打印）：
+编译结果（用 `J8_LIST=<文件或源码> cargo test -p j8executor list -- --ignored --nocapture` 打印）：
 
 ```text
 == 0  params=0 registers=10

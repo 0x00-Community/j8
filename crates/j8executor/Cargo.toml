@@ -1,6 +1,6 @@
 [package]
 name = "j8executor"
-description = "j8 bytecode executor"
+description = "j8's compiler (JavaScript with oxc, WebAssembly) and the executor of its bytecode"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,12 +11,20 @@ repository.workspace = true
 j8framework.workspace = true
 functable.workspace = true
 j8lockfree.workspace = true
-j8taskqueue.workspace = true
 j8bytecode.workspace = true
-j8compiler.workspace = true
 ryu-js.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
+rustc-hash.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+oxc_str.workspace = true
+oxc_semantic.workspace = true
+oxc_syntax.workspace = true
+wasmparser.workspace = true
 
 [dev-dependencies]
 j8platform.workspace = true

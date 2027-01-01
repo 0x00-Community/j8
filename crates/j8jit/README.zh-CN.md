@@ -3,10 +3,10 @@
 [English](README.md) · **简体中文**
 
 [j8](https://github.com/0x00-Community/j8) 的 JIT（x86-64 Unix 和 Windows、AArch64 Linux）。负责字节码 ⇒ 机器码与 JIT 调度本身：实现执行器的 `Tier`，
-热函数与热循环先建成推测式 SSA 图（`j8graph`、`j8ir`），再经 mliruno 编成机器码，装进可执行内存，代替解释执行。
+热函数与热循环先建成 [jellygas](https://github.com/Jabberwocky238/jellygas) 的推测式 SSA 图，由它优化、经 mliruno 编成机器码并安装，代替解释执行。
 
 ```text
-j8bytecode ─ j8graph ─▶ 图 ─ j8codegen：llvm.func、mliruno ─▶ 机器码（x86-64、AArch64）
+j8bytecode ─ js_source / wasm_source ─▶ 图 ─ jellygas：优化、展开、mliruno ─▶ 机器码（x86-64、AArch64）
 ```
 
 [mliruno](https://crates.io/crates/mliruno) 整个函数一起编，寄存器也由它分配。没有别的代码生成器：编不了的图留给解释器。

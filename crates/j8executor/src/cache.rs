@@ -3,8 +3,7 @@ use alloc::sync::Arc;
 use core::hash::BuildHasher;
 use std::hash::RandomState;
 
-use j8bytecode::Unit as Module;
-use j8compiler::{Compile, DebugInfo};
+use crate::compiler::{DebugInfo, Program};
 use j8framework::{Error, ModuleInfo, Source};
 use j8lockfree::Chain;
 
@@ -18,12 +17,12 @@ struct Key {
 
 struct Entry<T> {
     key: Key,
-    code: Module,
+    code: Program,
     info: T,
 }
 
 impl<T> Entry<T> {
-    fn module(&self) -> Module {
+    fn module(&self) -> Program {
         self.code.clone()
     }
 }
@@ -40,22 +39,22 @@ impl CodeCache {
         Arc::default()
     }
 
-    pub fn script(&self, src: &Source<'_>, debug: DebugInfo) -> Result<Module, Error> {
+    pub(crate) fn script(&self, src: &Source<'_>, debug: DebugInfo) -> Result<Program, Error> {
         let key = self.key(src, debug);
         if let Some(e) = self.scripts.iter().find(|e| e.key == key) {
             return Ok(e.module());
         }
-        let module = Module::compile(src, j8framework::CodeKind::Script, debug)?;
+        let module = Program::script(src, debug)?;
         self.scripts.push(Entry { key, code: module.clone(), info: () });
         Ok(module)
     }
 
-    pub fn module(&self, src: &Source<'_>, debug: DebugInfo) -> Result<(Module, Arc<ModuleInfo>), Error> {
+    pub(crate) fn module(&self, src: &Source<'_>, debug: DebugInfo) -> Result<(Program, Arc<ModuleInfo>), Error> {
         let key = self.key(src, debug);
         if let Some(e) = self.modules.iter().find(|e| e.key == key) {
             return Ok((e.module(), Arc::clone(&e.info)));
         }
-        let (module, info) = Module::compile_module(src, debug)?;
+        let (module, info) = Program::module(src, debug)?;
         let info = Arc::new(info);
         self.modules.push(Entry { key, code: module.clone(), info: Arc::clone(&info) });
         Ok((module, info))

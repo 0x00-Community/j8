@@ -6,7 +6,7 @@ j8 是**用 Rust 从头写的 JavaScript 引擎**。除了解析器用 [oxc](htt
 它照着 V8 的分层来：
 
 ```text
-JS 源码 ─ oxc 解析 ─ j8compiler ─▶ j8 字节码 ─ j8executor 解释 ───────────┐
+JS 源码 ─ oxc 解析 ─ j8executor 编译 ─▶ j8 字节码 ─ 解释 ─────────────────┐
                                                                          ├─▶ 结果
                        热函数 / 热循环 ─ j8jit 推测式编译 ─▶ 机器码 ─────┘
 ```
@@ -16,7 +16,7 @@ JS 源码 ─ oxc 解析 ─ j8compiler ─▶ j8 字节码 ─ j8executor 解�
 | | |
 |---|---|
 | 🦀 **全 Rust** | 解析用 oxc，其余都是自己的代码。 |
-| 🧱 **字节码先行** | 不设 AST 解释层：所有 JS（包括 `eval`、`Function`）都先编成字节码再跑。 |
+| 🧱 **字节码先行** | 不设 AST 解释层：所有 JS（包括 `eval`、`Function`）都先编成字节码再跑，多数函数到第一次调用时才编。 |
 | 🔣 **一套指令** | 定长 64 位三地址指令，JS 与 WebAssembly 共用，分 generic、guarded、raw 三档；解释器和 JIT 读的是同一批字。 |
 | 🧬 **推测式 JIT** | 依据内联缓存收集的反馈，把字节码建成推测性的 SSA 图：内联、逃逸分析、循环不变量外提、OSR、去优化。 |
 | ♻️ **paragc 堆** | Immix 式块 / 行堆，年轻回收 + 老对象引用计数，标记与清扫并行；`'scope` 品牌生命周期在编译期保证句柄不逃逸。 |
@@ -41,5 +41,5 @@ j8 的主线是 [test262](https://github.com/tc39/test262) 通过率。基线 `t
 
 ## 发布
 
-全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8compiler`、`j8executor` ……）
+全部 crate 发在 crates.io：门面包 `j8`（0.4.0）按 feature 选组件，子 crate（`j8bytecode`、`j8executor` ……）
 也单独发布。dune 以 `j8dune` 的名字发布（`dune` 已被占用）。许可证 BSD-3-Clause。

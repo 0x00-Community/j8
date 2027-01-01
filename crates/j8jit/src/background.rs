@@ -6,14 +6,15 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::cell::OnceCell;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread::Thread;
 
 use functable::{Executor, MultiThreadExecutor};
-use j8codegen::{Isa, NativeBackend};
 use j8lockfree::{Fifo, Oneshot, Receiver, SegVec};
+use jellygas::{Backend, Isa};
 
 /// What `make` returns; `None` when it panicked, which has been printed: a function that can't be compiled is one for the interpreter, not the
 /// end of the script. `make` must leave nothing half done behind.
@@ -21,31 +22,52 @@ pub fn guarded<T>(make: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(AssertUnwindSafe(make)).ok()
 }
 
-/// Compiles one thing after another.
+/// Whether code is generated for the architecture this is built for: it is one of those named by a feature, or none is.
+pub const HOST: bool = cfg!(any(
+    all(feature = "arch-x86", target_arch = "x86_64"),
+    all(feature = "arch-arm", target_arch = "aarch64"),
+    all(feature = "arch-riscv", target_arch = "riscv64"),
+    all(not(any(feature = "arch-x86", feature = "arch-arm", feature = "arch-riscv")), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))
+));
+
+/// The compiler of a thread, made when it is needed first.
 #[derive(Default)]
-pub struct Worker {
-    isa: Option<Isa>,
-    backend: Option<NativeBackend>,
-    done: usize,
+pub struct Compilers {
+    /// What is known of the machine.
+    isa: OnceCell<Isa>,
+    backend: OnceCell<Backend>,
 }
 
-impl From<Isa> for Worker {
-    fn from(isa: Isa) -> Self {
-        Self { isa: Some(isa), ..Self::default() }
+impl Compilers {
+    pub fn backend(&self) -> &Backend {
+        self.backend.get_or_init(|| self.isa.get_or_init(Isa::default).backend())
     }
 }
 
+impl From<Isa> for Compilers {
+    fn from(isa: Isa) -> Self {
+        Self { isa: isa.into(), backend: OnceCell::new() }
+    }
+}
+
+/// Compiles one thing after another.
+#[derive(Default)]
+pub struct Worker {
+    compiler: Compilers,
+    done: usize,
+}
+
 impl Worker {
-    /// After how many jobs the back end is made anew: it keeps every constant, type and name it has seen.
+    /// After how many jobs the compiler is made anew: it keeps every constant, type and name it has seen.
     const RENEW: usize = 1000;
 
-    /// `None` when the job panicked: the back end, which may be left half done, is made anew.
-    pub fn run<T>(&mut self, job: impl FnOnce(&NativeBackend) -> T) -> Option<T> {
+    /// `None` when the job panicked: a compiler, which may be left half done, is made anew.
+    pub fn run<T>(&mut self, job: impl FnOnce(&Compilers) -> T) -> Option<T> {
         if self.done == Self::RENEW {
             self.renew();
         }
         self.done += 1;
-        let made = guarded(|| job(self.backend.get_or_insert_with(|| self.isa.get_or_insert_with(Isa::default).backend())));
+        let made = guarded(|| job(&self.compiler));
         if made.is_none() {
             self.renew();
         }
@@ -53,8 +75,8 @@ impl Worker {
     }
 
     fn renew(&mut self) {
-        self.backend = None;
-        self.done = 0;
+        let isa = self.compiler.isa.clone();
+        *self = Self { compiler: Compilers { isa, backend: OnceCell::new() }, done: 0 };
     }
 
     /// Runs the jobs of `desk` until it is closed and none is left; sleeps while there is none.
@@ -111,15 +133,15 @@ impl Background {
         let serve = move || {
             let desk = &*theirs;
             let isa = Isa::default();
-            let serve = |worker: Worker| move || worker.serve(desk);
-            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone().into())).collect());
+            let serve = |isa: Isa| move || Worker { compiler: isa.into(), done: 0 }.serve(desk);
+            MultiThreadExecutor::from(n).execute((0..n.get()).map(|_| serve(isa.clone())).collect());
         };
         std::thread::Builder::new().name("j8jit".into()).stack_size(Self::STACK).spawn(serve).ok()?;
         Some(Self(desk))
     }
 
     /// Has `job` run; `None` when no thread is left to.
-    pub fn submit<T: Send + 'static>(&self, job: impl FnOnce(&NativeBackend) -> T + Send + 'static) -> Option<Answer<T>> {
+    pub fn submit<T: Send + 'static>(&self, job: impl FnOnce(&Compilers) -> T + Send + 'static) -> Option<Answer<T>> {
         // The threads hold the desk as long as one of them is there.
         if Arc::strong_count(&self.0) == 1 {
             return None;

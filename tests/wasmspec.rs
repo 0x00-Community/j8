@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use j8bytecode::{WasmFuncType, WasmGlobalType, WasmHeapType, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
-use j8compiler::{CompileWasm, WasmError, WasmErrorKind};
+use j8executor::{CompileWasm, WasmError, WasmErrorKind};
 use j8executor::{
     FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCompiled, WasmExtern, WasmFunc, WasmHost, WasmInstantiateError, WasmLinkError, WasmRef, WasmStore,
     WasmThrow, WasmTrap, WasmTypes, WasmValue,

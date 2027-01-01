@@ -31,13 +31,12 @@ let result = executor.eval(&mut isolate, &cx, &Source { text: "1 + 2 * 3", file:
 |---|---|
 | `runtime`（缺省） | `executor` + `builtins` + `platform` |
 | `bytecode` | `j8::bytecode`：字节码定义、编码 / 解码 |
-| `compiler` | `j8::compiler`：JS ⇒ 字节码（含 `bytecode`） |
-| `executor` | `j8::executor`：字节码执行器（含 `compiler`） |
+| `executor` | `j8::executor`：JS ⇒ 字节码，以及它的执行器（含 `bytecode`） |
 | `builtins` / `platform` | 内建对象 / 标准库平台 |
 | `jit` | `j8::jit`：JIT（x86-64 Unix 和 Windows，含 `executor`） |
 | `json` | `j8::Json<T>`：经 serde 以 JSON 形状过界的 Rust 值 |
-| `napi` | `j8::napi`：Node-API |
-| `taskqueue` / `lockfree` | 任务队列 / 无锁基础件 |
+| `napi` | `j8::binding`：Node-API |
+| `lockfree` | 无锁基础件 |
 | `full` | 以上全部 |
 
 ## 用 dune 跑 JS
@@ -62,7 +61,7 @@ cargo build --release
 git submodule update --init                       # 拉 test262
 cargo test --release --test test262               # 跑回归基线
 cd dune && cargo run --release -- examples/node.js
-J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8compiler list -- --ignored --nocapture
+J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 ```
 
 `dune/` 与 `samples/*` 各自成包、不在 workspace 里，像嵌入方一样按版本依赖 crates.io 上的 `j8`。
