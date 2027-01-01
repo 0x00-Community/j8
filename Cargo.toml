@@ -291,6 +291,11 @@ path = "tests/jit_retype.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "wasm_calls"
+path = "tests/wasm_calls.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "wasm_module"
 path = "tests/wasm_module.rs"
 required-features = ["jit"]
