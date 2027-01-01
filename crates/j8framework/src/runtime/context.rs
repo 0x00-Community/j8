@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::fmt;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -303,7 +304,9 @@ pub struct RegExpCompiled<'scope> {
 }
 
 impl RegExpCompiled<'_> {
-    pub const BUCKETS: usize = 64;
+    /// The places of each of the realm's two caches of regexes. An entry goes to the place its key names or to the one after it, so that two that name
+    /// the same place do not take turns to be compiled.
+    pub const BUCKETS: usize = 1024;
     const FNV: (u64, u64) = (0xcbf2_9ce4_8422_2325, 0x0100_0000_01b3);
 
     pub fn bucket(source: &str, flags: &str) -> usize {
