@@ -130,6 +130,11 @@ impl WasmCompiled {
         imported.or_else(|| self.module.memories.first().copied())
     }
 
+    /// The code of function `index` when it is one of the module's own that was called before.
+    pub fn defined(&self, index: u32) -> Option<&Arc<Code>> {
+        if index < self.imports { None } else { self.code.get(index as usize)?.get() }
+    }
+
     pub fn code(&self, index: u32) -> Arc<Code> {
         self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory(), self.imports, &self.entries, &self.globals, Some(index as usize)))).clone()
     }

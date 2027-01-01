@@ -404,22 +404,15 @@ impl WasmJit {
     /// `args` holds `callee`'s parameter words and room for its result words.
     unsafe fn invoke<'scope>(ctx: &mut WasmCtx<'_, 'scope>, callee: &'scope WasmFunc<'scope>, args: *mut u64) -> u64 {
         let store = unsafe { ctx.store() };
-        let caller = ctx.instance;
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
+            let ready = instance.module.defined(callee.index).filter(|_| !ctx.deep()).and_then(|code| Some((code, *code.machine.get()?)));
+            if let Some((code, m)) = ready.filter(|(_, m)| m.call != 0) {
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
+            }
             let code = instance.module.code(callee.index);
             if let Some(m) = Self::jitted(store, &code) {
-                // What the context says of an instance stays right while only it runs.
-                let other = !core::ptr::eq(caller, instance);
-                if other {
-                    ctx.enter(instance);
-                }
-                let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
-                if other {
-                    ctx.instance = caller;
-                    ctx.refresh();
-                }
-                return status;
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
             }
         }
         let ty = store.func_type(callee);
@@ -434,6 +427,23 @@ impl WasmJit {
         store.truncate(fp);
         ctx.refresh();
         ctx.status(r)
+    }
+
+    /// Runs the machine code `m` of a function of `instance`, of so many parameter words.
+    ///
+    /// # Safety
+    /// As `invoke`.
+    unsafe fn pass<'scope>(ctx: &mut WasmCtx<'_, 'scope>, instance: &'scope WasmInstance<'scope>, m: WasmMachine, params: usize, args: *mut u64) -> u64 {
+        // What the context says of an instance stays right while only it runs.
+        let caller = ctx.instance;
+        if core::ptr::eq(caller, instance) {
+            return unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        }
+        ctx.enter(instance);
+        let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        ctx.instance = caller;
+        ctx.refresh();
+        status
     }
 
     /// `code`'s machine code, compiling it once it is hot from calls.

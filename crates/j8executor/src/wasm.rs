@@ -780,7 +780,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     fn callee(&self, instance: &WasmInstance<'scope>, type_index: u32, r: u64) -> Result<&'scope WasmFunc<'scope>, WasmTrap> {
         let f = Ptr::get::<WasmFunc<'scope>>(r).ok_or(WasmTrap::UninitializedElement)?;
-        if self.registry().sub(f.canon, instance.ty(type_index as usize)) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
+        let ty = instance.ty(type_index as usize);
+        if f.canon == ty || self.registry().sub(f.canon, ty) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
     }
 
     fn throw(&mut self, instance: &WasmInstance<'scope>, tag: usize, base: usize) -> WasmTrap {
