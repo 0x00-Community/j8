@@ -145,7 +145,19 @@ impl Helper {
     pub fn is_quiet(self) -> bool {
         matches!(
             self,
-            Self::ModF | Self::ToBoolean | Self::StrictEquals | Self::Alloc(_) | Self::CreateClosure(..) | Self::CreateContext(..) | Self::ObjectLiteral(..) | Self::Constant(..) | Self::EmptyArray | Self::Array | Self::Rest | Self::ArrayIterator | Self::ArrayNext
+            Self::ModF
+                | Self::ToBoolean
+                | Self::StrictEquals
+                | Self::Alloc(_)
+                | Self::CreateClosure(..)
+                | Self::CreateContext(..)
+                | Self::ObjectLiteral(..)
+                | Self::Constant(..)
+                | Self::EmptyArray
+                | Self::Array
+                | Self::Rest
+                | Self::ArrayIterator
+                | Self::ArrayNext
         )
     }
 

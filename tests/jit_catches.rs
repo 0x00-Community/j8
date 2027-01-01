@@ -92,11 +92,7 @@ const CASES: &[Case] = &[
         text: "function f(i) { let x = i; try { return x; } finally { x = -5; } } let n = 0; for (let i = 0; i < 4000; i++) n += f(i); n",
         want: "7998000",
     },
-    Case {
-        what: "each round of a hot loop throws",
-        text: "function f(m) { let n = 0; for (let i = 0; i < m; i++) { try { throw i; } catch (e) { n += e; } } return n; } f(20000)",
-        want: "199990000",
-    },
+    Case { what: "each round of a hot loop throws", text: "function f(m) { let n = 0; for (let i = 0; i < m; i++) { try { throw i; } catch (e) { n += e; } } return n; } f(20000)", want: "199990000" },
     Case {
         what: "seldom a round of a hot loop throws",
         text: "function f(m) { let n = 0, c = 0; for (let i = 0; i < m; i++) { try { n += i; if (i % 1000 === 999) throw c++; } catch (e) { n -= e; } } return n + \":\" + c; } f(50000)",
