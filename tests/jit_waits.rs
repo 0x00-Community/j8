@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use j8builtins::Builtins;
 use j8executor::Executor;
-use j8framework::{CreateParams, Isolate, Source};
+use j8framework::{CreateParams, Error, Isolate, Source};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
 
@@ -158,4 +158,136 @@ fn callbacks_that_are_machine_code() {
            must(whole(o, i), i);
          });",
     );
+}
+
+/// The heap is collected between and in the calls for the elements, while each loop goes on with its array, what it makes and the element.
+#[test]
+fn what_the_loops_over_arrays_go_on_with() {
+    check(
+        "const some = (v) => { loop((long >> 2) + 1); return v; };
+         const list = Array.from({ length: 12 }, (_, i) => make(i)), holes = [make(0), , make(2)];
+         const seen = (walk) => { const all = []; walk((v) => all.push(some(v))); return all; };
+         const same = (all, of) => all.length === of.length && all.every((v, k) => v === of[k] && whole(v, k));
+         const round = (i) => {
+           must(same(seen((f) => list.forEach((v) => { f(v); })), list), 'forEach');
+           must(same(list.map((v) => some(v)), list) && list.map((v, k) => some(make(k))).every(whole), 'map');
+           must(list.filter((v) => some(v).i & 1).map((v) => v.i).join() === '1,3,5,7,9,11' && same(list.filter((v) => some(v)), list), 'filter');
+           must(list.some((v) => some(v).i === 9) && !list.some((v) => some(v).i === 12) && list.every((v, k) => some(v).i === k), 'some');
+           must(list.find((v) => some(v).i === 7) === list[7] && list.findIndex((v) => some(v).i === 7) === 7, 'find');
+           must(list.findLast((v) => some(v).i < 7) === list[6] && list.findLastIndex((v) => some(v).i < 0) === -1, 'findLast');
+           must(list.reduce((s, v) => ({ n: s.n + some(v).i }), { n: i }).n === 66 + i && list.reduce((p, v) => some(v)) === list[11], 'reduce');
+           must(list.reduceRight((s, v) => s + some(v).s, '').startsWith('v11v10v9') && list.reduceRight((p, v) => some(v)) === list[0], 'reduceRight');
+           must(same(list.toReversed().sort((x, y) => some(x).i - y.i), list) && same([...list].sort((x, y) => some(x).i - y.i), list), 'sort');
+           const h = holes.map((v) => some(v)); must(h.length === 3 && !(1 in h) && h[2] === holes[2], 'holes');
+           const m = new Map(list.map((v) => [v, v.i])), ks = []; m.forEach((n, v, all) => { some(v); must(all === m && v.i === n, 'Map'); ks.push(v); }); must(same(ks, list), 'Map');
+           const ss = []; new Set(list).forEach((v) => { ss.push(some(v)); }); must(same(ss, list), 'Set');
+         };
+         warm(round);",
+    );
+}
+
+#[test]
+fn a_callback_that_changes_the_array_it_is_called_for() {
+    check(
+        "const some = (v) => { loop((long >> 2) + 1); return v; };
+         warm((i) => {
+           const grows = [make(0), make(1), make(2)], got = [];
+           grows.forEach((v, k) => { some(v); got.push(v.i); grows.push(make(9)); if (k === 0) grows[2] = make(5); });
+           must(got.join() === '0,1,5' && grows.length === 6, 'grows');
+           const shrinks = [make(0), make(1), make(2)];
+           must(shrinks.map((v, k, all) => { some(v); all.length = 2; return v; }).filter((v) => v).length === 2, 'shrinks');
+           let e; try { [make(1), make(2)].reduce((s, v) => { some(v); throw v; }); } catch (x) { e = x; }
+           must(whole(e, 2), 'thrown');
+           must([make(3)].map(() => [make(4)].map(() => some(make(5)))[0]).every((v) => whole(v, 5)), 'one in another');
+         });",
+    );
+}
+
+/// Loops over `list` whose callbacks are too short to look whether they are to stop. Each runs `X` first.
+const SHORT: [&str; 12] = [
+    "list.forEach((v) => { X; })",
+    "list.map((v) => { X; return v; })",
+    "list.filter((v) => { X; return v & 1; })",
+    "list.some((v) => { X; return v < 0; })",
+    "list.every((v) => { X; return v >= 0; })",
+    "list.find((v) => { X; return v < 0; })",
+    "list.findLastIndex((v) => { X; return v < 0; })",
+    "list.reduce((s, v) => { X; return v; }, 0)",
+    "list.reduceRight((s, v) => { X; return v; }, 0)",
+    "[...list].sort((x, y) => { X; return y - x; })",
+    "new Map(list.map((v) => [v, v])).forEach((v) => { X; })",
+    "new Set(list).forEach((v) => { X; })",
+];
+
+/// Runs `case` with `x` in its callback over a list of 50000, once the callback is hot: what came of it, the collections meanwhile, and the calls.
+fn run_short(threshold: Option<u32>, case: &str, x: &str) -> (Result<(), Error>, u64, usize) {
+    let platform = DefaultPlatform::default();
+    let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: NonZeroUsize::new(1 << 20), ..CreateParams::default() });
+    let executor = threshold.map_or_else(Executor::default, |n| Executor::default().with_tier(Jit::from(n)));
+    let cx = isolate.create_context(&Builtins);
+    isolate.enter(&cx, &executor, |a| {
+        let stop = a.context.native(a.mc, |a, _, _| {
+            a.stop.request();
+            Ok(j8framework::Value::Undefined)
+        });
+        a.set_named(a.context.global.into(), "stop", stop.into()).expect("the global takes it");
+    });
+    let text = format!(
+        "let n = 0, last, at = Infinity; const few = Array.from({{ length: 20 }}, (_, i) => i), many = Array.from({{ length: 50000 }}, (_, i) => i);
+         const go = (list) => {{ {} }};
+         for (let i = 0; i < 100; i++) go(few); n = 0; at = 5000;",
+        case.replace('X', x)
+    );
+    executor.eval(&mut isolate, &cx, &Source { text: &text, file: "warm.js" }).expect("it warms up");
+    let before = isolate.gc_cycles();
+    let done = executor.eval(&mut isolate, &cx, &Source { text: "go(many); 0", file: "short.js" }).map(drop);
+    let cycles = isolate.gc_cycles() - before;
+    isolate.handle().cancel_terminate();
+    let n = executor.eval(&mut isolate, &cx, &Source { text: "n", file: "calls.js" }).expect("it runs again");
+    let n = isolate.enter(&cx, &executor, |a| {
+        let n = a.local(&n);
+        a.to_string(n).expect("a number").parse().expect("a count")
+    });
+    (done, cycles, n)
+}
+
+#[test]
+fn a_termination_between_short_callbacks_ends_the_loop() {
+    for threshold in [None, Some(1), Some(40)] {
+        for case in SHORT {
+            let (done, _, calls) = run_short(threshold, case, "if (++n === at) stop()");
+            assert!(matches!(done, Err(Error::Terminated)), "{case}, threshold {threshold:?}: {done:?}");
+            assert!((5000..5010).contains(&calls), "{case}, threshold {threshold:?}: {calls} calls");
+        }
+    }
+}
+
+/// The same when the callback stays in machine code: the loop itself runs into the stop, as it reads a hole.
+#[test]
+fn a_termination_outside_of_short_callbacks_ends_the_loop() {
+    for threshold in [None, Some(1), Some(40)] {
+        for case in SHORT.iter().filter(|case| case.starts_with("list.")) {
+            let case = format!("if (list.length > 20) {{ Object.defineProperty(Array.prototype, 25000, {{ get: stop }}); delete list[25000]; }} {case}");
+            let (done, _, calls) = run_short(threshold, &case, "n++");
+            assert!(matches!(done, Err(Error::Terminated)), "{case}, threshold {threshold:?}: {done:?}, {calls} calls");
+            assert!((24_990..25_010).contains(&calls), "{case}, threshold {threshold:?}: {calls} calls");
+        }
+    }
+}
+
+#[test]
+fn garbage_of_short_callbacks_is_collected_within_the_loop() {
+    for case in SHORT {
+        let cycles = |threshold| {
+            let (done, cycles, calls) = run_short(threshold, case, "n++; last = { n, v: [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n] }");
+            assert!(done.is_ok() && calls >= 49_999, "{case}, threshold {threshold:?}: {done:?}, {calls} calls");
+            cycles
+        };
+        let interpreted = cycles(None);
+        assert!(interpreted >= 5, "{case}: {interpreted} collections prove nothing");
+        for threshold in [1, 40] {
+            let compiled = cycles(Some(threshold));
+            assert!(compiled * 2 >= interpreted, "{case}, threshold {threshold}: {compiled} collections, interpreted {interpreted}");
+        }
+    }
 }

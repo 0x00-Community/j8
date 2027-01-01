@@ -68,7 +68,7 @@ isolate.enter(&cx, &executor, |scope| {
 
 ## 0.8.0-stage.1 已知问题
 
-- 编译后的代码里，有些回调中产生的垃圾要等调用结束才回收：数组的 `forEach`、`map`、`reduce`、`sort` 等对已编译回调的单次调用（两个元素之间会回收）、运算符调用的 `valueOf` 或 `toString`，以及 `{ a, ...rest } = o` 调用的函数 ([#207](https://github.com/0x00-Community/j8/issues/207))。
+- 编译后的代码里，有些回调中产生的垃圾要等调用结束才回收：运算符调用的 `valueOf` 或 `toString`，以及 `{ a, ...rest } = o` 调用的函数 ([#207](https://github.com/0x00-Community/j8/issues/207))。
 - 用到 `arguments` 的函数不会整个编译, 比不用它的慢很多. 带剩余参数 (`...rest`) 的函数, 要调用它的函数也编译了, 且它小到能编进去, 才快.
 - 抛出时会离开机器码: 大多数圈都抛出的循环, 速度和解释执行一样.
 - 反复中途退出机器码的函数, 可能比解释器还慢.
