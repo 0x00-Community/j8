@@ -30,7 +30,7 @@ Core ECMAScript is covered except what [PLAN.md](PLAN.md) puts out of scope (Tem
 
 | Check | Result |
 | --- | --- |
-| test262 baseline | **46,129** passing, interpreter and JIT, no regression allowed |
+| test262 baseline | **46,499** passing, interpreter and JIT, no regression allowed |
 | vs V8 jitless | **2.4×** the time, without the JIT |
 | vs V8 (with JIT) | **3.0×** the time |
 
@@ -68,6 +68,8 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 
 ## Known issues in 0.8.0-stage.1
 
+- On arm64, machine code can lose the upper half of a 64-bit value and give a wrong result ([#271](https://github.com/0x00-Community/j8/issues/271)). It was found in WebAssembly, in about 1 of 2,000 random programs. The interpreter and x86-64 are not affected; where results on arm64 matter, leave the JIT off.
+- In compiled code, garbage made in a callback of `map`, `forEach`, `replace` and many other built-in functions is collected only after the call ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.
 - What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.
