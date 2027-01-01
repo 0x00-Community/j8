@@ -304,3 +304,36 @@ fn an_interrupt_sets_a_breakpoint_while_the_loop_is_idle() {
     assert_eq!(result, "42");
     assert_eq!(recorder.pauses(), ["breakpoint 1 | f:2 | 2 | a=20,b=22 | 42"]);
 }
+
+#[test]
+fn evaluation_has_the_receiver_of_the_frame() {
+    let platform = DefaultPlatform::default();
+    let script = |function: &str, call: &str| format!("globalThis.o = {{ n: 7 }}; {function}\n{call}");
+    for (function, call, want) in [
+        ("function f() { 'use strict'; debugger; }", "f()", "undefined undefined"),
+        ("function f() { debugger; }", "f()", "object global"),
+        ("function f() { 'use strict'; debugger; }", "f.call(5)", "number 5"),
+        ("function f() { debugger; }", "f.call(5)", "object 5"),
+        ("function f() { 'use strict'; debugger; }", "f.call(null)", "object null"),
+        ("function f() { debugger; }", "f.call(o)", "object o"),
+        ("class A { static f() { debugger; } }", "(0, A.f)()", "undefined undefined"),
+        ("function f() { 'use strict'; (() => { debugger; })(); }", "f()", "undefined undefined"),
+        ("function f() { 'use strict'; (() => { debugger; return this; })(); }", "f.call(5)", "number 5"),
+        ("function f() { (() => { debugger; })(); }", "f.call(o)", "object o"),
+        ("", "debugger", "object global"),
+        ("", "'use strict'; debugger", "object global"),
+        ("", "(() => { debugger })()", "object global"),
+        ("class B { constructor() { this.b = 1; } toString() { return 'B' + this.b; } } class A extends B { constructor() { super(); debugger; } }", "new A()", "object B1"),
+        ("class B {} class A extends B { constructor() { debugger; super(); } }", "new A()", "threw"),
+        ("class A { x = (() => { debugger; })(); toString() { return 'A'; } }", "new A()", "object A"),
+        ("class A { toString() { return 'A'; } *g() { yield 1; debugger; } }", "[...new A().g()]", "object A"),
+        ("function f() { 'use strict'; eval('debugger'); }", "f.call(5)", "number 5"),
+    ] {
+        let recorder = Recorder::with(&[Action::Continue], &["typeof this + ' ' + (this === globalThis ? 'global' : this === o ? 'o' : this)"]);
+        let mut session = Session::new(&platform);
+        let executor = Executor::default().with_debugger(&recorder);
+        session.run(&executor, &script(function, call), "this.js").expect("the script runs");
+        let pauses = recorder.pauses();
+        assert_eq!(pauses.iter().filter_map(|l| l.rsplit(" | ").next()).collect::<Vec<_>>(), [want], "{function} {call}");
+    }
+}
