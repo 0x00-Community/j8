@@ -893,9 +893,9 @@ dependencies = [
 
 [[package]]
 name = "jellygas"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e05475594f5516968470cbace08edf442f3742363e9ed27b83fcc8a3a2096c7b"
+checksum = "e09be659edc18102ff927b88ae8f8811ca2b773733bb80310e4cd47341a543c6"
 dependencies = [
  "functable",
  "mliruno",
@@ -1013,9 +1013,9 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.21.2"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8c870c42a4a9dc97222afad489e8fa96a016ca4efa8a0f793e979ed039099ac"
+checksum = "23161d1c6eb765bb0522e6b8750e87389342fca3468248855111a80effaec24c"
 dependencies = [
  "functable",
  "libm",
@@ -1038,9 +1038,9 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1edfd13bddf2d2aceb8fd9613e7ad00b8dc04dc4847fa41f9b146121a8b710da"
+checksum = "08fedca8a15fa1e5982964cfa79da270d2eca0671c9f03cdd723cc4332f68c1f"
 dependencies = [
  "clap",
  "functable",

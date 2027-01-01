@@ -68,7 +68,6 @@ isolate.enter(&cx, &executor, |scope| {
 
 ## 0.8.0-stage.1 已知问题
 
-- arm64 上, 机器码可能丢掉 64 位值的高 32 位, 算出错误的结果 ([#271](https://github.com/0x00-Community/j8/issues/271)). 是在 WebAssembly 里发现的, 随机程序约 2,000 个里有 1 个. 解释器和 x86-64 不受影响; 在 arm64 上要求结果可靠时, 请不要开 JIT.
 - 编译后的代码调用 `map`、`forEach`、`replace` 等许多内建函数时, 回调里产生的垃圾要等调用结束才回收 ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - 用到 `arguments` 的函数不会整个编译, 比不用它的慢很多. 带剩余参数 (`...rest`) 的函数, 要调用它的函数也编译了, 且它小到能编进去, 才快.
 - 抛出时会离开机器码: 大多数圈都抛出的循环, 速度和解释执行一样.
