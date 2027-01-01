@@ -3006,11 +3006,13 @@ pub struct Job<'p> {
     entry: Option<Root<'p>>,
     /// What the code threw: the job fails with it once its microtasks have run.
     thrown: Option<Root<'p>>,
+    /// Its microtask checkpoint has begun.
+    draining: bool,
 }
 
 impl<'p> From<Work<'p>> for Job<'p> {
     fn from(work: Work<'p>) -> Self {
-        Self { work, parked: None, evaluation: None, value: None, entry: None, thrown: None }
+        Self { work, parked: None, evaluation: None, value: None, entry: None, thrown: None, draining: false }
     }
 }
 
@@ -3218,6 +3220,9 @@ impl<'p> Executor<'p> {
                         return Ok(Next::Paused);
                     }
                     *budget = budget.map(|b| b - 1);
+                    if !core::mem::replace(&mut job.draining, true) {
+                        a.begin_checkpoint();
+                    }
                     let Some(next) = a.next_job() else {
                         job.work = Work::Spent;
                         return Ok(Next::Done);

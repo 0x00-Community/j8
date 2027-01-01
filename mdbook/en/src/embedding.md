@@ -234,6 +234,28 @@ let executor = Executor::default().with_tier(j8::jit::Jit::default());
 let rt = MyHost::runtime(set, executor)?;
 ```
 
+## Structured clone
+
+**Cloning a value** to another realm, runtime or thread (structured clone: `postMessage`, workers, `structuredClone`):
+
+```rust,ignore
+let packed = j8::serialize_value(a, value, &transfer, &mut j8::Plain)?;     // bytes, shared memories, moved buffers. Send
+let copy = j8::deserialize_value(b, packed, &mut j8::Plain)?;              // there: a value of the running realm
+```
+
+- Primitives and BigInt, wrapper objects, `Date`, `RegExp`, arrays with holes and own properties, objects, `Map`, `Set`,
+  errors (name, message, stack, cause), `ArrayBuffer` (resizable too), `SharedArrayBuffer`, typed arrays and `DataView`.
+  An object is written once and referenced after, so cycles and views over one buffer stay together.
+- `transfer` lists `ArrayBuffer`s to move; they are detached only once the whole value is written. A `SharedArrayBuffer`
+  crosses as its memory, so both sides see the same bytes.
+- A refusal is `CloneError::DataClone(text)` with V8's texts; a getter that throws gives `CloneError::Thrown`. The reader
+  checks every length, index and view bound: malformed bytes are a `CloneError`, not a panic.
+- **Platform objects** go through a `Delegate` (`is_host_object`, `write_host_object`, `read_host_object`; `Plain` refuses
+  them), which writes and reads with `Serializer` / `Deserializer` (`write_varint`, `write_bytes`, `write_value`, …). The
+  serializer holds object pointers for the whole call, so a delegate that calls into JavaScript uses `Scope::call`, never
+  `call_safe` or `get_named_safe`: those may let a moving collection run in the middle of it.
+- The tags are V8 `ValueSerializer`'s, but the header carries a version of its own: the bytes are not meant for V8.
+
 ## Where to look in the samples
 
 | You want to … | Look at |
