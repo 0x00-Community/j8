@@ -243,7 +243,11 @@ pub struct WasmCatch {
 pub struct WasmHandler {
     pub start: u32,
     pub end: u32,
+    /// How many frames its own is in.
+    pub depth: u32,
     pub catches: Box<[WasmCatch]>,
+    /// The depth of the frame that gets what is thrown here, past the ones between: a `delegate`.
+    pub delegate: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -332,7 +336,7 @@ impl WasmSubType {
 impl WasmFunction {
     fn size(&self) -> usize {
         let Self { ty: _, params: _, results: _, code, handlers } = self;
-        let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, catches }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
+        let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, depth: _, catches, delegate: _ }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
         size_of::<Self>() + code.bytes() + handlers
     }
 }

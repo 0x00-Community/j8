@@ -133,6 +133,16 @@ impl WasmModuleHandle {
         let code = Js::counted(a, WasmCompiled::from(Arc::clone(&self.module)))?;
         Ok(Js::module_object(a, realm, Compiled { code, options: self.options.clone() }))
     }
+
+    /// About how many bytes the module takes in memory, which all its handles share.
+    pub fn size(&self) -> usize {
+        self.module.size()
+    }
+
+    /// Where the module is in memory: the same for all handles of one compilation, and no other's while one of them is there.
+    pub fn address(&self) -> usize {
+        Arc::as_ptr(&self.module).addr()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +347,7 @@ natives! {
     exception => Js::new_exception;
     exception_get_arg => Js::exception_get_arg;
     exception_is => Js::exception_is;
+    exception_stack => Js::exception_stack;
     compile_error => Js::compile_error;
     link_error => Js::link_error;
     runtime_error => Js::runtime_error;
@@ -417,6 +428,7 @@ impl<'scope> Api<'_, 'scope> {
         let (_, ep) = self.interface(ns, realm, Kind::Exception, Natives::exception, 2);
         self.method(ep, realm, "getArg", Natives::exception_get_arg, 2);
         self.method(ep, realm, "is", Natives::exception_is, 1);
+        self.getter(ep, realm, "stack", Natives::exception_stack, None);
         let mut values: Vec<Value<'scope>> = alloc::vec![Value::Undefined; REALM_LEN];
         for (i, p) in [mp, ip, memp, tp, gp, tagp, ep].into_iter().enumerate() {
             values[REALM_PROTOS + i] = p.into();
@@ -1627,7 +1639,8 @@ impl Js {
         if options.as_object().is_some() {
             let trace = a.get_named(options, "traceStack")?;
             if a.to_boolean(trace) {
-                let s = a.string("");
+                let text = alloc::format!("Error{}", a.stack_frames(&a.capture()));
+                let s = a.string(&text);
                 o.define(a.mc, "stack", Property::hidden(s.into()));
             }
         }
@@ -1636,6 +1649,12 @@ impl Js {
 
     fn exception_of<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<u64, Error> {
         Ok(Self::this(a, this, Kind::Exception)?.word)
+    }
+
+    /// The trace of an exception made with one is its own property: this is for the others
+    fn exception_stack<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::exception_of(a, this)?;
+        Ok(Value::Undefined)
     }
 
     fn exception_get_arg<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
