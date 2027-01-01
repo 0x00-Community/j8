@@ -513,16 +513,18 @@ impl Jit {
     /// The machine code of `f` entered at `kind`: compiled now, or in the background and then ready some later time.
     fn obtain(&self, exe: &j8executor::Executor, a: &mut Scope<'_, '_>, f: FuncId, kind: Kind) -> Compiled<usize> {
         let key = (f.0, kind);
-        let pending = self.st.borrow_mut().pending.remove(&key);
-        if let Some(mut p) = pending {
-            let Some(made) = p.answer.try_take() else {
-                self.st.borrow_mut().pending.insert(key, p);
+        {
+            let mut st = self.st.borrow_mut();
+            // It is asked many times before it is ready
+            if let Some(p) = st.pending.get_mut(&key) {
+                let Some(made) = p.answer.try_take() else { return Compiled::Later };
+                let p = st.pending.remove(&key).expect("it is there");
+                drop(st);
+                return self.installed(a, f, kind, &p.draft, made);
+            }
+            if st.is_full(a) {
                 return Compiled::Later;
-            };
-            return self.installed(a, f, kind, &p.draft, made);
-        }
-        if self.st.borrow().is_full(a) {
-            return Compiled::Later;
+            }
         }
         let Some((draft, job)) = self.draft(exe, a, f, kind) else { return Compiled::Never };
         match self.work(move |c| job.compile(c.backend())) {
