@@ -523,6 +523,19 @@ const COLLECTED: &[&str] = &[
     "[...{ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } }]",
     "(() => { for (const x of { [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } }); })()",
     "Object.fromEntries({ [Symbol.iterator]() { return { next() { long(); return { done: true }; } }; } })",
+    "[1].forEach(() => long())",
+    "[1].map(() => long())",
+    "[1].filter(() => long())",
+    "[1].some(() => long())",
+    "[1].every(() => long())",
+    "[1].find(() => long())",
+    "[1].findLastIndex(() => long())",
+    "[1, 2].reduce(() => long())",
+    "[1, 2].reduceRight(() => long())",
+    "[2, 1].sort(() => { long(); return 0; })",
+    "[2, 1].toSorted(() => { long(); return 0; })",
+    "new Map([[1, 2]]).forEach(() => long())",
+    "new Set([1]).forEach(() => long())",
 ];
 
 /// The cases that fewer than five collections run in, with the JIT when there is a `threshold`. `hot`: a function that is compiled makes the call.

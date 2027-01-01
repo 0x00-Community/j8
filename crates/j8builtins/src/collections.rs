@@ -294,18 +294,10 @@ impl Collections {
             let Some((j, k, v)) = Self::entry_from(a, o, i) else { return Ok(()) };
             i = j + 1;
             let all = [v, k, o.into()];
-            if let Some(n) = cb.passed() {
-                let args = &all[..n.min(3)];
-                if quiet {
-                    cb.again(a, args)?
-                } else {
-                    cb.call(a, args)?
-                };
-                quiet = true;
-                continue;
-            }
+            let args = &all[..cb.passed().unwrap_or(3).min(3)];
             a.handles[at + 3] = era.into();
-            let (r, moved) = a.safely(|a| cb.call(a, &all));
+            let (r, moved) = a.safely(|a| if quiet { cb.again(a, args) } else { cb.call(a, args) });
+            quiet = !moved;
             r?;
             if moved {
                 let object = |v: Value<'scope>| v.as_object().expect("a held object");

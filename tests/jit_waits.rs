@@ -159,3 +159,46 @@ fn callbacks_that_are_machine_code() {
          });",
     );
 }
+
+/// The heap is collected between and in the calls for the elements, while each loop goes on with its array, what it makes and the element.
+#[test]
+fn what_the_loops_over_arrays_go_on_with() {
+    check(
+        "const some = (v) => { loop((long >> 2) + 1); return v; };
+         const list = Array.from({ length: 12 }, (_, i) => make(i)), holes = [make(0), , make(2)];
+         const seen = (walk) => { const all = []; walk((v) => all.push(some(v))); return all; };
+         const same = (all, of) => all.length === of.length && all.every((v, k) => v === of[k] && whole(v, k));
+         const round = (i) => {
+           must(same(seen((f) => list.forEach((v) => { f(v); })), list), 'forEach');
+           must(same(list.map((v) => some(v)), list) && list.map((v, k) => some(make(k))).every(whole), 'map');
+           must(list.filter((v) => some(v).i & 1).map((v) => v.i).join() === '1,3,5,7,9,11' && same(list.filter((v) => some(v)), list), 'filter');
+           must(list.some((v) => some(v).i === 9) && !list.some((v) => some(v).i === 12) && list.every((v, k) => some(v).i === k), 'some');
+           must(list.find((v) => some(v).i === 7) === list[7] && list.findIndex((v) => some(v).i === 7) === 7, 'find');
+           must(list.findLast((v) => some(v).i < 7) === list[6] && list.findLastIndex((v) => some(v).i < 0) === -1, 'findLast');
+           must(list.reduce((s, v) => ({ n: s.n + some(v).i }), { n: i }).n === 66 + i && list.reduce((p, v) => some(v)) === list[11], 'reduce');
+           must(list.reduceRight((s, v) => s + some(v).s, '').startsWith('v11v10v9') && list.reduceRight((p, v) => some(v)) === list[0], 'reduceRight');
+           must(same(list.toReversed().sort((x, y) => some(x).i - y.i), list) && same([...list].sort((x, y) => some(x).i - y.i), list), 'sort');
+           const h = holes.map((v) => some(v)); must(h.length === 3 && !(1 in h) && h[2] === holes[2], 'holes');
+           const m = new Map(list.map((v) => [v, v.i])), ks = []; m.forEach((n, v, all) => { some(v); must(all === m && v.i === n, 'Map'); ks.push(v); }); must(same(ks, list), 'Map');
+           const ss = []; new Set(list).forEach((v) => { ss.push(some(v)); }); must(same(ss, list), 'Set');
+         };
+         warm(round);",
+    );
+}
+
+#[test]
+fn a_callback_that_changes_the_array_it_is_called_for() {
+    check(
+        "const some = (v) => { loop((long >> 2) + 1); return v; };
+         warm((i) => {
+           const grows = [make(0), make(1), make(2)], got = [];
+           grows.forEach((v, k) => { some(v); got.push(v.i); grows.push(make(9)); if (k === 0) grows[2] = make(5); });
+           must(got.join() === '0,1,5' && grows.length === 6, 'grows');
+           const shrinks = [make(0), make(1), make(2)];
+           must(shrinks.map((v, k, all) => { some(v); all.length = 2; return v; }).filter((v) => v).length === 2, 'shrinks');
+           let e; try { [make(1), make(2)].reduce((s, v) => { some(v); throw v; }); } catch (x) { e = x; }
+           must(whole(e, 2), 'thrown');
+           must([make(3)].map(() => [make(4)].map(() => some(make(5)))[0]).every((v) => whole(v, 5)), 'one in another');
+         });",
+    );
+}
