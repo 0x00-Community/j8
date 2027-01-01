@@ -1,9 +1,11 @@
 //! WebAssembly functions that call each other, in modules with and without imported functions: interpreted and in machine code, the same function is called.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use j8builtins::Builtins;
-use j8executor::{EventLoopSet, Executor, WebAssembly};
+use j8executor::{Compiled, Entry, EventLoopSet, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
 use j8framework::{ScriptKind, Source};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
@@ -80,4 +82,46 @@ fn other_imports_count_for_nothing() {
     let module = chain(1, "(i32.add (global.get $g) (call $f4 (local.get $n)))").replace("(module", r#"(module (import "g" "v" (global $g i32))"#);
     let text_of = |got: &(String, String)| got.1.clone();
     assert!(run(&module, "e.run(3)").iter().map(text_of).all(|got| got == "43222"));
+}
+
+/// Counts the WebAssembly functions it compiles and those it does not.
+struct Counting {
+    jit: Jit,
+    made: Arc<[AtomicU32; 2]>,
+}
+
+impl Tier for Counting {
+    fn threshold(&self) -> u32 {
+        self.jit.threshold()
+    }
+
+    fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
+        self.jit.enter(e)
+    }
+
+    fn osr(&self, e: &mut Entry<'_, '_, '_, '_, '_>, at: usize) -> Tiered {
+        self.jit.osr(e, at)
+    }
+
+    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+        let code = self.jit.wasm(f);
+        self.made[usize::from(!matches!(code, Compiled::Ready(_)))].fetch_add(1, Ordering::Relaxed);
+        code
+    }
+}
+
+#[test]
+fn what_is_compiled_of_javascript_does_not_keep_webassembly_from_it() {
+    let platform = DefaultPlatform::default();
+    let made = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+    EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+        let js = set.spawn(Executor::default().with_tier(Counting { jit: Jit::from(0), made: Arc::clone(&made) }), &WebAssembly::from(Builtins));
+        let text = format!(
+            "function sum(o) {{ let s = 0; for (let i = 0; i < 100; i++) s += o.x; return s }} sum({{ x: 1 }}); sum({{ y: 1, x: 1.5 }});
+            new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({}))).exports.run(3)",
+            bytes(&chain(0, "(call $f4 (local.get 0))"))
+        );
+        js.eval(&Source { text: &text, file: "both.js" }, ScriptKind::Classic).expect("it runs");
+    });
+    assert_eq!([made[0].load(Ordering::Relaxed), made[1].load(Ordering::Relaxed)], [6, 0], "the compiled ones and the others");
 }
