@@ -185,6 +185,11 @@ path = "tests/jit_typeof.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_waits"
+path = "tests/jit_waits.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "globals"
 path = "tests/globals.rs"
 required-features = ["jit"]
@@ -258,6 +263,11 @@ name = "gc_safepoint"
 path = "tests/gc_safepoint.rs"
 
 [[test]]
+name = "gc_jit_probe"
+path = "tests/gc_jit_probe.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "gc_callbacks"
 path = "tests/gc_callbacks.rs"
 
@@ -316,6 +326,11 @@ required-features = ["jit"]
 [[test]]
 name = "wasm_calls"
 path = "tests/wasm_calls.rs"
+required-features = ["jit"]
+
+[[test]]
+name = "wasm_offsets"
+path = "tests/wasm_offsets.rs"
 required-features = ["jit"]
 
 [[test]]

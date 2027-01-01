@@ -44,10 +44,27 @@ pub struct Shared {
     /// Not 0 when a global was not the function it was taken for.
     pub miss: u64,
     pub stack_floor: u64,
+    /// The address of what the innermost machine code that waits for a call has written down of its frames: [`Record`]. 0 when none does, [`Self::UNKNOWN`]
+    /// when one waits that has not.
+    pub held: u64,
     pub args: [u64; ARGS_WORDS],
 }
 
+/// What machine code writes on its stack before a call in which the heap may be collected, in words: what `Shared::held` was, the number of the place, and
+/// from there on the values the frame state there reads.
+pub struct Record;
+
+impl Record {
+    pub const OUTER: i32 = 0;
+    pub const PLACE: i32 = 8;
+    pub const VALUES: i32 = 16;
+    /// A state that reads more is not written down.
+    pub const MOST: usize = 64;
+}
+
 impl Shared {
+    pub const UNKNOWN: u64 = 1;
+    pub const HELD: i32 = Self::at(offset_of!(Context<Self>, own.held));
     pub const PENDING: i32 = Self::at(offset_of!(Context<Self>, own.pending));
     pub const GLOBAL: i32 = Self::at(offset_of!(Context<Self>, own.global));
     pub const SCRIPT_SCOPE: i32 = Self::at(offset_of!(Context<Self>, own.script_scope));
@@ -87,12 +104,14 @@ pub enum Reason {
     Depth,
     /// The loop that was entered is over.
     Left,
+    /// The heap was collected during a call, so that what machine code has in its values is where nothing is any more. It leaves as for `Throw`.
+    Collected,
 }
 
 impl Reason {
     const ALL: [Self; 10] = [Self::Int, Self::Number, Self::Shape, Self::Func, Self::Hole, Self::Poll, Self::Throw, Self::Always, Self::Handed, Self::Depth];
 
-    /// Of what is noted of a guard: all but `Left`, which only the runtime tells from `Always`.
+    /// Of what is noted of a guard: all but `Left` and `Collected`, which only the runtime tells from `Always` and `Throw`.
     pub fn noted(why: u32) -> Self {
         Self::ALL.into_iter().find(|&r| r as u32 == why).unwrap_or(Self::Always)
     }

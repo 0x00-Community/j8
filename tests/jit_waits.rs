@@ -1,0 +1,161 @@
+//! The heap is collected in what machine code calls: the code has written down its frames before the call, and the interpreter goes on with them. Each
+//! script keeps objects in the registers of machine code over calls that make garbage, and looks at them afterwards.
+
+use std::num::NonZeroUsize;
+
+use j8builtins::Builtins;
+use j8executor::Executor;
+use j8framework::{CreateParams, Isolate, Source};
+use j8jit::Jit;
+use j8platform::DefaultPlatform;
+
+const THRESHOLD: NonZeroUsize = NonZeroUsize::new(64 << 10).unwrap();
+
+/// `churn` makes garbage for a collection, in a native's callback: machine code that calls it waits for a native.
+const PRELUDE: &str = r"
+const make = (i) => ({ i, s: 'v' + i, inner: [i] });
+const whole = (o, i) => o.i === i && o.s === 'v' + i && o.inner[0] === i;
+const loop = (n) => { let t; for (let i = 0; i < n; i++) t = [i, { i }, 'x' + i]; return t[0]; };
+let long = 3;
+const churn = (v) => { Reflect.apply(loop, null, [long]); return v; };
+const must = (ok, what) => { if (!ok) throw new Error('wrong: ' + what); };
+const warm = (f) => { long = 3; for (let i = 0; i < 300; i++) f(i); long = 3000; for (let i = 0; i < 40; i++) f(i); };
+";
+
+/// Runs `body` interpreted and compiled: it has to be right, and compiled it has to be collected in about as often.
+fn check(body: &str) {
+    let ran = |threshold: Option<u32>| {
+        let platform = DefaultPlatform::default();
+        let mut isolate = Isolate::new(&platform, CreateParams { collect_threshold: Some(THRESHOLD), ..CreateParams::default() });
+        let executor = threshold.map_or_else(Executor::default, |n| Executor::default().with_tier(Jit::from(n)));
+        let cx = isolate.create_context(&Builtins);
+        let text = format!("{PRELUDE}\n{body}\n'ok'");
+        let before = isolate.gc_cycles();
+        let r = executor.eval(&mut isolate, &cx, &Source { text: &text, file: "jit_waits.js" });
+        let text = isolate.enter(&cx, &executor, |a| {
+            let v = match r {
+                Ok(r) => a.local(&r),
+                Err(_) => a.take_exception(),
+            };
+            String::from(&**a.to_string(v).expect("ToString"))
+        });
+        assert_eq!(text, "ok", "threshold {threshold:?}");
+        isolate.gc_cycles() - before
+    };
+    let interpreted = ran(None);
+    assert!(interpreted >= 10, "{interpreted} collections prove nothing");
+    for threshold in [1, 40] {
+        let compiled = ran(Some(threshold));
+        assert!(compiled * 2 >= interpreted, "threshold {threshold}: {compiled} collections, interpreted {interpreted}");
+    }
+}
+
+#[test]
+fn what_a_function_keeps_over_a_native() {
+    check("warm((i) => { const o = make(i), n = i * 0.5, b = i > 7; churn(); must(whole(o, i) && n === i * 0.5 && b === i > 7, i); });");
+}
+
+#[test]
+fn what_each_function_of_a_recursion_keeps() {
+    check(
+        "const down = (n, i) => { const o = make(n + i); const r = n === 0 ? churn(i) : down(n - 1, i); must(whole(o, n + i), n); return r + 1; };
+         warm((i) => must(down(12, i) === i + 13, i));",
+    );
+}
+
+#[test]
+fn what_an_inlined_function_and_its_caller_keep() {
+    check(
+        "const add = (p, q) => { const o = make(p); churn(); return whole(o, p) ? p + q.i : NaN; };
+         warm((i) => { const q = make(i); must(add(i, q) + add(i + 1, q) === 4 * i + 1 && whole(q, i), i); });",
+    );
+}
+
+#[test]
+fn an_object_that_is_not_made_yet() {
+    check(
+        "warm((i) => { const o = { i, in: { s: 'v' + i } }; churn(); must(o.i === i && o.in.s === 'v' + i, i); });
+         warm((i) => { let n = i; const up = () => n++; churn(); up(); churn(); must(n === i + 1 && up() === i + 1, i); });",
+    );
+}
+
+#[test]
+fn a_loop_goes_on_behind_each_call() {
+    check(
+        "long = 300; const f = (n) => { const all = []; let sum = 0; for (let i = 0; i < n; i++) { const o = make(i); churn(); all.push(o); sum += o.i; } return all.every(whole) && sum; }; must(f(2000) === 1999000, 'sum');",
+    );
+}
+
+#[test]
+fn what_the_call_gives() {
+    check(
+        "const number = { valueOf() { churn(); return 2.5; } }, text = { toString() { churn(); return 'b'; } };
+         const list = { [Symbol.iterator]() { return { n: 0, next() { churn(); return { done: this.n > 2, value: this.n++ }; } }; } };
+         const sum = (a, b, c) => { churn(); return a + b + c; };
+         class C { constructor(i) { churn(); this.o = make(i); } }
+         warm((i) => {
+           const o = make(i);
+           must(Math.floor(number) === 2 && Math.max(number, 1) + 1 === 3.5, 'number');
+           must('abc'.indexOf(text) === 1 && 'abc'.includes(text), 'text');
+           must(sum(...list) === 3 && Array.from(list).length === 3, 'spread');
+           must(whole(new C(i).o, i) && whole(Reflect.construct(C, [i]).o, i) && new Set(list).size === 3, 'constructed');
+           must(whole(o, i), i);
+         });",
+    );
+}
+
+#[test]
+fn what_is_thrown_after_a_collection_is_caught_where_it_was() {
+    check(
+        "const no = (i) => { const o = make(i); churn(); throw o; };
+         const between = (i) => { const o = make(i + 1); try { Reflect.apply(no, null, [i]); } finally { must(whole(o, i + 1), 'finally'); } };
+         const outer = (i) => { const o = make(i + 2); between(i); return o; };
+         warm((i) => { const o = make(i); let e; try { outer(i); } catch (x) { e = x; } must(whole(e, i) && whole(o, i), i); });",
+    );
+}
+
+#[test]
+fn a_callee_that_is_replaced() {
+    check(
+        "globalThis.g = (i) => i + 1; const has = { m: (i) => i + 2 };
+         const f = (i) => { const o = make(i); const r = g(i) + has.m(i); must(whole(o, i), i); return r; };
+         warm((i) => must(f(i) === 2 * i + 3, i));
+         g = (i) => churn(i + 1);
+         warm((i) => must(f(i) === 2 * i + 3, i));
+         has.m = (i) => { const o = make(i); churn(); return o.i + 2; };
+         warm((i) => must(f(i) === 2 * i + 3, i));",
+    );
+}
+
+/// `leaf` is compiled when all it calls is simple, so that its callers write nothing down for it; then that changes.
+#[test]
+fn a_function_that_starts_to_call_natives() {
+    check(
+        "const plain = (i) => i + 1; let other = plain;
+         const leaf = (o, i) => { let n = 0; for (let k = 0; k < 2; k++) n += other(i); return n + o.i; };
+         const middle = (i) => { const o = make(i); const r = leaf(o, i); must(whole(o, i), i); return r; };
+         const f = (i) => { const o = make(i); const r = middle(i); churn(); must(whole(o, i), i); return r; };
+         warm((i) => must(f(i) === 3 * i + 2, i));
+         other = (i) => churn(i + 1);
+         warm((i) => must(f(i) === 3 * i + 2, i));
+         other = plain;
+         warm((i) => must(f(i) === 3 * i + 2, i));
+         other = (i) => { const o = make(i); churn(); return o.i + 1; };
+         warm((i) => must(f(i) === 3 * i + 2, i));",
+    );
+}
+
+#[test]
+fn callbacks_that_are_machine_code() {
+    check(
+        "const inner = (v, i) => { const o = make(i); loop(long); must(whole(o, i), i); return v; };
+         const list = [make(0), make(1), make(2)];
+         warm((i) => {
+           const o = make(i);
+           must(list.map((v, k) => inner(v, k)).every(whole) && list.filter((v) => inner(v, 1)).length === 3, 'map');
+           must(list.reduce((n, v) => n + inner(v, 2).i, 0) === 3 && whole(list.find((v) => inner(v, 2).i === 1), 1), 'reduce');
+           must([...list].sort((a, b) => inner(b, 3).i - a.i).map((v) => v.i).join() === '2,1,0', 'sort');
+           must(whole(o, i), i);
+         });",
+    );
+}

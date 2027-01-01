@@ -68,7 +68,7 @@ Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0
 
 ## Known issues in 0.8.0-stage.1
 
-- In compiled code, garbage made in a callback of `map`, `forEach`, `replace` and many other built-in functions is collected only after the call ([#207](https://github.com/0x00-Community/j8/issues/207)).
+- In compiled code, garbage made in some callbacks is collected only after the call: one call of a compiled callback of `forEach`, `map`, `reduce`, `sort` and the like on an array (between two elements it is collected), a `valueOf` or `toString` that an operator calls, and what `{ a, ...rest } = o` calls ([#207](https://github.com/0x00-Community/j8/issues/207)).
 - A function that uses `arguments` is not compiled as a whole, and is much slower than one without. One with a rest parameter (`...rest`) is fast where its caller is compiled too and it is small enough to become part of that.
 - What is thrown leaves machine code: a loop that throws in most of its rounds runs at the speed of the interpreter.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.

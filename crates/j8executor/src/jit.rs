@@ -6,13 +6,14 @@
 
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::ptr::NonNull;
 
 use j8bytecode::{Code, Constant, Insn, Op};
 use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -33,6 +34,16 @@ pub trait Tier {
     /// interpreter; `None` when it never is.
     fn callback<'scope>(&self, _exe: &Executor<'_>, _a: &mut Scope<'scope, '_>, _callee: Value<'scope>, _this: Value<'scope>) -> Option<Callback<'scope>> {
         None
+    }
+
+    /// Whether the tier can give the frames of all the machine code that runs in `context` and waits for a call (see [`Executor::jit_waits`]).
+    fn knows(&self, _context: NonNull<()>) -> bool {
+        false
+    }
+
+    /// The frames of that machine code, for each piece of it, innermost last. It is not gone on with then.
+    fn frames<'scope>(&self, _a: &mut Scope<'scope, '_>, _context: NonNull<()>) -> Vec<Vec<DeoptFrame<'scope>>> {
+        Vec::new()
     }
 
     /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
@@ -270,6 +281,12 @@ impl<'e> Function<'e> {
         !(l.generator || l.asynchronous || l.body().extension)
     }
 
+    /// The instruction at `pc` when it is a call, whose result [`DeoptFrame::returned`] can take.
+    pub fn call_at(self, pc: usize) -> Option<Op> {
+        let w = *self.0.body().code.insns.get(pc)?;
+        DeoptFrame::result(w).and(w.op())
+    }
+
     /// Where what the instruction `pc` throws is caught, and the register that has it there.
     pub fn handler(self, pc: u32) -> Option<(u32, usize)> {
         self.0.body().code.handler_at(pc).map(|h| (h.handler, usize::try_from(h.context).unwrap_or(0)))
@@ -323,6 +340,27 @@ pub struct DeoptFrame<'scope> {
     pub construct: Option<(Value<'scope>, Value<'scope>)>,
     /// The arguments behind the parameters, of a function that has yet to make an array of them.
     pub rest: Vec<Value<'scope>>,
+}
+
+impl<'scope> DeoptFrame<'scope> {
+    pub(crate) fn values(&mut self) -> impl Iterator<Item = &mut Value<'scope>> {
+        self.regs.iter_mut().chain(self.construct.iter_mut().flat_map(|(target, this)| [target, this])).chain(&mut self.rest)
+    }
+
+    /// The register that what the call `w` gives goes to; `None` for another instruction.
+    fn result(w: Insn) -> Option<usize> {
+        match w.op()? {
+            Op::Call | Op::CallSpread | Op::Construct => Some(w.d().into()),
+            Op::CallNamed | Op::CallGlobal => Some(w.b().into()),
+            _ => None,
+        }
+    }
+
+    /// The call it is at gave `v`: it goes on behind that.
+    pub fn returned(&mut self, f: Function<'_>, v: Value<'scope>) {
+        self.regs[Self::result(f.insn(self.pc)).expect("only a call waits")] = v;
+        self.pc += 1;
+    }
 }
 
 /// The interpreter's state while the tier runs a frame.
@@ -413,7 +451,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     /// Whether the frames of a call from this machine code can be handed to the interpreter that entered it: between that interpreter and the host, or
     /// who takes over its own frames, there is no native.
     pub fn hands_over(&self) -> bool {
-        self.exe.debug.is_none() && (self.budget.lent || self.exe.raw.get() == 1)
+        self.budget.lent && self.exe.debug.is_none() || self.exe.jit_hands_over()
     }
 
     /// Whether a call was handed over, for which the machine code has to leave.
@@ -421,12 +459,13 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         self.handed.is_some()
     }
 
-    /// Calls `callee` for machine code. `None` when the call stopped for the host's turn or a collection and is handed over.
-    pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Option<Value<'scope>>, Error> {
+    /// Calls `callee` for machine code, which may be `safe`: nothing it has is used again but what `Executor::jit_waits` keeps. `None` when the call
+    /// stopped for the host's turn or a collection and is handed over.
+    pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>], safe: bool) -> Result<Option<Value<'scope>>, Error> {
         let exe = self.exe;
         let closure = callee.as_object().and_then(|o| o.closure()).map(|c| (exe.code(&c), c)).filter(|(code, _)| !code.class_constructor && self.hands_over());
+        self.a.gc_safe.set(safe && closure.is_none());
         let Some((code, closure)) = closure else { return self.a.call(callee, this, args).map(Some) };
-        self.a.gc_safe.set(false);
         let level = exe.deeper(self.a)?;
         self.a.check_stack()?;
         exe.ready(self.a, code)?;
@@ -448,6 +487,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
         let exe = self.exe;
         let had = self.budget.remaining();
         let mut left = had;
+        exe.safe_next.set(had.is_none() && exe.raw.get() == 0);
         let r = exe.deep(level, || exe.execute_for(self.a, st, &mut left, true));
         if let (Some(had), Some(left)) = (had, left) {
             self.budget.charge(had.saturating_sub(left));
@@ -589,11 +629,17 @@ impl Executor<'_> {
         Self::fill(st, &f, d);
     }
 
+    /// Whether nothing but the machine code that runs is raw, so that the interpreter can serve a collection once that has left.
+    pub fn jit_hands_over(&self) -> bool {
+        self.debug.is_none() && self.raw.get() <= 1
+    }
+
     /// Runs `frames` (outermost first) in the interpreter, as a fresh execution: what a tier that runs outside any
     /// interpreter frame (a native call) does when it deoptimizes. With `throw`, the innermost frame throws it.
     pub fn resume_frames<'scope>(&self, a: &mut Scope<'scope, '_>, frames: Vec<DeoptFrame<'scope>>, throw: Option<Value<'scope>>) -> Result<Value<'scope>, Error> {
         let level = self.deeper(a)?;
         let mut st = self.state_of(a, frames, throw)?;
+        self.safe_next.set(self.raw.get() == 0);
         self.run_frame(a, &mut st, level)
     }
 
@@ -614,6 +660,23 @@ impl Executor<'_> {
         Ok(st)
     }
 
+    /// Runs `f`, which the machine code in `context` waits for, and lets it be collected in when nothing but that machine code is raw: the tier then gives its
+    /// frames (`Tier::frames`), with which it goes on instead. They are in `frames` then, where those of an earlier collection may be.
+    #[inline]
+    pub fn jit_waits<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, context: NonNull<()>, frames: &mut Vec<Vec<DeoptFrame<'scope>>>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
+        if self.raw.get() != 1 {
+            return f(a);
+        }
+        let outer = self.waits.0.get();
+        let waiting = Waiting { context, frames: NonNull::from(frames), outer };
+        self.waits.0.set(Some(NonNull::from(&waiting).cast()));
+        self.raw.set(0);
+        let r = f(a);
+        self.raw.set(1);
+        self.waits.0.set(outer);
+        r
+    }
+
     /// Runs `f` as a raw frame: machine code may hold values a collection would not see while a native it calls
     /// makes a safe call, so a collection waits until it is left.
     pub fn jit_raw<R>(&self, stop: &j8framework::Termination, f: impl FnOnce() -> R) -> R {
@@ -621,13 +684,14 @@ impl Executor<'_> {
         f()
     }
 
-    /// Runs machine code of `f` that a native calls: one call deeper, and as a raw frame (`jit_raw`).
+    /// Runs machine code of `f` that a native calls: one call deeper, and as a raw frame (`jit_raw`), which does not wait unless the call is `safe`.
     #[inline]
-    pub fn jit_call<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, f: FuncId, run: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> Result<R, Error> {
+    pub fn jit_call<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, f: FuncId, safe: bool, run: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> Result<R, Error> {
         let level = self.deeper(a)?;
         a.check_stack()?;
         a.profiler.enter(f);
         let _depth = self.at_depth(level);
+        let _native = (!safe).then(|| self.raw_frame(a.stop));
         let _raw = self.raw_frame(a.stop);
         Ok(run(a))
     }

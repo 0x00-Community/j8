@@ -835,6 +835,23 @@ struct Active(Cell<Option<NonNull<Running>>>);
 
 unsafe impl Send for Active {}
 
+/// The frames of each piece of machine code that one context runs, innermost last.
+type Pieces<'scope> = Vec<Vec<jit::DeoptFrame<'scope>>>;
+
+/// Machine code that waits for what it called, all of whose frames the tier knows ([`Executor::jit_waits`]).
+struct Waiting<'scope> {
+    context: NonNull<()>,
+    /// The frames to go on with once a collection ran, as for [`jit::DeoptFrame`]s of each piece of machine code, innermost last.
+    frames: NonNull<Pieces<'scope>>,
+    outer: Option<NonNull<()>>,
+}
+
+/// The innermost [`Waiting`].
+#[derive(Default)]
+struct Waits(Cell<Option<NonNull<()>>>);
+
+unsafe impl Send for Waits {}
+
 impl Executor<'_> {
     pub(crate) fn is_running(&self) -> bool {
         self.active.0.get().is_some()
@@ -857,7 +874,9 @@ pub struct Executor<'p> {
     active: Active,
     interrupts: interrupt::Interrupts<'p>,
     debug: Option<Box<debug::Debug<'p>>>,
+    /// How many pieces of Rust or machine code may hold values a collection would not see.
     raw: Cell<usize>,
+    waits: Waits,
     deferred: Cell<bool>,
     safe_next: Cell<bool>,
     collectible: Cell<bool>,
@@ -1999,7 +2018,7 @@ impl Executor<'_> {
         if !a.stop.take_collect() {
             return false;
         }
-        if self.raw.get() > 0 {
+        if self.raw.get() > 0 || !self.takes_frames(a) {
             self.deferred.set(true);
             a.defer_heap_limit();
             return false;
@@ -2008,7 +2027,7 @@ impl Executor<'_> {
     }
 
     fn collect_in_native<'scope>(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
-        if !self.collectible.get() || self.raw.get() > 0 {
+        if !self.collectible.get() || self.raw.get() > 0 || !self.takes_frames(a) {
             return false;
         }
         let mark = a.handles.len();
@@ -2018,6 +2037,35 @@ impl Executor<'_> {
         held.copy_from_slice(&a.handles[mark..mark + held.len()]);
         a.handles.truncate(mark);
         true
+    }
+
+    /// Has the tier give the frames of the machine code that waits, which is not gone on with then. False when it does not know them all: nothing is
+    /// to be collected.
+    fn takes_frames(&self, a: &mut Scope<'_, '_>) -> bool {
+        let Some(tier) = self.tier() else { return true };
+        let waiting = self.waiting(a);
+        // SAFETY: what waits looks at its frames again only when what it runs is over
+        let taken = |frames: NonNull<Vec<_>>| unsafe { !frames.as_ref().is_empty() };
+        if !waiting.iter().all(|&(context, frames)| taken(frames) || tier.knows(context)) {
+            return false;
+        }
+        for (context, mut frames) in waiting.into_iter().filter(|w| !taken(w.1)) {
+            unsafe { *frames.as_mut() = tier.frames(a, context) };
+        }
+        true
+    }
+
+    /// The machine code that waits, innermost first: its context and its frames.
+    fn waiting<'scope>(&self, _a: &Scope<'scope, '_>) -> Vec<(NonNull<()>, NonNull<Pieces<'scope>>)> {
+        let mut all = Vec::new();
+        let mut at = self.waits.0.get();
+        while let Some(w) = at {
+            // SAFETY: `jit_waits` has it on its stack for as long as it is found here
+            let w = unsafe { w.cast::<Waiting<'scope>>().as_ref() };
+            at = w.outer;
+            all.push((w.context, w.frames));
+        }
+        all
     }
 
     fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, full: bool) -> bool {
@@ -2037,6 +2085,10 @@ impl Executor<'_> {
             values.extend_from_slice(&st.regs);
             values.extend_from_slice(&st.side);
             values.push(st.message);
+        }
+        let mut waiting = self.waiting(a);
+        for v in waiting.iter_mut().flat_map(|(_, frames)| unsafe { frames.as_mut() }.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
+            values.push(*v);
         }
         values.extend_from_slice(&a.handles);
         for k in &mut a.kept {
@@ -2065,6 +2117,9 @@ impl Executor<'_> {
                 *r = v;
             }
             st.message = back.next().unwrap_or_default();
+        }
+        for v in waiting.iter_mut().flat_map(|(_, frames)| unsafe { frames.as_mut() }.iter_mut().flatten()).flat_map(jit::DeoptFrame::values) {
+            *v = back.next().unwrap_or_default();
         }
         for h in &mut a.handles {
             *h = back.next().unwrap_or_default();

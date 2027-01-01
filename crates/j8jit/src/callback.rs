@@ -63,7 +63,7 @@ impl NativeCallback {
             me.epoch = 0;
             return None;
         };
-        a.gc_safe.set(false);
+        let safe = a.gc_safe.replace(false);
         let exe = unsafe { &*me.exe.cast::<Executor<'_>>() };
         let ctx = me.ctx.get_or_insert_with(|| Ctx::bare(exe, a, jit));
         if me.generation != a.mc.generation() {
@@ -75,7 +75,7 @@ impl NativeCallback {
         }
         let word = |i: usize| args.get(i).filter(|_| i < cb.arity).map_or(ValueBits::UNDEFINED, |v| v.bits());
         let words = [word(0), word(1), word(2)];
-        let r = exe.jit_call(a, me.func, |a| {
+        let r = exe.jit_call(a, me.func, safe, |a| {
             ctx.again(a);
             unsafe {
                 let code: NativeFn = core::mem::transmute::<usize, NativeFn>(code);
@@ -89,6 +89,10 @@ impl NativeCallback {
         ctx.settle(exe);
         jit.reach(ctx.epoch);
         me.epoch = jit.epoch();
+        if let Some(frames) = ctx.handed_over() {
+            me.epoch = 0;
+            return Some(exe.resume_frames(a, frames, None));
+        }
         if exe.owes_much() {
             // No execution that would look is around the calls
             exe.owe_nested(a, 0);
