@@ -1,7 +1,7 @@
 name: release
 
-# Publishes the workspace's crates to crates.io, nothing else: no tests, no GitHub releases, no binaries. Clippy and the
-# tests are ci.yml's; look at its run on the commit before you start this one. Run by hand on an annotated tag vX.Y.Z of
+# Publishes the workspace's crates to crates.io, nothing else: no tests, no GitHub releases, no binaries. There is no CI:
+# run Clippy and all tests on the commit yourself before you start this. Run by hand on an annotated tag vX.Y.Z of
 # the line's branch, whose version the workspace has: gh workflow run release.yml --ref vX.Y.Z
 # scripts/release/crates.sh checks the tag, packages and verify-builds the crates, publishes those crates.io lacks and
 # compares what it serves with them. The job gets a short-lived token through crates.io trusted publishing in the
