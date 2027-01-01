@@ -339,7 +339,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn host_table(&self, ty: WasmTableType, init: u64) -> Option<ScopeLocal<'scope, WasmTable<'scope>>> {
         let n = usize::try_from(ty.limits.min).ok()?;
         let cells = WasmCells::alloc(self.mc, n, core::iter::repeat_n(init, n), |bytes| self.host.has_room(bytes))?;
-        Some(self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) }))
+        Some(self.mc.alloc(WasmTable::new(ty, cells)))
     }
 
     /// A memory of type `ty`, or None when the host refuses its bytes or there is no memory for them.
@@ -359,7 +359,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn export(instance: &WasmInstance<'scope>, name: &str) -> Option<WasmExtern<'scope>> {
-        let e = instance.module.module.export(name)?;
+        Self::exported(instance, instance.module.module.export(name)?)
+    }
+
+    /// What `e`, one of the exports of `instance`'s module, is in `instance`.
+    pub fn exported(instance: &WasmInstance<'scope>, e: &j8bytecode::WasmExport) -> Option<WasmExtern<'scope>> {
         let i = e.index as usize;
         Some(match e.kind {
             WasmExternKind::Func => WasmExtern::Func(instance.funcs[i].get()?),
@@ -734,18 +738,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     /// Grow `table` by `delta` elements: the old size, or `u64::MAX` (and nothing changed) past the table's maximum or when `has_room` refuses the bytes of the new
     /// one or there is no memory for them.
-    pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, has_room: impl FnOnce(usize) -> bool) -> u64 {
-        let words = table.cells();
-        let old = u64::try_from(words.len()).unwrap_or(0);
+    pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, has_room: impl Fn(usize) -> bool) -> u64 {
+        let old = u64::try_from(table.cells().len()).unwrap_or(0);
         let limit = table.ty.limits.max.unwrap_or(u64::from(u32::MAX)).min(MAX_TABLE);
         match old.checked_add(delta) {
             Some(_) if delta == 0 => old,
             Some(n) if n <= limit => {
-                let extra = usize::try_from(delta).unwrap_or(0);
-                let cells = words.iter().map(WordSlot::get).chain(core::iter::repeat_n(init, extra));
-                let Some(cells) = WasmCells::alloc(mc, words.len() + extra, cells, has_room) else { return u64::MAX };
-                table.cells.set(mc.gc_scope(), Some(cells));
-                old
+                let (Ok(len), Ok(most)) = (usize::try_from(n), usize::try_from(limit)) else { return u64::MAX };
+                if table.grow(mc, len, most, init, has_room) { old } else { u64::MAX }
             }
             _ => u64::MAX,
         }

@@ -953,7 +953,7 @@ impl Js {
     fn exports_object<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, inst: &'scope WasmInstance<'scope>) -> JsObject<'scope> {
         let o = ObjectData { proto: None, ..ObjectData::default() }.alloc(a.mc);
         for e in &inst.module.module.exports {
-            let Some(ext) = WasmStore::export(inst, &e.name) else { continue };
+            let Some(ext) = WasmStore::exported(inst, e) else { continue };
             let v = Self::extern_value(a, realm, ext);
             o.define(a.mc, &j8framework::HiddenSurrogates::name(&e.name), Property { slot: Slot::Data(v), enumerable: true, writable: false, configurable: false });
         }
