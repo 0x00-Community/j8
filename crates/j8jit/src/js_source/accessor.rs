@@ -83,7 +83,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 if fb.depth == 0 {
                     (p, fb.shape)
                 } else {
-                    let proto = self.first_proto(h, p, fb);
+                    let proto = Self::proto(h, p);
                     (self.holder(h, proto, fb), fb.chain.last().copied())
                 }
             }

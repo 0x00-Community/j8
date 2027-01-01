@@ -957,11 +957,14 @@ impl<'e, 'p> JsSource<'e, 'p> {
         v
     }
 
-    /// Goes back when the address is none.
-    fn not_null(h: &mut At<'_, 'e, 'p>, p: V) {
-        let fs = h.state();
-        let none = Self::is_null(h, p);
-        Self::check(h, none, false, fs, Reason::Shape);
+    /// Goes back unless the address, which may be none, is of an object of the shape: no shape tells whether there is a prototype.
+    fn check_proto(&self, h: &mut At<'_, 'e, 'p>, p: V, shape: ShapeKey) {
+        if !h.facts().iter().any(|f| matches!(f, Fact::Shape(q, ..) if *q == p)) {
+            let fs = h.state();
+            let none = Self::is_null(h, p);
+            Self::check(h, none, false, fs, Reason::Shape);
+        }
+        self.check_shape(h, p, Some(shape));
     }
 
     /// The property found along the prototypes from `p` on.
@@ -973,7 +976,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
     /// The last of the prototypes from `p` on, which has the property.
     fn holder(&self, h: &mut At<'_, 'e, 'p>, mut p: V, fb: &PropertyFeedback) -> V {
         for (i, &s) in fb.chain.iter().enumerate() {
-            self.check_shape(h, p, Some(s));
+            self.check_proto(h, p, s);
             if i + 1 < fb.chain.len() {
                 p = Self::proto(h, p);
             }
@@ -1035,17 +1038,8 @@ impl<'e, 'p> JsSource<'e, 'p> {
         if fb.depth == 0 {
             return Ok(self.property(h, p, fb.slot, fb.shape, key));
         }
-        let proto = self.first_proto(h, p, &fb);
-        Ok(self.proto_load(h, proto, &fb, key))
-    }
-
-    /// The prototype of the object, whose shape is checked to be that of `fb`.
-    fn first_proto(&self, h: &mut At<'_, 'e, 'p>, p: V, fb: &PropertyFeedback) -> V {
         let proto = Self::proto(h, p);
-        if fb.shape.is_none() {
-            Self::not_null(h, proto);
-        }
-        proto
+        Ok(self.proto_load(h, proto, &fb, key))
     }
 
     fn string_length(h: &mut At<'_, 'e, 'p>, obj: V) -> V {
@@ -1070,7 +1064,6 @@ impl<'e, 'p> JsSource<'e, 'p> {
             return self.property(h, proto, fb.slot, fb.shape, name);
         }
         let next = Self::proto(h, proto);
-        Self::not_null(h, next);
         self.proto_load(h, next, fb, name)
     }
 
@@ -1185,7 +1178,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
     /// Whether, as was seen, no prototype from `p` on has the property that is added: one could have a setter for it.
     fn is_unknown_to(&self, h: &mut At<'_, 'e, 'p>, mut p: V, fb: &PropertyFeedback) -> bool {
         for &s in &fb.chain {
-            self.check_shape(h, p, Some(s));
+            self.check_proto(h, p, s);
             p = Self::proto(h, p);
         }
         if !fb.chain.is_empty() && !h.facts().contains(&Fact::Null(p)) {
