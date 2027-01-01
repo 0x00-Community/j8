@@ -4,6 +4,7 @@
 //! A `Rep::Word` is a JavaScript value, a `Rep::I64` in a register the address of an object, and a context always a word. An operand can be of any type
 //! a register has; what needs a word boxes it where that is needed.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -12,7 +13,7 @@ use j8framework::paragc::WORD_POINTER_MIN;
 use j8framework::{BinaryOp, CompareOp, FastOut, FuncId, Layout, ShapeId, ShapeKey, UnaryOp, Value, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Memory, Miss, Node, Op, Rep, V};
 
-use crate::shared::{ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, STRING_TAG, Shared};
+use crate::shared::{ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, Shared};
 
 #[derive(Debug)]
 pub struct Js;
@@ -159,6 +160,11 @@ impl Helper {
                 | Self::ArrayIterator
                 | Self::ArrayNext
         )
+    }
+
+    /// Whether it calls what may be a function of the runtime that runs scripts for long, as `forEach` does.
+    pub fn may_wait(self) -> bool {
+        matches!(self, Self::Call | Self::CallSpread | Self::Construct | Self::Direct(..))
     }
 
     pub fn rep(self) -> Rep {
@@ -336,13 +342,71 @@ pub struct Host {
     pub enter: u64,
 }
 
+/// For which calls machine code writes down its frames ([`Record`]), so that the heap can be collected in them.
+///
+/// Writing costs a call as much as some instructions, which a small function that calls itself would notice. So a function is quiet when neither it nor what it
+/// calls has such a call: nobody writes anything down to call it, and while it runs nothing is collected. It stays quiet whatever its code is later; where
+/// that calls one that is not, it says that the frames are not known.
+#[derive(Default)]
+pub struct Keeping {
+    /// The code is of a quiet function, and its callers may have written nothing down.
+    pub quiet: bool,
+    /// The quiet functions it calls.
+    pub callees: BTreeSet<FuncId>,
+    /// The instructions whose whole work is the call that machine code makes at them: the interpreter can go on behind them with what it gave.
+    pub calls: BTreeSet<(FuncId, u32)>,
+}
+
+/// A call before which machine code has written down what its frame state reads.
+pub struct Place {
+    pub state: Fs,
+    /// Each value the state reads, in the order of `FrameState::values`.
+    words: Vec<(Kept, Rep)>,
+}
+
+#[derive(Clone, Copy)]
+enum Kept {
+    Bits(u64),
+    /// By the word from `Record::VALUES` on.
+    At(usize),
+}
+
+impl Place {
+    /// The bits and types of the values, from the words that were written down.
+    pub fn words(&self, word: impl Fn(usize) -> u64) -> impl Iterator<Item = (u64, Rep)> {
+        self.words.iter().map(move |&(kept, rep)| {
+            let bits = match kept {
+                Kept::Bits(bits) => bits,
+                Kept::At(i) => word(i),
+            };
+            (bits, rep)
+        })
+    }
+}
+
+/// A call of the runtime: what for, with how many operands, and whether the frames are written down.
+#[derive(Clone, Copy)]
+pub struct HelperCall {
+    pub helper: Helper,
+    pub operands: usize,
+    pub waits: bool,
+}
+
+/// What the runtime has to know of the code.
+#[derive(Default)]
+pub struct Expanded {
+    /// By their number after the first.
+    pub calls: Vec<HelperCall>,
+    pub places: Vec<Place>,
+}
+
 /// Has the engine's operations stand for the nodes of JavaScript.
 pub struct Expansion {
     host: Host,
-    /// The number of the first helper call.
+    /// The number of the first helper call, and of the first place.
     first: u64,
-    /// The helper calls, and how many operands each has.
-    calls: Vec<(Helper, usize)>,
+    keeping: Keeping,
+    made: Expanded,
 }
 
 /// What objects, functions and contexts are made of, besides the values in them: shapes, prototypes, where their cells are. Only the runtime writes it.
@@ -649,14 +713,84 @@ impl Ops {
 }
 
 impl Expansion {
-    pub fn new(host: Host, first: u64) -> Self {
-        Self { host, first, calls: Vec::new() }
+    pub fn new(host: Host, first: u64, keeping: Keeping) -> Self {
+        Self { host, first, keeping, made: Expanded::default() }
     }
 
-    /// Replaces the nodes of JavaScript in `g`; the helper calls that makes, by their number after the first.
-    pub fn run(mut self, g: &mut Graph<Js>) -> Vec<(Helper, usize)> {
+    /// Replaces the nodes of JavaScript in `g`.
+    pub fn run(mut self, g: &mut Graph<Js>) -> Expanded {
+        let most = g.blocks().flat_map(|(_, b)| b.insts()).filter_map(|&v| self.keeps(g, v)).max();
+        if let Some(most) = most {
+            g.reserve(u32::try_from(most).expect("a few") + Record::VALUES.cast_unsigned() / 8);
+        }
         g.expand(|n, c| self.node(n, c));
-        self.calls
+        self.made
+    }
+
+    /// How many values are written down for `v`, when it is a call that wants it.
+    fn keeps(&self, g: &Graph<Js>, v: V) -> Option<usize> {
+        match &g.inst(v).op {
+            Op::Language(JsNode::Call(h, _, Some(fs))) if h.may_wait() => self.fits(g, *fs),
+            Op::Language(JsNode::CallJit(f, .., fs)) if !self.keeping.callees.contains(f) => self.fits(g, *fs),
+            _ => None,
+        }
+    }
+
+    /// How many values the state `fs` reads, when they can be written down.
+    fn fits(&self, g: &Graph<Js>, fs: Fs) -> Option<usize> {
+        let state = g.state(fs);
+        let at = state.frames.last()?;
+        if self.keeping.quiet || !self.keeping.calls.contains(&(at.func.id, at.pc)) {
+            return None;
+        }
+        let mut read = BTreeSet::new();
+        state.values(|v| _ = read.insert(v));
+        (read.len() <= Record::MOST).then_some(read.len())
+    }
+
+    /// Writes down the frames `fs` for the call that comes next.
+    fn write_down(&mut self, c: Cursor, fs: Fs) {
+        let mut read = Vec::new();
+        c.graph().state(fs).values(|v| read.push(v));
+        let at = c.push(Op::Reserved(0), Rep::I64);
+        let mut slots: Vec<V> = Vec::new();
+        let mut words = Vec::with_capacity(read.len());
+        for v in read {
+            let inst = c.graph().inst(v);
+            let rep = inst.rep;
+            let kept = if let Op::Bits(bits) = inst.op {
+                Kept::Bits(bits)
+            } else {
+                Kept::At(slots.iter().position(|&x| x == v).unwrap_or_else(|| {
+                    let word = match rep {
+                        Rep::Bool => {
+                            let (yes, no) = (Ops::bits(c, 1, Rep::I64), Ops::bits(c, 0, Rep::I64));
+                            c.push(Op::Select(v, yes, no), Rep::I64)
+                        }
+                        _ => v,
+                    };
+                    let access = Access { bytes: if matches!(rep, Rep::I32 | Rep::F32) { 4 } else { 8 }, ..Access::WORD };
+                    let n = slots.len();
+                    c.push(Op::Store(access, at, Record::VALUES + 8 * i32::try_from(n).expect("a few"), word), Rep::None);
+                    slots.push(v);
+                    n
+                }))
+            };
+            words.push((kept, rep));
+        }
+        let place = Ops::bits(c, self.first + self.made.places.len() as u64, Rep::I64);
+        self.made.places.push(Place { state: fs, words });
+        c.push(Op::Store(Access::WORD, at, Record::PLACE, place), Rep::None);
+        let outer = Ops::shared(c, Shared::HELD);
+        c.push(Op::Store(Access::WORD, at, Record::OUTER, outer), Rep::None);
+        Ops::set_shared(c, Shared::HELD, at);
+    }
+
+    /// The call is over.
+    fn strike_out(c: Cursor) {
+        let at = c.push(Op::Reserved(0), Rep::I64);
+        let outer = c.push(Op::Load(Access::WORD, at, Record::OUTER), Rep::I64);
+        Ops::set_shared(c, Shared::HELD, outer);
     }
 
     fn node(&mut self, n: &JsNode, c: Cursor) -> Option<V> {
@@ -769,15 +903,30 @@ impl Expansion {
                 None
             }
             JsNode::Call(h, ref args, fs) => self.helper(c, h, args, fs),
-            JsNode::CallJit(_, at, ref args, fs) => {
+            JsNode::CallJit(f, at, ref args, fs) => {
                 let mut words = vec![Ops::context(c)];
                 words.extend(args.iter().map(|&x| Ops::passed(c, x)).collect::<Vec<_>>());
                 while words.len() < 6 {
                     words.push(Ops::bits(c, ValueBits::UNDEFINED, Rep::I64));
                 }
                 let at = Ops::bits(c, at, Rep::I64);
-                let f = Ops::load(c, at, 0);
-                let w = c.push(Op::Call(f, words, Memory::ALL), Rep::Word);
+                let code = Ops::load(c, at, 0);
+                let call = |c: Cursor| c.push(Op::Call(code, words, Memory::ALL), Rep::Word);
+                let w = if self.keeping.callees.contains(&f) {
+                    call(c)
+                } else if self.fits(c.graph(), fs).is_some() {
+                    self.write_down(c, fs);
+                    let w = call(c);
+                    Self::strike_out(c);
+                    w
+                } else {
+                    let outer = Ops::shared(c, Shared::HELD);
+                    let unknown = Ops::bits(c, Shared::UNKNOWN, Rep::I64);
+                    Ops::set_shared(c, Shared::HELD, unknown);
+                    let w = call(c);
+                    Ops::set_shared(c, Shared::HELD, outer);
+                    w
+                };
                 Self::pending(c, fs);
                 Some(w)
             }
@@ -838,8 +987,8 @@ impl Expansion {
     /// Calls the runtime for `h` with these words; what it gives, as the type that has.
     fn call(&mut self, c: Cursor, h: Helper, mut words: Vec<V>) -> V {
         const IN_REGISTERS: usize = 4;
-        let id = self.first + self.calls.len() as u64;
-        self.calls.push((h, words.len()));
+        let id = self.first + self.made.calls.len() as u64;
+        self.made.calls.push(HelperCall { helper: h, operands: words.len(), waits: false });
         if words.len() > IN_REGISTERS {
             assert!(words.len() <= ARGS_WORDS, "a helper call with too many operands");
             let n = words.len() as u64;
@@ -874,7 +1023,7 @@ impl Expansion {
                 },
             ),
             (Helper::SetKeyed(.., Element::Unknown | Element::Seen), &[o, k, x], Some(fs)) => {
-                let host = Self::new(self.host, 0);
+                let host = Self::new(self.host, 0, Keeping::default());
                 c.attempt(
                     Rep::None,
                     |c, miss| {
@@ -895,7 +1044,15 @@ impl Expansion {
                 // The prototype of an object to be made is an address already
                 let bare = |i: usize| i == 0 && matches!(h, Helper::Alloc(_));
                 let words = args.iter().enumerate().map(|(i, &x)| if bare(i) { x } else { Ops::boxed(c, x) }).collect();
+                let waits = fs.filter(|&fs| h.may_wait() && self.fits(c.graph(), fs).is_some());
+                if let Some(fs) = waits {
+                    self.write_down(c, fs);
+                }
                 let w = self.call(c, h, words);
+                if waits.is_some() {
+                    self.made.calls.last_mut().expect("the call").waits = true;
+                    Self::strike_out(c);
+                }
                 if let Some(fs) = fs {
                     Self::pending(c, fs);
                 }

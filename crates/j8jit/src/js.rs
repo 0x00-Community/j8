@@ -2,21 +2,22 @@
 //! (`js_source`), and jellygas makes machine code of them; where that leaves, the frames go back to the interpreter (`runtime`).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::ptr::NonNull;
 
-use j8executor::{Compiled, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
+use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WasmJitFunction, WasmMachine};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
 
 use crate::background::{Answer, Background, Compilers, HOST, Worker, guarded};
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Installed, Target};
-use crate::js_nodes::{Expansion, Global, Helper, Host, Js, JsNode};
+use crate::js_nodes::{Expanded, Expansion, Global, Helper, HelperCall, Host, Js, JsNode, Keeping, Place};
 use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, Hints, NATIVE_ARGS, Realm, Unit};
 use crate::runtime::{self, Ctx};
 use crate::shared::{Kind, Reason, Shared};
@@ -28,6 +29,9 @@ struct Meta {
     states: Vec<FrameState<Js>>,
     root: FuncId,
     kind: Kind,
+    /// Of the function of native code.
+    quiet: bool,
+    places: Vec<Place>,
 }
 
 /// Machine code has left.
@@ -58,6 +62,11 @@ impl Exit {
     pub fn is_native(&self) -> bool {
         matches!(self.meta.kind, Kind::Native(_))
     }
+
+    /// Whether machine code that called this may have written down nothing of it.
+    pub fn is_quiet(&self) -> bool {
+        self.meta.quiet
+    }
 }
 
 #[derive(Default)]
@@ -70,6 +79,8 @@ struct Func {
     /// How often the code its calls enter guessed wrong.
     deopts: u32,
     native_never: bool,
+    /// Whether it is quiet ([`Keeping`]), once its native code was built.
+    quiet: Option<bool>,
     /// Its code left at once for something that is not compiled: it is entered in its loops only.
     enter_never: bool,
 }
@@ -122,7 +133,7 @@ struct Site {
 #[derive(Default)]
 struct Code {
     meta: Option<Rc<Meta>>,
-    calls: Vec<(Helper, usize)>,
+    calls: Vec<HelperCall>,
 }
 
 /// Code whose graph is built.
@@ -144,13 +155,14 @@ struct Job {
     kind: Kind,
     /// The number of the code: its exits and helper calls are numbered in it.
     code: u32,
+    keeping: Keeping,
 }
 
 /// A compiled graph.
 struct Made {
     code: jellygas::Compiled,
     states: Vec<FrameState<Js>>,
-    calls: Vec<(Helper, usize)>,
+    expanded: Expanded,
 }
 
 impl Job {
@@ -163,12 +175,12 @@ impl Job {
         };
         let first = u64::from(self.code) << u32::BITS;
         self.graph.optimize();
-        let calls = Expansion::new(host, first).run(&mut self.graph);
+        let expanded = Expansion::new(host, first, self.keeping).run(&mut self.graph);
         // The context, and the callee, its receiver and the arguments or the window and the header of a frame
         let params = if matches!(self.kind, Kind::Native(_)) { 3 + NATIVE_ARGS } else { 3 };
         let host = jellygas::Host { resume: runtime::j8_deopt as *const () as usize, poll: runtime::j8_poll as *const () as usize, first, values: Context::<Shared>::AT };
         let code = backend.compile(&self.graph, &self.name, params, &host)?;
-        Ok(Made { code, states: self.graph.into_states(), calls })
+        Ok(Made { code, states: self.graph.into_states(), expanded })
     }
 }
 
@@ -317,7 +329,7 @@ impl Jit {
         (part(number >> u32::BITS), part(number & u64::from(u32::MAX)))
     }
 
-    pub(crate) fn call(&self, id: u64) -> (Helper, usize) {
+    pub(crate) fn call(&self, id: u64) -> HelperCall {
         let (code, i) = Self::numbered(id);
         self.st.borrow().codes[code].calls[i]
     }
@@ -398,6 +410,25 @@ impl Jit {
         Exit { state: exit.state, reason: Reason::noted(exit.why), owed: exit.owed, inst: exit.inst, was, words, meta }
     }
 
+    /// The frames that the machine code of `place` wrote down, as if it had left; `word` gives the words.
+    pub(crate) fn written(&self, place: u64, word: impl Fn(usize) -> u64) -> Exit {
+        let (code, i) = Self::numbered(place);
+        let meta = self.st.borrow().codes[code].meta.clone().expect("the code that runs is installed");
+        let place = &meta.places[i];
+        let mut read = Vec::new();
+        meta.states[place.state as usize].values(|v| read.push(v));
+        let mut words: Vec<(V, u64, Rep)> = read.into_iter().zip(place.words(word)).map(|(v, (bits, rep))| (v, bits, rep)).collect();
+        words.sort_unstable_by_key(|w| w.0);
+        words.dedup_by_key(|w| w.0);
+        let state = place.state;
+        Exit { meta, state, reason: Reason::Collected, owed: 0, inst: 0, was: None, words }
+    }
+
+    /// Whether `f` is known to be quiet: who calls it may have written down nothing.
+    pub(crate) fn is_quiet(&self, f: FuncId) -> bool {
+        self.st.borrow().funcs.get(&f.0).is_some_and(|f| f.quiet == Some(true))
+    }
+
     fn func(st: &mut State, f: FuncId) -> &mut Func {
         st.funcs.entry(f.0).or_default()
     }
@@ -418,7 +449,7 @@ impl Jit {
             Reason::Int => HINT_FLOAT,
             Reason::Number | Reason::Shape => HINT_GENERIC,
             Reason::Func => HINT_NO_INLINE | HINT_GENERIC,
-            Reason::Poll | Reason::Throw | Reason::Handed | Reason::Hole | Reason::Depth | Reason::Left => return,
+            Reason::Poll | Reason::Throw | Reason::Handed | Reason::Collected | Reason::Hole | Reason::Depth | Reason::Left => return,
             Reason::Always => match frames.len().checked_sub(2).map(|i| &frames[i]) {
                 Some(caller) => {
                     key = (caller.func.id.0, caller.pc.saturating_sub(1));
@@ -599,10 +630,41 @@ impl Jit {
         exe.jit_keep(f, &shapes, &codes);
         let mut st = self.st.borrow_mut();
         self.number(&mut st, &mut graph)?;
+        let keeping = Self::keeping(exe, &mut st, &graph, f, kind);
         let code = u32::try_from(st.codes.len()).ok()?;
         st.codes.push(Code::default());
         let name = format!("f{} {kind:?} {code}", f.0);
-        Some((Draft { code, start, built }, Job { graph, name, kind, code }))
+        Some((Draft { code, start, built }, Job { graph, name, kind, code, keeping }))
+    }
+
+    /// For which calls of `g` the frames are written down; whether `f` is quiet is decided when its native code is built first.
+    fn keeping(exe: &j8executor::Executor, st: &mut State, g: &Graph<Js>, f: FuncId, kind: Kind) -> Keeping {
+        let mut keeping = Keeping::default();
+        let (mut waits, mut callees) = (false, BTreeSet::new());
+        for &v in g.blocks().flat_map(|(_, b)| b.insts()) {
+            let (constructs, fs) = match &g.inst(v).op {
+                Op::Language(JsNode::Call(h, _, fs)) if h.may_wait() => {
+                    waits = true;
+                    (*h == Helper::Construct, *fs)
+                }
+                Op::Language(JsNode::CallJit(callee, .., fs)) => {
+                    callees.insert(*callee);
+                    (false, Some(*fs))
+                }
+                _ => continue,
+            };
+            let Some(at) = fs.and_then(|fs| g.state(fs).frames.last()) else { continue };
+            if exe.jit_function(at.func.id).call_at(at.pc as usize).is_some_and(|op| (op == j8bytecode::Op::Construct) == constructs) {
+                keeping.calls.insert((at.func.id, at.pc));
+            }
+        }
+        if let Kind::Native(_) = kind {
+            let quiet = !waits && callees.iter().all(|&c| c == f || st.funcs.get(&c.0).is_some_and(|c| c.quiet == Some(true)));
+            let func = Self::func(st, f);
+            keeping.quiet = *func.quiet.get_or_insert(quiet);
+        }
+        keeping.callees = callees.into_iter().filter(|c| st.funcs.get(&c.0).is_some_and(|c| c.quiet == Some(true))).collect();
+        keeping
     }
 
     /// Says where the functions it calls and the globals it loads are.
@@ -636,7 +698,7 @@ impl Jit {
 
     /// Puts compiled code where it can run.
     fn install(&self, f: FuncId, kind: Kind, draft: &Draft, made: Made) -> Result<usize, String> {
-        let Made { code, states, calls } = made;
+        let Made { code, states, expanded: Expanded { calls, places } } = made;
         if self.debug.log {
             std::eprintln!("j8jit: {f:?} {kind:?}: {} bytes, build {:?} total {:?}", code.bytes().len(), draft.built, draft.start.elapsed());
         }
@@ -645,8 +707,9 @@ impl Jit {
         }
         let mut st = self.st.borrow_mut();
         let entry = st.installed.place(code)?;
+        let quiet = matches!(kind, Kind::Native(_)) && Self::func(&mut st, f).quiet == Some(true);
         let addr = st.installed.start(u64::from(draft.code) << u32::BITS).unwrap_or(entry);
-        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind })), calls };
+        st.codes[draft.code as usize] = Code { meta: Some(Rc::new(Meta { states, root: f, kind, quiet, places })), calls };
         usize::try_from(addr).map_err(|e| format!("{e}"))
     }
 
@@ -721,6 +784,16 @@ impl Tier for Jit {
 
     fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
         self.wasm_code(f)
+    }
+
+    fn knows(&self, context: NonNull<()>) -> bool {
+        // SAFETY: it is the context that `Ctx::wait` gave
+        unsafe { context.cast::<Ctx>().as_ref() }.knows(usize::MAX)
+    }
+
+    fn frames<'scope>(&self, a: &mut j8framework::Scope<'scope, '_>, context: NonNull<()>) -> Vec<Vec<DeoptFrame<'scope>>> {
+        // SAFETY: as above
+        unsafe { context.cast::<Ctx>().as_ref() }.written(self, a)
     }
 
     fn enter(&self, e: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
