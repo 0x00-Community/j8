@@ -487,8 +487,8 @@ checks cost what they did before. See the book's Framework chapter.
 
 WebAssembly checks too, every 1024 loop back edges and calls, interpreted or compiled, but only for termination and
 the heap limit (5.8): `terminate()` stops a guest spinning in wasm with `Error::Terminated`, which neither a wasm exception handler nor a JS
-`catch` sees. Its frames hold values the collector does not see, so `f` waits until the guest returns to JS, as it does
-for a native builtin. A host driving a `WasmStore` itself gets the same with `with_limits(scope.limits())`
+`catch` sees. `f` waits until the guest calls a function of JS or returns to it: the collector sees what the frames of an interpreted guest
+hold only there. A host driving a `WasmStore` itself gets the same with `with_limits(scope.limits())`
 (`j8framework::Limits`): once the isolate terminates, the guest unwinds with a trap, which the host tells from a real
 one by `scope.stop.is_terminating()`. The same limits charge the store's memories to the heap limit (5.8);
 `WasmMemory::try_new_within` and `WasmStore::grow_memory_within` do it for memories made outside a store.
@@ -531,7 +531,8 @@ gone past the limit, not before:
   128 bytes on they are part of `heap_used()` (`Limits::held_memory` is their share), whether or not buffers have room
   of their own. One that would take the heap past twice the limit is
   refused: a `RuntimeError` for an object, a `RangeError` for a table, -1 from `table.grow`.
-- A wasm call cannot be collected under (its frames hold values the collector does not see), so while one runs the
+- What a JS function that a wasm call calls leaves behind is collected while the call goes on, unless the caller is compiled code or the start
+  function of an instance. Inside the guest itself nothing is collected (the collector does not see what its frames hold then), so while it runs the
   limit is judged at twice its value at the guest's checks (5.7), as for compiled code that called JS through a helper.
 - A host charges its own memory the same way: `scope.limits().charge(mc, bytes)` returns a `j8framework::Charge` that
   keeps the bytes counted until it is dropped, or `None` when the limit refuses them; `Limits::grow(&mut charge, mc,

@@ -202,8 +202,60 @@ impl From<WasmTrap> for WasmInstantiateError {
     }
 }
 
+/// What a function gave, each as the word and the vector of a register.
+pub type WasmResults = Result<Vec<(u64, u128)>, WasmThrow>;
+
 pub trait WasmHost<'scope> {
-    fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow>;
+    /// As [`WasmHost::call`] with what the store goes on with after it, to give back: a host that has the collector look through it, and write back what
+    /// moved, may let its heap be collected meanwhile. `func` and `mc` are all it may use of the store's then, and `func` only before.
+    fn call_kept(
+        &mut self,
+        mc: &Mutation<'scope>,
+        func: &'scope WasmFunc<'scope>,
+        ty: &WasmFuncType,
+        args: &[(u64, u128)],
+        running: alloc::boxed::Box<WasmRunning<'scope>>,
+    ) -> (WasmResults, alloc::boxed::Box<WasmRunning<'scope>>) {
+        (self.call(mc, func, ty, args), running)
+    }
+
+    fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> WasmResults;
+}
+
+/// The calls into WebAssembly that wait for one of the host's.
+#[derive(Default)]
+pub struct WasmRunning<'scope> {
+    types: Option<&'scope WasmTypes>,
+    frames: Vec<Activation<'scope>>,
+    stack: Vec<u64>,
+}
+
+impl<'scope> j8framework::Kept<'scope> for WasmRunning<'scope> {
+    fn each(&mut self, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+        fn object<'scope, T>(at: &mut &'scope T, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+            let word = word(Ptr::at(*at), f);
+            if let Some(there) = Ptr::get(word) {
+                *at = there;
+            }
+        }
+        fn word<'scope>(word: u64, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) -> u64 {
+            // SAFETY: references are encoded as values are, and only the collector sees this one.
+            let mut v = unsafe { j8framework::Value::from_bits(word) };
+            f(&mut v);
+            v.bits()
+        }
+        if let Some(types) = &mut self.types {
+            object(types, f);
+        }
+        for frame in &mut self.frames {
+            object(&mut frame.instance, f);
+            let offset = frame.pc.checked_sub(1).and_then(|at| frame.code.ops.get(at)).map_or(u32::MAX, |d| u32::try_from(d.offset).unwrap_or(u32::MAX));
+            for register in frame.code.references.during(offset) {
+                let held = &mut self.stack[frame.fp + register as usize];
+                *held = word(*held, f);
+            }
+        }
+    }
 }
 
 struct Activation<'scope> {
@@ -215,6 +267,10 @@ struct Activation<'scope> {
 
 const MAX_DEPTH: usize = 50_000;
 const POLL_TICKS: u32 = 1024;
+/// How many values of a call are passed without memory of their own.
+const FEW: usize = 8;
+/// How many types of the host's functions a store remembers.
+const SIGNATURES: usize = 16;
 const MAX_TABLE: u64 = 10_000_000;
 const FLAG_TO_NULLABLE: OperandValue = 0b10;
 
@@ -236,16 +292,41 @@ pub struct WasmStore<'a, 'scope> {
     ticks: u32,
     tier: Option<&'a dyn WasmTier>,
     ctx: alloc::boxed::Box<WasmCtx>,
+    /// Given to the host with what [`WasmHost::call_kept`] says, if the caller of the store goes on with nothing of the heap.
+    running: Option<alloc::boxed::Box<WasmRunning<'scope>>>,
+    signatures: Vec<(u32, Arc<WasmFuncType>)>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), vstack: Vec::new(), thrown: 0, oom: false, limits: None, ticks: POLL_TICKS, tier: None, ctx: alloc::boxed::Box::default() }
+        Self {
+            mc,
+            types: types.get(),
+            host,
+            stack: Vec::new(),
+            vstack: Vec::new(),
+            thrown: 0,
+            oom: false,
+            limits: None,
+            ticks: POLL_TICKS,
+            tier: None,
+            ctx: alloc::boxed::Box::default(),
+            running: None,
+            signatures: Vec::new(),
+        }
     }
 
     #[must_use]
     pub fn with_limits(mut self, limits: Limits<'a>) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// For a caller that uses nothing of the heap after [`WasmStore::invoke`] but what that returns and what it told the collector of: see
+    /// [`WasmHost::call_kept`]. Compiled code has its references where nobody finds them, so a store with a tier does not say that.
+    #[must_use]
+    pub fn collectable(mut self) -> Self {
+        self.running = self.tier.is_none().then(alloc::boxed::Box::default);
         self
     }
 
@@ -580,7 +661,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.vstack.copy_within(from..from + n, to);
     }
 
-    pub fn invoke(&mut self, func: ScopeLocal<'scope, WasmFunc<'scope>>, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow> {
+    pub fn invoke(&mut self, func: ScopeLocal<'scope, WasmFunc<'scope>>, args: &[(u64, u128)]) -> WasmResults {
         let n = self.func_type(func.get()).results.len();
         let fp = self.stack.len();
         self.stack.extend(args.iter().map(|a| a.0));
@@ -604,14 +685,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 let frame = self.frame(instance, code, fp);
                 self.call(frame)
             }
-            None => self.host(func, fp),
+            None => self.host(func, fp, &mut Vec::new()),
         }
     }
 
-    fn host(&mut self, func: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
-        let ty = self.func_type(func);
-        let args: Vec<(u64, u128)> = (0..ty.params.len()).map(|i| (self.stack.get(fp + i).copied().unwrap_or(0), self.vstack.get(fp + i).copied().unwrap_or(0))).collect();
-        let results = match self.host.call(self.mc, func, &ty, &args) {
+    fn host(&mut self, func: &'scope WasmFunc<'scope>, fp: usize, frames: &mut Vec<Activation<'scope>>) -> Result<(), WasmTrap> {
+        let ty = self.signature(func);
+        let n = ty.params.len();
+        let arg = |i: usize| (self.stack.get(fp + i).copied().unwrap_or(0), self.vstack.get(fp + i).copied().unwrap_or(0));
+        let few: [_; FEW] = core::array::from_fn(|i| if i < n { arg(i) } else { (0, 0) });
+        let many: Vec<_> = if n > FEW { (0..n).map(arg).collect() } else { Vec::new() };
+        let args = few.get(..n).unwrap_or(&many);
+        let results = match self.call_host(func, &ty, args, frames) {
             Ok(r) => r,
             Err(WasmThrow::Trap(t)) => return Err(t),
             Err(WasmThrow::Exception(w)) => {
@@ -625,6 +710,33 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             self.vstack[fp + i] = v;
         }
         Ok(())
+    }
+
+    /// The type of `func`, which the host's functions are asked for at each call.
+    fn signature(&mut self, func: &WasmFunc<'scope>) -> Arc<WasmFuncType> {
+        if let Some((_, ty)) = self.signatures.iter().find(|(canon, _)| *canon == func.canon) {
+            return Arc::clone(ty);
+        }
+        let ty = Arc::new(self.func_type(func));
+        if self.signatures.len() == SIGNATURES {
+            self.signatures.clear();
+        }
+        self.signatures.push((func.canon, Arc::clone(&ty)));
+        ty
+    }
+
+    /// `frames` are all there are on the stack, and have nothing under way but their calls.
+    fn call_host(&mut self, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)], frames: &mut Vec<Activation<'scope>>) -> WasmResults {
+        let Some(mut running) = self.running.take() else { return self.host.call(self.mc, func, ty, args) };
+        running.types = Some(self.types);
+        core::mem::swap(&mut running.frames, frames);
+        core::mem::swap(&mut running.stack, &mut self.stack);
+        let (r, mut running) = self.host.call_kept(self.mc, func, ty, args, running);
+        core::mem::swap(&mut running.frames, frames);
+        core::mem::swap(&mut running.stack, &mut self.stack);
+        self.types = running.types.take().unwrap_or(self.types);
+        self.running = Some(running);
+        r
     }
 
     fn frame(&mut self, instance: &'scope WasmInstance<'scope>, code: Arc<Code>, fp: usize) -> Activation<'scope> {
@@ -774,18 +886,19 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
             });
             if let Some(&c) = found {
+                let thrown = core::mem::take(&mut self.thrown);
                 let (fp, pc) = (f.fp, f.code.at[c.target as usize] as usize);
                 f.pc = pc;
                 let mut land = fp + c.land as usize;
                 if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef) {
-                    for (s, v) in self.exception_payload(self.thrown) {
+                    for (s, v) in self.exception_payload(thrown) {
                         self.stack[land] = s;
                         self.vstack[land] = v;
                         land += 1;
                     }
                 }
                 if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
-                    self.stack[land] = self.thrown;
+                    self.stack[land] = thrown;
                     self.vstack[land] = 0;
                 }
                 return true;
@@ -959,7 +1072,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                         }
                     }
                     match target.instance.get() {
-                        None => self.host(target, fp)?,
+                        None => self.host(target, fp, frames)?,
                         Some(i) => {
                             if frames.len() >= MAX_DEPTH {
                                 return Err(WasmTrap::CallStackExhausted);

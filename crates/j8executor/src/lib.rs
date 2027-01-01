@@ -38,8 +38,8 @@ pub use interrupt::Interrupter;
 pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmModuleHandle, WasmRef, WasmScalar, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes,
-    WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmScalar, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier,
+    WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -1774,6 +1774,9 @@ impl Executor<'_> {
             values.push(st.message);
         }
         values.extend_from_slice(&a.handles);
+        for k in &mut a.kept {
+            k.each(&mut |v| values.push(*v));
+        }
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
         let context = a.mc.stash::<j8framework::ContextBrand>(a.context);
@@ -1803,6 +1806,9 @@ impl Executor<'_> {
         }
         for h in &mut a.handles {
             *h = back.next().unwrap_or_default();
+        }
+        for k in &mut a.kept {
+            k.each(&mut |v| *v = back.next().unwrap_or_default());
         }
         a.new_target = back.next().unwrap_or_default();
         let thrown = back.next().unwrap_or_default();

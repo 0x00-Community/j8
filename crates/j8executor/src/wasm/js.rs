@@ -18,7 +18,10 @@ use num_traits::ToPrimitive;
 use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
 use super::types::{Hierarchy, Types};
-use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
+use super::{
+    WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmResults, WasmRunning, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap,
+    WasmTypes,
+};
 
 type Tier = Arc<dyn WasmTier + Send + Sync>;
 
@@ -296,6 +299,17 @@ impl<'scope> Realm<'scope> {
         (s.kind == Kind::Realm).then(|| Self { object: o, types: Ptr::local(s.word).unwrap_or_else(|| unreachable!("a realm always holds its type registry")), tier })
     }
 
+    /// Runs `f`, under which the heap may be collected, and where the realm is then.
+    fn kept_while<'x, R>(self, a: &mut Scope<'scope, 'x>, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> (R, Self) {
+        let (at, before) = (a.handles.len(), a.mc.generation());
+        a.handles.push(self.object.into());
+        let r = f(a);
+        let object = a.handles.get(at).copied();
+        a.handles.truncate(at);
+        let realm = if a.mc.generation() == before { Some(self) } else { object.and_then(Value::as_object).and_then(Self::of) };
+        (r, realm.unwrap_or_else(|| unreachable!("the handle holds the realm")))
+    }
+
     fn value(self, i: usize) -> Value<'scope> {
         Seen::of(self.object).and_then(|s| s.values.get(i).copied()).unwrap_or_default()
     }
@@ -496,9 +510,40 @@ struct JsHost<'a, 'scope, 'x> {
 }
 
 impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
-    fn call(&mut self, _: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow> {
+    fn call(&mut self, _: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> WasmResults {
+        self.called(func, ty, args, |a, callee, args| a.call(callee, Value::Undefined, args))
+    }
+
+    fn call_kept(
+        &mut self,
+        _: &Mutation<'scope>,
+        func: &'scope WasmFunc<'scope>,
+        ty: &WasmFuncType,
+        args: &[(u64, u128)],
+        running: Box<WasmRunning<'scope>>,
+    ) -> (WasmResults, Box<WasmRunning<'scope>>) {
+        let mut running = Some(running);
+        let r = self.called(func, ty, args, |a, callee, args| {
+            let Some(kept) = running.take() else { return a.call(callee, Value::Undefined, args) };
+            let (r, kept) = a.keeping(kept, |a| a.call_safe(callee, Value::Undefined, args));
+            running = Some(kept);
+            r
+        });
+        (r, running.unwrap_or_default())
+    }
+}
+
+impl<'scope, 'x> JsHost<'_, 'scope, 'x> {
+    /// `call` may have the heap collected: nothing of it is used after but what the handles hold.
+    fn called(
+        &mut self,
+        func: &'scope WasmFunc<'scope>,
+        ty: &WasmFuncType,
+        args: &[(u64, u128)],
+        call: impl FnOnce(&mut Scope<'scope, 'x>, Value<'scope>, &[Value<'scope>]) -> Result<Value<'scope>, Error>,
+    ) -> WasmResults {
         let a = &mut *self.a;
-        let realm = self.realm;
+        let mut realm = self.realm;
         if let Word::Host(id) = Word::decode(func.host.get(), Hierarchy::Any)
             && let Some(b) = Builtin::of(id)
         {
@@ -512,11 +557,20 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
             if ty.params.iter().chain(&ty.results).any(|&t| Js::opaque(realm, t)) {
                 return Err(a.throw(ErrorKind::Type, "type incompatible with JavaScript"));
             }
-            let mut jsargs = Vec::with_capacity(args.len());
-            for (&t, &w) in ty.params.iter().zip(args) {
-                jsargs.push(Js::to_js(a, realm, t, w));
+            let mut few = [Value::Undefined; super::FEW];
+            let mut many = Vec::new();
+            let jsargs = if let Some(few) = few.get_mut(..args.len()) {
+                few
+            } else {
+                many.resize(args.len(), Value::Undefined);
+                &mut many
+            };
+            for ((&t, &w), v) in ty.params.iter().zip(args).zip(&mut *jsargs) {
+                *v = Js::to_js(a, realm, t, w);
             }
-            let ret = a.call(callee, Value::Undefined, &jsargs)?;
+            let (ret, moved) = realm.kept_while(a, |a| call(a, callee, jsargs));
+            realm = moved;
+            let ret = ret?;
             match ty.results.len() {
                 0 => Ok(Vec::new()),
                 1 => Ok(alloc::vec![Js::to_wasm(a, realm, ty.results[0], ret)?]),
@@ -529,6 +583,7 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
                 }
             }
         })();
+        self.realm = realm;
         r.map_err(|e| Js::catch(a, realm, &e))
     }
 }
@@ -1137,11 +1192,11 @@ impl Js {
         for (i, &t) in ty.params.iter().enumerate() {
             words.push(Self::to_wasm(a, realm, t, Self::arg(args, i))?);
         }
-        let r = {
+        let (r, realm) = realm.kept_while(a, |a| {
             let mut host = None;
-            let mut store = Self::store(a, realm, &mut host);
+            let mut store = Self::store(a, realm, &mut host).collectable();
             store.invoke(f, &words)
-        };
+        });
         let results = r.map_err(|t| Self::raise(a, realm, t))?;
         match results.len() {
             0 => Ok(Value::Undefined),

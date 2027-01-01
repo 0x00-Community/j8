@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
+use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmReferences, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
 use j8framework::{Charge, Collect, GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
@@ -26,6 +26,7 @@ pub struct Code {
     pub results: u32,
     pub registers: u32,
     pub vector: bool,
+    pub references: WasmReferences,
     pub memory64: Option<bool>,
     pub jit: OnceBox<WasmMachine>,
     pub calls: AtomicU32,
@@ -63,6 +64,7 @@ impl Code {
             results: f.results,
             registers: f.registers,
             vector: f.vector,
+            references: f.references.clone(),
             memory64,
             jit: OnceBox::default(),
             calls: AtomicU32::new(0),
@@ -487,6 +489,11 @@ impl<'scope> WasmInstance<'scope> {
 pub struct Ptr;
 
 impl Ptr {
+    /// As [`Ptr::of`] for what a handle of the heap gave.
+    pub fn at<T>(p: &T) -> u64 {
+        OBJECT_TAG | u64::try_from(core::ptr::from_ref(p).expose_provenance()).unwrap_or(0)
+    }
+
     pub fn of<T>(p: ScopeLocal<'_, T>) -> u64 {
         OBJECT_TAG | u64::try_from(p.as_ptr().expose_provenance()).unwrap_or(0)
     }

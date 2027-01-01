@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 
 use j8bytecode::{
     Encoder, Opcode, OperandScale, OperandValue, WasmBytecode, WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType,
-    WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmOperandType, WasmRefType, WasmSegmentMode,
-    WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
+    WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler, WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmOperandType, WasmRefType, WasmReferences,
+    WasmSegmentMode, WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
 };
 use wasmparser::{
     AbstractHeapType, BinaryReaderError, BlockType, Catch, CompositeInnerType, ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, FuncValidator, FunctionBody, HeapType, MemoryType,
@@ -219,6 +219,8 @@ struct Emitter<'m> {
     controls: Vec<Control>,
     alias: Vec<Option<u32>>,
     last: Option<Defined>,
+    /// The `calls` of its [`WasmReferences`]
+    references: Vec<u32>,
 }
 
 struct Defined {
@@ -229,7 +231,20 @@ struct Defined {
 
 impl<'m> Emitter<'m> {
     fn new(module: &'m [u8], locals: u32) -> Self {
-        Self { module, enc: Encoder::default(), bits: Vec::new(), tables: Vec::new(), handlers: Vec::new(), locals, kept: 0, registers: locals, controls: Vec::new(), alias: Vec::new(), last: None }
+        Self {
+            module,
+            enc: Encoder::default(),
+            bits: Vec::new(),
+            tables: Vec::new(),
+            handlers: Vec::new(),
+            locals,
+            kept: 0,
+            registers: locals,
+            controls: Vec::new(),
+            alias: Vec::new(),
+            last: None,
+            references: Vec::new(),
+        }
     }
 
     fn reg(&mut self, slot: u32) -> OperandValue {
@@ -654,7 +669,32 @@ impl Body<'_, '_> {
             return Err(WasmError { kind: WasmErrorKind::Invalid, message: "function body does not end".into(), offset: usize::try_from(ops.original_position()).unwrap_or(usize::MAX) });
         }
         let e = self.emitter;
-        Ok(WasmFunction { ty, params, results, registers: e.registers + 1, code: e.enc.code.into(), bits: e.bits.into(), tables: e.tables.into(), handlers: e.handlers.into(), vector })
+        let exceptions = e.locals - e.kept..e.locals;
+        let always = (0..total).filter(|&i| matches!(self.v.get_local_type(i), Some(ValType::Ref(_)))).chain(exceptions).collect();
+        Ok(WasmFunction {
+            ty,
+            params,
+            results,
+            registers: e.registers + 1,
+            code: e.enc.code.into(),
+            bits: e.bits.into(),
+            tables: e.tables.into(),
+            handlers: e.handlers.into(),
+            vector,
+            references: WasmReferences { always, calls: e.references.into() },
+        })
+    }
+
+    /// Notes which of the `below` operands under those of the call emitted next are references. The validator is past it: it left `results`.
+    fn note_references(&mut self, below: u32, results: u32) {
+        let at = u32::try_from(self.emitter.here()).unwrap_or(u32::MAX);
+        let is_reference = |slot: &u32| matches!(self.v.get_operand_type((results + below - 1 - slot) as usize), Some(Some(ValType::Ref(_))));
+        let first = self.emitter.locals;
+        let held: Vec<u32> = (0..below).filter(is_reference).map(|slot| first + slot).collect();
+        if !held.is_empty() {
+            self.emitter.references.extend([at, u32::try_from(held.len()).unwrap_or(0)]);
+            self.emitter.references.extend(held);
+        }
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per WebAssembly control and special-shape operator")]
@@ -874,7 +914,8 @@ impl Body<'_, '_> {
                 let e = &mut self.emitter;
                 let base = e.reg(h - p);
                 e.reg(h - p + r.max(p));
-                e.emit(WasmBytecode::CallFunction, &[OperandValue::from(function_index), base])?;
+                self.note_references(h - p, r);
+                self.emitter.emit(WasmBytecode::CallFunction, &[OperandValue::from(function_index), base])?;
             }
             Operator::ReturnCall { function_index } => {
                 let ti = self.v.resources().type_index_of_function(function_index).unwrap_or(0);
@@ -889,8 +930,13 @@ impl Body<'_, '_> {
                 let callee = e.reg(h - 1);
                 let base = e.reg(h - 1 - p);
                 e.reg(h - 1 - p + r.max(p));
-                let b = if matches!(op, Operator::CallIndirect { .. }) { WasmBytecode::CallIndirect } else { WasmBytecode::ReturnCallIndirect };
-                e.emit(b, &[OperandValue::from(type_index), OperandValue::from(table_index), callee, base])?;
+                let b = if matches!(op, Operator::CallIndirect { .. }) {
+                    self.note_references(h - 1 - p, r);
+                    WasmBytecode::CallIndirect
+                } else {
+                    WasmBytecode::ReturnCallIndirect
+                };
+                self.emitter.emit(b, &[OperandValue::from(type_index), OperandValue::from(table_index), callee, base])?;
             }
             Operator::CallRef { type_index } | Operator::ReturnCallRef { type_index } => {
                 let (p, r) = self.signature(type_index);
@@ -898,8 +944,13 @@ impl Body<'_, '_> {
                 let callee = e.reg(h - 1);
                 let base = e.reg(h - 1 - p);
                 e.reg(h - 1 - p + r.max(p));
-                let b = if matches!(op, Operator::CallRef { .. }) { WasmBytecode::CallRef } else { WasmBytecode::ReturnCallRef };
-                e.emit(b, &[OperandValue::from(type_index), callee, base])?;
+                let b = if matches!(op, Operator::CallRef { .. }) {
+                    self.note_references(h - 1 - p, r);
+                    WasmBytecode::CallRef
+                } else {
+                    WasmBytecode::ReturnCallRef
+                };
+                self.emitter.emit(b, &[OperandValue::from(type_index), callee, base])?;
             }
             Operator::MemoryInit { .. }
             | Operator::MemoryCopy { .. }
@@ -1123,8 +1174,8 @@ impl ModuleBuilder<'_> {
             code: e.enc.code.into(),
             bits: e.bits.into(),
             tables: e.tables.into(),
-            handlers: Box::new([]),
             vector: true,
+            ..WasmFunction::default()
         };
         self.module.inits.push(f);
         Ok(u32::try_from(self.module.inits.len() - 1).unwrap_or(0))

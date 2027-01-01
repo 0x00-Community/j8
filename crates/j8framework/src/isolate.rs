@@ -322,6 +322,7 @@ impl<'p> Isolate<'p> {
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
                 handles: Vec::new(),
+                kept: Vec::new(),
                 #[cfg(all(target_os = "linux", feature = "crossheap"))]
                 shares: unsafe { &mut *core::ptr::from_mut(shares).cast() },
             });

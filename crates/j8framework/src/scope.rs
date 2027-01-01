@@ -169,8 +169,17 @@ pub struct Scope<'scope, 'x> {
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
     pub handles: Vec<Value<'scope>>,
+    /// What natives go on with that are in [`Scope::keeping`], the innermost last.
+    pub kept: Vec<Box<dyn Kept<'scope> + 'scope>>,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     pub shares: &'x mut crate::Shares<'x>,
+}
+
+/// What a native goes on with once the script it calls returns, when a collection may run under it. The collector reads the values and writes back where they
+/// are after it, so that they cost nothing while none runs.
+pub trait Kept<'scope> {
+    /// Calls `f` with each of them, always in the same order.
+    fn each(&mut self, f: &mut dyn FnMut(&mut Value<'scope>));
 }
 
 #[derive(Default)]
@@ -337,6 +346,17 @@ impl<'scope> Scope<'scope, '_> {
         let r = f(self);
         self.gc_safe.set(false);
         (r, self.mc.generation() != before)
+    }
+
+    /// Runs `f`, which calls a script, and gives `kept` back: what it names is alive then, and may have moved.
+    pub fn keeping<K: Kept<'scope> + 'scope, R>(&mut self, kept: Box<K>, f: impl FnOnce(&mut Self) -> R) -> (R, Box<K>) {
+        let depth = self.kept.len();
+        self.kept.push(kept);
+        let r = f(self);
+        self.kept.truncate(depth + 1);
+        let Some(kept) = self.kept.pop() else { unreachable!("pushed above") };
+        // SAFETY: it is the box pushed above, as whoever pushes another takes it away again.
+        (r, unsafe { Box::from_raw(Box::into_raw(kept).cast::<K>()) })
     }
 
     pub fn holding<R>(&mut self, held: &mut [Value<'scope>], f: impl FnOnce(&mut Self) -> R) -> (R, bool) {

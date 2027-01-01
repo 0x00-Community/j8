@@ -73,7 +73,7 @@ pub use platform::Pool;
 pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platform, Settle, Task, TimerRequest, Timers, TypedModuleLookup};
 pub use profiler::{Counter, FuncId, Profiler};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
-pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Resume, Scope, Step, Visiting};
+pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Kept, Resume, Scope, Step, Visiting};
 pub use shape::{Attrs, Dict, Props, Shape, ShapeBrand, ShapeKey, ShapeRef};
 pub use stack::{CallSite, Captured};
 pub use store::{ElementRun, Store, StorePath, ValueArray, indexed_stamp_addr};

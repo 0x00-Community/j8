@@ -638,6 +638,136 @@ fn large_garbage_made_in_one_long_wasm_call_is_refused() {
     }
 }
 
+/// A program of WebAssembly that runs for long and calls the host often, as one with files does, leaves garbage in the host's functions.
+#[test]
+fn garbage_the_host_makes_in_one_long_wasm_call_is_collected() {
+    let module = wasm(
+        r#"(module (import "host" "read" (func $read (param i32) (result i32)))
+            (func (export "main") (param $n i32) (result i32) (local $sum i32)
+                (loop $more (local.set $sum (i32.add (local.get $sum) (call $read (local.get $n)))) (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                (local.get $sum)))"#,
+    );
+    let text = format!(
+        "const {{ main }} = new WebAssembly.Instance(new WebAssembly.Module({module}), {{ host: {{ read: n => ('/a/b/' + n).split('/').map(part => [part, part.length]).length }} }}).exports;
+        (() => {{ if (main(1_000_000) !== 4_000_000) throw 'sum' }})()"
+    );
+    limited_wasm(false, None, |js| {
+        let r = run(js, &text, ScriptKind::Classic);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(left(js) < LIMIT / 4, "{}", js.heap_used());
+    });
+}
+
+const REFERENCES: &str = r#"(module
+    (type $node (struct (field $v i32) (field $next (mut (ref null $node)))))
+    (type $un (func (param i32) (result i32)))
+    (import "host" "churn" (func $churn (param i32) (result i32)))
+    (import "host" "same" (func $same (param externref externref) (result i32)))
+    (import "host" "fail" (func $fail (param i32)))
+    (import "host" "again" (func $again (param i32 externref) (result i32)))
+    (tag $t (param i32 externref))
+    (table $fs (export "fs") 4 funcref)
+    (elem (i32.const 0) $double $churning)
+    (func $double (type $un) (i32.mul (local.get 0) (i32.const 2)))
+    (func $churning (type $un) (call $churn (local.get 0)))
+
+    ;; a list on the heap of WebAssembly's objects, with its head in a local and a node on the operand stack under each call
+    (func (export "list") (param $n i32) (result i32) (local $head (ref null $node)) (local $sum i32)
+        (loop $more
+            (local.set $head (struct.new $node (call $churn (local.get $n)) (local.get $head)))
+            (struct.set $node $next (struct.new $node (i32.const 7) (ref.null $node)) (block (result (ref null $node)) (drop (call $churn (i32.const 1))) (local.get $head)))
+            (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        (loop $walk
+            (local.set $sum (i32.add (local.get $sum) (struct.get $node $v (local.get $head))))
+            (local.set $head (struct.get $node $next (local.get $head)))
+            (br_if $walk (i32.eqz (ref.is_null (local.get $head)))))
+        (local.get $sum))
+
+    ;; a number that looks like a reference beside one that is
+    (func (export "mixed") (param $x externref) (param $n i32) (result i64) (local $i i64)
+        (local.set $i (i64.const 0xfffb000000001000))
+        (loop $more
+            (local.get $x) (i64.const 0xfff9123456789abc) (drop (call $churn (i32.const 3))) (local.set $i (i64.add (local.get $i))) (drop)
+            (if (i32.eqz (call $same (local.get $x) (local.get $x))) (then (unreachable)))
+            (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        (local.get $i))
+
+    (func (export "table") (param $n i32) (result i32) (local $f (ref null $un)) (local $sum i32)
+        (local.set $f (ref.cast (ref $un) (table.get $fs (i32.const 0))))
+        (loop $more
+            (local.set $sum (i32.add (local.get $sum) (call_ref $un (call $churn (local.get $n)) (local.get $f))))
+            (local.set $sum (i32.add (local.get $sum) (call_indirect (type $un) (local.get $n) (i32.const 1))))
+            (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        (local.get $sum))
+
+    ;; the exception kept for a rethrow while its handler calls out, in frames of their own
+    (func $throws (param $x externref) (param $n i32) (result i32)
+        (if (i32.eqz (local.get $n)) (then (call $fail (i32.const 5))))
+        try (result i32)
+            (call $throws (local.get $x) (i32.sub (local.get $n) (i32.const 1)))
+        catch $t
+            (local.set $x) (drop) (drop (call $churn (i32.const 9))) (throw $t (i32.const 2) (local.get $x))
+        catch_all
+            (drop (call $churn (i32.const 9))) rethrow 0
+        end)
+    (func (export "rethrows") (param $x externref) (param $n i32) (result i32)
+        try (result i32) (call $throws (local.get $x) (local.get $n)) catch_all (drop (call $churn (i32.const 9))) rethrow 0 end)
+    (func (export "throw") (param $x externref) (throw $t (i32.const 1) (local.get $x)))
+    (func (export "catches") (param $x externref) (param $n i32) (result i32) (local $e exnref)
+        (block $outer (result i32 externref)
+            (block $h (result i32 externref exnref)
+                (try_table (catch_ref $t $h) (drop (call $throws (local.get $x) (local.get $n))))
+                (unreachable))
+            (drop (call $churn (i32.const 2)))
+            (local.set $e) (local.set $x) (drop)
+            (drop (call $churn (i32.const 2)))
+            (try_table (catch $t $outer) (throw_ref (local.get $e)))
+            (unreachable))
+        (local.set $x) (call $same (local.get $x) (local.get $x)) (i32.add))
+
+    ;; into the host and back, with another instance's frames between
+    (func (export "deep") (param $n i32) (param $x externref) (result i32)
+        (if (result i32) (local.get $n)
+            (then (i32.add (call $again (i32.sub (local.get $n) (i32.const 1)) (local.get $x)) (call $same (local.get $x) (local.get $x))))
+            (else (call $churn (i32.const 0))))))"#;
+
+/// What a call into WebAssembly holds stays what it is when the host's functions it calls have the heap collected.
+#[test]
+fn what_a_wasm_call_holds_survives_a_collection_under_it() {
+    let module = wasm(REFERENCES);
+    let text = format!(
+        "globalThis.out = 'nothing'; try {{ const module = new WebAssembly.Module({module}); const told = {{ name: 'x' }}; let made = [], turns = 0;
+        const churn = v => {{ made = []; for (let i = 0; i < 400; i++) made.push({{ i, s: 'n' + i }}); turns++; return v }};
+        const instances = []; let thrower = -1;
+        const fail = v => {{ if (thrower < 0) throw new RangeError('from the host ' + v); churn(0); instances[thrower].exports.throw(told) }};
+        const again = (n, x) => {{ churn(0); return instances[n % 2].exports.deep(n, x) }};
+        for (let i = 0; i < 2; i++) instances.push(new WebAssembly.Instance(module, {{ host: {{ churn, fail, again, same: (x, y) => +(x === y && x === told && x.name === 'x') }} }}));
+        const e = instances[0].exports, out = [];
+        out.push(e.list(2000));
+        out.push(e.mixed(told, 2000).toString());
+        out.push(e.table(1000));
+        for (const n of [1, 40]) {{ try {{ e.rethrows(told, n) }} catch (x) {{ out.push(x.name + ':' + x.message) }} }}
+        out.push(e.deep(60, told));
+        for (thrower of [0, 1]) try {{ out.push(e.catches(told, 30)) }} catch (x) {{ out.push(x.is !== undefined && x.constructor === WebAssembly.Exception) }}
+        out.push(turns > 5000);
+        globalThis.out = out.join() }} catch (e) {{ globalThis.out = e + e.stack }}"
+    );
+    for threshold in [64 << 10, 256 << 10, 1 << 20] {
+        let platform = DefaultPlatform::default();
+        EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let wasm = j8executor::WebAssembly::from(Builtins);
+            let js = set.spawn_with_params(Executor::default(), &wasm, j8framework::CreateParams { collect_threshold: NonZeroUsize::new(threshold), ..j8framework::CreateParams::default() });
+            let before = collections(&js);
+            let r = run(&js, &text, ScriptKind::Classic);
+            assert!(r.is_ok(), "{threshold}: {:?}", r.err());
+            assert!(collections(&js) > before + 20, "{threshold}: {}", collections(&js) - before);
+            let out = js.eval(&Source { text: "out", file: "out.js" }, ScriptKind::Classic).expect("a string");
+            let out = js.enter(|a| a.local(&out).as_string().map(|s| s.as_str().to_owned()));
+            assert_eq!(out.as_deref(), Some("2001000,-3902025052144997184,1501500,RangeError:from the host 5,RangeError:from the host 5,60,3,true,true"), "{threshold}");
+        });
+    }
+}
+
 #[test]
 fn held_wasm_arrays_stop_at_the_limit() {
     let module = wasm(r#"(module (type $a (array (mut i64))) (func (export "make") (result anyref) (array.new_default $a (i32.const 1000))))"#);

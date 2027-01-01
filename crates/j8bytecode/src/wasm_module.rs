@@ -261,6 +261,33 @@ pub struct WasmFunction {
     pub tables: Box<[Box<[u32]>]>,
     pub handlers: Box<[WasmHandler]>,
     pub vector: bool,
+    pub references: WasmReferences,
+}
+
+/// The registers that hold references while a function of another frame runs: what a collection then has to keep and to write back.
+#[derive(Clone, Debug, Default)]
+pub struct WasmReferences {
+    /// Those that hold nothing else, at any time.
+    pub always: Box<[u32]>,
+    /// For each call that leaves others on the operand stack: where it is in the code, how many they are, and they.
+    pub calls: Box<[u32]>,
+}
+
+impl WasmReferences {
+    /// Those that hold one during the call at `offset` of the code.
+    pub fn during(&self, offset: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut rest = &*self.calls;
+        let mut here: &[u32] = &[];
+        while let [at, n, more @ ..] = rest {
+            let (own, next) = more.split_at(more.len().min(*n as usize));
+            if *at == offset {
+                here = own;
+                break;
+            }
+            rest = next;
+        }
+        self.always.iter().chain(here).copied()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,10 +363,10 @@ impl WasmSubType {
 
 impl WasmFunction {
     fn size(&self) -> usize {
-        let Self { ty: _, params: _, results: _, registers: _, code, bits, tables, handlers, vector: _ } = self;
+        let Self { ty: _, params: _, results: _, registers: _, code, bits, tables, handlers, vector: _, references } = self;
         let tables: usize = tables.iter().map(|t| size_of_val(t) + size_of_val(&**t)).sum();
         let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, depth: _, catches, delegate: _ }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
-        size_of::<Self>() + size_of_val(&**code) + size_of_val(&**bits) + tables + handlers
+        size_of::<Self>() + size_of_val(&**code) + size_of_val(&**bits) + tables + handlers + size_of_val(&*references.always) + size_of_val(&*references.calls)
     }
 }
 
