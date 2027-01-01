@@ -296,9 +296,9 @@ const MAX_DEOPTS: u32 = 24;
 type EntryFn = sysv!(unsafe fn(*mut Ctx, *mut Value<'static>, *mut Value<'static>) -> u64);
 
 impl Jit {
-    /// Compiling costs milliseconds and a round of a small loop nanoseconds: what goes round a few thousand times is
-    /// done before its machine code would have paid.
-    pub const THRESHOLD: u32 = 8000;
+    /// Compiling takes milliseconds, on another thread, and the script waits about 0.1 ms for the graph: what runs on gains by an early start, and many
+    /// functions that stop soon after it lose. With 1000 what runs on gains no more, and more is compiled for nothing.
+    pub const THRESHOLD: u32 = 2000;
 
     pub fn threshold(&self) -> u32 {
         self.threshold
