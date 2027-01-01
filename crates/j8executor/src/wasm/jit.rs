@@ -409,10 +409,16 @@ impl WasmJit {
             let instance = inst.get();
             let code = instance.module.code(callee.index);
             if let Some(m) = Self::jitted(store, &code) {
-                ctx.enter(instance);
+                // What the context says of an instance stays right while only it runs.
+                let other = !core::ptr::eq(caller, instance);
+                if other {
+                    ctx.enter(instance);
+                }
                 let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
-                ctx.instance = caller;
-                ctx.refresh();
+                if other {
+                    ctx.instance = caller;
+                    ctx.refresh();
+                }
                 return status;
             }
         }
