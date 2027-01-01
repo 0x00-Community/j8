@@ -43,7 +43,7 @@ macro_rules! with_common {
             JumpIfGeImm, JumpIfNotLtImm, JumpIfNotLeImm, JumpIfNotGtImm, JumpIfNotGeImm, JumpIfTrue, JumpIfFalse,
             JumpIfUndefined, JumpIfNotUndefined, JumpIfNull, JumpIfNotNull, JumpIfNullish, JumpIfNotNullish, LogicalNot,
             ToNumber, ToNumeric, CheckHole, ContextOf, ContextUp, LoadContext, StoreContext,
-            LoadGlobal, GetNamed, SetNamed, SetNamedSloppy, GetKeyed, SetKeyed, SetKeyedSloppy,
+            LoadGlobal, GetNamed, SetNamed, SetNamedSloppy, GetPrivate, SetPrivate, DefinePrivate, HasPrivate, GetKeyed, SetKeyed, SetKeyedSloppy,
         }
     };
 }
@@ -513,6 +513,21 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
         }
         Op::SetNamed | Op::SetNamedSloppy => {
             if !prepared.property_ic(at()).set(a.mc, get(w.a()).as_object()?, get(w.d()), true) {
+                return None;
+            }
+            1
+        }
+        Op::GetPrivate => {
+            set(w.d(), prepared.property_ic(at()).get_private(get(w.a()).as_object()?, Scope::private_key(get(w.b()))?)?);
+            1
+        }
+        Op::HasPrivate => {
+            prepared.property_ic(at()).get_private(get(w.a()).as_object()?, Scope::private_key(get(w.b()))?)?;
+            set(w.d(), Value::Bool(true));
+            1
+        }
+        Op::SetPrivate | Op::DefinePrivate => {
+            if !prepared.property_ic(at()).set_private(a.mc, get(w.a()).as_object()?, Scope::private_key(get(w.b()))?, get(w.d())) {
                 return None;
             }
             1

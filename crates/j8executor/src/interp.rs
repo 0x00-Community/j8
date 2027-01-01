@@ -8,7 +8,7 @@ use core::cell::Cell;
 
 use functable::JumpTable;
 use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
-use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Numbers, ObjectData, Property, Scope, ShapeId, UnaryOp, Value, ValueKind};
+use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, JsSymbol, Numbers, ObjectData, Property, Scope, ShapeId, UnaryOp, Value, ValueKind};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, NO_RESULT, State, ic};
 
@@ -356,6 +356,10 @@ impl Executor<'_> {
                     Self::define_named(a, prepared.property_ic(f.insn), ob, name, v)?;
                 }
             }
+            Op::GetPrivate => st.regs[d] = Self::get_private(a, prepared.property_ic(f.insn), st.regs[x], st.regs[y])?,
+            Op::SetPrivate => Self::set_private(a, prepared.property_ic(f.insn), st.regs[x], st.regs[y], st.regs[d])?,
+            Op::DefinePrivate => Self::define_private(a, prepared.property_ic(f.insn), st.regs[x], st.regs[y], st.regs[d])?,
+            Op::HasPrivate => st.regs[d] = Value::Bool(Self::has_private(a, prepared.property_ic(f.insn), st.regs[x], st.regs[y])?),
             Op::GetNamedSuper => {
                 let name = a.name_string(Self::name_at(loaded, k)).into();
                 st.regs[d] = a.super_get(st.regs[x], name, st.regs[d])?;
@@ -852,6 +856,59 @@ impl Executor<'_> {
         })
     }
 
+    /// The private name an instruction has in a register: the compiler puts nothing else there.
+    fn private_name(key: Value<'_>) -> JsSymbol<'_> {
+        Scope::private_key(key).expect("a private name")
+    }
+
+    pub(super) fn get_private<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, key: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let key = Self::private_name(key);
+        let o = obj.as_object();
+        if let Some(v) = o.and_then(|o| ic.get_private(o, key)) {
+            return Ok(v);
+        }
+        if let Some(o) = o {
+            ic.fill_private(o, key, None);
+        }
+        a.private_get(obj, key)
+    }
+
+    pub(super) fn has_private<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
+        let key = Self::private_name(key);
+        if let Some(o) = obj.as_object() {
+            if ic.get_private(o, key).is_some() {
+                return Ok(true);
+            }
+            ic.fill_private(o, key, None);
+        }
+        a.private_has(obj, key)
+    }
+
+    pub(super) fn set_private<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> Result<(), Error> {
+        let key = Self::private_name(key);
+        if let Some(o) = obj.as_object() {
+            if ic.set_private(a.mc, o, key, v) {
+                return Ok(());
+            }
+            ic.fill_private(o, key, None);
+        }
+        a.private_set(obj, key, v)
+    }
+
+    pub(super) fn define_private<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> Result<(), Error> {
+        let key = Self::private_name(key);
+        let o = obj.as_object();
+        if o.is_some_and(|o| ic.set_private(a.mc, o, key, v)) {
+            return Ok(());
+        }
+        let before = o.map(ic::Before::from);
+        a.private_define(obj, key, Property::data(v))?;
+        if let Some(o) = o {
+            ic.fill_private(o, key, before);
+        }
+        Ok(())
+    }
+
     /// Defines `v` under `key` in what a literal or a class makes; `named`: `v`, a function, takes its name from it.
     pub(crate) fn define_literal<'scope>(a: &mut Scope<'scope, '_>, target: Value<'scope>, key: Value<'scope>, v: Value<'scope>, named: bool) -> Result<(), Error> {
         if named && let Some(f) = v.as_object() {
@@ -1208,6 +1265,10 @@ static RECORDING: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as H
     .with(Op::SetNamed.code() as usize, handler::<{ Op::SetNamed.code() }, true>)
     .with(Op::SetNamedSloppy.code() as usize, handler::<{ Op::SetNamedSloppy.code() }, true>)
     .with(Op::DefineNamed.code() as usize, handler::<{ Op::DefineNamed.code() }, true>)
+    .with(Op::GetPrivate.code() as usize, handler::<{ Op::GetPrivate.code() }, true>)
+    .with(Op::SetPrivate.code() as usize, handler::<{ Op::SetPrivate.code() }, true>)
+    .with(Op::DefinePrivate.code() as usize, handler::<{ Op::DefinePrivate.code() }, true>)
+    .with(Op::HasPrivate.code() as usize, handler::<{ Op::HasPrivate.code() }, true>)
     .with(Op::GetNamedSuper.code() as usize, handler::<{ Op::GetNamedSuper.code() }, true>)
     .with(Op::GetKeyed.code() as usize, handler::<{ Op::GetKeyed.code() }, true>)
     .with(Op::SetKeyed.code() as usize, handler::<{ Op::SetKeyed.code() }, true>)
@@ -1372,6 +1433,10 @@ static RAW: JumpTable<Handler, CODES> = JumpTable::filled(unsupported as Handler
     .with(Op::SetNamed.code() as usize, handler::<{ Op::SetNamed.code() }, false>)
     .with(Op::SetNamedSloppy.code() as usize, handler::<{ Op::SetNamedSloppy.code() }, false>)
     .with(Op::DefineNamed.code() as usize, handler::<{ Op::DefineNamed.code() }, false>)
+    .with(Op::GetPrivate.code() as usize, handler::<{ Op::GetPrivate.code() }, false>)
+    .with(Op::SetPrivate.code() as usize, handler::<{ Op::SetPrivate.code() }, false>)
+    .with(Op::DefinePrivate.code() as usize, handler::<{ Op::DefinePrivate.code() }, false>)
+    .with(Op::HasPrivate.code() as usize, handler::<{ Op::HasPrivate.code() }, false>)
     .with(Op::GetNamedSuper.code() as usize, handler::<{ Op::GetNamedSuper.code() }, false>)
     .with(Op::GetKeyed.code() as usize, handler::<{ Op::GetKeyed.code() }, false>)
     .with(Op::SetKeyed.code() as usize, handler::<{ Op::SetKeyed.code() }, false>)

@@ -14,7 +14,7 @@ impl Iters {
             ValueKind::Undefined => None,
             d => Some(a.to_string(Value::from(d))?.name().into()),
         };
-        Ok(Value::Symbol(a.mc.alloc(SymbolData { description, private: false })))
+        Ok(Value::Symbol(a.mc.alloc(SymbolData::public(description))))
     }
 
     fn this_symbol<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<j8framework::JsSymbol<'scope>, Error> {

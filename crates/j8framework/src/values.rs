@@ -25,7 +25,7 @@ pub use host::{Host, HostData, HostObject};
 pub use iterator::{HelperKind, HelperState, IterKind, IteratorHelper, IteratorState, Joint, JointIterator, JointMode};
 pub(crate) use object::TypedView;
 pub use object::{Few, JsObject, ObjMut, ObjRef, Object, ObjectData, ObjectKind, ObjectState, ProxyData, RegExpShared};
-pub use primitive::{BigIntData, JsBigInt, JsString, JsSymbol, RegExpData, SymbolData};
+pub use primitive::{BigIntData, JsBigInt, JsString, JsSymbol, PrivateKey, RegExpData, SymbolData};
 pub use property::{Accessor, Property, Slot};
 pub use text::{HiddenSurrogates, JsStr, MAX_STRING_LENGTH, Pieces, SmallStr, StringTooLong, TextBuilder, Units};
 pub use value::{Value, ValueBits, ValueKind, ValueTag};

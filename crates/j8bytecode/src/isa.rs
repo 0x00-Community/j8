@@ -771,6 +771,18 @@ pub enum Op {
     /// Initializes the dynamically scoped `this`, looked up from context `a`, with `d` (`super()` in a direct eval).
     #[op(code = 0x262, fmt = R, ext = J, safepoint, asm = "st.lookup.this", args = [reg, reg, none])]
     InitializeLookupThis,
+    /// `d = a[b]` for the private name `b`.
+    #[op(code = 0x263, fmt = R, ext = J, feedback = Property, safepoint, asm = "get.private")]
+    GetPrivate,
+    /// `a[b] = d` for the private name `b`.
+    #[op(code = 0x264, fmt = R, ext = J, feedback = Property, safepoint, asm = "set.private")]
+    SetPrivate,
+    /// Give `a` the private name `b`, which it must not have yet, with the value `d`.
+    #[op(code = 0x265, fmt = R, ext = J, feedback = Property, safepoint, asm = "def.private")]
+    DefinePrivate,
+    /// `d = ` whether `a` has the private name `b`.
+    #[op(code = 0x266, fmt = R, ext = J, feedback = Property, safepoint, asm = "has.private")]
+    HasPrivate,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.
     #[op(code = 0x600, fmt = R, ext = F, wasm = 0xa0, asm = "fadd")]

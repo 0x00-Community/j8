@@ -102,7 +102,7 @@ pub struct Rejection<'scope> {
 
 impl<'scope> Agent<'scope> {
     fn new(mc: &Mutation<'scope>, first_realm: u32) -> ScopeLocal<'scope, Self> {
-        let symbol = |d: &str| mc.alloc(SymbolData { description: Some(alloc::format!("Symbol.{d}").into()), private: false });
+        let symbol = |d: &str| mc.alloc(SymbolData::public(Some(alloc::format!("Symbol.{d}").into())));
         mc.alloc(Self {
             symbols: WellKnown {
                 iterator: symbol("iterator"),

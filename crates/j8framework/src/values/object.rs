@@ -175,7 +175,6 @@ pub struct ObjectData<'scope> {
     pub capacity: usize,
     pub elements: Vec<Value<'scope>>,
     pub symbols: Few<(JsSymbol<'scope>, Property<'scope>)>,
-    pub privates: Few<(JsSymbol<'scope>, Property<'scope>)>,
     pub proto: Option<JsObject<'scope>>,
     pub sparse_length: u32,
     pub non_extensible: bool,
@@ -193,8 +192,8 @@ impl<'scope> ObjectData<'scope> {
     }
 
     pub fn alloc(self, mc: &Mutation<'scope>) -> JsObject<'scope> {
-        let Self { kind, capacity, elements, symbols, privates, proto, sparse_length, non_extensible, length_readonly } = self;
-        let state = ObjectState { kind, symbols, privates };
+        let Self { kind, capacity, elements, symbols, proto, sparse_length, non_extensible, length_readonly } = self;
+        let state = ObjectState { kind, symbols };
         let unit = Class::unit(&state);
         let class = Class::of(&state.kind) | unit.unwrap_or(0) | if state.symbols.is_empty() { 0 } else { Class::SYMBOLS };
         let fast = Fast::of(&state.kind);
@@ -222,7 +221,6 @@ impl<'scope> ObjectData<'scope> {
 pub struct ObjectState<'scope> {
     pub kind: ObjectKind<'scope>,
     pub symbols: Few<(JsSymbol<'scope>, Property<'scope>)>,
-    pub privates: Few<(JsSymbol<'scope>, Property<'scope>)>,
 }
 
 impl<'scope> ObjectState<'scope> {
@@ -448,7 +446,7 @@ impl Class {
     const UNIT_DERIVED: u8 = 3 << Self::UNIT_SHIFT;
 
     fn unit(state: &ObjectState<'_>) -> Option<u8> {
-        if !state.symbols.is_empty() || !state.privates.is_empty() {
+        if !state.symbols.is_empty() {
             return None;
         }
         match &state.kind {
@@ -522,7 +520,7 @@ const _: () = assert!(Class::ARRAY == 1, "compiled code tests the array bit as b
 
 impl fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.props().entries().into_iter().map(|(k, _)| k)).finish()?;
+        f.debug_list().entries(self.props().entries().into_iter().map(|(k, _)| k).filter(|k| !crate::PrivateKey::is(k))).finish()?;
         match self.try_borrow() {
             Some(o) => fmt::Debug::fmt(&*o, f),
             None => f.write_str("<borrowed>"),
@@ -1263,6 +1261,25 @@ impl<'scope> Object<'scope> {
         match self.position(key) {
             Some(i) => self.props().replace(mc, i, prop),
             None => self.push_prop(mc, key, prop),
+        }
+    }
+
+    /// The property of the private name `key`, or of a symbol that is none.
+    pub fn private(&self, key: JsSymbol<'scope>) -> Option<Property<'scope>> {
+        let key = ScopeLocal::get(key).private_key()?;
+        self.props().lookup(key.text()).map(|(_, p)| p)
+    }
+
+    /// Gives the object, extensible or not, the property of the private name `key`.
+    pub fn define_private(&self, mc: &Mutation<'scope>, key: JsSymbol<'scope>, prop: Property<'scope>) {
+        if let Some(key) = ScopeLocal::get(key).private_key() {
+            self.define(mc, key.text(), Property { enumerable: false, configurable: true, ..prop });
+        }
+    }
+
+    pub fn remove_private(&self, mc: &Mutation<'scope>, key: JsSymbol<'scope>) {
+        if let Some(key) = ScopeLocal::get(key).private_key() {
+            self.remove(mc, key.text());
         }
     }
 

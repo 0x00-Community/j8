@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{Accessor, ElementKind, Env, FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{Accessor, ElementKind, Env, FuncId, JsObject, JsSymbol, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -192,9 +192,15 @@ pub struct Ic {
     /// The entry filled last, which is what a tier compiles for.
     last: Cell<u8>,
     seen: Cell<u8>,
+    /// How many private names it was of: a class has others each time it is made.
+    names: Cell<u8>,
+    /// The number of the private name it is of, or 0.
+    private: Cell<u64>,
 }
 
 impl Ic {
+    /// The most private names it learns of. What looks for one after those is not remembered.
+    const MAX_NAMES: u8 = 8;
     /// What the access was made on, in `seen`: an object, the length of an array or of a string, another property of a string.
     const OBJECT: u8 = 1;
     const ARRAY_LENGTH: u8 = 1 << 3;
@@ -416,6 +422,60 @@ impl Ic {
             e.to.set(now);
             e.know(before.shape, Found::Adds, 0, depth, false, CallSeen::None);
         }
+    }
+
+    #[inline]
+    fn is_of(&self, key: JsSymbol<'_>) -> bool {
+        key.get().private_key().is_some_and(|k| k.id() == self.private.get())
+    }
+
+    /// The value the object has under the private name `key`.
+    #[inline]
+    pub fn get_private<'scope>(&self, o: JsObject<'scope>, key: JsSymbol<'scope>) -> Option<Value<'scope>> {
+        if self.is_of(key) { self.get(o) } else { None }
+    }
+
+    /// Stores what the object has under the private name `key`, or for an instruction that defines it, gives it that.
+    #[inline]
+    pub fn set_private<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, key: JsSymbol<'scope>, v: Value<'scope>) -> bool {
+        self.is_of(key) && self.set(mc, o, v, false)
+    }
+
+    /// Remembers where the object has what the private name `key` stands for. An instruction that defined it tells what the
+    /// object was `before`.
+    pub fn fill_private(&self, o: JsObject<'_>, key: JsSymbol<'_>, before: Option<Before>) {
+        let d = o.get();
+        let Some(key) = key.get().private_key().filter(|_| plain(d)) else { return };
+        let Some(i) = d.props().position(key.text()).filter(|&i| d.props().attrs(i).writable()) else { return };
+        if self.private.get() != key.id() {
+            if self.names.get() == Self::MAX_NAMES {
+                return;
+            }
+            self.names.set(self.names.get() + 1);
+            self.entries().for_each(|e| e.found.set(Found::Nothing));
+            self.private.set(key.id());
+        }
+        self.note(Self::OBJECT);
+        let now = d.props().shape().map(ShapeKey::from);
+        match before {
+            None => {
+                if let Some(e) = self.room(now) {
+                    e.know(now, Found::Own, i, 0, false, CallSeen::None);
+                }
+            }
+            Some(before) if before.plain && i == before.len && d.props().len() == i + 1 => {
+                if let Some(e) = self.room(before.shape) {
+                    e.to.set(now);
+                    e.know(before.shape, Found::Adds, 0, 0, false, CallSeen::None);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The number of the private name it is of.
+    pub fn private(&self) -> Option<u64> {
+        Some(self.private.get()).filter(|&id| id != 0)
     }
 
     pub fn feedback(&self) -> Option<PropertyFeedback> {

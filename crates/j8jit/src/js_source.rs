@@ -149,6 +149,8 @@ pub enum Fact {
     /// The word is of the object at this address.
     Object(V, V),
     Func(V, FuncId),
+    /// The word is the private name with this number.
+    Private(V, u64),
     /// The address is none.
     Null(V),
     Distinct(V, V),
@@ -164,7 +166,7 @@ pub enum Fact {
 
 impl jellygas::Fact for Fact {
     fn lasts(&self) -> bool {
-        matches!(self, Self::Object(..) | Self::Func(..) | Self::Null(_) | Self::Distinct(..) | Self::NotNegative(_) | Self::Env(..) | Self::Up(..))
+        matches!(self, Self::Object(..) | Self::Func(..) | Self::Private(..) | Self::Null(_) | Self::Distinct(..) | Self::NotNegative(_) | Self::Env(..) | Self::Up(..))
     }
 
     fn map(&self, f: &dyn Fn(V) -> V) -> Option<Self> {
@@ -174,6 +176,7 @@ impl jellygas::Fact for Fact {
             Self::Proto(p, v) => Self::Proto(f(p), f(v)),
             Self::Object(w, p) => Self::Object(f(w), f(p)),
             Self::Func(v, id) => Self::Func(f(v), id),
+            Self::Private(v, id) => Self::Private(f(v), id),
             Self::Null(v) => Self::Null(f(v)),
             Self::Distinct(a, b) => Self::Distinct(f(a), f(b)),
             Self::NotNegative(v) => Self::NotNegative(f(v)),
@@ -1098,17 +1101,84 @@ impl<'e, 'p> JsSource<'e, 'p> {
             (None, Some(fb)) if fb.to.is_none() && fb.shape.is_some() && self.is_placed(fb) => {
                 let p = Self::object(h, obj);
                 self.check_shape(h, p, fb.shape);
-                let v = h.real(v)?;
-                let (base, at, _) = self.place(h, p, fb.slot, fb.shape);
-                Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
-                h.forget(|f| !matches!(f, Fact::Property(..)));
-                if fb.shape == self.u.realm.global {
-                    Self::global_stored(h);
-                }
-                Ok(())
+                self.store_slot(h, p, fb, v)
             }
             _ => self.generic_set(h, obj, name, v, store),
         }
+    }
+
+    /// Goes back unless `key` is the private name with this number.
+    fn check_private(h: &mut At<'_, 'e, 'p>, key: V, id: u64) {
+        let fact = Fact::Private(key, id);
+        if !h.facts().contains(&fact) {
+            let fs = h.state();
+            Self::js(h, JsNode::CheckPrivate(key, id, fs), Rep::None);
+            h.learn(fact);
+        }
+    }
+
+    /// What the access to `obj` under a private name goes by, unless it is left to the runtime.
+    fn private(&self, h: &mut At<'_, 'e, 'p>, obj: V, key: V) -> R<Option<PropertyFeedback>> {
+        if let Some((Made::Array | Made::Iterator | Made::Next, _)) = h.object(obj) {
+            return Ok(None);
+        }
+        let Some((id, fb)) = self.f.private(h.pc() as usize).filter(|(_, fb)| !self.is_generic(h) && self.is_placed(fb)) else { return Ok(None) };
+        let known = match h.object(obj) {
+            Some((&Made::Shape(shape), fields)) => shape == fb.shape && if fb.to.is_some() { 1 + fb.slot == fields.len() } else { 1 + fb.slot < fields.len() },
+            _ => fb.to.is_none(),
+        };
+        if known {
+            Self::check_private(h, key, id);
+        }
+        Ok(known.then_some(fb))
+    }
+
+    fn get_private(&self, h: &mut At<'_, 'e, 'p>, obj: V, key: V) -> R<V> {
+        let Some(fb) = self.private(h, obj, key)? else {
+            return Self::helper(h, Helper::GetPrivate(self.f.id(), h.pc()), &[obj, key]);
+        };
+        if let Some((_, fields)) = h.object(obj) {
+            return Ok(fields[1 + fb.slot]);
+        }
+        let p = Self::object(h, obj);
+        self.check_shape(h, p, fb.shape);
+        Ok(self.slot_of(h, p, fb.slot, fb.shape))
+    }
+
+    /// Stores what the object has under a private name, or gives it that.
+    fn set_private(&self, h: &mut At<'_, 'e, 'p>, obj: V, key: V, v: V, define: bool) -> R<()> {
+        if let Some(fb) = self.private(h, obj, key)? {
+            if let Some((&Made::Shape(shape), fields)) = h.object(obj) {
+                let mut fields = fields.to_vec();
+                if fb.to.is_some() {
+                    self.u.keep(fb.to);
+                    fields.push(v);
+                } else {
+                    fields[1 + fb.slot] = v;
+                }
+                if h.change(obj, Made::Shape(fb.to.or(shape)), fields)? {
+                    return Ok(());
+                }
+            } else {
+                let p = Self::object(h, obj);
+                self.check_shape(h, p, fb.shape);
+                return self.store_slot(h, p, &fb, v);
+            }
+        }
+        Self::helper(h, Helper::SetPrivate(self.f.id(), h.pc(), define), &[obj, key, v])?;
+        Ok(())
+    }
+
+    /// Stores in the property of the object that `fb` tells of, whose shape is checked.
+    fn store_slot(&self, h: &mut At<'_, 'e, 'p>, p: V, fb: &PropertyFeedback, v: V) -> R<()> {
+        let v = h.real(v)?;
+        let (base, at, _) = self.place(h, p, fb.slot, fb.shape);
+        Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
+        h.forget(|f| !matches!(f, Fact::Property(..)));
+        if fb.shape == self.u.realm.global {
+            Self::global_stored(h);
+        }
+        Ok(())
     }
 
     /// Whether, as was seen, no prototype from `p` on has the property that is added: one could have a setter for it.
@@ -1813,6 +1883,21 @@ impl<'e, 'p> JsSource<'e, 'p> {
                     return Ok(flow);
                 }
                 self.get_named(h, h.get(a), b)?
+            }
+            Bc::GetPrivate => self.get_private(h, h.get(a), h.get(b))?,
+            Bc::HasPrivate => match self.private(h, h.get(a), h.get(b))? {
+                Some(fb) => {
+                    if !Self::is_virtual(h, h.get(a)) {
+                        let p = Self::object(h, h.get(a));
+                        self.check_shape(h, p, fb.shape);
+                    }
+                    Self::flag(h, true)
+                }
+                None => Self::helper(h, Helper::HasPrivate(self.f.id(), pc), &[h.get(a), h.get(b)])?,
+            },
+            Bc::SetPrivate | Bc::DefinePrivate => {
+                self.set_private(h, h.get(a), h.get(b), h.get(d), op == Bc::DefinePrivate)?;
+                return Ok(Flow::Next);
             }
             Bc::SetNamed | Bc::SetNamedSloppy | Bc::DefineNamed => {
                 let store = match op {

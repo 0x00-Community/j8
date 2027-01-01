@@ -72,7 +72,7 @@ impl<'scope> Scope<'scope, '_> {
         let name = match self.to_property_key(key)? {
             PropertyKey::String(s) => alloc::string::String::from(s.name()),
             PropertyKey::Symbol(s) => match s.description.as_deref() {
-                Some(d) if s.private => alloc::string::String::from(d),
+                Some(d) if s.private_key().is_some() => alloc::string::String::from(d),
                 Some(d) => alloc::format!("[{d}]"),
                 None => alloc::string::String::new(),
             },

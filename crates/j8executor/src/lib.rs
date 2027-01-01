@@ -125,7 +125,9 @@ impl ExecutionData {
             .insns
             .iter()
             .map(|w| match w.op() {
-                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
+                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed | Op::GetPrivate | Op::SetPrivate | Op::DefinePrivate | Op::HasPrivate) => {
+                    next(&mut properties)
+                }
                 Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
                 Some(op) => match op.spec().feedback() {
                     FeedbackKind::TypeHistory | FeedbackKind::Element => next(&mut types),
