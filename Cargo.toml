@@ -215,6 +215,11 @@ path = "tests/jit_context.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_getters"
+path = "tests/jit_getters.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_elements"
 path = "tests/jit_elements.rs"
 required-features = ["jit"]

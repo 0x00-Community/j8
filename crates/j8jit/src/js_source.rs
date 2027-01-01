@@ -1778,6 +1778,10 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 let callee = self.get_named(h, h.get(b + 1), d)?;
                 let callee = h.real(callee)?;
                 h.set(b, callee);
+                // A getter may have run: were the callee checked to be a certain function, the way back would run it again
+                if matches!(h.graph().inst(callee).op, Op::Language(JsNode::Call(Helper::GetNamed(..), ..))) {
+                    return Self::call_helper(h, Helper::Call, b, a, b);
+                }
                 return self.call(h, b, a, b);
             }
             Bc::CallGlobal => {

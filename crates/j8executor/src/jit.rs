@@ -9,11 +9,11 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Value};
+use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject, Property, Scope, ShapeKey, Slot, Value, ValueKind};
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Mutability, NO_IC, NO_RESULT, Opening, Outcome, SCRIPT_THIS, State, Waiting, WasmJitFunction, WasmMachine};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -755,10 +755,18 @@ impl Executor<'_> {
         Self::name_at(l, if w.op() == Some(Op::CallGlobal) { usize::from(w.d()) } else { w.imm32() as usize })
     }
 
-    /// Whether the global that the instruction at `pc` of `f` names is a script's `let`: the top level of the script writes it in its slot,
-    /// so nothing tells that a value kept of it is old.
-    pub fn jit_global_is_let(&self, a: &Scope<'_, '_>, f: FuncId, pc: usize) -> bool {
-        self.script_slot(a, Self::global_at(self.function(f), pc)).is_some_and(|(_, _, mutability)| mutability == Mutability::Mutable)
+    /// Whether a value of the global that the instruction at `pc` of `f` names can be kept: not of a script's `let`, as the top level of the
+    /// script writes it in its slot and nothing tells that the value is old. `None`: reading it may run code, or throws.
+    pub fn jit_global_lasts(&self, a: &Scope<'_, '_>, f: FuncId, pc: usize) -> Option<bool> {
+        let name = Self::global_at(self.function(f), pc);
+        if name == SCRIPT_THIS {
+            return Some(true);
+        }
+        if let Some((env, i, mutability)) = self.script_slot(a, name) {
+            return (!matches!(env.load(i).kind(), ValueKind::Uninit)).then_some(mutability != Mutability::Mutable);
+        }
+        let global = a.context.global.get();
+        matches!(global.props().slot(global.position(name)?), Slot::Data(_)).then_some(true)
     }
 
     /// Whether `f` is the top level of a script that binds names: what it does with them goes by slots, not by `StoreGlobal`.

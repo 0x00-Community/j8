@@ -610,13 +610,15 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         }
         Helper::GlobalProbe(k) => {
             let site = jit.site(k);
+            // A getter runs once for each time the instruction does: left to the interpreter, with nothing of it done
+            let Some(lasts) = exe.jit_global_lasts(a, site.func, site.pc as usize) else { return Ok(GLOBAL_MISS) };
             let v = exe.jit_global_load(a, site.func, site.pc as usize, false)?;
             if let Some(want) = site.expect
                 && v.as_object().and_then(|o| o.closure()).is_none_or(|c| c.func != want)
             {
                 return Ok(GLOBAL_MISS);
             }
-            if !exe.jit_global_is_let(a, site.func, site.pc as usize) {
+            if lasts {
                 unsafe {
                     let cache = ops[0] as usize as *mut u64;
                     cache.write(epoch);
