@@ -121,6 +121,12 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         self.budget <= 0
     }
 
+    /// Whether it is after `n` more instructions.
+    #[inline]
+    pub(super) fn is_spent_by(&self, n: usize) -> bool {
+        self.budget <= i64::try_from(n).unwrap_or(i64::MAX)
+    }
+
     /// Charges work worth `n` instructions.
     pub(super) fn work(&mut self, n: usize) {
         self.budget = self.budget.saturating_sub_unsigned(n as u64);
@@ -184,7 +190,7 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
     }
 
     /// Whether the native stack is too deep to enter machine code.
-    fn deep(&self) -> bool {
+    pub(super) fn deep(&self) -> bool {
         self.limit != 0 && here() < self.limit
     }
 
@@ -242,6 +248,7 @@ pub struct WasmJitFunction<'a> {
     pub entries: u64,
     /// The type of each global of the module.
     pub globals: &'a [j8bytecode::WasmValType],
+    pub handlers: &'a [j8bytecode::WasmHandler],
     /// The function's `Code`, which `step` takes.
     pub this: u64,
     pub step: u64,
@@ -251,6 +258,7 @@ pub struct WasmJitFunction<'a> {
     pub call_ref: u64,
     pub poll: u64,
     pub length: u64,
+    pub caught: u64,
 }
 
 /// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
@@ -317,19 +325,36 @@ impl WasmJit {
     }
 
     native! {
+        /// What was thrown at instruction `pc` of `code`: the instruction that catches it, and one more, with what that gets in the registers at `regs`; 0 when
+        /// none does.
+        fn caught<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
+            let ctx = unsafe { &mut *ctx };
+            let (store, instance, code) = unsafe { (ctx.store(), ctx.instance(), &*code) };
+            let Some(c) = store.landing(instance, code, u32::try_from(pc).unwrap_or(u32::MAX)) else { return 0 };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, code.registers as usize) };
+            let (land, words) = (c.land as usize, store.landed(c));
+            regs[land..land + words.len()].copy_from_slice(&words);
+            u64::from(c.target) + 1
+        }
+    }
+
+    native! {
         /// Runs instruction `pc` of `code` over the registers at `regs`.
         fn step<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
             let ctx = unsafe { &mut *ctx };
             let store = unsafe { ctx.store() };
+            let (n, at) = unsafe { ((*code).registers as usize, usize::try_from(pc).unwrap_or(usize::MAX)) };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
+            if let Some(r) = unsafe { WasmStore::vector_at(regs, ctx.instance(), &*code, at) } {
+                return ctx.status(r);
+            }
             let code = unsafe {
                 Arc::increment_strong_count(code);
                 Arc::from_raw(code)
             };
-            let n = code.registers as usize;
             let fp = store.stack.len();
-            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
             store.stack.extend_from_slice(regs);
-            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: usize::try_from(pc).unwrap_or(usize::MAX) };
+            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: at };
             let r = store.step(act);
             regs.copy_from_slice(&store.stack[fp..fp + n]);
             store.truncate(fp);
@@ -404,16 +429,15 @@ impl WasmJit {
     /// `args` holds `callee`'s parameter words and room for its result words.
     unsafe fn invoke<'scope>(ctx: &mut WasmCtx<'_, 'scope>, callee: &'scope WasmFunc<'scope>, args: *mut u64) -> u64 {
         let store = unsafe { ctx.store() };
-        let caller = ctx.instance;
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
+            let ready = instance.module.defined(callee.index).filter(|_| !ctx.deep()).and_then(|code| Some((code, *code.machine.get()?)));
+            if let Some((code, m)) = ready.filter(|(_, m)| m.call != 0) {
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
+            }
             let code = instance.module.code(callee.index);
             if let Some(m) = Self::jitted(store, &code) {
-                ctx.enter(instance);
-                let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
-                ctx.instance = caller;
-                ctx.refresh();
-                return status;
+                return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
             }
         }
         let ty = store.func_type(callee);
@@ -430,6 +454,23 @@ impl WasmJit {
         ctx.status(r)
     }
 
+    /// Runs the machine code `m` of a function of `instance`, of so many parameter words.
+    ///
+    /// # Safety
+    /// As `invoke`.
+    unsafe fn pass<'scope>(ctx: &mut WasmCtx<'_, 'scope>, instance: &'scope WasmInstance<'scope>, m: WasmMachine, params: usize, args: *mut u64) -> u64 {
+        // What the context says of an instance stays right while only it runs.
+        let caller = ctx.instance;
+        if core::ptr::eq(caller, instance) {
+            return unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        }
+        ctx.enter(instance);
+        let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        ctx.instance = caller;
+        ctx.refresh();
+        status
+    }
+
     /// `code`'s machine code, compiling it once it is hot from calls.
     pub fn jitted(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
         Self::hot(store, code, &code.calls)
@@ -442,7 +483,7 @@ impl WasmJit {
 
     fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
-        if !code.handlers.is_empty() || store.ctx.deep() {
+        if store.ctx.deep() {
             return None;
         }
         if let Some(&m) = code.machine.get() {
@@ -462,6 +503,7 @@ impl WasmJit {
             imports: code.imports,
             entries: code.entries,
             globals: &code.globals,
+            handlers: &code.handlers,
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
             call: Self::call as *const () as usize as u64,
@@ -470,6 +512,7 @@ impl WasmJit {
             call_ref: Self::call_ref as *const () as usize as u64,
             poll: Self::poll as *const () as usize as u64,
             length: Self::length as *const () as usize as u64,
+            caught: Self::caught as *const () as usize as u64,
         };
         let m = match tier.wasm(&f) {
             Compiled::Ready(m) => m,
@@ -498,9 +541,10 @@ impl WasmJit {
         let (instance, fp, n, results) = (f.instance, f.fp, f.code.registers as usize, f.code.outputs as usize);
         store.ctx.osr = u64::try_from(f.pc).unwrap_or(u64::MAX);
         store.reserve(fp + results);
-        Self::run(store, m.osr, instance, fp, [n, results])?;
+        let r = Self::run(store, m.osr, instance, fp, [n, results]);
+        // Its handlers were asked there already
         frames.pop();
-        Ok(())
+        r
     }
 
     fn run<'scope>(store: &mut WasmStore<'_, 'scope>, entry: u64, instance: &'scope WasmInstance<'scope>, fp: usize, [inputs, outputs]: [usize; 2]) -> Result<(), WasmTrap> {

@@ -893,7 +893,7 @@ impl Js {
 
     fn store<'a, 'scope, 'x>(a: &'a mut Scope<'scope, 'x>, realm: Realm<'scope>, host: &'a mut Option<JsHost<'a, 'scope, 'x>>) -> WasmStore<'a, 'scope> {
         let mc: &'x Mutation<'scope> = a.mc;
-        let (tier, stop) = (Executor::running(a.invoke).and_then(Executor::tier), a.stop);
+        let (tier, stop) = (Executor::running(a.invoke).and_then(Executor::wasm_tier), a.stop);
         let h = host.insert(JsHost { a, realm });
         let store = WasmStore::new(mc, realm.types, h).with_stop(stop);
         match tier {

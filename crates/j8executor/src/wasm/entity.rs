@@ -10,7 +10,7 @@ use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::types::Types;
-use super::{WasmMachine, WasmTrap};
+use super::{WasmMachine, WasmTrap, quick};
 
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
 const TAG_MASK: u64 = 0xFFFF << 48;
@@ -28,6 +28,8 @@ pub struct Code {
     pub memory64: Option<bool>,
     /// The first memory is shared.
     pub shared: bool,
+    /// `WasmStore::quick` can run it.
+    pub quick: bool,
     /// Imported functions of the module.
     pub imports: u32,
     /// The module's machine entries (`WasmCompiled::entries`).
@@ -54,6 +56,7 @@ impl Code {
             outputs,
             memory64: memory.map(|m| m.memory64),
             shared: memory.is_some_and(|m| m.shared),
+            quick: quick::runs(&f.code.insns, usize::from(f.code.registers)),
             imports,
             entries: entries.as_ptr() as usize as u64,
             globals: Arc::clone(globals),
@@ -128,6 +131,11 @@ impl WasmCompiled {
     fn memory(&self) -> Option<WasmMemoryType> {
         let imported = self.module.imports.iter().find_map(|i| if let j8bytecode::WasmImportKind::Memory(m) = i.kind { Some(m) } else { None });
         imported.or_else(|| self.module.memories.first().copied())
+    }
+
+    /// The code of function `index` when it is one of the module's own that was called before.
+    pub fn defined(&self, index: u32) -> Option<&Arc<Code>> {
+        if index < self.imports { None } else { self.code.get(index as usize)?.get() }
     }
 
     pub fn code(&self, index: u32) -> Arc<Code> {

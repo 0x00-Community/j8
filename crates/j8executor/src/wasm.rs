@@ -8,6 +8,7 @@ mod entity;
 mod gc;
 mod jit;
 mod js;
+mod quick;
 mod simd;
 mod types;
 
@@ -18,8 +19,8 @@ pub use entity::{
 use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
-    Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
-    WasmTableType, WasmValType,
+    Constant, Insn, Op, WasmCatch, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode,
+    WasmStorageType, WasmTableType, WasmValType,
 };
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
@@ -780,7 +781,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     fn callee(&self, instance: &WasmInstance<'scope>, type_index: u32, r: u64) -> Result<&'scope WasmFunc<'scope>, WasmTrap> {
         let f = Ptr::get::<WasmFunc<'scope>>(r).ok_or(WasmTrap::UninitializedElement)?;
-        if self.registry().sub(f.canon, instance.ty(type_index as usize)) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
+        let ty = instance.ty(type_index as usize);
+        if f.canon == ty || self.registry().sub(f.canon, ty) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
     }
 
     fn throw(&mut self, instance: &WasmInstance<'scope>, tag: usize, base: usize) -> WasmTrap {
@@ -833,40 +835,54 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
     }
 
+    /// Where what is thrown at instruction `at` of `code` is caught, if it is there.
+    fn landing(&self, instance: &WasmInstance<'scope>, code: &Code, at: u32) -> Option<WasmCatch> {
+        let tag = WasmObject::get(self.thrown)?.aux();
+        let mut deepest = u32::MAX;
+        // Handlers are listed inner first: a `try_table` ends before the ones around it.
+        let around = code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
+            let asked = h.depth <= deepest;
+            if asked && let Some(to) = h.delegate {
+                deepest = to;
+            }
+            asked
+        });
+        let catches = |c: &&WasmCatch| match c.kind {
+            WasmCatchKind::Catch | WasmCatchKind::CatchRef => instance.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
+            WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
+        };
+        around.flat_map(|h| h.catches.iter()).find(catches).copied()
+    }
+
+    /// What `c` gets of what was thrown, as the registers from `c.land` on have it.
+    fn landed(&self, c: WasmCatch) -> Vec<u64> {
+        let mut words = Vec::new();
+        if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
+            && let Some(t) = WasmObject::get(self.thrown).and_then(|x| Ptr::get::<WasmTag<'_>>(x.aux()))
+        {
+            let layout = self.tag_layout(t);
+            for (&field, (low, wide)) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
+                if field.is_vector() {
+                    words.extend([wide & u128::from(u64::MAX), wide >> u64::BITS].map(|half| u64::try_from(half).unwrap_or(0)));
+                } else {
+                    words.push(low);
+                }
+            }
+        }
+        if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
+            words.push(self.thrown);
+        }
+        words
+    }
+
     fn catch(&mut self, frames: &mut Vec<Activation<'scope>>) -> bool {
-        let Some(exn) = WasmObject::get(self.thrown) else { return false };
-        let tag = exn.aux();
         while let Some(f) = frames.last_mut() {
             let at = u32::try_from(f.pc.saturating_sub(1)).unwrap_or(u32::MAX);
-            let inst = f.instance;
-            let mut deepest = u32::MAX;
-            // Handlers are listed inner first: a `try_table` ends before the ones around it.
-            let around = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
-                let asked = h.depth <= deepest;
-                if asked && let Some(to) = h.delegate {
-                    deepest = to;
-                }
-                asked
-            });
-            let found = around.flat_map(|h| h.catches.iter()).find(|c| match c.kind {
-                WasmCatchKind::Catch | WasmCatchKind::CatchRef => inst.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
-                WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
-            });
-            if let Some(&c) = found {
+            if let Some(c) = self.landing(f.instance, &f.code, at) {
                 f.pc = c.target as usize;
-                let mut land = f.fp + c.land as usize;
-                if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
-                    && let Some(t) = Ptr::get::<WasmTag<'_>>(exn.aux())
-                {
-                    let layout = self.tag_layout(t);
-                    for (&field, v) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
-                        let ty = if field.is_vector() { WasmValType::V128 } else { WasmValType::I64 };
-                        land += self.put(land, ty, v);
-                    }
-                }
-                if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
-                    self.put(land, WasmValType::I64, (self.thrown, 0));
-                }
+                let (land, words) = (f.fp + c.land as usize, self.landed(c));
+                self.reserve(land + words.len());
+                self.stack[land..land + words.len()].copy_from_slice(&words);
                 return true;
             }
             frames.pop();
@@ -879,9 +895,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let start = act.pc;
         // Machine code charges it
         self.ctx.refund();
+        let throws = matches!(act.code.code.insns.get(start).and_then(|w| w.op()), Some(Op::ThrowTag | Op::ThrowRef));
         let mut frames: Vec<Activation<'scope>> = vec![act];
         loop {
             match self.run(&mut frames, Some(start)) {
+                // Machine code asks itself where that is caught
+                r if throws => return r,
                 Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
                 r => return r,
             }
@@ -970,8 +989,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
+    /// Runs the instruction on vectors at `pc` over the registers; `None` when it is none.
+    fn vector_at(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, pc: usize) -> Option<Result<(), WasmTrap>> {
+        let w = *code.code.insns.get(pc)?;
+        let op = w.op()?;
+        match (op, code.code.constants.get(usize::from(w.b()))) {
+            (Op::MemLoad | Op::MemStore, Some(&Constant::MemArg(m))) => (m.op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector_access(regs, instance, m, w)),
+            _ => (op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector(regs, instance, code, op, w)),
+        }
+    }
+
     /// SIMD instructions: their fields in the order of the WebAssembly operator's (see `simd::Vector::run`).
-    fn vector(&mut self, instance: &'scope WasmInstance<'scope>, code: &Code, fp: usize, op: Op, w: Insn) -> Result<(), WasmTrap> {
+    fn vector(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, op: Op, w: Insn) -> Result<(), WasmTrap> {
         let (d, a, b) = (u64::from(w.d()), u64::from(w.a()), u64::from(w.b()));
         let constant = |k: u16| code.code.constants.get(usize::from(k));
         let mut k = 0u128;
@@ -1023,14 +1052,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             | Op::I32x4DotI8x16I7x16AddS => [d, a, b, d, 0, 0],
             _ => [d, a, b, 0, 0, 0],
         };
-        simd::Vector { store: self, fp, instance }.run(op, o, k)
+        simd::Vector { regs, instance }.run(op, o, k)
     }
 
     /// A SIMD memory access through `mem.ld` / `mem.st` (another memory or a large offset).
-    fn vector_access(&mut self, instance: &'scope WasmInstance<'scope>, fp: usize, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
+    fn vector_access(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
         let (d, a) = (u64::from(w.d()), u64::from(w.a()));
         let o = if m.op == Op::S128StoreMem { [a, d, u64::from(m.memory), m.offset, 0, 0] } else { [d, a, u64::from(m.memory), m.offset, 0, 0] };
-        simd::Vector { store: self, fp, instance }.run(m.op, o, 0)
+        simd::Vector { regs, instance }.run(m.op, o, 0)
     }
 
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "the interpreter loop: one arm per instruction")]
@@ -1039,6 +1068,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
         let mc = self.mc;
         loop {
+            if single.is_none() {
+                self.quick(frames);
+            }
             let depth = frames.len();
             let Some(f) = frames.last_mut() else { break };
             if single.is_some_and(|s| depth == 1 && f.pc != s) {
@@ -1311,7 +1343,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let m = Self::memarg(&f.code, w.b())?;
                     if m.op.spec().ext() == j8bytecode::Ext::V {
                         let inst = f.instance;
-                        self.vector_access(inst, fp, m, w)?;
+                        Self::vector_access(&mut self.stack[fp..], inst, m, w)?;
                     } else {
                         let inst = f.instance;
                         self.access(inst, m.op, m.memory, m.offset, d, a)?;
@@ -1319,7 +1351,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 _ if op.spec().ext() == j8bytecode::Ext::V => {
                     let inst = f.instance;
-                    self.vector(inst, &f.code, fp, op, w)?;
+                    Self::vector(&mut self.stack[fp..], inst, &f.code, op, w)?;
                 }
                 Op::StructNew
                 | Op::StructNewDefault
