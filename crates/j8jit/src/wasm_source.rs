@@ -16,6 +16,8 @@ use core::convert::Infallible;
 
 use j8bytecode::{Arg, Constant, Fmt, Insn, Op as Bc, WasmAtomicOp, WasmValType};
 use j8executor::{WasmCtx, WasmJitFunction};
+mod lanes;
+
 use jellygas::{Access, Binary, Compare, Convert, Fact, Flow, Here, Language, Memory, Op, Rep, Source, Step, Unary, V};
 
 /// The most runs of a jump table compared one by one whatever its targets.
@@ -924,6 +926,14 @@ impl<'e> Source for WasmSource<'e> {
                         s.writes.push(self.mem_len());
                     }
                     if store { s.reads.push(d) } else { s.writes.push(d) }
+                } else if let Some(t) = self.touched(op, w) {
+                    (s.reads, s.writes) = (t.reads, t.writes);
+                    if t.memory {
+                        s.reads.extend([self.mem_base(), self.mem_len()]);
+                        if self.f.shared {
+                            s.writes.push(self.mem_len());
+                        }
+                    }
                 } else if scalar(op).is_some() {
                     let [_, q, r] = op.spec().args();
                     s.reads.extend([(q, a), (r, b)].into_iter().filter(|x| x.0 == Arg::Reg).map(|x| x.1));
@@ -1085,7 +1095,7 @@ impl<'e> Source for WasmSource<'e> {
                     Self::put(h, d, v);
                 } else if op.spec().fmt() == Fmt::B {
                     return Err(format!("{op:?} is not machine code"));
-                } else {
+                } else if !self.vector(h, op, w)? {
                     self.step_out(h)?;
                     if !Self::falls(op) {
                         return Ok(Flow::Return(Self::context(h, WasmCtx::STATUS)));

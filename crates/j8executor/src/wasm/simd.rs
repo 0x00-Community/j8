@@ -1,7 +1,7 @@
 use j8bytecode::Op;
 
 use super::entity::WasmInstance;
-use super::{Float, Slot, WasmStore, WasmTrap};
+use super::{Float, Slot, WasmTrap};
 
 pub trait Lane: Copy + Default {
     const BYTES: usize;
@@ -77,13 +77,13 @@ impl Sat {
     }
 }
 
-pub struct Vector<'a, 'b, 'scope> {
-    pub store: &'a mut WasmStore<'b, 'scope>,
-    pub fp: usize,
+pub struct Vector<'a, 'scope> {
+    /// The frame's registers.
+    pub regs: &'a mut [u64],
     pub instance: &'scope WasmInstance<'scope>,
 }
 
-impl Vector<'_, '_, '_> {
+impl Vector<'_, '_> {
     #[expect(
         clippy::too_many_lines,
         clippy::cast_possible_truncation,
@@ -94,26 +94,25 @@ impl Vector<'_, '_, '_> {
         clippy::cast_lossless,
         reason = "one arm per SIMD bytecode, lane-wise with WebAssembly's wrapping semantics"
     )]
-    /// `o`: the operands in the order of the WebAssembly operator's fields (registers relative to `fp`, then
-    /// immediates); `k` the constant of `v128.const` / `i8x16.shuffle`.
+    /// `o`: the operands in the order of the WebAssembly operator's fields (registers, then immediates); `k` the constant of `v128.const` / `i8x16.shuffle`.
     pub fn run(self, op: Op, o: [u64; 6], k: u128) -> Result<(), WasmTrap> {
-        let (fp, instance) = (self.fp, self.instance);
-        let at = |i: usize| fp + o[i] as usize;
+        let instance = self.instance;
+        let at = |i: usize| o[i] as usize;
         macro_rules! v {
             ($i:expr) => {
-                u128::from(self.store.stack[at($i)]) | (u128::from(self.store.stack[at($i) + 1]) << 64)
+                u128::from(self.regs[at($i)]) | (u128::from(self.regs[at($i) + 1]) << 64)
             };
         }
         macro_rules! vset {
             ($i:expr, $v:expr) => {{
                 let v: u128 = $v;
-                self.store.stack[at($i)] = v as u64;
-                self.store.stack[at($i) + 1] = (v >> 64) as u64;
+                self.regs[at($i)] = v as u64;
+                self.regs[at($i) + 1] = (v >> 64) as u64;
             }};
         }
         macro_rules! s {
             ($i:expr) => {
-                self.store.stack[at($i)]
+                self.regs[at($i)]
             };
         }
         macro_rules! map1 {

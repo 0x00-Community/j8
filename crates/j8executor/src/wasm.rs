@@ -971,8 +971,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
+    /// Runs the instruction on vectors at `pc` over the registers; `None` when it is none.
+    fn vector_at(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, pc: usize) -> Option<Result<(), WasmTrap>> {
+        let w = *code.code.insns.get(pc)?;
+        let op = w.op()?;
+        match (op, code.code.constants.get(usize::from(w.b()))) {
+            (Op::MemLoad | Op::MemStore, Some(&Constant::MemArg(m))) => (m.op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector_access(regs, instance, m, w)),
+            _ => (op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector(regs, instance, code, op, w)),
+        }
+    }
+
     /// SIMD instructions: their fields in the order of the WebAssembly operator's (see `simd::Vector::run`).
-    fn vector(&mut self, instance: &'scope WasmInstance<'scope>, code: &Code, fp: usize, op: Op, w: Insn) -> Result<(), WasmTrap> {
+    fn vector(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, op: Op, w: Insn) -> Result<(), WasmTrap> {
         let (d, a, b) = (u64::from(w.d()), u64::from(w.a()), u64::from(w.b()));
         let constant = |k: u16| code.code.constants.get(usize::from(k));
         let mut k = 0u128;
@@ -1024,14 +1034,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             | Op::I32x4DotI8x16I7x16AddS => [d, a, b, d, 0, 0],
             _ => [d, a, b, 0, 0, 0],
         };
-        simd::Vector { store: self, fp, instance }.run(op, o, k)
+        simd::Vector { regs, instance }.run(op, o, k)
     }
 
     /// A SIMD memory access through `mem.ld` / `mem.st` (another memory or a large offset).
-    fn vector_access(&mut self, instance: &'scope WasmInstance<'scope>, fp: usize, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
+    fn vector_access(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
         let (d, a) = (u64::from(w.d()), u64::from(w.a()));
         let o = if m.op == Op::S128StoreMem { [a, d, u64::from(m.memory), m.offset, 0, 0] } else { [d, a, u64::from(m.memory), m.offset, 0, 0] };
-        simd::Vector { store: self, fp, instance }.run(m.op, o, 0)
+        simd::Vector { regs, instance }.run(m.op, o, 0)
     }
 
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "the interpreter loop: one arm per instruction")]
@@ -1312,7 +1322,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let m = Self::memarg(&f.code, w.b())?;
                     if m.op.spec().ext() == j8bytecode::Ext::V {
                         let inst = f.instance;
-                        self.vector_access(inst, fp, m, w)?;
+                        Self::vector_access(&mut self.stack[fp..], inst, m, w)?;
                     } else {
                         let inst = f.instance;
                         self.access(inst, m.op, m.memory, m.offset, d, a)?;
@@ -1320,7 +1330,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 _ if op.spec().ext() == j8bytecode::Ext::V => {
                     let inst = f.instance;
-                    self.vector(inst, &f.code, fp, op, w)?;
+                    Self::vector(&mut self.stack[fp..], inst, &f.code, op, w)?;
                 }
                 Op::StructNew
                 | Op::StructNewDefault

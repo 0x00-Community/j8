@@ -321,15 +321,18 @@ impl WasmJit {
         fn step<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
             let ctx = unsafe { &mut *ctx };
             let store = unsafe { ctx.store() };
+            let (n, at) = unsafe { ((*code).registers as usize, usize::try_from(pc).unwrap_or(usize::MAX)) };
+            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
+            if let Some(r) = unsafe { WasmStore::vector_at(regs, ctx.instance(), &*code, at) } {
+                return ctx.status(r);
+            }
             let code = unsafe {
                 Arc::increment_strong_count(code);
                 Arc::from_raw(code)
             };
-            let n = code.registers as usize;
             let fp = store.stack.len();
-            let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
             store.stack.extend_from_slice(regs);
-            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: usize::try_from(pc).unwrap_or(usize::MAX) };
+            let act = Activation { instance: unsafe { ctx.instance() }, code, fp, pc: at };
             let r = store.step(act);
             regs.copy_from_slice(&store.stack[fp..fp + n]);
             store.truncate(fp);
