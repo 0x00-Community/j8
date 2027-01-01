@@ -50,7 +50,7 @@ impl Executor<'_> {
             prepared.type_history(at).record_element(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]);
         }
         if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory | FeedbackKind::Element) } && prepared.type_history(at).settled() {
-            Step::settle(prepared, at, self.debug.is_none());
+            Step::settle(prepared, at);
         }
         let flow = if let Some(flow) = self.step_value::<OP>(a, st, loaded, w)? {
             flow
@@ -939,7 +939,7 @@ pub(crate) struct Step {
 pub(crate) struct Mode {
     /// The handlers record type histories. Only a tier reads them.
     pub(crate) record: bool,
-    /// The common cases have handlers of their own. They look at no breakpoint, so not under a debugger.
+    /// The common cases have handlers of their own. They look at no breakpoint, so not while a debugger waits for something.
     pub(crate) quick: bool,
 }
 
@@ -1006,9 +1006,9 @@ impl Step {
     /// Has step `at` of `prepared` record no more; what goes round a loop still asks the tier.
     #[cold]
     #[inline(never)]
-    fn settle(prepared: &ExecutionData, at: usize, quick: bool) {
+    fn settle(prepared: &ExecutionData, at: usize) {
         let s = &prepared.steps[at];
-        s.handler.set(Self::choose(s.insn, at, prepared.steps.len() - 1, prepared.registers, Mode { record: false, quick }));
+        s.handler.set(Self::choose(s.insn, at, prepared.steps.len() - 1, prepared.registers, Mode { record: false, ..prepared.mode.get() }));
     }
 
     /// Notes in the running frame that `step` runs, the one after it next.
@@ -1052,16 +1052,18 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
     #[cfg(tail_calls)]
     if matches!(flow, Flow::Next) && a.mc.generation() == generation {
         let at = st.f().pc;
-        if at < prepared.steps.len() && !(exe.debug.is_some() && prepared.is_armed(at)) {
+        if at < prepared.steps.len() && !exe.attends(prepared, at) {
             budget.tick -= 1;
             let (pc, regs) = (prepared.step(at), st.window());
             // SAFETY: `at` is a step
             let h = unsafe { (*pc).handler() };
             tail!(h(exe, a, st, loaded, prepared, pc, budget, regs));
         }
+        // The frame that runs may be another than the one `run` began this with
+        return Ok(Flow::Switched);
     }
     #[cfg(tail_calls)]
-    if matches!(flow, Flow::Switched) && a.mc.generation() == generation && exe.debug.is_none() && exe.owed.get() == 0 && budget.runs_on() {
+    if matches!(flow, Flow::Switched) && a.mc.generation() == generation && !exe.watched() && exe.owed.get() == 0 && budget.runs_on() {
         // What `run` does for a frame when no check is due
         // SAFETY: a running frame's code is alive, and stays where it is until the next collection
         let mut loaded: &Loaded = unsafe { st.f().loaded.get() };
