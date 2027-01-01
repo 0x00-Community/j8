@@ -114,7 +114,9 @@ J8_TEST262_UPDATE=1   cargo test --release --test test262 -- <path>   # write re
 
 `tests/wasm-testsuite` is the [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) submodule; its top-level
 `.wast` files are WebAssembly 3.0 core (65,244 directives). The interpreter (#70) passes all of them: SIMD and relaxed SIMD, GC
-(structs, arrays, i31, casts, recursive type groups) and exception handling.
+(structs, arrays, i31, casts, recursive type groups) and exception handling. So do the files of `legacy` (the first form of exceptions) and of
+`proposals/threads`, apart from eight that say a module has one memory: isolates on several threads run instances over one shared
+memory, which a `WasmMemoryHandle` carries from one to the other.
 
 ```sh
 cargo test --release --test wasmspec                         # the baseline (tests/wasmspec.passing), fails on any drop

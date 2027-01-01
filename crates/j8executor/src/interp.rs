@@ -12,7 +12,14 @@ use j8framework::{BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, Er
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, MUST_CALL_SUPER, State, ic};
 
+/// `become`: a macro, as the feature gate is checked when the code is parsed, before `cfg` removes it.
 #[cfg(tail_calls)]
+macro_rules! tail {
+    ($call:expr) => {
+        become $call
+    };
+}
+
 mod quick;
 
 /// The kinds `istype` tests, by its immediate.
@@ -589,7 +596,7 @@ impl Executor<'_> {
     /// Calls through the frames.
     #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn step_call<'scope, const OP: u16>(
+    fn step_call<'scope, const OP: u16, const RECORD: bool>(
         &self,
         a: &mut Scope<'scope, '_>,
         st: &mut State<'scope>,
@@ -605,7 +612,9 @@ impl Executor<'_> {
             Op::Call => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                Self::record_call(prepared, f.insn, callee);
+                if RECORD {
+                    Self::record_call(prepared, f.insn, callee);
+                }
                 Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d))
             }
             Op::CallNamed => {
@@ -616,7 +625,9 @@ impl Executor<'_> {
                 // A getter can have been collected in, which moves the receiver and this code
                 let receiver = st.regs[win + 1];
                 // SAFETY: a running frame's code is alive, and stays where it is until the next collection
-                Self::record_call(unsafe { st.f().loaded.get() }.prepared(), f.insn, callee);
+                if RECORD {
+                    Self::record_call(unsafe { st.f().loaded.get() }.prepared(), f.insn, callee);
+                }
                 Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win))
             }
             Op::CallGlobal => {
@@ -625,7 +636,9 @@ impl Executor<'_> {
                 let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
                 st.regs[win] = callee;
                 st.regs[win + 1] = Value::Undefined;
-                Self::record_call(prepared, f.insn, callee);
+                if RECORD {
+                    Self::record_call(prepared, f.insn, callee);
+                }
                 Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win))
             }
             Op::CallSpread => {
@@ -660,14 +673,15 @@ impl Executor<'_> {
                 if op == Op::Construct {
                     Self::record_call(prepared, f.insn, callee);
                 }
-                let args = if op == Op::ConstructSpread { Self::spread_args(a, st, win + 2, argc)? } else { st.regs[win + 2..win + 2 + argc].to_vec() };
+                let spread = if op == Op::ConstructSpread { Some(Self::spread_args(a, st, win + 2, argc)?) } else { None };
+                let args = spread.as_deref().map_or(Args::Regs { first: win + 2, count: argc }, Args::Values);
                 Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
             }
             Op::ConstructForward => {
                 let win = y;
                 let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
                 let args = f.args(&st.side);
-                Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
+                Self::served(budget, self.construct_from(a, st, callee, Args::Values(&args), new_target, win, d))
             }
             Op::CallJsRuntime => {
                 let (argc, win) = (usize::from(w.a()), y);
@@ -681,7 +695,7 @@ impl Executor<'_> {
                     Some(NativeContextIndex::ReflectConstruct) => {
                         let args = a.list_from_array_like(arg(1))?;
                         let new_target = if list.len() > 2 { arg(2) } else { arg(0) };
-                        Self::served(budget, self.construct_from(a, st, arg(0), args, new_target, win, win))
+                        Self::served(budget, self.construct_from(a, st, arg(0), Args::Values(&args), new_target, win, win))
                     }
                     _ => Err(a.throw(ErrorKind::Type, "unsupported native context function")),
                 }
@@ -884,14 +898,6 @@ impl Executor<'_> {
     }
 }
 
-/// `become`: a macro, as the feature gate is checked when the code is parsed, before `cfg` removes it.
-#[cfg(tail_calls)]
-macro_rules! tail {
-    ($call:expr) => {
-        become $call
-    };
-}
-
 /// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
 /// tier, or [`unsupported`]. It gets the running frame's code, the step it runs, and the frame's registers.
 pub(crate) type Handler =
@@ -917,7 +923,7 @@ impl Step {
     pub(crate) fn all(code: &j8bytecode::Code, registers: usize, mode: Mode) -> Box<[Self]> {
         let n = code.insns.len();
         let steps = code.insns.iter().enumerate().map(|(at, &insn)| Self { handler: Cell::new(Self::choose(insn, at, n, registers, mode)), insn });
-        steps.chain([Self { handler: Cell::new(past_end), insn: Insn::from_bits(0) }]).collect()
+        steps.chain([Self { handler: Cell::new(past_end), insn: Insn::from_bits(u64::MAX) }]).collect()
     }
 
     /// Gives every one of `steps` its handler for `mode`.
@@ -938,6 +944,34 @@ impl Step {
             return h;
         }
         handler_of(w, mode.record)
+    }
+
+    /// Whether the instructions of `code` with a common case name only registers and places it has.
+    #[cfg(not(tail_calls))]
+    pub(crate) fn fit(code: &j8bytecode::Code, registers: usize) -> bool {
+        let n = code.insns.len();
+        code.insns.iter().enumerate().all(|(at, &w)| quick::runs(w, at, n, registers))
+    }
+
+    /// Runs what can be run in its common case from step `at` on: the step that is for its handler, or `None` when
+    /// another frame runs now.
+    ///
+    /// # Safety
+    /// `at` is a step of `loaded`, the code of the running frame, whose registers are at `regs`, and `fits` holds.
+    #[cfg(not(tail_calls))]
+    #[inline]
+    pub(crate) unsafe fn ahead<'scope>(
+        exe: &Executor<'_>,
+        a: &mut Scope<'scope, '_>,
+        st: &mut State<'scope>,
+        loaded: &Loaded,
+        at: usize,
+        budget: &mut Budget<'_>,
+        regs: *mut Value<'scope>,
+    ) -> Option<*const Self> {
+        let prepared = loaded.prepared();
+        let at = quick::At { loaded, prepared, pc: prepared.step(at), regs };
+        unsafe { if prepared.mode.get().record { quick::run::<true>(exe, a, st, at, budget) } else { quick::run::<false>(exe, a, st, at, budget) } }
     }
 
     pub(crate) fn handler(&self) -> Handler {
@@ -986,7 +1020,7 @@ fn handler<'scope, const OP: u16, const RECORD: bool>(
     let generation = a.mc.generation();
     // Calls apart: code recurses through them, and in a build that does not optimize `step_op` is a frame more
     let flow = if const { matches!(Executor::op_of(OP), Op::Call | Op::CallNamed | Op::CallGlobal | Op::CallSpread) } {
-        exe.step_call::<OP>(a, st, loaded, prepared, w, budget)?
+        exe.step_call::<OP, RECORD>(a, st, loaded, prepared, w, budget)?
     } else {
         exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?
     };

@@ -8,8 +8,11 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
+mod mapping;
 pub(crate) mod wait_async;
 pub(crate) mod waiters;
+pub(crate) use mapping::AddressRoom;
+use mapping::Mapping;
 pub use waiters::WaitResult;
 
 use j8lockfree::OnceBox;
@@ -17,6 +20,9 @@ use j8lockfree::OnceBox;
 use crate::{Error, Termination};
 
 const SHARED_ALIGN: usize = 16;
+
+/// A memory that may grow by this much is mapped.
+const LEAST_MAPPED: usize = 1 << 20;
 
 pub enum Backing {
     Owned(Vec<u8>),
@@ -193,6 +199,9 @@ pub struct SharedMemory {
     cap: usize,
     max: Option<usize>,
     waiters: OnceBox<Arc<waiters::WaitQueues>>,
+    mapping: Option<Mapping>,
+    /// What keeps the bytes, if they are not its own.
+    of: Option<Arc<dyn Send + Sync>>,
 }
 
 unsafe impl Send for SharedMemory {}
@@ -201,14 +210,42 @@ unsafe impl Sync for SharedMemory {}
 
 impl SharedMemory {
     pub fn new(len: usize, max: Option<usize>) -> Option<Arc<Self>> {
+        Self::made(len, max, None)
+    }
+
+    /// As [`SharedMemory::new`], its addresses taken from `maker`'s.
+    pub(crate) fn made(len: usize, max: Option<usize>, maker: Option<&Arc<AddressRoom>>) -> Option<Arc<Self>> {
         let cap = max.unwrap_or(len).max(len);
-        let ptr = if cap == 0 {
-            NonNull::<u64>::dangling().cast()
-        } else {
-            let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
-            NonNull::new(unsafe { alloc_zeroed(layout) })?
+        let mapping = if Self::maps(len, cap) { Some(Mapping::new(cap, maker.cloned())?) } else { None };
+        let ptr = match (&mapping, cap) {
+            (Some(mapping), _) => mapping.ptr,
+            (None, 0) => NonNull::<u64>::dangling().cast(),
+            (None, _) => NonNull::new(unsafe { alloc_zeroed(Layout::from_size_align(cap, SHARED_ALIGN).ok()?) })?,
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceBox::new() }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceBox::new(), mapping, of: None }))
+    }
+
+    /// Whether its bytes are mapped for it alone: when it may grow by much. A program's WebAssembly memory often may by gigabytes it never uses, and Linux
+    /// refuses an allocation larger than the memory there is.
+    fn maps(len: usize, cap: usize) -> bool {
+        cfg!(unix) && cap - len >= LEAST_MAPPED
+    }
+
+    /// The bytes there are now, as a memory that stays as long as it is: what a buffer over it has when the memory itself grows. They are the same bytes,
+    /// and who waits at one of them is woken through either. `owner` keeps the memory.
+    ///
+    /// # Safety
+    /// The memory lives as long as `owner`.
+    pub unsafe fn window(&self, owner: Arc<dyn Send + Sync>) -> Arc<Self> {
+        let len = self.len();
+        let waiters = OnceBox::new();
+        waiters.get_or_init(|| Arc::clone(self.waiters.get_or_init(Arc::default)));
+        Arc::new(Self { ptr: self.ptr, len: AtomicUsize::new(len), cap: len, max: None, waiters, mapping: None, of: Some(owner) })
+    }
+
+    /// Where the bytes are: they never move.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
     pub fn len(&self) -> usize {
@@ -225,6 +262,12 @@ impl SharedMemory {
 
     pub fn grow(&self, len: usize) -> bool {
         len <= self.cap && self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+    }
+
+    /// Makes it longer by `more` bytes and gives the length before: of threads that do so at once, each has its own bytes. None, and nothing changed, when it
+    /// cannot be that long.
+    pub fn grow_by(&self, more: usize) -> Option<usize> {
+        self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |len| len.checked_add(more).filter(|&len| len <= self.cap)).ok()
     }
 
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
@@ -246,7 +289,8 @@ impl SharedMemory {
         self.update(at, size, |_| None)
     }
 
-    fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
+    /// Replaces the number of `size` bytes at `at` by what `f` makes of it, if anything, as one step for all threads. Gives the number before.
+    pub fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         assert!(at + size <= self.len() && at.is_multiple_of(size), "atomic access out of bounds or misaligned");
         let p = unsafe { self.ptr.as_ptr().add(at) };
         macro_rules! rmw {
@@ -277,7 +321,7 @@ impl SharedMemory {
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        if self.cap != 0 {
+        if self.cap != 0 && self.of.is_none() && self.mapping.is_none() {
             unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, SHARED_ALIGN)) }
         }
     }

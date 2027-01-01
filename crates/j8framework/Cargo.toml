@@ -19,5 +19,8 @@ memchr.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

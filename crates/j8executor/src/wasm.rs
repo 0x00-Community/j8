@@ -1,11 +1,14 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration;
 
+mod atomic;
 mod entity;
 mod gc;
 mod jit;
 mod js;
+mod quick;
 mod simd;
 mod types;
 
@@ -16,14 +19,14 @@ pub use entity::{
 use entity::{Code, Held, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
-    Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
-    WasmTableType, WasmValType,
+    Constant, Insn, Op, WasmCatch, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode,
+    WasmStorageType, WasmTableType, WasmValType,
 };
-use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
-pub use js::{WasmModuleHandle, WebAssembly};
+pub use js::{WasmMemoryHandle, WasmModuleHandle, WebAssembly};
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +36,11 @@ pub enum WasmTrap {
     IntegerOverflow,
     InvalidConversion,
     OutOfBoundsMemory,
+    UnalignedAtomic,
+    /// A wait on memory that no other agent could wake.
+    UnsharedWait,
+    /// A wait of an agent that may not block.
+    BlockedWait,
     OutOfBoundsTable,
     UndefinedElement,
     UninitializedElement,
@@ -60,6 +68,9 @@ impl WasmTrap {
             Self::IntegerOverflow => "integer overflow",
             Self::InvalidConversion => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
+            Self::UnalignedAtomic => "unaligned atomic",
+            Self::UnsharedWait => "expected shared memory",
+            Self::BlockedWait => "Atomics.wait cannot be called in this context",
             Self::OutOfBoundsTable => "out of bounds table access",
             Self::UndefinedElement => "undefined element",
             Self::UninitializedElement => "uninitialized element",
@@ -207,8 +218,24 @@ impl From<WasmTrap> for WasmInstantiateError {
     }
 }
 
+/// What a function gave, each as the word and the vector of a register.
+pub type WasmResults = Result<Vec<(u64, u128)>, WasmThrow>;
+
 pub trait WasmHost<'scope> {
-    fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow>;
+    /// As [`WasmHost::call`] with what the store goes on with after it, to give back: a host that has the collector look through it, and write back what
+    /// moved, may let its heap be collected meanwhile. `func` and `mc` are all it may use of the store's then, and `func` only before.
+    fn call_kept(
+        &mut self,
+        mc: &Mutation<'scope>,
+        func: &'scope WasmFunc<'scope>,
+        ty: &WasmFuncType,
+        args: &[(u64, u128)],
+        running: alloc::boxed::Box<WasmRunning<'scope>>,
+    ) -> (WasmResults, alloc::boxed::Box<WasmRunning<'scope>>) {
+        (self.call(mc, func, ty, args), running)
+    }
+
+    fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> WasmResults;
 
     /// `WasmStore::with_stop`'s flag asks running code to stop: serve what waits; an error ends the code.
     fn halted(&mut self) -> Result<(), WasmThrow> {
@@ -223,11 +250,67 @@ pub trait WasmHost<'scope> {
         Some(mc.gc_scope().charge_external(bytes))
     }
 
+    /// The bytes of a shared memory: `len`, which may become `most`.
+    fn shared_memory(&self, len: usize, most: usize) -> Option<Arc<SharedMemory>> {
+        SharedMemory::new(len, Some(most))
+    }
+
+    /// Blocks until another agent wakes who waits at `at`, if the number of `size` bytes there is the one expected.
+    fn wait(&mut self, memory: &SharedMemory, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<WaitResult, WasmTrap> {
+        memory.wait(at, size, expected, timeout, &Termination::default()).map_err(|_| WasmTrap::Unsupported)
+    }
+
     /// Whether the host's heap limit has room for `bytes` more in its objects.
     fn has_room(&self, _bytes: usize) -> bool {
         true
     }
 }
+
+/// The calls into WebAssembly that wait for one of the host's.
+#[derive(Default)]
+pub struct WasmRunning<'scope> {
+    types: Option<&'scope WasmTypes>,
+    levels: Vec<Vec<Activation<'scope>>>,
+    stack: Vec<u64>,
+    machine: jit::Suspended<'scope>,
+}
+
+impl<'scope> WasmRunning<'scope> {
+    fn object<T>(at: &mut &'scope T, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+        let mut word = Ptr::at(*at);
+        Self::word(&mut word, f);
+        if let Some(there) = Ptr::get(word) {
+            *at = there;
+        }
+    }
+
+    fn word(word: &mut u64, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+        // SAFETY: references are encoded as values are, and only the collector sees this one.
+        let mut v = unsafe { j8framework::Value::from_bits(*word) };
+        f(&mut v);
+        *word = v.bits();
+    }
+}
+
+impl<'scope> j8framework::Kept<'scope> for WasmRunning<'scope> {
+    fn each(&mut self, f: &mut dyn FnMut(&mut j8framework::Value<'scope>)) {
+        if let Some(types) = &mut self.types {
+            Self::object(types, f);
+        }
+        for frame in self.levels.iter_mut().flatten() {
+            Self::object(&mut frame.instance, f);
+            for r in frame.code.references.during(u32::try_from(frame.pc.wrapping_sub(1)).unwrap_or(u32::MAX)) {
+                Self::word(&mut self.stack[frame.fp + r], f);
+            }
+        }
+        self.machine.each(f);
+    }
+}
+
+/// How many values of a call are passed without memory of their own.
+const FEW: usize = 8;
+/// How many types of the host's functions a store remembers.
+const SIGNATURES: usize = 16;
 
 struct Activation<'scope> {
     instance: &'scope WasmInstance<'scope>,
@@ -259,11 +342,24 @@ pub struct WasmStore<'a, 'scope> {
     ctx: alloc::boxed::Box<WasmCtx<'a, 'scope>>,
     /// Bytes of objects made since the host last looked at the heap
     made: usize,
+    /// The frames of the interpreter below those that run: of each of its activations whose code waits for machine code or for the host, the innermost last.
+    levels: Vec<Vec<Activation<'scope>>>,
+    /// Given to the host with what [`WasmHost::call_kept`] says, if the caller of the store goes on with nothing of the heap.
+    running: Option<alloc::boxed::Box<WasmRunning<'scope>>>,
+    signatures: Vec<(u32, Arc<WasmFuncType>)>,
 }
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx(), made: 0 }
+        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx(), made: 0, levels: Vec::new(), running: None, signatures: Vec::new() }
+    }
+
+    /// For a caller that uses nothing of the heap after [`WasmStore::invoke`] but what that returns and what it told the collector of: see
+    /// [`WasmHost::call_kept`].
+    #[must_use]
+    pub fn collectable(mut self) -> Self {
+        self.running = Some(alloc::boxed::Box::default());
+        self
     }
 
     /// Has code look at `stop` every `WasmCtx::CHUNK` instructions, at a call or a back edge (see `WasmHost::halted`).
@@ -339,13 +435,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn host_table(&self, ty: WasmTableType, init: u64) -> Option<ScopeLocal<'scope, WasmTable<'scope>>> {
         let n = usize::try_from(ty.limits.min).ok()?;
         let cells = WasmCells::alloc(self.mc, n, core::iter::repeat_n(init, n), |bytes| self.host.has_room(bytes))?;
-        Some(self.mc.alloc(WasmTable { ty: Static(ty), cells: GcSlot::from(cells), js: WordSlot::new(0) }))
+        Some(self.mc.alloc(WasmTable::new(ty, cells)))
     }
 
     /// A memory of type `ty`, or None when the host refuses its bytes or there is no memory for them.
     pub fn host_memory(&mut self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
         let charge = self.host.charge(self.mc, WasmMemory::initial_bytes(ty)?)?;
-        Some(self.mc.alloc(WasmMemory::new(ty, charge)?))
+        let host = &*self.host;
+        Some(self.mc.alloc(WasmMemory::new(ty, charge, |len, most| host.shared_memory(len, most))?))
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -359,7 +456,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     pub fn export(instance: &WasmInstance<'scope>, name: &str) -> Option<WasmExtern<'scope>> {
-        let e = instance.module.module.export(name)?;
+        Self::exported(instance, instance.module.module.export(name)?)
+    }
+
+    /// What `e`, one of the exports of `instance`'s module, is in `instance`.
+    pub fn exported(instance: &WasmInstance<'scope>, e: &j8bytecode::WasmExport) -> Option<WasmExtern<'scope>> {
         let i = e.index as usize;
         Some(match e.kind {
             WasmExternKind::Func => WasmExtern::Func(instance.funcs[i].get()?),
@@ -427,7 +528,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
-                have.ty.memory64 == t.memory64 && have.ty.page_size_log2 == t.page_size_log2 && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
+                have.ty.memory64 == t.memory64
+                    && have.ty.shared == t.shared
+                    && have.ty.page_size_log2 == t.page_size_log2
+                    && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Global(t), WasmExtern::Global(g)) => {
                 let have = *g.get().ty;
@@ -610,7 +714,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         types.iter().map(|&t| if t == WasmValType::V128 { 2 } else { 1 }).sum()
     }
 
-    pub fn invoke(&mut self, func: ScopeLocal<'scope, WasmFunc<'scope>>, args: &[(u64, u128)]) -> Result<Vec<(u64, u128)>, WasmThrow> {
+    pub fn invoke(&mut self, func: ScopeLocal<'scope, WasmFunc<'scope>>, args: &[(u64, u128)]) -> WasmResults {
         let ty = self.func_type(func.get());
         let fp = self.stack.len();
         let mut at = fp;
@@ -653,19 +757,24 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn host(&mut self, func: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
-        let ty = self.func_type(func);
+        let ty = self.signature(func);
+        let n = ty.params.len();
+        let (mut few, mut many) = ([(0, 0); FEW], Vec::new());
+        let args = match few.get_mut(..n) {
+            Some(few) => few,
+            None => {
+                many.resize(n, (0, 0));
+                &mut many
+            }
+        };
         let mut at = fp;
-        let args: Vec<(u64, u128)> = ty
-            .params
-            .iter()
-            .map(|&t| {
-                let (v, w) = self.take(at, t);
-                at += w;
-                v
-            })
-            .collect();
+        for (arg, &t) in args.iter_mut().zip(&ty.params) {
+            let (v, w) = self.take(at, t);
+            *arg = v;
+            at += w;
+        }
         self.settle();
-        let results = self.host.call(self.mc, func, &ty, &args).map_err(|t| self.fault(t))?;
+        let results = self.call_host(func, &ty, args).map_err(|t| self.fault(t))?;
         if self.stop.is_some_and(Termination::halts) {
             self.ctx.poll_soon();
         }
@@ -674,6 +783,43 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             at += self.put(at, t, v);
         }
         Ok(())
+    }
+
+    /// The type of `func`, which the host's functions are asked for at each call.
+    fn signature(&mut self, func: &WasmFunc<'scope>) -> Arc<WasmFuncType> {
+        if let Some((_, ty)) = self.signatures.iter().find(|(canon, _)| *canon == func.canon) {
+            return Arc::clone(ty);
+        }
+        let ty = Arc::new(self.func_type(func));
+        if self.signatures.len() == SIGNATURES {
+            self.signatures.clear();
+        }
+        self.signatures.push((func.canon, Arc::clone(&ty)));
+        ty
+    }
+
+    /// All frames there are wait in `levels` or in machine code, and have nothing under way but their calls.
+    fn call_host(&mut self, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> WasmResults {
+        let Some(mut running) = self.running.take() else { return self.host.call(self.mc, func, ty, args) };
+        running.types = Some(self.types);
+        core::mem::swap(&mut running.levels, &mut self.levels);
+        core::mem::swap(&mut running.stack, &mut self.stack);
+        self.ctx.suspend(&mut running.machine);
+        let (r, mut running) = self.host.call_kept(self.mc, func, ty, args, running);
+        self.ctx.suspend(&mut running.machine);
+        core::mem::swap(&mut running.levels, &mut self.levels);
+        core::mem::swap(&mut running.stack, &mut self.stack);
+        self.types = running.types.take().unwrap_or(self.types);
+        self.running = Some(running);
+        r
+    }
+
+    /// Runs `f`, which leaves the interpreter's loop, with the loop's `frames` where the collector finds them.
+    fn leaving<R>(&mut self, frames: &mut Vec<Activation<'scope>>, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.levels.push(core::mem::take(frames));
+        let r = f(self);
+        *frames = self.levels.pop().unwrap_or_default();
+        r
     }
 
     fn frame(&mut self, instance: &'scope WasmInstance<'scope>, code: Arc<Code>, fp: usize) -> Activation<'scope> {
@@ -717,11 +863,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
         let page = 1u64 << memory.ty.page_size_log2;
         let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(WasmMemory::most_pages(memory.ty.0));
+        let limit = WasmMemory::most_pages_of(memory.ty.0);
         match old.checked_add(delta) {
             Some(n) if n <= limit => {
                 let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };
                 let Some(more) = charge(more) else { return u64::MAX };
+                if memory.shared().is_some() {
+                    return memory.bytes.grow_shared(more).and_then(|before| u64::try_from(before).ok()).map_or(u64::MAX, |before| before / page);
+                }
                 if !memory.bytes.grow(len, more) {
                     return u64::MAX;
                 }
@@ -734,18 +883,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     /// Grow `table` by `delta` elements: the old size, or `u64::MAX` (and nothing changed) past the table's maximum or when `has_room` refuses the bytes of the new
     /// one or there is no memory for them.
-    pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, has_room: impl FnOnce(usize) -> bool) -> u64 {
-        let words = table.cells();
-        let old = u64::try_from(words.len()).unwrap_or(0);
+    pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64, has_room: impl Fn(usize) -> bool) -> u64 {
+        let old = u64::try_from(table.cells().len()).unwrap_or(0);
         let limit = table.ty.limits.max.unwrap_or(u64::from(u32::MAX)).min(MAX_TABLE);
         match old.checked_add(delta) {
             Some(_) if delta == 0 => old,
             Some(n) if n <= limit => {
-                let extra = usize::try_from(delta).unwrap_or(0);
-                let cells = words.iter().map(WordSlot::get).chain(core::iter::repeat_n(init, extra));
-                let Some(cells) = WasmCells::alloc(mc, words.len() + extra, cells, has_room) else { return u64::MAX };
-                table.cells.set(mc.gc_scope(), Some(cells));
-                old
+                let (Ok(len), Ok(most)) = (usize::try_from(n), usize::try_from(limit)) else { return u64::MAX };
+                if table.grow(mc, len, most, init, has_room) { old } else { u64::MAX }
             }
             _ => u64::MAX,
         }
@@ -753,7 +898,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     fn callee(&self, instance: &WasmInstance<'scope>, type_index: u32, r: u64) -> Result<&'scope WasmFunc<'scope>, WasmTrap> {
         let f = Ptr::get::<WasmFunc<'scope>>(r).ok_or(WasmTrap::UninitializedElement)?;
-        if self.registry().sub(f.canon, instance.ty(type_index as usize)) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
+        let ty = instance.ty(type_index as usize);
+        if f.canon == ty || self.registry().sub(f.canon, ty) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
     }
 
     fn throw(&mut self, instance: &WasmInstance<'scope>, tag: usize, base: usize) -> WasmTrap {
@@ -806,32 +952,54 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
     }
 
+    /// Where what is thrown at instruction `at` of `code` is caught, if it is there.
+    fn landing(&self, instance: &WasmInstance<'scope>, code: &Code, at: u32) -> Option<WasmCatch> {
+        let tag = WasmObject::get(self.thrown)?.aux();
+        let mut deepest = u32::MAX;
+        // Handlers are listed inner first: a `try_table` ends before the ones around it.
+        let around = code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
+            let asked = h.depth <= deepest;
+            if asked && let Some(to) = h.delegate {
+                deepest = to;
+            }
+            asked
+        });
+        let catches = |c: &&WasmCatch| match c.kind {
+            WasmCatchKind::Catch | WasmCatchKind::CatchRef => instance.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
+            WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
+        };
+        around.flat_map(|h| h.catches.iter()).find(catches).copied()
+    }
+
+    /// What `c` gets of what was thrown, as the registers from `c.land` on have it.
+    fn landed(&self, c: WasmCatch) -> Vec<u64> {
+        let mut words = Vec::new();
+        if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
+            && let Some(t) = WasmObject::get(self.thrown).and_then(|x| Ptr::get::<WasmTag<'_>>(x.aux()))
+        {
+            let layout = self.tag_layout(t);
+            for (&field, (low, wide)) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
+                if field.is_vector() {
+                    words.extend([wide & u128::from(u64::MAX), wide >> u64::BITS].map(|half| u64::try_from(half).unwrap_or(0)));
+                } else {
+                    words.push(low);
+                }
+            }
+        }
+        if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
+            words.push(self.thrown);
+        }
+        words
+    }
+
     fn catch(&mut self, frames: &mut Vec<Activation<'scope>>) -> bool {
-        let Some(exn) = WasmObject::get(self.thrown) else { return false };
-        let tag = exn.aux();
         while let Some(f) = frames.last_mut() {
             let at = u32::try_from(f.pc.saturating_sub(1)).unwrap_or(u32::MAX);
-            let inst = f.instance;
-            // Handlers are listed inner first: a `try_table` ends before the ones around it.
-            let found = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).flat_map(|h| h.catches.iter()).find(|c| match c.kind {
-                WasmCatchKind::Catch | WasmCatchKind::CatchRef => inst.tags[c.tag as usize].get().is_some_and(|t| Ptr::of(t) == tag),
-                WasmCatchKind::CatchAll | WasmCatchKind::CatchAllRef => true,
-            });
-            if let Some(&c) = found {
+            if let Some(c) = self.landing(f.instance, &f.code, at) {
                 f.pc = c.target as usize;
-                let mut land = f.fp + c.land as usize;
-                if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
-                    && let Some(t) = Ptr::get::<WasmTag<'_>>(exn.aux())
-                {
-                    let layout = self.tag_layout(t);
-                    for (&field, v) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
-                        let ty = if field.is_vector() { WasmValType::V128 } else { WasmValType::I64 };
-                        land += self.put(land, ty, v);
-                    }
-                }
-                if matches!(c.kind, WasmCatchKind::CatchRef | WasmCatchKind::CatchAllRef) {
-                    self.put(land, WasmValType::I64, (self.thrown, 0));
-                }
+                let (land, words) = (f.fp + c.land as usize, self.landed(c));
+                self.reserve(land + words.len());
+                self.stack[land..land + words.len()].copy_from_slice(&words);
                 return true;
             }
             frames.pop();
@@ -844,9 +1012,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let start = act.pc;
         // Machine code charges it
         self.ctx.refund();
+        let throws = matches!(act.code.code.insns.get(start).and_then(|w| w.op()), Some(Op::ThrowTag | Op::ThrowRef));
         let mut frames: Vec<Activation<'scope>> = vec![act];
         loop {
             match self.run(&mut frames, Some(start)) {
+                // Machine code asks itself where that is caught
+                r if throws => return r,
                 Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
                 r => return r,
             }
@@ -935,8 +1106,18 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
+    /// Runs the instruction on vectors at `pc` over the registers; `None` when it is none.
+    fn vector_at(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, pc: usize) -> Option<Result<(), WasmTrap>> {
+        let w = *code.code.insns.get(pc)?;
+        let op = w.op()?;
+        match (op, code.code.constants.get(usize::from(w.b()))) {
+            (Op::MemLoad | Op::MemStore, Some(&Constant::MemArg(m))) => (m.op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector_access(regs, instance, m, w)),
+            _ => (op.spec().ext() == j8bytecode::Ext::V).then(|| Self::vector(regs, instance, code, op, w)),
+        }
+    }
+
     /// SIMD instructions: their fields in the order of the WebAssembly operator's (see `simd::Vector::run`).
-    fn vector(&mut self, instance: &'scope WasmInstance<'scope>, code: &Code, fp: usize, op: Op, w: Insn) -> Result<(), WasmTrap> {
+    fn vector(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, code: &Code, op: Op, w: Insn) -> Result<(), WasmTrap> {
         let (d, a, b) = (u64::from(w.d()), u64::from(w.a()), u64::from(w.b()));
         let constant = |k: u16| code.code.constants.get(usize::from(k));
         let mut k = 0u128;
@@ -988,14 +1169,14 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             | Op::I32x4DotI8x16I7x16AddS => [d, a, b, d, 0, 0],
             _ => [d, a, b, 0, 0, 0],
         };
-        simd::Vector { store: self, fp, instance }.run(op, o, k)
+        simd::Vector { regs, instance }.run(op, o, k)
     }
 
     /// A SIMD memory access through `mem.ld` / `mem.st` (another memory or a large offset).
-    fn vector_access(&mut self, instance: &'scope WasmInstance<'scope>, fp: usize, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
+    fn vector_access(regs: &mut [u64], instance: &'scope WasmInstance<'scope>, m: WasmMemArg, w: Insn) -> Result<(), WasmTrap> {
         let (d, a) = (u64::from(w.d()), u64::from(w.a()));
         let o = if m.op == Op::S128StoreMem { [a, d, u64::from(m.memory), m.offset, 0, 0] } else { [d, a, u64::from(m.memory), m.offset, 0, 0] };
-        simd::Vector { store: self, fp, instance }.run(m.op, o, 0)
+        simd::Vector { regs, instance }.run(m.op, o, 0)
     }
 
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "the interpreter loop: one arm per instruction")]
@@ -1004,6 +1185,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
         let mc = self.mc;
         loop {
+            if single.is_none() {
+                self.quick(frames);
+            }
             let depth = frames.len();
             let Some(f) = frames.last_mut() else { break };
             if single.is_some_and(|s| depth == 1 && f.pc != s) {
@@ -1091,7 +1275,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                         }
                     }
                     match callee.instance.get() {
-                        None => self.host(callee, fp)?,
+                        None => self.leaving(frames, |s| s.host(callee, fp))?,
                         Some(i) => {
                             if frames.len() >= MAX_DEPTH {
                                 return Err(WasmTrap::CallStackExhausted);
@@ -1099,7 +1283,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                             let i = i.get();
                             let code = i.module.code(callee.index);
                             if let Some(m) = WasmJit::jitted(self, &code) {
-                                WasmJit::machine(self, m.call, i, &code, fp)?;
+                                self.leaving(frames, |s| WasmJit::machine(s, m.call, i, &code, fp))?;
                             } else {
                                 let next = self.frame(i, code, fp);
                                 frames.push(next);
@@ -1267,11 +1451,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let inst = f.instance;
                     self.access(inst, op, 0, u64::from(w.b()), d, a)?;
                 }
+                Op::MemoryAtomic => {
+                    let Some(&Constant::Atomic(does)) = f.code.code.constants.get(usize::from(w.d())) else { return Err(WasmTrap::Unsupported) };
+                    let instance = f.instance;
+                    atomic::Atomic { store: self, base: b, instance }.run(does)?;
+                }
                 Op::MemLoad | Op::MemStore => {
                     let m = Self::memarg(&f.code, w.b())?;
                     if m.op.spec().ext() == j8bytecode::Ext::V {
                         let inst = f.instance;
-                        self.vector_access(inst, fp, m, w)?;
+                        Self::vector_access(&mut self.stack[fp..], inst, m, w)?;
                     } else {
                         let inst = f.instance;
                         self.access(inst, m.op, m.memory, m.offset, d, a)?;
@@ -1279,7 +1468,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 _ if op.spec().ext() == j8bytecode::Ext::V => {
                     let inst = f.instance;
-                    self.vector(inst, &f.code, fp, op, w)?;
+                    Self::vector(&mut self.stack[fp..], inst, &f.code, op, w)?;
                 }
                 Op::StructNew
                 | Op::StructNewDefault

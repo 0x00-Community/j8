@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
 use j8executor::{EventLoopSet, Executor, WebAssembly};
-use j8framework::{Error, ScriptKind, Source, Value};
+use j8framework::{CreateParams, Error, ScriptKind, Source, Value};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
 
@@ -30,6 +30,9 @@ const LOOPS_BY_TABLE: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,
 /// (func (export "f") (return_call 0))
 const TAIL_CALLS: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,5,1,1,102,0,0, 10,6,1,4,0, 18,0,11]";
 
+/// (memory 1 1 shared) (func (export "f") (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1))))
+const SLEEPS: &str = "[0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 5,4,1,3,1,1, 7,5,1,1,102,0,0, 10,15,1,13,0, 65,0,65,0,66,127,254,1,2,0,26,11]";
+
 fn exports(module: &str) -> String {
     format!("const {{ f, m }} = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module}))).exports;")
 }
@@ -49,11 +52,12 @@ fn a_termination_ends_webassembly() {
         ("calls without a loop", CALLS, "f(60)"),
         ("a loop in a handler for everything", CATCHES, "f()"),
         ("a loop of long instructions", FILLS, "f()"),
+        ("a wait nobody ends", SLEEPS, "f()"),
         ("a loop called by JavaScript that WebAssembly's caller catches", LOOP, "[1].forEach(() => f())"),
     ] {
         for (how, executor) in executors() {
             EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-                let js = set.spawn(executor, &WebAssembly::from(Builtins));
+                let js = set.spawn_with_params(executor, &WebAssembly::from(Builtins), CreateParams { allow_atomics_wait: true, ..CreateParams::default() });
                 let handle = js.handle();
                 js.eval(&Source { text: &exports(module), file: "setup.js" }, ScriptKind::Classic).expect("the module");
                 let text = format!("globalThis.after = ''; try {{ {call}; after += 'returned'; }} catch (e) {{ after += 'caught'; }} finally {{ after += 'finally'; }}");

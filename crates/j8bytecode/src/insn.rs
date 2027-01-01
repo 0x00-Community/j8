@@ -217,14 +217,20 @@ impl Insn {
         self.0
     }
 
+    /// The opcode field, whether or not it names an instruction.
+    #[inline]
+    pub const fn code(self) -> u16 {
+        ((self.0 >> 4) & 0xFFF) as u16
+    }
+
     /// The opcode, unchecked: `None` when the field names no instruction.
     pub const fn op(self) -> Option<Op> {
-        Op::from_code(((self.0 >> 4) & 0xFFF) as u16)
+        Op::from_code(self.code())
     }
 
     /// Checks the opcode, the format bits and the reserved bits against the opcode's declaration.
     pub fn check(self) -> Result<Op, InsnError> {
-        let code = ((self.0 >> 4) & 0xFFF) as u16;
+        let code = self.code();
         let op = Op::from_code(code).ok_or(InsnError::UnknownOpcode(code))?;
         let found = Fmt::from_bits(self.0 >> 2);
         if found != op.spec().fmt() {
