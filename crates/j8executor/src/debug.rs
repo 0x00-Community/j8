@@ -312,6 +312,21 @@ impl Executor<'_> {
 
     fn start_stepping(&self, d: &Debug<'_>, stepping: Stepping) {
         d.stepping.set(Some(stepping));
+        self.arm_frames(d);
+        if stepping.action == Action::StepInto {
+            self.arm_entries(d, 0..u32::try_from(self.code.len()).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// An execution starts or goes on. One that was suspended when a pause was asked for, as between two slices of a job, was not among the frames then.
+    pub(crate) fn debug_entered(&self) {
+        if let Some(d) = self.debug.as_ref().filter(|d| d.requested.get()) {
+            self.arm_frames(d);
+        }
+    }
+
+    /// Arms the statements of the functions that run.
+    fn arm_frames(&self, d: &Debug<'_>) {
         let mut on_stack = BTreeSet::new();
         for (_, frame) in self.frames() {
             if !on_stack.insert(frame.func.0) {
@@ -321,9 +336,6 @@ impl Executor<'_> {
             for p in loaded.body().code.statements() {
                 self.arm_for_step(d, (frame.func, p.offset as usize));
             }
-        }
-        if stepping.action == Action::StepInto {
-            self.arm_entries(d, 0..u32::try_from(self.code.len()).unwrap_or(u32::MAX));
         }
     }
 

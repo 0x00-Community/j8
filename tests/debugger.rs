@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use j8::frame::{CreateParams, Isolate, ScriptKind, Source, Value};
+use j8::frame::{CreateParams, Isolate, Quota, ScriptKind, Source, Value};
 use j8builtins::Builtins;
 use j8executor::{Action, Breakpoint, Debugger, EventLoop, EventLoopSet, Executor, PauseOnExceptions, Paused, Reason, ScopeKind};
 use j8lockfree::{Chain, Fifo};
@@ -264,6 +264,28 @@ fn an_interrupt_pauses_a_busy_loop() {
     assert!(armed.is_some(), "never paused the loop: {why}");
     assert_eq!(result, "true", "{why}");
     assert_eq!(recorder.pauses(), ["pause | :3 | 1 |  | false"], "{why}");
+}
+
+#[test]
+fn a_pause_asked_for_between_two_slices_stops_the_script_that_goes_on() {
+    let platform = DefaultPlatform::default();
+    let recorder = Recorder::with(&[], &["spin = false"]);
+    let executor = Executor::default().with_debugger(&recorder);
+    let mut session = Session::new(&platform);
+    let script = "var spin = true;\nvar turns = 0;\nwhile (spin && turns < 1e5) {\n  turns++;\n}\nturns < 1e5;\n";
+    let mut job = executor.start(&Source { text: script, file: "spin.js" }, ScriptKind::Classic).expect("compiles");
+    let mut go_on = || executor.resume(&mut session.isolate, &session.cx, &mut job, &mut Quota::from(1000)).expect("runs");
+    assert!(go_on().is_none(), "the loop is not over in one slice");
+    executor.pause();
+    let v = (0..1000).find_map(|_| go_on()).expect("the loop ends");
+    let result = session.isolate.enter(&session.cx, &executor, |a| {
+        let v = a.local(&v);
+        a.to_string(v).map_or_else(|_| String::new(), |s| String::from(&**s))
+    });
+    let pauses = recorder.pauses();
+    assert_eq!(pauses.len(), 1, "{pauses:?}");
+    assert!(pauses[0].starts_with("pause | :3 |") || pauses[0].starts_with("pause | :4 |"), "{pauses:?}");
+    assert_eq!(result, "true", "it stopped before the loop was over by itself");
 }
 
 #[test]
