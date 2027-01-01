@@ -580,3 +580,19 @@ fn a_memory_of_gigabytes_takes_what_is_touched() {
         });
     }
 }
+
+/// A memory for which there is no room has the heap collected first, so that those that were let go of are not in its way.
+#[test]
+fn memories_let_go_of_make_room_for_others() {
+    for jit in [false, true] {
+        with_loop(jit, Some(128 * MIB), |js| {
+            let text = "const kept = []; const made = () => { try { kept.push(new WebAssembly.Memory({ initial: 256 })); return true } catch { return false } };
+                let first = 0; while (made()) first++;
+                kept.length = 0; const again = made();
+                kept.length = 0; let small = 0; for (; small < 100; small++) if (!made()) break; else kept.length = 0;
+                globalThis.seen = [first > 4 && first < 17, again, small].join()";
+            assert!(run(js, text).is_ok());
+            assert_eq!(read(js, "seen"), "true,true,100", "{jit}");
+        });
+    }
+}

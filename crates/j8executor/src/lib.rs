@@ -737,6 +737,17 @@ enum Resumed<'scope> {
     Frame(State<'scope>, usize),
 }
 
+/// Who asks for a construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Constructs {
+    /// The instruction that runs in the interpreter.
+    Code,
+    /// Rust code, or machine code, that uses nothing it had once it is done.
+    Safe,
+    /// Rust code that keeps values.
+    Raw,
+}
+
 enum Prepared<'scope> {
     Frame(Frame),
     Done(Value<'scope>),
@@ -1039,16 +1050,21 @@ impl Executor<'_> {
         self.native_in(a, level, new_target, false, f)
     }
 
-    /// Run a native; `collectible` when it is called straight from the interpreter's dispatch, which keeps nothing in Rust past the call, so that the
-    /// native may collect from inside (see [`Invoke::collect`]).
+    /// Run a native; `collectible` when who calls it, like the interpreter's dispatch, keeps nothing in Rust past the call, so that the native may collect
+    /// from inside (see [`Invoke::collect`]).
     fn native_in<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, collectible: bool, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
         let _depth = self.at_depth(level);
         let outer = core::mem::replace(&mut a.new_target, new_target);
         a.handles.push(outer);
-        let was = self.collectible.replace(collectible);
-        let r = f(a);
-        self.collectible.set(was);
+        let r = self.collectible_while(collectible, || f(a));
         a.new_target = a.handles.pop().unwrap_or_default();
+        r
+    }
+
+    fn collectible_while<R>(&self, collectible: bool, f: impl FnOnce() -> R) -> R {
+        let was = self.collectible.replace(collectible);
+        let r = f();
+        self.collectible.set(was);
         r
     }
 
@@ -1305,7 +1321,7 @@ impl Executor<'_> {
         Ok(if v.as_object().is_some() { v } else { this })
     }
 
-    #[expect(clippy::too_many_arguments, reason = "the parts of a construction, and whether it comes straight from the interpreter")]
+    #[expect(clippy::too_many_arguments, reason = "the parts of a construction, and who asks for it")]
     fn prepare<'scope>(
         &self,
         a: &mut Scope<'scope, '_>,
@@ -1316,7 +1332,7 @@ impl Executor<'_> {
         level: usize,
         base: usize,
         ret: usize,
-        dispatched: bool,
+        by: Constructs,
     ) -> Result<Prepared<'scope>, Error> {
         while let ValueKind::Object(o) = callee.kind() {
             let step = match &o.borrow().kind {
@@ -1338,11 +1354,14 @@ impl Executor<'_> {
                     Ok(Prepared::Frame(Self::open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
                 CallStep::Native(n) => {
-                    let r = a.in_realm(n.realm, |a| self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args)));
+                    let r = a.in_realm(n.realm, |a| self.native_in(a, level, new_target, by != Constructs::Raw, |a| (n.f)(a, Value::Undefined, &args)));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
-                CallStep::NativeClosure(f, realm) => self.deep(level, || a.in_realm(realm, |a| Self::construct_closure(a, o, f, &args, new_target))).map(Prepared::Done),
+                CallStep::NativeClosure(f, realm) => {
+                    let construct = |a: &mut Scope<'scope, '_>| self.collectible_while(by != Constructs::Raw, || Self::construct_closure(a, o, f, &args, new_target));
+                    self.deep(level, || a.in_realm(realm, construct)).map(Prepared::Done)
+                }
                 CallStep::Proxy => self.deep(level, || a.proxy_construct(o, &args, new_target)).map(Prepared::Done),
                 CallStep::Bound(target, _, mut bound_args) => {
                     if matches!(new_target.kind(), ValueKind::Object(t) if ScopeLocal::ptr_eq(t, o)) {
@@ -1355,7 +1374,7 @@ impl Executor<'_> {
                 CallStep::Resolver | CallStep::Forward(_) => unreachable!("not built for construction"),
             };
         }
-        Err(self.not_constructed(a, callee, dispatched))
+        Err(self.not_constructed(a, callee, by == Constructs::Code))
     }
 
     fn create_this<'scope>(a: &mut Scope<'scope, '_>, ctor: &Loaded, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
@@ -2357,7 +2376,7 @@ impl Executor<'_> {
             }
         }
         let args = args.slice(&st.regs).to_vec();
-        match self.prepare(a, st, callee, args, new_target, level, base, ret, true)? {
+        match self.prepare(a, st, callee, args, new_target, level, base, ret, Constructs::Code)? {
             Prepared::Frame(next) => {
                 st.frames.push(next);
                 Ok(Flow::Switched)
@@ -3160,7 +3179,8 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         let mut st = self.state(a);
         // As in `call`: a native constructor runs inside `prepare`, beneath a Rust caller that keeps values.
         let raw = (!safe).then(|| self.raw_frame(a.stop));
-        let prepared = self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, false);
+        let by = if safe { Constructs::Safe } else { Constructs::Raw };
+        let prepared = self.prepare(a, &mut st, callee, args.to_vec(), new_target, level, 0, NO_RESULT, by);
         drop(raw);
         match prepared {
             Ok(Prepared::Frame(f)) => {

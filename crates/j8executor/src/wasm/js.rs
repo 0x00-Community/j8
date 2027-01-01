@@ -1500,11 +1500,13 @@ impl Js {
             return Err(a.throw(ErrorKind::Type, "If shared is true, maximum property should be defined."));
         }
         let ty = WasmMemoryType { limits, memory64: wide, shared, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
+        let mut held = [a.proto_from_ctor(a.new_target, |_| realm.proto(Kind::Memory))?.into()];
+        // Refused bytes are asked for again after a collection, as those of a buffer are
+        let charge = WasmMemory::initial_bytes(ty).and_then(|bytes| a.try_charge_external_holding(bytes, &mut held));
         let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
-        let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
-        let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;
-        let mem = a.mc.alloc(WasmMemory::new(ty, charge, |len, most| a.shared_memory(len, Some(most))).ok_or_else(no_room)?);
-        let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
+        let memory = charge.and_then(|charge| WasmMemory::new(ty, charge, |len, most| a.shared_memory(len, Some(most))));
+        let mem = a.mc.alloc(memory.ok_or_else(no_room)?);
+        let o = Self::wrap(a.mc, Kind::Memory, Ptr::of(mem), None, &[], held[0].as_object());
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
     }
