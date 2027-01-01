@@ -64,7 +64,7 @@ isolate.enter(&cx, &executor, |scope| {
 ```
 
 把 Rust 类型绑成 JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, 见 [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
-写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.app238.com).
+写宿主: [EMBEDDING.md](EMBEDDING.md). 内部原理: [j8 之书](https://j8.0x00.community).
 
 ## 0.8.0-stage.1 已知问题
 
@@ -77,7 +77,6 @@ isolate.enter(&cx, &executor, |scope| {
 ## 快速开始
 
 ```sh
-cd samples/workerd && cargo run -- examples/counter.js --bind COUNTER=Counter --request "GET /c/inc?name=a"
 J8_LIST='let s = 0; for (let i = 0; i < 10; i++) s += i; s' cargo test -p j8executor list -- --ignored --nocapture
 cd samples/benchv8 && cargo run --release                   # 和 V8 对比的基准
 ```

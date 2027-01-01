@@ -1,7 +1,7 @@
 # Building a host
 
-This part shows how to build your own JavaScript runtime on the `j8` crate, the way [dune](dune.md) and
-[workerd](workerd.md) are built. The macros attribute by attribute: [Binding macros](bindings.md).
+This part shows how to build your own JavaScript runtime on the `j8` crate, the way [dune](dune.md) is
+built. The macros attribute by attribute: [Binding macros](bindings.md).
 
 ## Setup
 
@@ -246,5 +246,3 @@ let rt = MyHost::runtime(set, executor)?;
 | an async file system | `dune/src/node/fs.rs` + `fs.js` |
 | a custom `Platform` for JS-written modules; `Runtime::set` | `dune/src/node/mod.rs` |
 | a module loader in JS (`require`, `node_modules`, `package.json`) | `dune/src/node/loader.js` |
-| a class with Rust state, used only by the prelude | `samples/workerd/src/main.rs` (`KvStore`) + `prelude.js` |
-| call a JS-defined entry point per request | `samples/workerd/src/main.rs` (`Worker`) |

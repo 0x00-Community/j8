@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs dune and dunx from the j8 GitHub releases.
-#   curl -fsSL https://j8.app238.com/install | bash
-#   curl -fsSL https://j8.app238.com/install | bash -s v0.5.0
+#   curl -fsSL https://j8.0x00.community/install | bash
+#   curl -fsSL https://j8.0x00.community/install | bash -s v0.5.0
 # DUNE_INSTALL sets the install root (default ~/.dune, binaries in its bin/);
 # DUNE_RELEASES sets where releases are downloaded from (default the j8 GitHub releases).
 set -euo pipefail
@@ -26,7 +26,7 @@ command -v tar >/dev/null || error "tar is required to install dune"
 case $(uname -s) in
   Linux) os=linux ;;
   Darwin) os=darwin ;;
-  MINGW* | MSYS* | CYGWIN*) error "on Windows run: powershell -c \"irm https://j8.app238.com/install.ps1 | iex\"" ;;
+  MINGW* | MSYS* | CYGWIN*) error "on Windows run: powershell -c \"irm https://j8.0x00.community/install.ps1 | iex\"" ;;
   *) error "unsupported OS: $(uname -s)" ;;
 esac
 

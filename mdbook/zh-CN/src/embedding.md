@@ -1,6 +1,6 @@
 # 搭一个宿主
 
-这一部分讲怎么在 `j8` crate 上搭自己的 JavaScript 运行时，像 [dune](dune.md) 和 [workerd](workerd.md) 那样。
+这一部分讲怎么在 `j8` crate 上搭自己的 JavaScript 运行时，像 [dune](dune.md) 那样。
 宏的逐项说明见[绑定宏](bindings.md)。
 
 ## 依赖
@@ -222,5 +222,3 @@ let rt = MyHost::runtime(set, executor)?;
 | 异步文件系统 | `dune/src/node/fs.rs` + `fs.js` |
 | 给 JS 写的模块配自定义 `Platform`；`Runtime::set` | `dune/src/node/mod.rs` |
 | 用 JS 写的模块加载器（`require`、`node_modules`、`package.json`） | `dune/src/node/loader.js` |
-| 带 Rust 状态、只给序言用的类 | `samples/workerd/src/main.rs`（`KvStore`）+ `prelude.js` |
-| 每个请求调一次 JS 定义的入口 | `samples/workerd/src/main.rs`（`Worker`） |

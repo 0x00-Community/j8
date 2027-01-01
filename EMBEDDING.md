@@ -1,7 +1,7 @@
-# Embedding j8: building a host like dune / workerd
+# Embedding j8: building a host like dune
 
 This guide shows how to build your own JavaScript runtime on the `j8` crate, the way
-[`dune`](https://github.com/0x00-Community/dune) and [`samples/workerd`](https://github.com/0x00-Community/j8/blob/main/samples/workerd) are built. It covers how the pieces fit
+[`dune`](https://github.com/0x00-Community/dune) is built. It covers how the pieces fit
 together. The attribute-by-attribute reference for the binding macros is
 [`crates/j8macros/USAGE.md`](https://github.com/0x00-Community/j8/blob/main/crates/j8macros/USAGE.md).
 
@@ -699,5 +699,3 @@ let module = handle.module(a)?;                                // there: a modul
 | async file system | `dune/src/node/fs.rs` + `fs.js` |
 | a custom `Platform` for JS-written modules; `Runtime::set` | `dune/src/node/mod.rs` |
 | a module loader (`require`, `node_modules`, `package.json`) in JS | `dune/src/node/loader.js` |
-| a class with Rust state, used only by the prelude | `workerd/src/main.rs` (`KvStore`) + `prelude.js` |
-| call into a JS-defined entry point per request | `workerd/src/main.rs` (`Worker`) |

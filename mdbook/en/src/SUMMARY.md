@@ -36,7 +36,6 @@
 # Runtimes and samples
 
 - [dune and dunx](dune.md)
-- [workerd and jumpheap](workerd.md)
 - [Debugging and benchmark tools](tools.md)
 
 # Quality and roadmap
