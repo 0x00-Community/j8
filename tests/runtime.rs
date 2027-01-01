@@ -2003,6 +2003,74 @@ fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
     });
 }
 
+/// What a thread's CPU clock ticks by: Windows counts thread times in scheduler ticks of about 15.6 ms, so there one slice's CPU time can
+/// read a tick over its wall time: the check over many slices runs where the clock counts nanoseconds, and a task of one slice bounds it everywhere.
+const CPU_TICK: std::time::Duration = std::time::Duration::from_millis(if cfg!(windows) { 16 } else { 1 });
+
+#[test]
+fn a_busy_reader_tells_the_cpu_time_of_a_runtime_and_of_its_unfinished_task_from_any_thread() {
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let busy = Base::runtime(set, Executor::default()).unwrap();
+        let idle = Base::runtime(set, Executor::default()).unwrap();
+        let (reader, resting) = (busy.busy_reader(), idle.busy_reader());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (turns, totals) = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let (mut turns, mut totals) = (Vec::new(), Vec::new());
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    turns.push(reader.turn());
+                    totals.push(reader.total());
+                    std::thread::yield_now();
+                }
+                (turns, totals)
+            });
+            busy.eval("let sum = 0; for (let i = 0; i < 2e7; i++) sum += i % 7; sum", "busy.js").unwrap();
+            idle.eval("1", "idle.js").unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert!(totals.windows(2).all(|pair| pair[0] <= pair[1]), "the total only grows");
+        let longest = turns.iter().max().copied().unwrap_or_default();
+        assert!(longest >= std::time::Duration::from_millis(5), "the long task was seen while it ran: {longest:?}");
+        assert_eq!(reader.turn(), std::time::Duration::ZERO, "a finished task is no turn any more");
+        let (spent, rested) = (reader.total(), resting.total());
+        assert!(spent >= std::time::Duration::from_millis(20), "ran for {spent:?}");
+        assert!(rested <= spent / 4 + CPU_TICK, "idle for {rested:?} against {spent:?}");
+        if !cfg!(windows) {
+            assert!(spent <= busy.busy() + CPU_TICK * 4, "each slice's CPU time is read inside its wall time, so it is no more: {spent:?} against {:?}", busy.busy());
+        }
+        for _ in 0..20 {
+            busy.eval("{ let n = 0; for (let i = 0; i < 2e5; i++) n += i; n }", "short.js").unwrap();
+            assert_eq!(reader.turn(), std::time::Duration::ZERO, "each short task starts its turn again");
+        }
+        assert!(reader.total() > spent, "and adds to the total");
+    });
+}
+
+#[test]
+fn an_unsliced_task_reads_no_more_cpu_time_than_its_one_slice_of_wall_time_and_a_tick() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let (cpu, wall) = (reader.total(), rt.busy());
+        let spun = rt.submit_enter(|a| {
+            let start = std::time::Instant::now();
+            let mut n = 0u64;
+            while start.elapsed() < std::time::Duration::from_millis(200) {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+            j8::IntoJs::into_js("spun", a)
+        });
+        spun.take().unwrap();
+        let (spent, took) = (reader.total().saturating_sub(cpu), rt.busy().saturating_sub(wall));
+        assert!(spent > std::time::Duration::ZERO, "the closure ran on the loop's thread: {spent:?}");
+        assert!(spent <= took + CPU_TICK, "a closure runs in one slice, so its CPU time is within that slice's wall time and one clock tick: {spent:?} against {took:?}");
+    });
+}
+
 fn note(a: &mut j8::frame::Scope<'_, '_>, what: &str) -> Result<(), j8::frame::Error> {
     let global = a.context.global.into();
     let note = a.get_named(global, "note")?;

@@ -356,6 +356,10 @@ loops on its thread while they do.
   (`EventLoop::set_weight`), checking the queue every `set.set_check` steps. `set.loads()`, `set.spent()` and
   `EventLoop::spent()` show where the work went. `EventLoop::busy()` (and `Runtime::busy()`) is the wall time an event
   loop's tasks, lent scopes and interrupts have taken on its thread, readable from any thread without waiting for it.
+  `EventLoop::busy_reader()` (and `Runtime::busy_reader()`) hands out a `BusyReader` a watchdog thread can keep: its
+  `total()` is the thread CPU time the event loop has run, and `turn()` the CPU time of its longest unfinished task, zero
+  once that task finishes. Both count a slice running now as far as it has got, and neither counts time the thread waits
+  for the CPU or spends on other event loops, so a host can tell an isolate stuck in a task from one starved of CPU.
 
 Many runtimes run the same preludes and import the same modules: give their executors one `CodeCache`, and each such
 source is parsed and compiled once (preludes run as `ScriptKind::Shared`; one-off scripts are not kept).

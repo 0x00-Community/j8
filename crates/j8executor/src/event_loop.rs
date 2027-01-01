@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::Thread;
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use j8framework::{
     ScriptKind, Settle, Source, TaskId, TimerRequest, Value, ValueBrand,
 };
 
+use crate::cpu::ThreadClock;
 use crate::interrupt::Interrupts;
 use crate::meter::{Meter, Metering, Purse, Units};
 use crate::{Executor, Interrupter, Job};
@@ -115,6 +117,8 @@ pub(crate) struct Bell {
     weight: AtomicUsize,
     spent: AtomicU64,
     busy_nanos: AtomicU64,
+    cpu_nanos: AtomicU64,
+    cpu: Mutex<Cpu>,
     units: Units,
     handle: IsolateHandle,
 }
@@ -132,6 +136,10 @@ impl Bell {
 
     fn busy(&self) -> Duration {
         Duration::from_nanos(self.busy_nanos.load(Ordering::Relaxed))
+    }
+
+    fn cpu(&self) -> MutexGuard<'_, Cpu> {
+        self.cpu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn units(&self) -> &Units {
@@ -323,7 +331,7 @@ impl<'p> JsState<'p> {
     /// Has `start` run after all JavaScript that already waits.
     fn chain(&mut self, js: &Arc<Js<'p>>, add: impl FnOnce(Queued<'p>) -> TaskId<'p>, start: Start<'p>, reply: Option<Answer<'p>>, keep_alive: bool) {
         let after = self.last.take().into_iter().collect();
-        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, held: None, reply, keep_alive })));
+        self.last = Some(add(Box::new(JsTask { js: Arc::clone(js), after, start: Some(start), job: None, held: None, reply, keep_alive, turn: Arc::default() })));
     }
 
     fn take_timers(&mut self) {
@@ -418,18 +426,113 @@ enum Start<'p> {
     Call(CallTarget<'p>),
 }
 
-struct Busy<'b>(&'b Bell, Instant);
+#[derive(Default)]
+struct Turn {
+    spent: AtomicU64,
+    done: AtomicBool,
+}
+
+struct Running {
+    clock: Arc<ThreadClock>,
+    from: Duration,
+    turn: Option<Arc<Turn>>,
+}
+
+impl Running {
+    fn so_far(&self) -> Duration {
+        self.clock.now().map_or(Duration::ZERO, |now| now.saturating_sub(self.from))
+    }
+}
+
+#[derive(Default)]
+struct Cpu {
+    running: Option<Running>,
+    turns: Vec<Weak<Turn>>,
+}
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+struct Busy<'b> {
+    bell: &'b Bell,
+    at: Instant,
+    timed: bool,
+}
 
 impl<'b> Busy<'b> {
     fn start(bell: &'b Bell) -> Self {
-        Self(bell, Instant::now())
+        Self::of(bell, None)
+    }
+
+    fn of(bell: &'b Bell, turn: Option<&Arc<Turn>>) -> Self {
+        let at = Instant::now();
+        let mut cpu = bell.cpu();
+        let clock = ThreadClock::here();
+        let timed = cpu.running.is_none() && clock.is_some();
+        if let Some(clock) = clock.filter(|_| timed)
+            && let Some(from) = clock.now()
+        {
+            if let Some(turn) = turn
+                && !cpu.turns.iter().any(|known| core::ptr::eq(known.as_ptr(), Arc::as_ptr(turn)))
+            {
+                cpu.turns.retain(|known| known.upgrade().is_some_and(|t| !t.done.load(Ordering::Relaxed)));
+                cpu.turns.push(Arc::downgrade(turn));
+            }
+            cpu.running = Some(Running { clock, from, turn: turn.cloned() });
+        }
+        Self { bell, at, timed: timed && cpu.running.is_some() }
     }
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        let nanos = u64::try_from(self.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.0.busy_nanos.fetch_add(nanos, Ordering::Relaxed);
+        if self.timed {
+            let mut cpu = self.bell.cpu();
+            if let Some(running) = cpu.running.take() {
+                let spent = nanos(running.so_far());
+                self.bell.cpu_nanos.fetch_add(spent, Ordering::Relaxed);
+                if let Some(turn) = running.turn {
+                    turn.spent.fetch_add(spent, Ordering::Relaxed);
+                }
+            }
+            drop(cpu);
+        }
+        self.bell.busy_nanos.fetch_add(nanos(self.at.elapsed()), Ordering::Relaxed);
+    }
+}
+
+/// Reads, from any thread, the CPU time an event loop's thread has spent running it: in all, and in the JavaScript task that has run longest without
+/// finishing. Time a thread waits for the CPU, or spends on other event loops, is not in it, and a slice running now counts as far as it has got. A slice
+/// ends under the same lock a read takes, so reads are consistent and `total()` never goes back.
+#[derive(Clone)]
+pub struct BusyReader(Arc<Bell>);
+
+impl BusyReader {
+    /// The CPU time spent running this event loop since it started.
+    pub fn total(&self) -> Duration {
+        let cpu = self.0.cpu();
+        let now = cpu.running.as_ref().map_or(Duration::ZERO, Running::so_far);
+        Duration::from_nanos(self.0.cpu_nanos.load(Ordering::Relaxed)) + now
+    }
+
+    /// The CPU time spent in the task that has run longest without finishing: zero when none is unfinished, and it starts again from zero for
+    /// the next one. Code run outside a task (a lent scope, a poll, an interrupt) counts only while it runs.
+    pub fn turn(&self) -> Duration {
+        let cpu = self.0.cpu();
+        let now = cpu.running.as_ref().map(|running| (running.turn.clone(), running.so_far()));
+        let mut longest = match &now {
+            Some((None, so_far)) => *so_far,
+            _ => Duration::ZERO,
+        };
+        for turn in cpu.turns.iter().filter_map(Weak::upgrade).filter(|turn| !turn.done.load(Ordering::Relaxed)) {
+            let live = match &now {
+                Some((Some(running), so_far)) if Arc::ptr_eq(running, &turn) => *so_far,
+                _ => Duration::ZERO,
+            };
+            longest = longest.max(Duration::from_nanos(turn.spent.load(Ordering::Relaxed)) + live);
+        }
+        longest
     }
 }
 
@@ -443,6 +546,7 @@ struct JsTask<'p> {
     reply: Option<Answer<'p>>,
     /// The loop is not quiet before this task ends.
     keep_alive: bool,
+    turn: Arc<Turn>,
 }
 
 impl<'p> ITask<'p> for JsTask<'p> {
@@ -463,16 +567,16 @@ impl<'p> ITask<'p> for JsTask<'p> {
             quota.spend(quota.left());
             return Flow::Yield;
         }
-        let _busy = Busy::start(&bell);
+        let busy = Busy::of(&bell, Some(&self.turn));
         // A closure of a deferred start may only call natives and never reach a check of its own, so an exit is seen before anything starts
         if self.start.is_some() && bell.handle.has_exited() {
             self.start = None;
-            return self.finish(st, Err(Error::Terminated));
+            return self.finish(st, Err(Error::Terminated), busy);
         }
         match self.start.take() {
             Some(Start::Source { text, file, kind }) => match st.engine.start(&Source { text: &text, file: &file }, kind) {
                 Ok(job) => self.job = Some(job),
-                Err(e) => return self.finish(st, Err(e)),
+                Err(e) => return self.finish(st, Err(e), busy),
             },
             Some(Start::Job(job)) => self.job = Some(job),
             Some(Start::Native(native)) => match st.enter(|a| native(a).map(|v| a.global(v))) {
@@ -480,14 +584,14 @@ impl<'p> ITask<'p> for JsTask<'p> {
                     self.held = Some(value);
                     self.job = Some(Executor::checkpoint());
                 }
-                Err(e) => return self.finish(st, Err(e)),
+                Err(e) => return self.finish(st, Err(e), busy),
             },
             Some(Start::Call(target)) => match st.enter(|a| {
                 let (callee, args) = target(a)?;
                 Ok(Job::call(a.global(callee), args.into_iter().map(|v| a.global(v)).collect()))
             }) {
                 Ok(job) => self.job = Some(job),
-                Err(e) => return self.finish(st, Err(e)),
+                Err(e) => return self.finish(st, Err(e), busy),
             },
             None => {}
         }
@@ -504,15 +608,18 @@ impl<'p> ITask<'p> for JsTask<'p> {
             Ok(None) => Flow::Yield,
             Ok(Some(g)) => {
                 let answer = self.held.take().unwrap_or(g);
-                self.finish(st, Ok(answer))
+                self.finish(st, Ok(answer), busy)
             }
-            Err(e) => self.finish(st, Err(e)),
+            Err(e) => self.finish(st, Err(e), busy),
         }
     }
 }
 
 impl<'p> JsTask<'p> {
-    fn finish(&mut self, st: &mut JsState<'p>, done: Result<ScopeGlobal<'p, ValueBrand>, Error>) -> Flow {
+    /// Ends the task: its slice is accounted (`busy`, `BusyReader`) before the answer goes out, so who has the answer reads what it took.
+    fn finish(&mut self, st: &mut JsState<'p>, done: Result<ScopeGlobal<'p, ValueBrand>, Error>, busy: Busy<'_>) -> Flow {
+        drop(busy);
+        self.turn.done.store(true, Ordering::Relaxed);
         match (self.reply.take(), done) {
             (Some(reply), done) => reply.send(done),
             (None, Err(e)) => st.bell.fault_unless_terminated(e),
@@ -586,6 +693,8 @@ impl<'p> Lane<'p> {
             weight: AtomicUsize::new(1),
             spent: AtomicU64::new(0),
             busy_nanos: AtomicU64::new(0),
+            cpu_nanos: AtomicU64::new(0),
+            cpu: Mutex::default(),
             units: Units::default(),
             handle: isolate.handle(),
         });
@@ -1158,6 +1267,11 @@ impl<'p> EventLoop<'p> {
 
     pub fn busy(&self) -> Duration {
         self.bell.busy()
+    }
+
+    /// A reader of the CPU time this event loop has run, for any thread to poll; see [`BusyReader`].
+    pub fn busy_reader(&self) -> BusyReader {
+        BusyReader(Arc::clone(&self.bell))
     }
 
     pub fn thread(&self) -> usize {

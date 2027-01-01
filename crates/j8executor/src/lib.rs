@@ -20,6 +20,7 @@ use j8lockfree::SegVec;
 
 mod cache;
 mod compiler;
+mod cpu;
 mod debug;
 mod event_loop;
 mod ic;
@@ -36,7 +37,7 @@ use module::EVAL_FILE;
 pub use cache::CodeCache;
 pub use compiler::{Compile, CompileWasm, DebugInfo, WasmError, WasmErrorKind};
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
-pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
+pub use event_loop::{BusyReader, CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory};
 pub use meter::{Meter, Purse, Usage, Verdict};

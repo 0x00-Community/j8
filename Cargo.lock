@@ -822,6 +822,7 @@ dependencies = [
  "j8framework",
  "j8lockfree",
  "j8platform",
+ "libc",
  "num-bigint 0.5.1",
  "num-traits",
  "oxc_allocator",

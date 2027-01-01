@@ -26,6 +26,9 @@ oxc_semantic.workspace = true
 oxc_syntax.workspace = true
 wasmparser.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 j8platform.workspace = true
 j8builtins.workspace = true

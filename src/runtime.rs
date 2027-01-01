@@ -282,6 +282,11 @@ impl<'p> Runtime<'p> {
     pub fn busy(&self) -> Duration {
         self.js.busy()
     }
+
+    /// A reader of the CPU time this runtime has run, in all and in its longest unfinished task, for any thread to poll.
+    pub fn busy_reader(&self) -> j8executor::BusyReader {
+        self.js.busy_reader()
+    }
 }
 
 #[macro_export]
