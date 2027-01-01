@@ -118,6 +118,16 @@ fn breakpoint_steps_scopes_and_evaluation() {
 }
 
 #[test]
+fn a_function_called_without_a_receiver_shows_the_global_object() {
+    let platform = DefaultPlatform::default();
+    let recorder = Recorder::with(&[], &["this === globalThis", "this === globalThis"]);
+    let mut session = Session::new(&platform);
+    let executor = Executor::default().with_debugger(&recorder);
+    assert_eq!(session.run(&executor, "function f() { debugger; } f(); (() => { const g = f; g(); })(); 1", "this.js"), Ok(String::from("1")));
+    assert_eq!(recorder.pauses(), ["debugger | f:1 | 2 |  | true", "debugger | f:1 | 3 |  | true"]);
+}
+
+#[test]
 fn cleared_breakpoints_and_debugger_statements() {
     let platform = DefaultPlatform::default();
     let recorder = Recorder::default();

@@ -88,6 +88,7 @@ pub(super) fn runs(w: Insn, at: usize, len: usize, registers: usize) -> bool {
     match w.code() {
         // The callee, the receiver and the arguments
         CALL => d < registers && b + 2 + a <= registers,
+        CALL_GLOBAL => b + 2 + a <= registers,
         RETURN => a < registers,
         _ => !has(w) || fits(w, at, len, registers),
     }
@@ -132,7 +133,15 @@ pub(super) unsafe fn run<'scope, const RECORD: bool>(exe: &Executor<'_>, a: &mut
                 match unsafe { (*now.pc).insn.code() } {
                     $(code::$op => unsafe { common::<{ Op::$op.code() }, RECORD>(exe, a, now.loaded, now.prepared, now.pc, budget, now.regs) },)*
                     CALL => {
-                        if !RECORD && let Some(to) = unsafe { called(exe, a, st, now, budget) } {
+                        if !RECORD && let Some(to) = unsafe { called::<false>(exe, a, st, now, budget) } {
+                            now = to;
+                            budget.tick -= 1;
+                            continue;
+                        }
+                        None
+                    }
+                    CALL_GLOBAL => {
+                        if !RECORD && let Some(to) = unsafe { called::<true>(exe, a, st, now, budget) } {
                             now = to;
                             budget.tick -= 1;
                             continue;
@@ -167,25 +176,29 @@ pub(super) unsafe fn run<'scope, const RECORD: bool>(exe: &Executor<'_>, a: &mut
 #[cfg(not(tail_calls))]
 const CALL: u16 = Op::Call.code();
 #[cfg(not(tail_calls))]
+const CALL_GLOBAL: u16 = Op::CallGlobal.code();
+#[cfg(not(tail_calls))]
 const RETURN: u16 = Op::Return.code();
 
 /// A call of a plain function of the same realm, with its arguments in place: the start of its code, in a frame of its
-/// own. `None`, with nothing done, for any other callee and when a check is due.
+/// own. `None`, with nothing done, for any other callee, when a check is due and when the receiver is to be wrapped.
 ///
 /// # Safety
-/// As in [`run`], and `at.pc` is a `Call`.
+/// As in [`run`], and `at.pc` is a `Call`, or a `CallGlobal` when it is `NAMED`.
 #[cfg(not(tail_calls))]
 #[inline]
-unsafe fn called<'e, 'scope>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, at: At<'e, 'scope>, budget: &Budget<'_>) -> Option<At<'e, 'scope>> {
+unsafe fn called<'e, 'scope, const NAMED: bool>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, at: At<'e, 'scope>, budget: &Budget<'_>) -> Option<At<'e, 'scope>> {
     let (w, pc) = unsafe { ((*at.pc).insn, at.pc.offset_from_unsigned(at.prepared.steps.as_ptr())) };
     let (argc, window) = (usize::from(w.a()), usize::from(w.b()));
-    let callee = unsafe { *at.regs.add(window) };
+    // What a getter gives, and a global that is not known yet, is not in the cache
+    let (callee, this) = if NAMED { (at.prepared.global_ic(pc).get(a.context.script_scope, a.context.global)?, Value::Undefined) } else { unsafe { (*at.regs.add(window), *at.regs.add(window + 1)) } };
     let closure = callee.as_object()?.closure()?;
     // SAFETY: the code of a function that is reachable is alive, and nothing here collects
     let loaded: &'e Loaded = unsafe { closure.code?.get() };
     let (code, prepared) = (&loaded.body.get()?.code, loaded.prepared.get()?);
+    let wraps = loaded.wraps_this && this.as_object().is_none();
     if loaded.class_constructor
-        || loaded.wraps_this && unsafe { *at.regs.add(window + 1) }.as_object().is_none()
+        || wraps && !this.is_nullish()
         || prepared.keeps_args
         || !prepared.fits
         || prepared.mode.get() != at.prepared.mode.get()
@@ -199,7 +212,7 @@ unsafe fn called<'e, 'scope>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: 
     }
     let f = st.f_mut();
     (f.insn, f.pc) = (pc, pc + 1);
-    let (base, ret) = (f.base + window, f.base + usize::from(w.d()));
+    let (base, ret) = (f.base + window, f.base + if NAMED { window } else { usize::from(w.d()) });
     let (top, had) = (base + prepared.registers, st.regs.len());
     if had < top {
         crate::grow(&mut st.regs, top);
@@ -209,6 +222,13 @@ unsafe fn called<'e, 'scope>(exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: 
     let passed = argc.min(usize::from(code.params));
     if let Some(stale) = st.regs.get_mut(base + 2 + passed..had.min(top)) {
         crate::clear(stale);
+    }
+    if NAMED {
+        st.regs[base] = callee;
+    }
+    if NAMED || wraps {
+        // The function's realm is the running one
+        st.regs[base + 1] = if wraps { Value::Object(a.context.global) } else { this };
     }
     let side = st.side.len();
     st.side.extend_from_slice(&[Value::Undefined, Value::Uninit]);
@@ -481,8 +501,7 @@ unsafe fn common<'scope, const OP: u16, const RECORD: bool>(
             1
         }
         Op::ContextOf => {
-            let env = get(w.a()).as_object()?.closure()?.env?;
-            set(w.d(), Value::context(env));
+            set(w.d(), get(w.a()).as_object()?.closure()?.env.map_or(Value::Undefined, Value::context));
             1
         }
         Op::ContextUp => {

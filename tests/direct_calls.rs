@@ -116,6 +116,62 @@ const CASES: [(&str, &str, &str); 24] = [
     ),
 ];
 
+/// Scripts of their own, whose top level calls functions by their global names.
+const BY_NAME: [(&str, &str, &str); 16] = [
+    ("sloppy", "function f() { return kind(this); } const s = new Set(); for (let i = 0; i < 400; i++) s.add(f()); [...s].join()", "global"),
+    ("strict", "function f() { 'use strict'; return kind(this); } const s = new Set(); for (let i = 0; i < 400; i++) s.add(f()); [...s].join()", "undefined"),
+    ("the receiver in a parameter's default", "function f(a = this) { return kind(a); } let s = ''; for (let i = 0; i < 400; i++) s = f() + f(1); s", "globalnumber"),
+    (
+        "the receiver in eval and in arrow functions",
+        "function f() { return eval('kind(this)'); } function g() { return (() => () => kind(this))()(); } let s = ''; for (let i = 0; i < 400; i++) s = f() + g(); s",
+        "globalglobal",
+    ),
+    ("the receiver is written to", "function f(i) { this.written = i; } for (let i = 0; i < 400; i++) f(i); [written, delete globalThis.written].join()", "399,true"),
+    (
+        "a receiver of another kind each time",
+        "function f() { return kind(this); } const s = []; for (let i = 0; i < 400; i++) { const r = [f(), f.call(null), f.call(i), f.call('s'), f.call(f)]; if (i > 398) s.push(...r); } s.join()",
+        "global,global,object,object,function",
+    ),
+    ("without the object it came from", "const o = { f() { return kind(this); } }; let s = ''; for (let i = 0; i < 400; i++) s = (0, o.f)() + kind(o.f.call(o)); s", "globalstring"),
+    (
+        "a getter that throws",
+        "Object.defineProperty(globalThis, 'g', { get() { throw new RangeError('no'); } }); let n = 0; for (let i = 0; i < 400; i++) { try { g(); } catch (e) { n += e instanceof RangeError; } } n",
+        "400",
+    ),
+    (
+        "a global that becomes a getter",
+        "globalThis.g = () => 1; let s = 0; for (let i = 0; i < 400; i++) { if (i === 200) Object.defineProperty(globalThis, 'g', { get() { return () => 2; } }); s += g(); } s",
+        "600",
+    ),
+    ("another function by the same name", "function f() { return 1; } let s = 0; for (let i = 0; i < 400; i++) { if (i === 200) f = () => 3; s += f(); } s", "800"),
+    (
+        "a name that is gone, and no function",
+        "globalThis.f = () => 1; let s = ''; for (let i = 0; i < 400; i++) { if (i === 398) f = 5; if (i === 399) delete globalThis.f; try { f(); } catch (e) { s += e.name + ';'; } } s",
+        "TypeError;ReferenceError;",
+    ),
+    (
+        "a binding before it is there",
+        "function g() { return f(); } let s = ''; for (let i = 0; i < 3; i++) try { g(); } catch (e) { s += e.name[0]; } const f = function () { return kind(this); }; for (let i = 0; i < 400; i++) g(); s + g()",
+        "RRRglobal",
+    ),
+    (
+        "arguments that are missing, and too many",
+        "function f(a, b) { var c; const r = [a, b, c].join('.'); c = a; return r; } let s = ''; for (let i = 0; i < 400; i++) s = [f(1, 2, 3, 4), f(), f(1)].join(); s",
+        "1.2.,..,1..",
+    ),
+    ("calls within calls, and what is around them", "function f(a) { return a + 1; } let s = 0; for (let i = 0; i < 400; i++) { const x = 7; s = x + f(f(x) + f(f(1))) * x; } s", "91"),
+    (
+        "until the stack ends, and again",
+        "let d = 0; function f() { d++; f(); } let s = ''; for (let i = 0; i < 2; i++) { try { f(); } catch (e) { s += e.name + (d > 100) + ';'; } d = 0; } s",
+        "RangeErrortrue;RangeErrortrue;",
+    ),
+    (
+        "what is not plain",
+        "class C {} function* g() { yield kind(this); } async function h() {} function a() { return arguments.length + kind(this); } let s = ''; for (let i = 0; i < 400; i++) { s = ''; try { C(); } catch (e) { s += e.name; } s += g().next().value + (h() instanceof Promise) + a(1, 2) + Object('s').length; } s",
+        "TypeErrorglobaltrue2global1",
+    ),
+];
+
 #[cfg(feature = "jit")]
 fn executor<'p>(calls: Option<u32>) -> Executor<'p> {
     calls.map_or_else(Executor::default, |n| Executor::default().with_tier(j8::jit::Jit::from(n)))
@@ -137,11 +193,41 @@ fn check(calls: Option<u32>) {
             assert_eq!(rt.text(&got), expect, "{what} ({tier})");
         }
     });
+    for (what, script, expect) in BY_NAME {
+        j8::EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let rt = Calls::runtime(set, executor(calls)).expect("runtime");
+            let setup = "var kind = (t) => t === globalThis ? 'global' : typeof t;";
+            let got = rt.eval(&format!("{setup} {script}"), "calls.js").unwrap_or_else(|e| panic!("{what} by name ({tier}) threw {e}"));
+            assert_eq!(rt.text(&got), expect, "{what} by name ({tier})");
+        });
+    }
 }
 
 #[test]
 fn calls_are_made_right() {
     check(None);
+}
+
+/// The interpreter does nothing of a call by name that it then leaves to the general one: a getter runs once.
+#[test]
+fn a_getter_gives_the_function_once_for_each_call() {
+    let platform = Calls::platform(DefaultPlatform::default());
+    for (script, expect) in [
+        (
+            "let n = 0; const f = function () { return this === globalThis; }; Object.defineProperty(globalThis, 'g', { get() { n++; return f; } }); let s = 0; for (let i = 0; i < 400; i++) s += g(); [s, n].join()",
+            "400,400",
+        ),
+        (
+            "globalThis.g = () => 1; let s = 0, n = 0; for (let i = 0; i < 400; i++) { if (i === 200) Object.defineProperty(globalThis, 'g', { get() { n++; return () => 2; } }); s += g(); } [s, n].join()",
+            "600,200",
+        ),
+    ] {
+        j8::EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
+            let rt = Calls::runtime(set, executor(None)).expect("runtime");
+            let got = rt.eval(script, "calls.js").unwrap_or_else(|e| panic!("{script} threw {e}"));
+            assert_eq!(rt.text(&got), expect, "{script}");
+        });
+    }
 }
 
 #[cfg(feature = "jit")]

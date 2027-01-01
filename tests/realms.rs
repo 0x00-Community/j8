@@ -106,6 +106,14 @@ const CASES: &[(&str, &[&str], &str)] = &[
         "false,false,true,true,true",
     ),
     (
+        "a function called by name, and without one, gets its own realm's global",
+        &[
+            "var r = createRealm(); var f = r.eval('(function () { return this })'); var s = r.eval('(function () { \"use strict\"; return this })'); function own() { return this; }",
+            "var n = [0, 0, 0, 0]; for (let i = 0; i < 400; i++) { const g = f; n[0] += f() === r; n[1] += g() === r; n[2] += s() === undefined; n[3] += own() === globalThis; } n.join()",
+        ],
+        "400,400,400,400",
+    ),
+    (
         "a function runs in its own realm whoever calls it",
         &["var r = createRealm(); var f = r.eval('(function () { return [globalThis, []] })'); var [g, a] = f(); [g === r, a instanceof r.Array, a instanceof Array].join()"],
         "true,true,false",
