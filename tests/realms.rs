@@ -402,6 +402,7 @@ impl Platform for Host {
             "sees" => "export const list = []; export const global = globalThis;",
             "waits" => "import { list, global } from 'sees'; await 0; export { list, global }; export const later = [];",
             "names" => "const x = 1, y = 2; export { x as '\u{10F800}', y as '\u{10FBFF}' };",
+            "makes" => "export const calls = () => { const own = {}; own.missing() }; export const spreads = () => { const own = {}; for (const x of own); }; export const maps = (f) => [1].map(f);",
             "imports" => "import * as waits from 'waits'; export const after = []; export { waits };",
             _ => return Err(a.module_not_found(referrer, specifier)),
         };
@@ -435,6 +436,23 @@ fn modules_are_of_the_realm_that_imports_them() {
             ],
         );
         assert_eq!(got, "false,true,true,true;false,true;true,false,false,false;true,false", "jit {jit}");
+    }
+}
+
+/// A function of a module shows its source and is named in messages in every realm: its module is looked up in the realm it is of.
+#[test]
+fn the_functions_of_a_module_are_shown_in_other_realms() {
+    for jit in [false, true] {
+        let got = run(
+            &Host::default(),
+            jit,
+            &[
+                "var r = createRealm(), made; import('makes').then(ns => { made = ns }); 0",
+                "r.made = made; r.eval(\"const say = (f) => { try { f() } catch (e) { return e.message } }; [String(made.calls), say(made.calls), String(made.spreads), say(made.spreads), say(() => made.maps(1)) ].join('|')\")",
+            ],
+        );
+        let want = "() => { const own = {}; own.missing() }|own.missing is not a function|() => { const own = {}; for (const x of own); }|own is not iterable|number 1 is not a function";
+        assert_eq!(got, want, "jit {jit}");
     }
 }
 

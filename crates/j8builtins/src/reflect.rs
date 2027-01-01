@@ -56,8 +56,7 @@ impl Reflects {
     fn apply<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.not_applicable("apply", f));
         }
         let list = a.list_from_array_like(args.at(2))?;
         a.call_safe(f, args.at(1), &list)

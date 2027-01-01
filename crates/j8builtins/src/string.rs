@@ -437,7 +437,7 @@ impl Strings {
         let s = Self::this(a, this)?;
         let n = a.to_number(args.at(0))?;
         if n < 0.0 || n.is_infinite() {
-            return Err(a.throw(ErrorKind::Range, "Invalid count value"));
+            return Err(a.throw(ErrorKind::Range, &alloc::format!("Invalid count value: {}", a.describe(args.at(0)))));
         }
         let n = if n.is_nan() { 0.0 } else { libm::trunc(n) };
         if s.is_empty() || n == 0.0 {
@@ -568,7 +568,7 @@ impl Strings {
         };
         let radix = if args.at(0) == Value::Undefined { 10.0 } else { a.to_integer_or_infinity(args.at(0))? };
         if !(2.0..=36.0).contains(&radix) {
-            return Err(a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"));
+            return Err(a.throw(ErrorKind::Range, "toString() radix argument must be between 2 and 36"));
         }
         #[expect(clippy::float_cmp, reason = "an integer")]
         if radix == 10.0 || !x.is_finite() {

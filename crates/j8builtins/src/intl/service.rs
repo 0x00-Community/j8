@@ -31,7 +31,7 @@ pub(crate) enum Service<'scope> {
     Segmenter(Box<Segmenter>),
     Segments(alloc::sync::Arc<Segmented>),
     SegmentIterator(Box<SegmentCursor>),
-    Locale(Box<icu_locale_core::Locale>),
+    Locale(Box<super::locale::Tag>),
 }
 
 struct Brand;

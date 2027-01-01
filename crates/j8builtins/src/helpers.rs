@@ -63,8 +63,8 @@ impl Helpers {
         if a.is_callable(f) {
             Ok(())
         } else {
-            let t = a.describe(f);
-            Err(Self::reject(a, iterator, ErrorKind::Type, &alloc::format!("{t} is not a function")))
+            let e = a.not_callable(f);
+            Err(a.iterator_close_abrupt(iterator, e))
         }
     }
 

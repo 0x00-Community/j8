@@ -12,7 +12,7 @@ use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
 use super::collator::Collation;
 use super::datetime::Cycle;
-use super::locale::{Options, Tags};
+use super::locale::{Options, Tag, Tags};
 use super::number::NumberFormat;
 use super::service::{Hosted, PROTO_SLOT, Service};
 use crate::Args;
@@ -127,14 +127,14 @@ impl Subtags {
 pub(crate) struct Locales;
 
 impl Locales {
-    pub(crate) fn of<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Option<Locale> {
+    pub(crate) fn of<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Option<Tag> {
         Hosted::with(a, v, |h| match &h.service {
             Service::Locale(l) => Some((**l).clone()),
             _ => None,
         })
     }
 
-    fn this<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Locale, Error> {
+    fn this<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Tag, Error> {
         Self::of(a, this).ok_or_else(|| Hosted::incompatible(a, method))
     }
 
@@ -142,7 +142,7 @@ impl Locales {
         a.throw(ErrorKind::Range, &alloc::format!("Incorrect locale information provided: {what}"))
     }
 
-    fn apply<'scope>(a: &mut Scope<'scope, '_>, mut locale: Locale, options: Options<'scope>) -> Result<Locale, Error> {
+    fn apply<'scope>(a: &mut Scope<'scope, '_>, mut locale: Tag, options: Options<'scope>) -> Result<Tag, Error> {
         let language = options.text(a, "language")?;
         if language.as_deref().is_some_and(|s| !Subtags::language(s)) {
             return Err(Self::bad(a, "language"));
@@ -160,7 +160,7 @@ impl Locales {
             None => None,
         };
         if let Some(l) = language {
-            locale.id.language = Language::try_from_str(&l).map_err(|_| Self::bad(a, "language"))?;
+            locale.set_language(&l).ok_or_else(|| Self::bad(a, "language"))?;
         }
         if let Some(s) = script {
             locale.id.script = Some(Script::try_from_str(&s).map_err(|_| Self::bad(a, "script"))?);
@@ -211,7 +211,7 @@ impl Locales {
         s.map_or(Value::Undefined, |s| a.string(&s).into())
     }
 
-    fn region_of(locale: &Locale) -> String {
+    fn region_of(locale: &Tag) -> String {
         let from_keyword = |key: &str| {
             let v = Key::try_from_str(key).ok().and_then(|k| locale.extensions.unicode.keywords.get(&k)).map(Keyword::to_string)?;
             let r = if v.as_bytes().first()?.is_ascii_digit() { v.get(..REGION_DIGITS)? } else { v.get(..REGION_LETTERS)? };
@@ -226,12 +226,10 @@ impl Locales {
         if let Some(r) = from_keyword("sd") {
             return r;
         }
-        let mut id = locale.id.clone();
-        Self::maximized(&mut id);
-        id.region.map_or_else(|| String::from(WORLD), |r| String::from(r.as_str()))
+        Self::maximized(locale).region.map_or_else(|| String::from(WORLD), |r| String::from(r.as_str()))
     }
 
-    fn regional(locale: &Locale) -> Locale {
+    fn regional(locale: &Tag) -> Locale {
         let mut id = LanguageIdentifier::from(locale.id.language);
         id.script = locale.id.script;
         id.region = Region::try_from_str(&Self::region_of(locale)).ok();
@@ -316,8 +314,7 @@ impl Locales {
 
     pub(crate) fn get_text_info<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getTextInfo")?;
-        let mut id = l.id.clone();
-        Self::maximized(&mut id);
+        let id = Self::maximized(&l);
         let unknown = l.id.script.is_some_and(|s| s.as_str() == UNKNOWN_SCRIPT);
         let dir = match LocaleDirectionality::new_extended().get(&id).filter(|_| !unknown) {
             Some(Direction::RightToLeft) => a.string("rtl").into(),
@@ -344,19 +341,25 @@ impl Locales {
 
     pub(crate) fn maximize<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let mut l = Self::this(a, this, "Intl.Locale.prototype.maximize")?;
-        Self::maximized(&mut l.id);
+        l.id = Self::maximized(&l);
         Self::fresh(a, f, l)
     }
 
     pub(crate) fn minimize<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let mut l = Self::this(a, this, "Intl.Locale.prototype.minimize")?;
-        Self::maximized(&mut l.id);
-        LocaleExpander::new_extended().minimize(&mut l.id);
+        if l.has_data() {
+            l.id = Self::maximized(&l);
+            LocaleExpander::new_extended().minimize(&mut l.id);
+        }
         Self::fresh(a, f, l)
     }
 
-    fn maximized(id: &mut LanguageIdentifier) {
-        LocaleExpander::new_extended().maximize(id);
+    fn maximized(l: &Tag) -> LanguageIdentifier {
+        let mut id = l.id.clone();
+        if !l.has_data() {
+            return id;
+        }
+        LocaleExpander::new_extended().maximize(&mut id);
         if id.language.is_unknown() {
             let mut root = LanguageIdentifier::from(Language::try_from_str(ROOT_LANGUAGE).unwrap_or(id.language));
             LocaleExpander::new_extended().maximize(&mut root);
@@ -364,9 +367,10 @@ impl Locales {
             id.script = id.script.or(root.script);
             id.region = id.region.or(root.region);
         }
+        id
     }
 
-    fn fresh<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, l: Locale) -> Result<Value<'scope>, Error> {
+    fn fresh<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, l: Tag) -> Result<Value<'scope>, Error> {
         let proto = Hosted::slot(f, PROTO_SLOT).and_then(Value::as_object).unwrap_or(a.context.object_proto);
         Ok(Hosted::alloc(a, Service::Locale(Box::new(l)), proto).into())
     }
@@ -383,12 +387,12 @@ impl Locales {
 
     pub(crate) fn base_name<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "get Intl.Locale.prototype.baseName")?;
-        Ok(a.string(&l.id.to_string()).into())
+        Ok(a.string(&l.base_name()).into())
     }
 
     pub(crate) fn language<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "get Intl.Locale.prototype.language")?;
-        Ok(a.string(l.id.language.as_str()).into())
+        Ok(a.string(l.language()).into())
     }
 
     pub(crate) fn script<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

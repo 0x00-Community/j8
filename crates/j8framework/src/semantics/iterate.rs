@@ -43,13 +43,16 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn iterator_object(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.iterator_or(v, |a, v| {
+            let invoke = a.invoke;
+            invoke.iterated(a, v).map_or_else(|| a.not_iterable(v), |message| a.throw(ErrorKind::Type, &message))
+        })
+    }
+
+    fn iterator_or(&mut self, v: Value<'scope>, failure: impl FnOnce(&Self, Value<'scope>) -> Error) -> Result<Value<'scope>, Error> {
         let method = if v.is_nullish() { Value::Undefined } else { self.get_symbol(v, self.context.symbols.iterator, v)? };
         if !self.is_callable(method) {
-            let what = match v.kind() {
-                ValueKind::Symbol(s) => self.symbol_descriptive(s),
-                _ => self.to_string(v)?,
-            };
-            return Err(self.throw(ErrorKind::Type, &format!("{} is not iterable", &**what)));
+            return Err(failure(self, v));
         }
         let iterator = self.call(method, v, &[])?;
         if iterator.as_object().is_none() {
@@ -223,11 +226,25 @@ impl<'scope> Scope<'scope, '_> {
         Ok(if n > o.elements().len() { None } else { (0..n).map(|i| o.elements().get(i)).collect() })
     }
 
+    /// The arguments that `...v` stands for.
+    pub fn spread(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        if let Some(elements) = self.elements_of(v)? {
+            return Ok(elements);
+        }
+        let iterator = self.iterator_or(v, |a, v| if v.is_nullish() { a.not_iterable(v) } else { a.throw(ErrorKind::Type, "Spread syntax requires ...iterable[Symbol.iterator] to be a function") })?;
+        let next = self.get_named(iterator, "next")?;
+        self.drain(IterRecord { iterator, next })
+    }
+
     pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
         if let Some(elements) = self.elements_of(v)? {
             return Ok(elements);
         }
         let it = self.get_iterator(v)?;
+        self.drain(it)
+    }
+
+    fn drain(&mut self, it: IterRecord<'scope>) -> Result<Vec<Value<'scope>>, Error> {
         let mut out = Vec::new();
         while let Some(x) = self.iterator_step(it)? {
             out.push(x);

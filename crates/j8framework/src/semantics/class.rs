@@ -31,11 +31,11 @@ impl<'scope> Scope<'scope, '_> {
 
     fn super_base(&mut self, base: Option<JsObject<'scope>>, key: &PropertyKey<'scope>) -> Result<JsObject<'scope>, Error> {
         base.ok_or_else(|| {
-            let what = match key {
-                PropertyKey::String(s) => alloc::string::String::from(&***s),
-                PropertyKey::Symbol(s) => alloc::string::String::from(&**self.symbol_descriptive(*s)),
+            let key = match key {
+                PropertyKey::String(s) => (*s).into(),
+                PropertyKey::Symbol(s) => (*s).into(),
             };
-            self.throw(ErrorKind::Type, &alloc::format!("Cannot read properties of null (reading '{what}')"))
+            self.cannot_read(Value::Null, key)
         })
     }
 
@@ -49,7 +49,7 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub fn super_set(&mut self, home: Value<'scope>, key: Value<'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<(), Error> {
+    pub fn super_set(&mut self, home: Value<'scope>, key: Value<'scope>, value: Value<'scope>, receiver: Value<'scope>, strict: bool) -> Result<(), Error> {
         let proto = self.super_proto(home)?;
         let k = self.to_property_key(key)?;
         let base = self.super_base(proto, &k)?;
@@ -57,11 +57,7 @@ impl<'scope> Scope<'scope, '_> {
             PropertyKey::String(s) => self.set_key(base.into(), Key::Str(s.name()), value, receiver)?,
             PropertyKey::Symbol(s) => self.set_key(base.into(), Key::Sym(s), value, receiver)?,
         };
-        if done {
-            return Ok(());
-        }
-        let what = self.describe(key);
-        Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot assign to read only property {what} of object")))
+        if done || !strict { Ok(()) } else { Err(self.set_keyed_failure(receiver, key)) }
     }
 
     /// Gives a function that was written without a name the name of the key it is stored under. A class that has a static

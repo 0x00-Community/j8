@@ -1,9 +1,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 
 use icu_locale::{LocaleCanonicalizer, LocaleExpander, TransformResult};
 use icu_locale_core::extensions::unicode::{Key, Keywords, Value as Keyword};
+use icu_locale_core::subtags::{Language, Subtag};
 use icu_locale_core::{LanguageIdentifier, Locale};
 use j8framework::{Error, ErrorKind, JsObject, Key as PropertyKey, Scope, Value, ValueKind};
 
@@ -125,6 +127,8 @@ const BOOLEAN_KEYS: [&str; 5] = ["kb", "kc", "kh", "kk", "kn"];
 
 const VARIANT_MIN: usize = 5;
 
+const LONG_LANGUAGE: core::ops::RangeInclusive<usize> = 5..=8;
+
 const DIGIT_VARIANT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -179,6 +183,62 @@ impl Resolved {
     }
 }
 
+/// A locale as a page names it. ICU4X holds languages of two and three letters; the grammar
+/// also has those of five to eight, which no data is for: `default` is the common one
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Tag {
+    locale: Locale,
+    long: Option<Subtag>,
+}
+
+impl Tag {
+    fn long_language(s: &str) -> Option<Subtag> {
+        (LONG_LANGUAGE.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic())).then(|| Subtag::try_from_str(&s.to_ascii_lowercase()).ok())?
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        self.long.as_ref().map_or_else(|| self.locale.id.language.as_str(), Subtag::as_str)
+    }
+
+    pub(crate) fn set_language(&mut self, s: &str) -> Option<()> {
+        self.long = Self::long_language(s);
+        self.locale.id.language = if self.long.is_some() { Language::UNKNOWN } else { Language::try_from_str(s).ok()? };
+        Some(())
+    }
+
+    pub(crate) const fn has_data(&self) -> bool {
+        self.long.is_none()
+    }
+
+    fn named(&self, rest: &str) -> String {
+        let Some(long) = self.long else { return String::from(rest) };
+        format!("{long}{}", rest.strip_prefix(Language::UNKNOWN.as_str()).unwrap_or_default())
+    }
+
+    #[expect(clippy::inherent_to_string, reason = "the locale has one of its own, which is what a call would find through `Deref` where `ToString` is not imported")]
+    pub(crate) fn to_string(&self) -> String {
+        self.named(&self.locale.to_string())
+    }
+
+    pub(crate) fn base_name(&self) -> String {
+        self.named(&self.locale.id.to_string())
+    }
+}
+
+impl Deref for Tag {
+    type Target = Locale;
+
+    fn deref(&self) -> &Locale {
+        &self.locale
+    }
+}
+
+impl DerefMut for Tag {
+    fn deref_mut(&mut self) -> &mut Locale {
+        &mut self.locale
+    }
+}
+
 pub(crate) struct Tags;
 
 impl Tags {
@@ -213,14 +273,20 @@ impl Tags {
         })
     }
 
-    pub(crate) fn parse(tag: &str) -> Option<Locale> {
+    pub(crate) fn parse(tag: &str) -> Option<Tag> {
         if !Self::well_formed(tag) {
             return None;
         }
-        let mut locale = Locale::try_from_str(tag).ok()?;
+        let (first, rest) = tag.find('-').map_or((tag, ""), |i| tag.split_at(i));
+        let long = Tag::long_language(first);
+        let mut locale = match long {
+            Some(_) => Locale::try_from_str(&alloc::format!("{}{rest}", Language::UNKNOWN)),
+            None => Locale::try_from_str(tag),
+        }
+        .ok()?;
         LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
         Self::canonical_keywords(&mut locale);
-        Some(locale)
+        Some(Tag { locale, long })
     }
 
     fn canonical_keywords(locale: &mut Locale) {
@@ -239,7 +305,7 @@ impl Tags {
         }
     }
 
-    fn element<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Locale, Error> {
+    fn element<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Tag, Error> {
         if !matches!(v.kind(), ValueKind::String(_) | ValueKind::Object(_)) {
             return Err(a.throw(ErrorKind::Type, "Language ID should be string or object."));
         }
@@ -250,8 +316,8 @@ impl Tags {
         Self::parse(tag.as_str()).ok_or_else(|| a.throw(ErrorKind::Range, &alloc::format!("Incorrect locale information provided: {}", tag.as_str())))
     }
 
-    pub(crate) fn list<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>) -> Result<Vec<Locale>, Error> {
-        let mut seen: Vec<Locale> = Vec::new();
+    pub(crate) fn list<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>) -> Result<Vec<Tag>, Error> {
+        let mut seen: Vec<Tag> = Vec::new();
         match locales.kind() {
             ValueKind::Undefined => return Ok(seen),
             ValueKind::String(_) => {
@@ -290,10 +356,10 @@ impl Tags {
 
     pub(crate) fn default_locale(a: &Scope<'_, '_>) -> Locale {
         let host = a.platform.locale().and_then(|tag| Self::parse(&tag)).filter(|l| Self::available(&l.id));
-        host.or_else(|| Self::parse(FALLBACK_LOCALE)).map_or(Locale::UNKNOWN, |l| Locale::from(l.id))
+        host.or_else(|| Self::parse(FALLBACK_LOCALE)).map_or(Locale::UNKNOWN, |l| Locale::from(l.locale.id))
     }
 
-    pub(crate) fn resolve<D: LocaleData>(a: &Scope<'_, '_>, requested: &[Locale], overrides: &[Option<String>]) -> Resolved {
+    pub(crate) fn resolve<D: LocaleData>(a: &Scope<'_, '_>, requested: &[Tag], overrides: &[Option<String>]) -> Resolved {
         let found = requested.iter().find(|l| Self::available(&l.id));
         let mut locale = Locale::from(found.map_or_else(|| Self::default_locale(a).id, |l| l.id.clone()));
         let asked = found.map(|l| &l.extensions.unicode.keywords);

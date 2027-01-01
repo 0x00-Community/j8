@@ -526,11 +526,12 @@ impl<'a> Compiler<'a, '_> {
         let next = self.temp();
         self.expr(operand, iterator)?;
         if asynchronous {
-            let rec = self.async_iterate(iterator);
+            let rec = self.async_iterate(iterator, operand.span().start);
             self.mov(iterator, rec);
             self.mov(next, rec.offset(1));
             self.release(rec);
         } else {
+            self.at(operand.span().start);
             self.op(Op::GetIterator, iterator, iterator, Reg(0));
             self.get_named(next, iterator, "next");
         }

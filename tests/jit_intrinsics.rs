@@ -72,7 +72,7 @@ const CASES: &[Case] = &[
     Case {
         what: "frozen, sealed, non-extensible and read-only length arrays throw as today",
         text: "function f() { const a = Object.freeze([1]); let r = ''; for (let i = 0; i < 100; i++) { try { a.push(2); } catch (e) { r = e.name + ':' + e.message; } } const b = Object.seal([1]); try { b.push(2); } catch (e) { r += '|' + e.message; } const c = [1]; Object.preventExtensions(c); try { c.push(2); } catch (e) { r += '|' + e.message; } const d = [1]; Object.defineProperty(d, 'length', { writable: false }); try { d.push(2); } catch (e) { r += '|' + e.message; } const e = [1, 2]; Object.defineProperty(e, 'length', { writable: false }); try { e.pop(); } catch (e2) { r += '|' + e2.message; } const fr = Object.freeze([1, 2, 3]); try { fr.pop(); } catch (e2) { r += '|' + e2.message; } return r + ':' + a.length + ':' + d.length + ':' + e.length + ':' + fr.length; } f()",
-        want: "TypeError:Cannot add property 1, object is not extensible|Cannot add property 1, object is not extensible|Cannot add property 1, object is not extensible|Cannot assign to read only property '1'|Cannot assign to read only property 'length'|Cannot delete property '2' of [object Array]:1:1:2:3",
+        want: "TypeError:Cannot add property 1, object is not extensible|Cannot add property 1, object is not extensible|Cannot add property 1, object is not extensible|Cannot assign to read only property '1' of object '[object Array]'|Cannot assign to read only property 'length' of object '[object Array]'|Cannot delete property '2' of [object Array]:1:1:2:3",
     },
     Case {
         what: "a push that reallocates is visible to a built-in iterating the same array",

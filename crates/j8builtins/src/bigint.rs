@@ -8,6 +8,9 @@ struct BigInts;
 
 impl BigInts {
     fn construct<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if a.new_target != Value::Undefined {
+            return Err(a.throw(ErrorKind::Type, "BigInt is not a constructor"));
+        }
         let prim = a.to_primitive(args.at(0), Hint::Number)?;
         let b = match prim.kind() {
             ValueKind::Number(x) => Scope::number_to_bigint(x)
@@ -39,7 +42,7 @@ impl BigInts {
             ValueKind::Undefined => 10,
             r => a.to_int32(Value::from(r))?,
         };
-        let radix = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"))?;
+        let radix = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| a.throw(ErrorKind::Range, "toString() radix argument must be between 2 and 36"))?;
         Ok(a.string(&a.bigint_text(&b.0, radix)?).into())
     }
 
@@ -51,8 +54,7 @@ impl BigInts {
 impl Installer<'_, '_> {
     pub(crate) fn bigint(&mut self) {
         let proto = self.context.bigint_proto;
-        let ctor = self.constructor("BigInt", BigInts::construct, proto, 1);
-        self.not_constructor(ctor);
+        self.constructor("BigInt", BigInts::construct, proto, 1);
         self.method(proto, "toString", BigInts::to_string, 0);
         self.method(proto, "valueOf", BigInts::value_of, 0);
     }

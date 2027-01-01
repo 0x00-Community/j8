@@ -485,6 +485,12 @@ impl Emitter {
         }
     }
 
+    /// The position of an instruction that takes a value apart for a pattern: of the property it reads first, or of the pattern.
+    pub fn at_pattern(&mut self, pos: u32) {
+        self.latent = Some(pos | SourcePosition::PATTERN);
+        self.latent_is_statement = false;
+    }
+
     pub fn at_statement(&mut self, pos: u32, step: bool) {
         if step {
             self.latent_statement = Some(pos);

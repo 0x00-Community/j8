@@ -330,7 +330,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         jit.reach(ctx.epoch);
         let words: Vec<u64> = if n > 4 { ctx.args[..n].to_vec() } else { [a, b, c, d][..n].to_vec() };
         let (&last, given) = words.split_last().expect("what is spread");
-        let more = match unsafe { ctx.parts() }.1.to_list(unsafe { passed(last) }) {
+        let more = match unsafe { ctx.parts() }.1.spread(unsafe { passed(last) }) {
             Ok(more) => more,
             Err(err) => return ctx.fail(err),
         };

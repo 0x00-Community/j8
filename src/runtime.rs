@@ -126,10 +126,7 @@ impl<'p> Runtime<'p> {
         Self::start::<H>(|wasm| set.spawn_with_params(executor, wasm, params), |_| {})
     }
 
-    fn start<H: Host>(
-        spawn: impl FnOnce(&WebAssembly<j8builtins::Builtins>) -> EventLoop<'p>,
-        setup: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) + Send,
-    ) -> Result<Self, Error> {
+    fn start<H: Host>(spawn: impl FnOnce(&WebAssembly<j8builtins::Builtins>) -> EventLoop<'p>, setup: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) + Send) -> Result<Self, Error> {
         let wasm = WebAssembly::from(j8builtins::Builtins);
         let rt = Self { js: spawn(&wasm) };
         rt.enter(|a| {

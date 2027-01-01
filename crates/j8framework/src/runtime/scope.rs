@@ -63,6 +63,9 @@ pub trait Invoke<'scope> {
 
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
 
+    /// Whether it is a plain function of code that is not strict.
+    fn is_sloppy_function(&self, closure: &crate::Closure<'scope>) -> bool;
+
     /// The realm the code of `closure` was loaded in.
     fn closure_realm(&self, _closure: &crate::Closure<'scope>) -> u32 {
         crate::NO_REALM
@@ -85,6 +88,16 @@ pub trait Invoke<'scope> {
 
     fn call_site(&self, _agent: &Scope<'scope, '_>, _frame: &crate::Captured) -> crate::CallSite {
         crate::CallSite::default()
+    }
+
+    /// What to say when the code that runs takes `value`, null or undefined, apart with a pattern; None when it does not.
+    fn taken_apart(&self, _agent: &Scope<'scope, '_>, _value: Value<'scope>) -> Option<alloc::string::String> {
+        None
+    }
+
+    /// What to say when the code that runs iterates `value` and it cannot be; None when a built-in function does.
+    fn iterated(&self, _agent: &Scope<'scope, '_>, _value: Value<'scope>) -> Option<alloc::string::String> {
+        None
     }
 
     /// What `Function.prototype.toString` shows of a script's function; None for one of a host's entry module, which
@@ -411,6 +424,11 @@ impl<'scope> Scope<'scope, '_> {
         self.stack_limit
     }
 
+    /// Whether `size` bytes of the stack are left.
+    pub fn has_stack(&self, size: usize) -> bool {
+        Self::stack_address().saturating_sub(size) > self.stack_limit
+    }
+
     #[inline]
     pub fn check_stack(&self) -> Result<(), Error> {
         if Self::stack_address() < self.stack_limit {
@@ -520,6 +538,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn callback(&mut self, callee: Value<'scope>, this: Value<'scope>) -> Callback<'scope> {
         let invoke = self.invoke;
         invoke.callback(self, callee, this)
+    }
+
+    /// Whether `v` is a plain function of code that is not strict.
+    pub fn is_sloppy_function(&self, v: Value<'scope>) -> bool {
+        v.as_object().is_some_and(|o| o.closure().is_some_and(|c| self.invoke.is_sloppy_function(&c)))
     }
 
     pub fn is_constructor(&self, v: Value<'scope>) -> bool {
