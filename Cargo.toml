@@ -385,7 +385,7 @@ j8builtins = { version = "=0.8.0-stage.1", path = "crates/j8builtins" }
 j8bytecode = { version = "=0.8.0-stage.1", path = "crates/j8bytecode" }
 j8executor = { version = "=0.8.0-stage.1", path = "crates/j8executor" }
 j8jit = { version = "=0.8.0-stage.1", path = "crates/j8jit" }
-jellygas = "0.3.1"
+jellygas = "0.3.2"
 dunce = "1"
 j8macros = { version = "=0.8.0-stage.1", path = "crates/j8macros" }
 j8binding = { version = "=0.8.0-stage.1", path = "crates/j8binding" }
