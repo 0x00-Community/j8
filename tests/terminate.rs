@@ -81,12 +81,13 @@ fn wasm(wat: &str) -> String {
     format!("new Uint8Array([{}])", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(","))
 }
 
-const WASM_SPINS: [(&str, &str); 5] = [
+const WASM_SPINS: [(&str, &str); 6] = [
     ("a loop", r#"(module (func (export "spin") (loop br 0)))"#),
     ("a loop with br_if", r#"(module (func (export "spin") (loop (br_if 0 (i32.const 1)))))"#),
     ("a loop with br_table", r#"(module (func (export "spin") (loop (br_table 0 0 (i32.const 0)))))"#),
     ("a loop of calls", r#"(module (func $f) (func (export "spin") (loop (call $f) (br 0))))"#),
     ("a tail call to itself", r#"(module (func $spin (export "spin") (return_call $spin)))"#),
+    ("a wait nobody ends", r#"(module (memory 1 1 shared) (func (export "spin") (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))))"#),
 ];
 
 fn terminate_wasm(jit: bool) {
@@ -103,7 +104,7 @@ fn terminate_wasm(jit: bool) {
                     Some(t) => wasm.with_tier(t),
                     None => wasm,
                 };
-                let js = set.spawn(executor, &wasm);
+                let js = set.spawn_with_params(executor, &wasm, j8framework::CreateParams { allow_atomics_wait: true, ..j8framework::CreateParams::default() });
                 let handle = js.handle();
                 let started = std::time::Instant::now();
                 let r = std::thread::scope(|s| {

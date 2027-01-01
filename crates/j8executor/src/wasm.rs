@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 mod atomic;
 mod code;
@@ -23,11 +24,11 @@ use j8bytecode::{
     OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExport, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode,
     WasmStorageType, WasmTableType, WasmValType,
 };
-use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot};
+use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmTier};
-pub use js::{WasmModuleHandle, WebAssembly};
+pub use js::{WasmMemoryHandle, WasmModuleHandle, WebAssembly};
 use types::{Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub enum WasmTrap {
     UnalignedAtomic,
     /// a wait on memory that no other agent could wake
     UnsharedWait,
+    /// a wait of an agent that may not block
+    BlockedWait,
     OutOfBoundsTable,
     UndefinedElement,
     UninitializedElement,
@@ -67,6 +70,7 @@ impl WasmTrap {
             Self::OutOfBoundsMemory => "out of bounds memory access",
             Self::UnalignedAtomic => "unaligned atomic",
             Self::UnsharedWait => "expected shared memory",
+            Self::BlockedWait => "Atomics.wait cannot be called in this context",
             Self::OutOfBoundsTable => "out of bounds table access",
             Self::UndefinedElement => "undefined element",
             Self::UninitializedElement => "uninitialized element",
@@ -229,6 +233,11 @@ pub trait WasmHost<'scope> {
     }
 
     fn call(&mut self, mc: &Mutation<'scope>, func: &'scope WasmFunc<'scope>, ty: &WasmFuncType, args: &[(u64, u128)]) -> WasmResults;
+
+    /// Blocks until another agent wakes who waits at `at`, if the number of `size` bytes there is the one expected.
+    fn wait(&mut self, memory: &SharedMemory, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<WaitResult, WasmTrap> {
+        memory.wait(at, size, expected, timeout, &Termination::default()).map_err(|_| WasmTrap::Unsupported)
+    }
 }
 
 /// The calls into WebAssembly that wait for one of the host's.
@@ -497,7 +506,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
-                have.ty.memory64 == t.memory64 && have.ty.page_size_log2 == t.page_size_log2 && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
+                have.ty.memory64 == t.memory64
+                    && have.ty.shared == t.shared
+                    && have.ty.page_size_log2 == t.page_size_log2
+                    && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Global(t), WasmExtern::Global(g)) => {
                 let have = *g.get().ty;
@@ -801,6 +813,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     fn grow(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, limits: Option<&Limits<'_>>) -> u64 {
+        if let Some(shared) = memory.shared() {
+            return Self::grow_shared(mc, memory, shared, delta, limits).unwrap_or(u64::MAX);
+        }
         let old = memory.pages();
         let Some(len) = old.checked_add(delta).and_then(|n| WasmMemory::byte_len(&memory.ty, n)) else { return u64::MAX };
         let grown = match limits {
@@ -812,6 +827,17 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         js::Js::detach(mc, memory);
         old
+    }
+
+    /// The buffer there is stays as it is, with the bytes it has.
+    fn grow_shared(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, shared: &SharedMemory, delta: u64, limits: Option<&Limits<'_>>) -> Option<u64> {
+        let more = WasmMemory::byte_len(&memory.ty, delta)?;
+        let charge = match limits {
+            Some(limits) if more > 0 => Some(limits.charge(mc, more)?),
+            _ => None,
+        };
+        let before = shared.grow_by(more, charge)?;
+        Some(u64::try_from(before).ok()? >> memory.ty.page_size_log2)
     }
 
     pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64) -> u64 {

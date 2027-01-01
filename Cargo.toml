@@ -147,6 +147,10 @@ name = "wasm_memory"
 path = "tests/wasm_memory.rs"
 
 [[test]]
+name = "wasm_threads"
+path = "tests/wasm_threads.rs"
+
+[[test]]
 name = "crossheap"
 path = "tests/crossheap.rs"
 required-features = ["crossheap"]

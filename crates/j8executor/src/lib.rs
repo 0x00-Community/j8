@@ -38,8 +38,8 @@ pub use interrupt::Interrupter;
 pub use jit::{DeoptFrame, Entry, FrameSlots, Function as JitFunction, GlobalFeedback, Insn as JitInsn, PropertyFeedback, Reg as JitReg, ScopeLayout, StringFeedback, Tier, Tiered};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmScalar, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier,
-    WasmTrap, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmScalar, WasmStore, WasmTable, WasmTag,
+    WasmThrow, WasmTier, WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;

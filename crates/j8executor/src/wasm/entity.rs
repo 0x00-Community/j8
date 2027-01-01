@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use j8bytecode::{OperandValue, WasmGlobalType, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
-use j8framework::{Charge, Collect, GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
+use j8framework::{Charge, Collect, GcSlot, IsoCell, Limits, Mutation, ScopeLocal, SharedMemory, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::WasmTrap;
@@ -50,13 +50,13 @@ impl WasmCompiled {
         Self { module, code, inits, entries, imports, charge }
     }
 
-    fn memory64(&self) -> Option<bool> {
-        let imported = self.module.imports.iter().find_map(|i| if let j8bytecode::WasmImportKind::Memory(m) = i.kind { Some(m) } else { None });
-        imported.or_else(|| self.module.memories.first().copied()).map(|m| m.memory64)
+    fn memories(&self) -> impl Iterator<Item = WasmMemoryType> {
+        let imported = self.module.imports.iter().filter_map(|i| if let j8bytecode::WasmImportKind::Memory(m) = i.kind { Some(m) } else { None });
+        imported.chain(self.module.memories.iter().copied())
     }
 
     fn surroundings(&self) -> Surroundings<'_> {
-        Surroundings { module: &self.module, memory64: self.memory64(), imports: self.imports, entries: &self.entries }
+        Surroundings { module: &self.module, memory64: self.memories().next().map(|m| m.memory64), shared: self.memories().any(|m| m.shared), imports: self.imports, entries: &self.entries }
     }
 
     pub fn code(&self, index: u32) -> &Code {
@@ -164,7 +164,9 @@ impl<'scope> WasmTable<'scope> {
     }
 }
 
+/// The bytes of a memory. Those that several agents may share never move, and count themselves.
 pub struct Bytes {
+    shared: Option<Arc<SharedMemory>>,
     data: UnsafeCell<Vec<u8>>,
     charge: UnsafeCell<Option<Charge>>,
 }
@@ -185,12 +187,19 @@ impl Bytes {
             }
             unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()
         };
-        Some(Self { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) })
+        Some(Self { shared: None, data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) })
+    }
+
+    fn of(shared: Arc<SharedMemory>) -> Self {
+        Self { shared: Some(shared), data: UnsafeCell::default(), charge: UnsafeCell::default() }
     }
 
     #[expect(clippy::mut_from_ref, reason = "linear memory belongs to its isolate's single thread, like IsoCell; no two slices are held at once")]
     pub fn slice(&self) -> &mut [u8] {
-        unsafe { &mut *self.data.get() }
+        match &self.shared {
+            Some(shared) => unsafe { core::slice::from_raw_parts_mut(shared.as_ptr(), shared.len()) },
+            None => unsafe { &mut *self.data.get() },
+        }
     }
 
     #[expect(clippy::mut_from_ref, reason = "the charge follows the linear memory it counts, on the same single thread")]
@@ -274,14 +283,27 @@ impl WasmMemory<'_> {
     }
 
     pub fn try_new(ty: WasmMemoryType) -> Option<Self> {
-        let bytes = Bytes::zeroed(Self::byte_len(&ty, ty.limits.min)?, None)?;
-        Some(Self::with_bytes(ty, bytes))
+        Self::made(ty, |_| Some(None))
     }
 
     pub fn try_new_within(ty: WasmMemoryType, mc: &Mutation<'_>, limits: &Limits<'_>) -> Option<Self> {
+        Self::made(ty, |len| limits.charge(mc, len).map(Some))
+    }
+
+    fn made(ty: WasmMemoryType, charge: impl FnOnce(usize) -> Option<Option<Charge>>) -> Option<Self> {
         let len = Self::byte_len(&ty, ty.limits.min)?;
-        let bytes = Bytes::zeroed(len, Some(limits.charge(mc, len)?))?;
+        let charge = charge(len)?;
+        let bytes = if ty.shared { Bytes::of(SharedMemory::charged(len, Some(Self::byte_len(&ty, Self::max_pages(&ty))?), charge)?) } else { Bytes::zeroed(len, charge)? };
         Some(Self::with_bytes(ty, bytes))
+    }
+
+    /// A memory of this agent's over bytes that others have too.
+    pub fn sharing(ty: WasmMemoryType, memory: Arc<SharedMemory>) -> Self {
+        Self::with_bytes(ty, Bytes::of(memory))
+    }
+
+    pub fn shared(&self) -> Option<&Arc<SharedMemory>> {
+        self.bytes.shared.as_ref()
     }
 
     fn with_bytes(ty: WasmMemoryType, bytes: Bytes) -> Self {

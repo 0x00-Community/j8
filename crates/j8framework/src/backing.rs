@@ -17,6 +17,8 @@ use crate::{Error, Termination};
 
 const SHARED_ALIGN: usize = 16;
 
+const LEAST_MAPPED: usize = 1 << 20;
+
 pub enum Backing {
     Owned(Vec<u8>),
     External(External),
@@ -178,6 +180,10 @@ pub struct SharedMemory {
     /// one for each isolate that made or grew it
     charges: Mutex<Vec<crate::Charge>>,
     waiters: OnceLock<Arc<waiters::WaitQueues>>,
+    #[cfg(unix)]
+    mapped: bool,
+    /// the memory whose bytes these are, if they are not its own
+    of: Option<Arc<Self>>,
 }
 
 unsafe impl Send for SharedMemory {}
@@ -192,13 +198,63 @@ impl SharedMemory {
     /// As [`SharedMemory::new`], counted as `charge` until the last buffer on any thread lets go of it.
     pub fn charged(len: usize, max: Option<usize>, charge: Option<crate::Charge>) -> Option<Arc<Self>> {
         let cap = max.unwrap_or(len).max(len);
-        let ptr = if cap == 0 {
-            NonNull::<u64>::dangling().cast()
-        } else {
-            let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
-            NonNull::new(unsafe { alloc_zeroed(layout) })?
+        let ptr = match cap {
+            0 => NonNull::<u64>::dangling().cast(),
+            _ if Self::maps(len, cap) => Self::map(cap)?,
+            _ => NonNull::new(unsafe { alloc_zeroed(Layout::from_size_align(cap, SHARED_ALIGN).ok()?) })?,
         };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, charges: Mutex::new(charge.into_iter().collect()), waiters: OnceLock::new() }))
+        Some(Arc::new(Self {
+            ptr,
+            len: AtomicUsize::new(len),
+            cap,
+            max,
+            charges: Mutex::new(charge.into_iter().collect()),
+            waiters: OnceLock::new(),
+            #[cfg(unix)]
+            mapped: Self::maps(len, cap),
+            of: None,
+        }))
+    }
+
+    /// Whether its bytes are mapped for it alone: when it may grow by much. A program's WebAssembly memory often may by gigabytes it never uses, and Linux
+    /// refuses an allocation larger than the memory there is.
+    fn maps(len: usize, cap: usize) -> bool {
+        cfg!(unix) && cap - len >= LEAST_MAPPED
+    }
+
+    #[cfg(unix)]
+    fn map(cap: usize) -> Option<NonNull<u8>> {
+        let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE);
+        let ptr = unsafe { libc::mmap(core::ptr::null_mut(), cap, access, flags, -1, 0) };
+        if ptr == libc::MAP_FAILED { None } else { NonNull::new(ptr.cast()) }
+    }
+
+    #[cfg(not(unix))]
+    fn map(_: usize) -> Option<NonNull<u8>> {
+        None
+    }
+
+    /// The bytes there are now, as a memory that stays as long as it is: what a buffer over it has when the memory itself grows. They are the same bytes,
+    /// and who waits at one of them is woken through either.
+    pub fn window(self: &Arc<Self>) -> Arc<Self> {
+        let len = self.len();
+        let waiters = OnceLock::from(Arc::clone(self.waiters.get_or_init(Arc::default)));
+        Arc::new(Self {
+            ptr: self.ptr,
+            len: AtomicUsize::new(len),
+            cap: len,
+            max: None,
+            charges: Mutex::default(),
+            waiters,
+            #[cfg(unix)]
+            mapped: false,
+            of: Some(Arc::clone(self)),
+        })
+    }
+
+    /// Where the bytes are: they never move.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
     pub fn len(&self) -> usize {
@@ -236,6 +292,23 @@ impl SharedMemory {
         true
     }
 
+    /// Makes it longer by `more` bytes, which `charge` counts, and gives the length before: of threads that do so at once, each has its own bytes. None,
+    /// and nothing changed, when it cannot be that long.
+    pub fn grow_by(&self, more: usize, charge: Option<crate::Charge>) -> Option<usize> {
+        let before = self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |len| len.checked_add(more).filter(|&len| len <= self.cap)).ok()?;
+        if let Some(mut charge) = charge {
+            let mut charges = self.charges.lock().expect("charges are unpoisoned");
+            for own in charges.iter_mut() {
+                match own.merge(charge) {
+                    Some(left) => charge = left,
+                    None => return Some(before),
+                }
+            }
+            charges.push(charge);
+        }
+        Some(before)
+    }
+
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
         self.waiters.get_or_init(Arc::default).wait(at, || self.update(at, size, |_| None) == expected, timeout, stop)
     }
@@ -249,7 +322,8 @@ impl SharedMemory {
         })
     }
 
-    fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
+    /// Replaces the number of `size` bytes at `at` by what `f` makes of it, if anything, as one step for all threads. Gives the number before.
+    pub fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         assert!(at + size <= self.len() && at.is_multiple_of(size), "atomic access out of bounds or misaligned");
         let p = unsafe { self.ptr.as_ptr().add(at) };
         macro_rules! rmw {
@@ -280,9 +354,15 @@ impl SharedMemory {
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        if self.cap != 0 {
-            unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, SHARED_ALIGN)) }
+        if self.cap == 0 || self.of.is_some() {
+            return;
         }
+        #[cfg(unix)]
+        if self.mapped {
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.cap) };
+            return;
+        }
+        unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, SHARED_ALIGN)) }
     }
 }
 

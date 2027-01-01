@@ -861,6 +861,7 @@ dependencies = [
  "j8lockfree",
  "j8macros",
  "j8taskqueue",
+ "libc",
  "libm",
  "memchr",
  "num-bigint 0.4.8",

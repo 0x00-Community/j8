@@ -378,6 +378,8 @@ pub struct Code {
     pub registers: u32,
     pub vector: bool,
     pub memory64: Option<bool>,
+    /// Whether a memory of the module may be changed by other agents
+    pub shared: bool,
     pub jit: OnceBox<WasmMachine>,
     pub calls: AtomicU32,
     pub loops: AtomicU32,
@@ -394,6 +396,7 @@ pub struct Code {
 pub struct Surroundings<'a> {
     pub module: &'a Arc<WasmModule>,
     pub memory64: Option<bool>,
+    pub shared: bool,
     pub imports: u32,
     pub entries: &'a [AtomicU64],
 }
@@ -401,7 +404,7 @@ pub struct Surroundings<'a> {
 impl Code {
     pub fn function(around: Surroundings<'_>, index: usize) -> Self {
         let entry = around.entries.get(index).map_or(0, |c| core::ptr::from_ref(c) as usize);
-        Self { entries: around.entries.as_ptr() as usize, entry, ..Self::new(around.module.clone(), Source::Function(index), around.memory64, around.imports, false) }
+        Self { entries: around.entries.as_ptr() as usize, entry, shared: around.shared, ..Self::new(around.module.clone(), Source::Function(index), around.memory64, around.imports, false) }
     }
 
     pub fn init(around: Surroundings<'_>, index: usize) -> Self {
@@ -471,6 +474,7 @@ impl Code {
             registers: f.registers,
             vector: f.vector,
             memory64,
+            shared: false,
             jit: OnceBox::default(),
             calls: AtomicU32::new(0),
             loops: AtomicU32::new(0),

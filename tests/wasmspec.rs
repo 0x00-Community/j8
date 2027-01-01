@@ -19,9 +19,6 @@ use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, Wast
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm-testsuite");
 
-/// The one file of the threads proposal whose operators work on memories that are not shared
-const ATOMICS: &str = "proposals/threads/atomic.wast";
-
 const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasmspec.passing");
 
 const UPDATE_ENV: &str = "J8_WASMSPEC_UPDATE";
@@ -265,8 +262,10 @@ impl<'p> Spec<'p> {
                 let t = store.host_table(WasmTableType { element: funcref, limits: WasmLimits { min: 10, max: Some(20) }, table64 }, 0);
                 spectest.insert(name, Stashed::stash(mc, WasmExtern::Table(t)));
             }
-            let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared: false, page_size_log2: 16 });
-            spectest.insert("memory", Stashed::stash(mc, WasmExtern::Memory(m)));
+            for (name, shared) in [("memory", false), ("shared_memory", true)] {
+                let m = store.host_memory(WasmMemoryType { limits: WasmLimits { min: 1, max: Some(2) }, memory64: false, shared, page_size_log2: 16 });
+                spectest.insert(name, Stashed::stash(mc, WasmExtern::Memory(m)));
+            }
             mc.stash(types)
         }));
     }
@@ -521,8 +520,6 @@ impl<'p> Spec<'p> {
         let mut text = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
         if rel.starts_with("legacy") {
             text = Unfolded::from(text.as_str()).0;
-        } else if rel == ATOMICS {
-            text = text.replace(" shared)", ")");
         }
         let mut lexer = Lexer::new(&text);
         lexer.allow_confusing_unicode(true);
@@ -544,13 +541,12 @@ impl<'p> Spec<'p> {
     }
 
     fn files(filters: &[String]) -> Vec<(PathBuf, String)> {
-        let mut out: Vec<(PathBuf, String)> = ["", "legacy"]
+        let mut out: Vec<(PathBuf, String)> = ["", "legacy", "proposals/threads"]
             .iter()
             .flat_map(|dir| std::fs::read_dir(Path::new(ROOT).join(dir)))
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .chain(std::iter::once(Path::new(ROOT).join(ATOMICS)).filter(|p| p.exists()))
             .filter(|p| p.extension().is_some_and(|x| x == "wast"))
             .filter_map(|p| {
                 let rel = p.strip_prefix(ROOT).ok()?.to_string_lossy().into_owned();

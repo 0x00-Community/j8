@@ -26,7 +26,7 @@ impl<'scope> WasmStore<'_, 'scope> {
             let (instance, code, fp) = (f.instance, f.code, f.fp);
             let insts = code.insts.as_ptr();
             let registers = self.stack[fp..fp + code.registers as usize].as_mut_ptr();
-            let (memory, size) = Self::near(instance);
+            let (memory, mut size) = Self::near(instance);
             // SAFETY: a frame is at 0, at a place its code goes to, or after an instruction, and the last instruction of a function goes nowhere:
             // `place` stays among the instructions. So do the places that `Code` lets them name.
             let mut place = unsafe { insts.add(f.pc) };
@@ -71,12 +71,16 @@ impl<'scope> WasmStore<'_, 'scope> {
                     WasmScalar::eval(WasmBytecode::$op, $x, $y)?.unwrap_or_default()
                 };
             }
-            // The bytes an access is to. SAFETY: they are checked to be among those of the memory, which nothing has grown since.
+            // The bytes an access is to. SAFETY: they are checked to be among those of the memory, which only another agent can have grown since: then they are where
+            // they were.
             macro_rules! at {
                 ($address:expr, $offset:expr, $t:ty) => {{
                     let at = u64::from($address as u32) + u64::from($offset);
                     if at + size_of::<$t>() as u64 > size {
-                        return Err(WasmTrap::OutOfBoundsMemory);
+                        size = Self::near(instance).1;
+                        if at + size_of::<$t>() as u64 > size {
+                            return Err(WasmTrap::OutOfBoundsMemory);
+                        }
                     }
                     memory.wrapping_add(at as usize).cast::<[u8; size_of::<$t>()]>()
                 }};

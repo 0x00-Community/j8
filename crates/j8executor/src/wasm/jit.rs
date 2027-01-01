@@ -123,7 +123,7 @@ pub trait WasmTier {
     fn compile(&self, f: &WasmJitFunction<'_>) -> Option<WasmMachine>;
 }
 
-const TRAPS: [WasmTrap; 21] = [
+const TRAPS: [WasmTrap; 22] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
@@ -131,6 +131,7 @@ const TRAPS: [WasmTrap; 21] = [
     WasmTrap::OutOfBoundsMemory,
     WasmTrap::UnalignedAtomic,
     WasmTrap::UnsharedWait,
+    WasmTrap::BlockedWait,
     WasmTrap::OutOfBoundsTable,
     WasmTrap::UndefinedElement,
     WasmTrap::UninitializedElement,
@@ -323,7 +324,7 @@ impl WasmJit {
 
     fn hot(store: &WasmStore<'_, '_>, code: &Code, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
-        if code.vector || !code.handlers.is_empty() || store.ctx.depth >= WasmCtx::NEST {
+        if code.vector || code.shared || !code.handlers.is_empty() || store.ctx.depth >= WasmCtx::NEST {
             return None;
         }
         if let Some(&m) = code.jit.get() {

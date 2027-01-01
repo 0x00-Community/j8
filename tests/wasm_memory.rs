@@ -96,12 +96,30 @@ fn atomic_operators_work_on_a_memory_of_ones_own() {
 }
 
 #[test]
-fn a_module_with_a_shared_memory_is_refused() {
-    for memory in ["(memory 1 1 shared)", r#"(import "a" "b" (memory 1 1 shared))"#] {
-        let module = wasm(&format!("(module {memory})"));
-        both(&throws(&format!("new WebAssembly.Module({module})")), "CompileError");
-        both(&format!("WebAssembly.validate({module})"), "false");
+fn a_shared_memory_has_a_shared_buffer_that_keeps_its_length() {
+    let module = wasm(
+        r#"(module (memory (export "memory") 1 3 shared) (func (export "load") (param i32) (result i32) (i32.load (local.get 0))) (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#,
+    );
+    let text = format!(
+        "const {{ memory, load, grow }} = new WebAssembly.Instance(new WebAssembly.Module({module})).exports; const first = memory.buffer, out = []; \
+         out.push(first instanceof SharedArrayBuffer, Object.isFrozen(first), first.growable, first === memory.buffer, first.byteLength); \
+         new Int32Array(first)[3] = 7; out.push(load(12), memory.grow(1), first.byteLength, memory.buffer.byteLength, memory.buffer === first); \
+         const second = memory.buffer; new Int32Array(second)[16384] = 9; out.push(load(65536), new Int32Array(second)[3]); \
+         new Int32Array(first)[3] = 8; out.push(Atomics.load(new Int32Array(second), 3), grow(), grow(), memory.buffer.byteLength, second.byteLength); \
+         try {{ memory.grow(1) }} catch (e) {{ out.push(e.name) }} out.join()"
+    );
+    both(&text, "true,true,false,true,65536,7,1,65536,131072,false,9,7,8,2,-1,196608,131072,RangeError");
+}
+
+#[test]
+fn a_memory_is_imported_as_shared_or_not() {
+    let (shared, own) = (wasm(r#"(module (import "a" "b" (memory 1 2 shared)))"#), wasm(r#"(module (import "a" "b" (memory 1 2)))"#));
+    for (module, shared, want) in [(&shared, "true", "no error"), (&own, "false", "no error"), (&shared, "false", "LinkError"), (&own, "true", "LinkError")] {
+        both(&throws(&format!("new WebAssembly.Instance(new WebAssembly.Module({module}), {{ a: {{ b: new WebAssembly.Memory({{ initial: 1, maximum: 2, shared: {shared} }}) }} }})")), want);
     }
+    both(&throws("new WebAssembly.Memory({ initial: 1, shared: true })"), "TypeError");
+    both("let n = 0; for (let i = 0; i < 200; i++) n += new WebAssembly.Memory({ initial: 1, maximum: 65536, shared: true }).buffer.byteLength; n", "13107200");
+    both(&format!("WebAssembly.validate({})", wasm("(module (memory 1 1 shared))")), "true");
 }
 
 #[test]

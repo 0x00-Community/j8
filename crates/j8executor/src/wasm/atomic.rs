@@ -1,4 +1,8 @@
+use core::sync::atomic::{Ordering, fence};
+use core::time::Duration;
+
 use j8bytecode::{Decoded, OperandValue, WasmBytecode, WasmBytecode as B};
+use j8framework::{SharedMemory, WaitResult};
 
 use super::entity::WasmInstance;
 use super::{WasmStore, WasmTrap};
@@ -62,7 +66,7 @@ impl Access {
     }
 }
 
-/// The threads proposal's operators. A memory belongs to one agent, so each is a plain access that checks its alignment.
+/// The threads proposal's operators. On a memory that belongs to one agent each is a plain access that checks its alignment.
 pub struct Atomic<'a, 'b, 'scope> {
     pub store: &'a mut WasmStore<'b, 'scope>,
     pub fp: usize,
@@ -75,7 +79,10 @@ impl Atomic<'_, '_, '_> {
     }
 
     pub fn run(mut self, d: &Decoded<WasmBytecode>) -> Result<(), WasmTrap> {
-        let Some((access, size)) = Access::of(d.bytecode) else { return Ok(()) };
+        let Some((access, size)) = Access::of(d.bytecode) else {
+            fence(Ordering::SeqCst);
+            return Ok(());
+        };
         let o = d.operands.all();
         let (base, memory, offset) = match access {
             Access::Load => (o[1], o[2], o[3]),
@@ -87,6 +94,9 @@ impl Atomic<'_, '_, '_> {
         let at = m.address(*self.register(base), offset, size)?;
         if !at.is_multiple_of(size) {
             return Err(WasmTrap::UnalignedAtomic);
+        }
+        if let Some(shared) = m.shared() {
+            return self.run_shared(access, shared, at, size, o);
         }
         let cell = &mut m.data()[at..at + size];
         let mut bytes = [0; 8];
@@ -110,5 +120,43 @@ impl Atomic<'_, '_, '_> {
             *self.register(o[0]) = old;
         }
         Ok(())
+    }
+
+    fn run_shared(mut self, access: Access, memory: &SharedMemory, at: usize, size: usize, o: &[OperandValue]) -> Result<(), WasmTrap> {
+        let result = match access {
+            Access::Load => memory.update(at, size, |_| None),
+            Access::Store => {
+                let new = *self.register(o[1]);
+                memory.update(at, size, |_| Some(new));
+                return Ok(());
+            }
+            Access::Update(f) => {
+                let with = *self.register(o[2]);
+                memory.update(at, size, |old| Some(f(old, with)))
+            }
+            Access::CompareExchange => {
+                let (expected, new) = (Self::narrowed(*self.register(o[2]), size), *self.register(o[3]));
+                memory.update(at, size, |old| (old == expected).then_some(new))
+            }
+            Access::Notify => {
+                let most = u32::try_from(*self.register(o[2]) & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+                u64::try_from(memory.notify(at, usize::try_from(most).unwrap_or(usize::MAX))).unwrap_or(u64::MAX)
+            }
+            Access::Wait => {
+                let (expected, timeout) = (Self::narrowed(*self.register(o[2]), size), i64::from_ne_bytes(self.register(o[3]).to_ne_bytes()));
+                let timeout = u64::try_from(timeout).ok().map(Duration::from_nanos);
+                match self.store.host.wait(memory, at, size, expected, timeout)? {
+                    WaitResult::Ok => 0,
+                    WaitResult::NotEqual => 1,
+                    WaitResult::TimedOut => 2,
+                }
+            }
+        };
+        *self.register(o[0]) = result;
+        Ok(())
+    }
+
+    fn narrowed(v: u64, size: usize) -> u64 {
+        if size < 8 { v & ((1 << (size * 8)) - 1) } else { v }
     }
 }
