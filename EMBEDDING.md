@@ -330,6 +330,12 @@ script, `enter`), and wait for the answer.
   stealing), or for half the difference when none waits. `set.rebalance()` evens the threads out on demand;
   `set.split(thread)` starts a new thread and gives it half of `thread`'s event loops. An event loop moves only
   between turns, with its isolate, engine, paused script and pending futures; wakes and messages follow it.
+- **Blocking in a native.** A native that has to block its thread for long (a modal `alert`, a synchronous request)
+  wraps the wait in `j8::park_current_lane(|| …)`. Before the wait, the other event loops of that thread move
+  to the least loaded thread that is not blocked itself, and new event loops go elsewhere; the wait ends, and the
+  thread serves again. Only when every other thread is blocked too does the set start one more thread for them, so
+  blocking adds no threads while one is free and opening and closing event loops starts none. Off a loop thread the
+  closure just runs.
 - **One quota.** Every turn runs the set's slice of steps (`set.set_slice`) times the event loop's weight
   (`EventLoop::set_weight`), checking the queue every `set.set_check` steps. `set.loads()`, `set.spent()` and
   `EventLoop::spent()` show where the work went.
