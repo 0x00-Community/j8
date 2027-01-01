@@ -1727,7 +1727,13 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     }
 
     fn make(&self, h: &mut At<'_, 'e, 'p>, shape: &Option<ShapeKey>, fields: &[V]) -> Result<V, String> {
-        Ok(Self::quiet(h, Helper::Alloc(*shape), fields.to_vec()))
+        let (passed, more) = fields.split_at(fields.len().min(ARGS_WORDS));
+        let o = Self::quiet(h, Helper::Alloc(*shape), passed.to_vec());
+        for (slot, &v) in (passed.len() - 1..).zip(more) {
+            let (base, at, _) = Self::cell(h, o, slot);
+            Self::js(h, JsNode::StoreCell(base, at, v, PROPERTIES), Rep::None);
+        }
+        Ok(o)
     }
 
     fn write(&self, h: &mut At<'_, 'e, 'p>, context: V, slot: i32, v: V) -> Result<(), String> {
