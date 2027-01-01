@@ -30,10 +30,67 @@ const CASES: [(&str, &str); 3] = [
     ),
 ];
 
+/// Two closures, whose contexts are one or two, write and read a variable in turns: each has to see what was written to its own, and nothing else.
+const SHARED: [(&str, &str); 7] = [
+    (
+        "one closure, loaded anew in each round",
+        "class C { add(x) { n += x; return n; } } let n = 0; const c = new C; let t = 0;
+         for (let i = 0; i < 3000; i++) { c.add(1); t += c.add(2); }
+         if (n !== 9000 || t !== 13504500) throw new Error(n + ' ' + t);",
+    ),
+    (
+        "two functions made in one scope",
+        "const make = () => { let c = 0; return { inc(x) { c += x; }, get() { return c; } }; }; const o = make(); let t = 0;
+         for (let i = 0; i < 3000; i++) { o.inc(2); t += o.get(); o.inc(-1); t -= o.get(); }
+         if (o.get() !== 3000 || t !== 3000) throw new Error(o.get() + ' ' + t);",
+    ),
+    (
+        "one function made in two scopes",
+        "const make = () => { let c = 0; return { inc(x) { c += x; return c; } }; }; const a = make(), b = make(); let t = 0;
+         for (let i = 0; i < 3000; i++) { a.inc(3); t += b.inc(1); t -= a.inc(-1); }
+         if (a.inc(0) !== 6000 || b.inc(0) !== 3000 || t !== -4501500) throw new Error(a.inc(0) + ' ' + b.inc(0) + ' ' + t);",
+    ),
+    (
+        "one scope at first, two later",
+        "const make = () => { let c = 0; return { inc(x) { c += x; return c; } }; }; const a = make(), b = make(); let t = 0;
+         const run = (p, q, n) => { for (let i = 0; i < n; i++) { p.inc(2); t += q.inc(1); } };
+         run(a, a, 2000); run(a, b, 2000); run(b, b, 2000); run(b, a, 2000);
+         if (a.inc(0) !== 12000 || b.inc(0) !== 12000) throw new Error(a.inc(0) + ' ' + b.inc(0));
+         if (t !== 40008000) throw new Error('t is ' + t);",
+    ),
+    (
+        "the scope around two others",
+        "const make = () => { let c = 0; const one = () => { let own = 1; return { f() { c += own; return c; } }; }; return [one(), one(), () => c]; };
+         const [p, q, get] = make(); let t = 0;
+         for (let i = 0; i < 3000; i++) { p.f(); t += q.f() - get(); }
+         if (get() !== 6000 || t !== 0) throw new Error(get() + ' ' + t);",
+    ),
+    (
+        "the function that runs writes the variable too",
+        "function outer() { let c = 0; const o = { inc() { c++; } }; for (let i = 0; i < 3000; i++) { c += 2; o.inc(); if (c !== 3 * (i + 1)) throw new Error(i + ' ' + c); } return c; }
+         if (outer() !== 9000) throw new Error('wrong');",
+    ),
+    (
+        "what is thrown out of the loop leaves the variable written",
+        "const make = () => { let c = 0; return { inc() { c++; }, stop(n) { if (c === n) throw c; }, get() { return c; } }; }; const o = make(); let got;
+         try { for (;;) { o.inc(); o.stop(3000); } } catch (e) { got = e; }
+         if (got !== 3000 || o.get() !== 3000) throw new Error(got + ' ' + o.get());",
+    ),
+];
+
 #[test]
 fn contexts_survive_a_collection_that_stops_a_loop() {
+    all_run(&CASES);
+}
+
+#[test]
+fn closures_see_each_others_writes_where_they_share_a_context_only() {
+    all_run(&SHARED);
+}
+
+fn all_run(cases: &[(&str, &str)]) {
     for threshold in [0, 64] {
-        for (name, text) in CASES {
+        for (name, text) in cases {
             let platform = DefaultPlatform::default();
             let mut isolate = Isolate::new(&platform, CreateParams::default());
             let executor = Executor::default().with_tier(Jit::from(threshold));

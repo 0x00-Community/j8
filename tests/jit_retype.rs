@@ -86,3 +86,18 @@ fn what_calls_give_is_not_guessed_without_reason() {
     assert!(first.0 >= 1, "it is compiled");
     assert_eq!((first.1, again.1), (0, 0), "no guess is wrong");
 }
+
+#[test]
+fn closures_that_share_a_context_are_no_wrong_guess() {
+    let rounds = [
+        // One closure that each round loads anew, then two of one scope
+        ("class V { constructor(x) { this.x = x; } add(o) { return new V(this.x + o.x); } } let v = new V(0); const d = new V(1); for (let i = 0; i < 30000; i++) v = v.add(d); v.x", "30000"),
+        ("const make = () => { let c = 0; return { inc() { c++; }, get() { return c; } }; }; const o = make(); let t = 0; for (let i = 0; i < 30000; i++) { o.inc(); t = o.get(); } t", "30000"),
+        // Two of two scopes
+        ("const a = make(), b = make(); for (let i = 0; i < 30000; i++) { a.inc(); b.inc(); } a.get() + b.get()", "60000"),
+    ];
+    for (i, (compiled, wrong)) in counts("closures_that_share_a_context_are_no_wrong_guess", &rounds).into_iter().enumerate() {
+        assert!(compiled >= 1, "round {i} is compiled");
+        assert_eq!(wrong, 0, "round {i}");
+    }
+}

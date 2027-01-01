@@ -712,12 +712,14 @@ impl<'e, 'p> JsSource<'e, 'p> {
         h.learn(Fact::Distinct(a, b));
     }
 
-    /// Slot `i` of the other contexts something is known of: that they are others is checked, or, where that was wrong before, what they have is stored
-    /// and, for a store here, forgotten.
+    /// Slot `i` of the other contexts something is known of: that they are others is checked, or, where that was wrong before or is likely to be, what
+    /// they have is stored and, for a store here, forgotten. It is likely of two that were loaded from closures: these may be made in one scope, or be
+    /// one closure that each round of a loop loads anew.
     fn part(&self, h: &mut At<'_, 'e, 'p>, c: V, i: i32, store: bool) -> R<()> {
         let others: Vec<V> = h.places().filter(|x| x.1 == i && x.0 != c).map(|x| x.0).collect();
+        let loaded = |h: &mut At<'_, 'e, 'p>, x: V| matches!(Self::node(h, x), Some(JsNode::BoxContext(_)));
         for other in others {
-            if !self.is_generic(h) {
+            if !self.is_generic(h) && !(loaded(h, c) && loaded(h, other)) {
                 Self::distinct(h, other, c);
                 continue;
             }
