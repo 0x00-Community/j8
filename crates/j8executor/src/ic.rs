@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{ElementKind, Env, FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
+use j8framework::{Accessor, ElementKind, Env, FuncId, JsObject, Mutation, Object, ShapeKey, ShapeRef, Slot, Trace, Tracer, Value, ValueKind};
 
 type Kept = ShapeKey;
 
@@ -48,6 +48,8 @@ enum Found {
     Absent,
     /// A store adds the property, which makes the object's shape `to`.
     Adds,
+    /// The accessor in `slot` of the object, or of the prototype `depth` levels up, is to be called.
+    Called,
 }
 
 /// What an access found for one shape. It holds only while the object and the prototypes looked at have the shapes they had.
@@ -59,6 +61,10 @@ struct Entry {
     slot: Cell<u32>,
     depth: Cell<u8>,
     found: Cell<Found>,
+    /// It is of typed arrays, and of nothing else: what those have of their own, but for their properties, are elements.
+    typed: Cell<bool>,
+    /// For an accessor, what is called.
+    callee: Cell<CallSeen>,
 }
 
 fn id(c: &Cell<Option<ShapeKey>>) -> usize {
@@ -99,15 +105,32 @@ impl Entry {
     #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline")]
     #[inline(always)]
     fn get<'scope>(&self, d: &Object<'scope>) -> Option<Value<'scope>> {
-        if addr(d) != id(&self.shape) || !d.is_plain() {
+        if addr(d) != id(&self.shape) || !self.is_of(d) {
             return None;
         }
         match self.found.get() {
             Found::Own => d.props().read_data(self.slot.get() as usize),
             Found::Inherited if !d.props().is_dict() => self.holder(d.proto())?.props().read_data(self.slot.get() as usize),
             Found::Absent => (!d.props().is_dict() && self.chain_intact(d.proto())).then_some(Value::Undefined),
-            Found::Nothing | Found::Inherited | Found::Adds => None,
+            Found::Nothing | Found::Inherited | Found::Adds | Found::Called => None,
         }
+    }
+
+    /// Whether the object is of the sort this is of.
+    #[expect(clippy::inline_always, reason = "part of the cache hit that the property-load handler keeps inline")]
+    #[inline(always)]
+    fn is_of(&self, d: &Object<'_>) -> bool {
+        d.is_plain() && !self.typed.get() || self.typed.get() && d.element_kind().is_some()
+    }
+
+    /// The accessor to call for the object.
+    #[inline]
+    fn accessor<'scope>(&self, d: &Object<'scope>) -> Option<Accessor<'scope>> {
+        if self.found.get() != Found::Called || addr(d) != id(&self.shape) || !self.is_of(d) || d.props().is_dict() {
+            return None;
+        }
+        let slot = self.slot.get() as usize;
+        if self.depth.get() == 0 { d.props().read_accessor(slot) } else { self.holder(d.proto())?.props().read_accessor(slot) }
     }
 
     #[inline]
@@ -126,28 +149,31 @@ impl Entry {
                 o.push_to(mc, unsafe { to.handle() }, Slot::Data(v));
                 true
             }
-            Found::Nothing | Found::Inherited | Found::Absent => false,
+            Found::Nothing | Found::Inherited | Found::Absent | Found::Called => false,
         }
     }
 
-    fn know(&self, shape: Option<ShapeKey>, found: Found, slot: usize, depth: usize) {
+    fn know(&self, shape: Option<ShapeKey>, found: Found, slot: usize, depth: usize, typed: bool, callee: CallSeen) {
         if let (Ok(slot), Ok(depth)) = (u32::try_from(slot), u8::try_from(depth)) {
             self.shape.set(shape);
             self.slot.set(slot);
             self.depth.set(depth);
             self.found.set(found);
+            self.typed.set(typed);
+            self.callee.set(callee);
         }
     }
 
     fn feedback(&self) -> Option<PropertyFeedback> {
         let to = match self.found.get() {
-            Found::Own | Found::Inherited => None,
+            Found::Own | Found::Inherited | Found::Called => None,
             Found::Adds => Some(self.to.get()?),
             Found::Nothing | Found::Absent => return None,
         };
         let chain = self.levels().iter().map(Cell::get).collect::<Option<Vec<_>>>()?;
         let slot = to.map_or(self.slot.get() as usize, |t| unsafe { t.shape() }.len() - 1);
-        Some(PropertyFeedback { shape: self.shape.get(), slot, depth: chain.len(), chain, to })
+        let called = (self.found.get() == Found::Called).then(|| self.callee.get());
+        Some(PropertyFeedback { shape: self.shape.get(), slot, depth: chain.len(), chain, to, typed: self.typed.get(), called })
     }
 
     fn trace_keys(&self, t: &mut Tracer<'_>) {
@@ -174,6 +200,8 @@ impl Ic {
     const ARRAY_LENGTH: u8 = 1 << 3;
     const STRING_LENGTH: u8 = 1 << 1;
     const STRING_PROTO: u8 = 1 << 2;
+    /// An accessor was found.
+    const CALLED: u8 = 1 << 4;
 
     fn note(&self, receiver: u8) {
         self.seen.set(self.seen.get() | receiver);
@@ -242,6 +270,27 @@ impl Ic {
         self.more.get()?.iter().find_map(|e| e.get(d))
     }
 
+    /// The getter to call for the property.
+    #[inline]
+    pub fn getter<'scope>(&self, o: JsObject<'scope>) -> Option<JsObject<'scope>> {
+        self.accessor(o)?.get
+    }
+
+    /// The setter to call for the property.
+    #[inline]
+    pub fn setter<'scope>(&self, o: JsObject<'scope>) -> Option<JsObject<'scope>> {
+        self.accessor(o)?.set
+    }
+
+    #[inline]
+    fn accessor<'scope>(&self, o: JsObject<'scope>) -> Option<Accessor<'scope>> {
+        if self.seen.get() & Self::CALLED == 0 {
+            return None;
+        }
+        let d = o.get();
+        self.entries().find_map(|e| e.accessor(d))
+    }
+
     #[inline]
     pub fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>, assign: bool) -> bool {
         self.first.set(mc, o, v, assign) || self.more.get().is_some_and(|m| m.iter().any(|e| e.set(mc, o, v, assign)))
@@ -262,26 +311,36 @@ impl Ic {
     }
 
     fn fill<'scope>(&self, _: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+        self.find(o, name, |slot, data| match slot {
+            Slot::Data(_) => Some((data, CallSeen::None)),
+            Slot::Accessor { get, .. } => Some((Found::Called, get?.into())),
+        });
+    }
+
+    /// Remembers where the property is when `found` says what to do with what is in its slot; it gets what is found if that is a value.
+    fn find<'scope>(&self, o: JsObject<'scope>, name: &str, found: impl Fn(Slot<'scope>, Found) -> Option<(Found, CallSeen)>) {
         let d = o.get();
-        if !Self::name_ok(name) || !plain(d) {
+        let typed = d.element_kind().is_some();
+        if !Self::name_ok(name) || !(typed || d.is_plain()) || d.props().is_dict() {
             return;
         }
         let shape = d.props().shape().map(ShapeKey::from);
         if let Some(i) = d.props().position(name) {
-            if matches!(d.props().slot(i), Slot::Data(_))
+            if let Some((found, callee)) = found(d.props().slot(i), Found::Own)
                 && let Some(e) = self.room(shape)
             {
-                e.know(shape, Found::Own, i, 0);
+                self.know_call(found);
+                e.know(shape, found, i, 0, typed, callee);
             }
             return;
         }
-        if name == "length" {
+        if name == "length" && !typed {
             return;
         }
         let chain = [const { Cell::new(None) }; DEPTH];
         let mut proto = d.proto();
-        let mut found = Found::Absent;
         let (mut slot, mut depth) = (0, 0);
+        let mut what = found(Slot::Data(Value::Undefined), Found::Absent);
         while let Some(p) = proto {
             let Some(c) = chain.get(depth) else { return };
             let d = p.get();
@@ -291,17 +350,23 @@ impl Ic {
             c.set(d.props().shape().map(ShapeKey::from));
             depth += 1;
             if let Some(i) = d.props().position(name) {
-                if !matches!(d.props().slot(i), Slot::Data(_)) {
-                    return;
-                }
-                (found, slot) = (Found::Inherited, i);
+                (what, slot) = (found(d.props().slot(i), Found::Inherited), i);
                 break;
             }
             proto = d.proto();
         }
-        if let Some(e) = self.room(shape) {
+        if let Some((found, callee)) = what
+            && let Some(e) = self.room(shape)
+        {
+            self.know_call(found);
             e.chain.iter().zip(&chain).for_each(|(to, from)| to.set(from.get()));
-            e.know(shape, found, slot, depth);
+            e.know(shape, found, slot, depth, typed, callee);
+        }
+    }
+
+    fn know_call(&self, found: Found) {
+        if found == Found::Called {
+            self.note(Self::CALLED);
         }
     }
 
@@ -311,8 +376,14 @@ impl Ic {
             return;
         }
         let d = o.get();
-        let Some(i) = d.props().position(name) else { return };
-        if !plain(d) || !matches!(d.props().slot(i), Slot::Data(_)) {
+        let at = d.props().position(name).filter(|&i| matches!(d.props().slot(i), Slot::Data(_)));
+        let Some(i) = at else {
+            return self.find(o, name, |slot, _| match slot {
+                Slot::Accessor { set, .. } => Some((Found::Called, set?.into())),
+                Slot::Data(_) => None,
+            });
+        };
+        if !plain(d) {
             return;
         }
         let now = d.props().shape().map(ShapeKey::from);
@@ -320,7 +391,7 @@ impl Ic {
             if d.props().attrs(i).writable()
                 && let Some(e) = self.room(now)
             {
-                e.know(now, Found::Own, i, 0);
+                e.know(now, Found::Own, i, 0, false, CallSeen::None);
             }
             return;
         }
@@ -343,12 +414,12 @@ impl Ic {
         if let Some(e) = self.room(before.shape) {
             e.chain.iter().zip(&chain).for_each(|(to, from)| to.set(from.get()));
             e.to.set(now);
-            e.know(before.shape, Found::Adds, 0, depth);
+            e.know(before.shape, Found::Adds, 0, depth, false, CallSeen::None);
         }
     }
 
     pub fn feedback(&self) -> Option<PropertyFeedback> {
-        (self.seen.get() == Self::OBJECT).then(|| self.recorded()).flatten()
+        (self.seen.get() & !Self::CALLED == Self::OBJECT).then(|| self.recorded()).flatten()
     }
 
     pub fn string_feedback(&self) -> Option<StringFeedback> {
@@ -468,6 +539,10 @@ pub struct PropertyFeedback {
     pub depth: usize,
     pub chain: Vec<ShapeKey>,
     pub to: Option<ShapeKey>,
+    /// It is of typed arrays.
+    pub typed: bool,
+    /// The property is an accessor, whose function this is.
+    pub called: Option<CallSeen>,
 }
 
 #[derive(Clone)]
@@ -646,6 +721,17 @@ pub enum CallSeen {
     Many,
 }
 
+impl From<JsObject<'_>> for CallSeen {
+    #[inline]
+    fn from(o: JsObject<'_>) -> Self {
+        match (o.closure(), o.native()) {
+            (Some(c), _) => Self::Function(c.func),
+            (None, Some(n)) => Self::Native(n.f as usize),
+            _ => Self::Many,
+        }
+    }
+}
+
 /// The call feedback of one instruction.
 #[derive(Default)]
 pub struct CallIc(Cell<CallSeen>);
@@ -653,14 +739,7 @@ pub struct CallIc(Cell<CallSeen>);
 impl CallIc {
     #[inline]
     pub fn record(&self, callee: Value<'_>) {
-        let now = match callee.kind() {
-            ValueKind::Object(o) => match (o.closure(), o.native()) {
-                (Some(c), _) => CallSeen::Function(c.func),
-                (None, Some(n)) => CallSeen::Native(n.f as usize),
-                _ => CallSeen::Many,
-            },
-            _ => CallSeen::Many,
-        };
+        let now = callee.as_object().map_or(CallSeen::Many, CallSeen::from);
         let old = self.0.get();
         if old != now && old != CallSeen::Many {
             self.0.set(if old == CallSeen::None { now } else { CallSeen::Many });

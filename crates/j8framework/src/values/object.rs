@@ -284,15 +284,21 @@ pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
 #[repr(C)]
 pub(crate) struct TypedView {
     pub(crate) kind: ElementKind,
+    /// Its elements are `1 << shift` bytes.
+    shift: u8,
+    /// It is as long as the buffer has room, which is asked of the buffer.
+    tracks: bool,
     window: WindowPtr,
     /// Where it starts in the buffer, in bytes.
     offset: usize,
-    /// How many elements it has as long as they are in the buffer. None when it is as long as the buffer has room, which is asked of the buffer.
+    /// How many elements it has as long as they are in the buffer; none when it `tracks` that.
     length: usize,
 }
 
 impl TypedView {
     pub(crate) const KIND: usize = core::mem::offset_of!(TypedView, kind);
+    pub(crate) const SHIFT: usize = core::mem::offset_of!(TypedView, shift);
+    pub(crate) const TRACKS: usize = core::mem::offset_of!(TypedView, tracks);
     pub(crate) const WINDOW: usize = core::mem::offset_of!(TypedView, window);
     pub(crate) const OFFSET: usize = core::mem::offset_of!(TypedView, offset);
     pub(crate) const LENGTH: usize = core::mem::offset_of!(TypedView, length);
@@ -300,7 +306,17 @@ impl TypedView {
     fn of(kind: ElementKind, view: &ViewData<'_>) -> Option<Self> {
         let buffer = view.buffer.get().try_borrow()?;
         let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
-        Some(Self { kind, window: b.window(), offset: view.offset, length: view.length.unwrap_or(0) })
+        #[expect(clippy::cast_possible_truncation, reason = "at most 3")]
+        let shift = kind.size().trailing_zeros() as u8;
+        Some(Self { kind, shift, tracks: view.length.is_none(), window: b.window(), offset: view.offset, length: view.length.unwrap_or(0) })
+    }
+
+    /// How many elements it has; `None` when that is to be asked of the buffer.
+    #[inline]
+    fn count(&self) -> Option<usize> {
+        // SAFETY: as in `at`
+        let window = unsafe { self.window.get() };
+        (!self.tracks && self.offset + (self.length << self.shift) <= window.len(false)).then_some(self.length)
     }
 
     /// Where element `i` is, when it is one that can be read, or else written.
@@ -780,6 +796,12 @@ impl<'scope> Object<'scope> {
     }
 
     /// The elements of a typed array; `None` also of one that has to be asked itself.
+    /// The length of a typed array as far as that can be told without its buffer.
+    #[inline]
+    pub fn typed_length(&self) -> Option<usize> {
+        self.typed_view()?.count()
+    }
+
     #[inline]
     pub(crate) fn typed_view(&self) -> Option<&'scope TypedView> {
         match self.fast_ref()? {
