@@ -33,8 +33,6 @@ function compiled on its first call, for the widest coverage).
 | `tests/binding.rs`, `tests/bindings_more.rs` | the binding macros |
 | `javascript_semantics` in `crates/j8executor` | a table of exactly determined JS semantics |
 | `crates/j8jit/tests`, `j8framework/tests`, `j8lockfree/tests`, `j8binding/tests` | each crate's own |
-| `samples/workerd/tests` | the chat room stress test, a thousand Workers |
-| `samples/jumpheap/tests/three.rs` | matrices across three processes' heaps |
 
 ## Adding a feature
 

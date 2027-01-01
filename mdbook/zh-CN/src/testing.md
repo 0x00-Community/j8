@@ -29,8 +29,6 @@ J8_TEST262_UPDATE=1 cargo test --release --test test262 -- <路径>             
 | `tests/binding.rs`、`tests/bindings_more.rs` | 绑定宏 |
 | `crates/j8executor` 的 `javascript_semantics` | 逐条确定的 JS 语义表 |
 | `crates/j8jit/tests`、`j8framework/tests`、`j8lockfree/tests`、`j8binding/tests` | 各 crate 自己的测试 |
-| `samples/workerd/tests` | 聊天室压测、一千个 Worker |
-| `samples/jumpheap/tests/three.rs` | 三进程跨堆矩阵 |
 
 ## 怎么加一个特性
 
