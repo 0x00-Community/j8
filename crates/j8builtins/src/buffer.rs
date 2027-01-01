@@ -55,7 +55,7 @@ impl Buffers {
         }
         let charge = a.charge_buffer(len)?;
         let data = if shared {
-            let memory = j8framework::SharedMemory::charged(len, max, charge).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
+            let memory = a.limits().shared_memory(len, max, charge).ok_or_else(|| a.throw(ErrorKind::Range, "Array buffer allocation failed"))?;
             BufferData::new(memory.into(), max, true)
         } else {
             BufferData::new(alloc::vec![0; len].into(), max, false).charged(charge)

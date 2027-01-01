@@ -24,6 +24,8 @@ pub struct ExternalMemory {
     /// taken since the last full collection, whatever was given back meanwhile
     taken: AtomicUsize,
     due: AtomicUsize,
+    /// the addresses that memories made here which may grow take
+    pub(crate) mapped: AtomicUsize,
     full_collections: AtomicU64,
     /// the last full collection ran inside a script, whose registers may have held what is garbage once it ends
     in_script: AtomicBool,
@@ -36,6 +38,7 @@ impl Default for ExternalMemory {
             held: AtomicUsize::new(0),
             taken: AtomicUsize::new(0),
             due: AtomicUsize::new(COLLECT_STEP),
+            mapped: AtomicUsize::new(0),
             full_collections: AtomicU64::new(0),
             in_script: AtomicBool::new(false),
         }
@@ -176,6 +179,17 @@ impl<'x> Limits<'x> {
     pub fn charge(&self, mc: &Mutation<'_>, bytes: usize) -> Option<Charge> {
         let mut charge = Charge::nothing(self.external, false);
         self.grow(&mut charge, mc, bytes).then_some(charge)
+    }
+
+    /// A shared memory made here, whose bytes `charge` counts until the last buffer on any thread lets go of it. None when there is no room for it: one that
+    /// may grow takes addresses for all it may have, and an isolate's memories get so many together. No other count shows those, so the heap is collected
+    /// soon once half of them are taken.
+    pub fn shared_memory(&self, len: usize, max: Option<usize>, charge: Option<Charge>) -> Option<Arc<crate::SharedMemory>> {
+        let memory = crate::SharedMemory::made(len, max, charge, Some(self.external));
+        if crate::SharedMemory::crowded(self.external) {
+            self.stop.request_full_collect();
+        }
+        memory
     }
 
     /// Count `bytes` that an object of the heap keeps outside it, as a WebAssembly array does, as part of the heap. None when they would take it past twice

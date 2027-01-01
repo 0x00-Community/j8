@@ -118,8 +118,16 @@ fn a_memory_is_imported_as_shared_or_not() {
         both(&throws(&format!("new WebAssembly.Instance(new WebAssembly.Module({module}), {{ a: {{ b: new WebAssembly.Memory({{ initial: 1, maximum: 2, shared: {shared} }}) }} }})")), want);
     }
     both(&throws("new WebAssembly.Memory({ initial: 1, shared: true })"), "TypeError");
-    both("let n = 0; for (let i = 0; i < 200; i++) n += new WebAssembly.Memory({ initial: 1, maximum: 65536, shared: true }).buffer.byteLength; n", "13107200");
     both(&format!("WebAssembly.validate({})", wasm("(module (memory 1 1 shared))")), "true");
+}
+
+/// Each may grow to 4 GiB, and the addresses for that are limited for an isolate: others still get theirs when one has taken all it can.
+#[test]
+fn shared_memories_do_not_take_all_addresses() {
+    let make = "const make = () => new WebAssembly.Memory({ initial: 1, maximum: 65536, shared: true })";
+    both(&format!("{make}; let n = 0; for (let i = 0; i < 2000; i++) n += make().buffer.byteLength; n"), "131072000");
+    both(&format!("{make}; const kept = []; try {{ for (;;) kept.push(make()) }} catch (e) {{ [e.name, kept.length > 10, kept.length <= 32].join() }}"), "RangeError,true,true");
+    both("const all = []; try { for (;;) all.push(new SharedArrayBuffer(8, { maxByteLength: 2 ** 31 - 1 })) } catch (e) { [e.name, all.length <= 65].join() }", "RangeError,true");
 }
 
 #[test]

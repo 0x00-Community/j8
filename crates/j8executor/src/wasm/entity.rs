@@ -283,18 +283,20 @@ impl WasmMemory<'_> {
     }
 
     pub fn try_new(ty: WasmMemoryType) -> Option<Self> {
-        Self::made(ty, |_| Some(None))
+        let len = Self::byte_len(&ty, ty.limits.min)?;
+        let bytes = if ty.shared { Bytes::of(SharedMemory::new(len, Some(Self::most_bytes(&ty)?))?) } else { Bytes::zeroed(len, None)? };
+        Some(Self::with_bytes(ty, bytes))
     }
 
     pub fn try_new_within(ty: WasmMemoryType, mc: &Mutation<'_>, limits: &Limits<'_>) -> Option<Self> {
-        Self::made(ty, |len| limits.charge(mc, len).map(Some))
+        let len = Self::byte_len(&ty, ty.limits.min)?;
+        let charge = limits.charge(mc, len);
+        let bytes = if ty.shared { Bytes::of(limits.shared_memory(len, Some(Self::most_bytes(&ty)?), Some(charge?))?) } else { Bytes::zeroed(len, Some(charge?))? };
+        Some(Self::with_bytes(ty, bytes))
     }
 
-    fn made(ty: WasmMemoryType, charge: impl FnOnce(usize) -> Option<Option<Charge>>) -> Option<Self> {
-        let len = Self::byte_len(&ty, ty.limits.min)?;
-        let charge = charge(len)?;
-        let bytes = if ty.shared { Bytes::of(SharedMemory::charged(len, Some(Self::byte_len(&ty, Self::max_pages(&ty))?), charge)?) } else { Bytes::zeroed(len, charge)? };
-        Some(Self::with_bytes(ty, bytes))
+    fn most_bytes(ty: &WasmMemoryType) -> Option<usize> {
+        Self::byte_len(ty, Self::max_pages(ty))
     }
 
     /// A memory of this agent's over bytes that others have too.

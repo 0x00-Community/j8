@@ -9,8 +9,10 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 use core::time::Duration;
 use std::sync::{Mutex, OnceLock};
 
+mod mapping;
 pub(crate) mod wait_async;
 pub(crate) mod waiters;
+use mapping::Mapping;
 pub use waiters::WaitResult;
 
 use crate::{Error, Termination};
@@ -180,8 +182,7 @@ pub struct SharedMemory {
     /// one for each isolate that made or grew it
     charges: Mutex<Vec<crate::Charge>>,
     waiters: OnceLock<Arc<waiters::WaitQueues>>,
-    #[cfg(unix)]
-    mapped: bool,
+    mapping: Option<Mapping>,
     /// the memory whose bytes these are, if they are not its own
     of: Option<Arc<Self>>,
 }
@@ -192,28 +193,19 @@ unsafe impl Sync for SharedMemory {}
 
 impl SharedMemory {
     pub fn new(len: usize, max: Option<usize>) -> Option<Arc<Self>> {
-        Self::charged(len, max, None)
+        Self::made(len, max, None, None)
     }
 
-    /// As [`SharedMemory::new`], counted as `charge` until the last buffer on any thread lets go of it.
-    pub fn charged(len: usize, max: Option<usize>, charge: Option<crate::Charge>) -> Option<Arc<Self>> {
+    /// As [`SharedMemory::new`], made by the isolate of `maker` and counted as `charge`.
+    pub(crate) fn made(len: usize, max: Option<usize>, charge: Option<crate::Charge>, maker: Option<&Arc<crate::ExternalMemory>>) -> Option<Arc<Self>> {
         let cap = max.unwrap_or(len).max(len);
-        let ptr = match cap {
-            0 => NonNull::<u64>::dangling().cast(),
-            _ if Self::maps(len, cap) => Self::map(cap)?,
-            _ => NonNull::new(unsafe { alloc_zeroed(Layout::from_size_align(cap, SHARED_ALIGN).ok()?) })?,
+        let mapping = if Self::maps(len, cap) { Some(Mapping::new(cap, maker.cloned())?) } else { None };
+        let ptr = match (&mapping, cap) {
+            (Some(mapping), _) => mapping.ptr,
+            (None, 0) => NonNull::<u64>::dangling().cast(),
+            (None, _) => NonNull::new(unsafe { alloc_zeroed(Layout::from_size_align(cap, SHARED_ALIGN).ok()?) })?,
         };
-        Some(Arc::new(Self {
-            ptr,
-            len: AtomicUsize::new(len),
-            cap,
-            max,
-            charges: Mutex::new(charge.into_iter().collect()),
-            waiters: OnceLock::new(),
-            #[cfg(unix)]
-            mapped: Self::maps(len, cap),
-            of: None,
-        }))
+        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, charges: Mutex::new(charge.into_iter().collect()), waiters: OnceLock::new(), mapping, of: None }))
     }
 
     /// Whether its bytes are mapped for it alone: when it may grow by much. A program's WebAssembly memory often may by gigabytes it never uses, and Linux
@@ -222,34 +214,17 @@ impl SharedMemory {
         cfg!(unix) && cap - len >= LEAST_MAPPED
     }
 
-    #[cfg(unix)]
-    fn map(cap: usize) -> Option<NonNull<u8>> {
-        let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE);
-        let ptr = unsafe { libc::mmap(core::ptr::null_mut(), cap, access, flags, -1, 0) };
-        if ptr == libc::MAP_FAILED { None } else { NonNull::new(ptr.cast()) }
-    }
-
-    #[cfg(not(unix))]
-    fn map(_: usize) -> Option<NonNull<u8>> {
-        None
-    }
-
     /// The bytes there are now, as a memory that stays as long as it is: what a buffer over it has when the memory itself grows. They are the same bytes,
     /// and who waits at one of them is woken through either.
     pub fn window(self: &Arc<Self>) -> Arc<Self> {
         let len = self.len();
         let waiters = OnceLock::from(Arc::clone(self.waiters.get_or_init(Arc::default)));
-        Arc::new(Self {
-            ptr: self.ptr,
-            len: AtomicUsize::new(len),
-            cap: len,
-            max: None,
-            charges: Mutex::default(),
-            waiters,
-            #[cfg(unix)]
-            mapped: false,
-            of: Some(Arc::clone(self)),
-        })
+        Arc::new(Self { ptr: self.ptr, len: AtomicUsize::new(len), cap: len, max: None, charges: Mutex::default(), waiters, mapping: None, of: Some(Arc::clone(self)) })
+    }
+
+    /// Whether the memories that may grow of this isolate take so many addresses that those nobody has any more should go.
+    pub(crate) fn crowded(maker: &crate::ExternalMemory) -> bool {
+        Mapping::crowded(maker)
     }
 
     /// Where the bytes are: they never move.
@@ -354,12 +329,7 @@ impl SharedMemory {
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        if self.cap == 0 || self.of.is_some() {
-            return;
-        }
-        #[cfg(unix)]
-        if self.mapped {
-            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.cap) };
+        if self.cap == 0 || self.of.is_some() || self.mapping.is_some() {
             return;
         }
         unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, SHARED_ALIGN)) }
