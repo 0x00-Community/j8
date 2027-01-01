@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use j8builtins::Builtins;
-use j8executor::{Compiled, Entry, EventLoopSet, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
+use j8executor::{Compiled, Entry, EventLoopSet, Executor, Tier, Tiered, WasmEntrance, WasmJitFunction, WebAssembly};
 use j8framework::{Error, Scope, ScriptKind, Source, Value};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
@@ -172,10 +172,10 @@ fn a_loop_goes_on_after_what_it_caught() {
     thrown("a loop", body, "-250");
 }
 
-/// Counts the WebAssembly functions it compiles and those it does not.
+/// Counts the WebAssembly functions it compiles for calls, those for a loop, and those it does not.
 struct Counting {
     jit: Jit,
-    made: Arc<[AtomicU32; 2]>,
+    made: Arc<[AtomicU32; 3]>,
 }
 
 impl Tier for Counting {
@@ -191,9 +191,15 @@ impl Tier for Counting {
         self.jit.osr(e, at)
     }
 
-    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+    fn wasm(&self, f: WasmJitFunction) -> Compiled<u64> {
+        let entrance = f.entrance;
         let code = self.jit.wasm(f);
-        self.made[usize::from(!matches!(code, Compiled::Ready(_)))].fetch_add(1, Ordering::Relaxed);
+        let at = match (code, entrance) {
+            (Compiled::Ready(_), WasmEntrance::Call) => 0,
+            (Compiled::Ready(_), WasmEntrance::Loop) => 1,
+            _ => 2,
+        };
+        self.made[at].fetch_add(1, Ordering::Relaxed);
         code
     }
 }
@@ -203,34 +209,54 @@ fn create_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<
     Ok(a.create_realm(&Builtins).global.into())
 }
 
-/// The functions of WebAssembly that are compiled when `script` runs first, and those that are not.
-fn compiled_after(script: &str) -> [u32; 2] {
+/// What is compiled at `threshold` of the module `wat`, whose exports `script` has as `e`, as `Counting` counts it.
+fn compiled(threshold: u32, wat: &str, script: &str) -> [u32; 3] {
     let platform = DefaultPlatform::default();
-    let made = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+    let made = Arc::new([0; 3].map(AtomicU32::new));
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
-        let js = set.spawn(Executor::default().with_tier(Counting { jit: Jit::from(0), made: Arc::clone(&made) }), &WebAssembly::from(Builtins));
+        let js = set.spawn(Executor::default().with_tier(Counting { jit: Jit::from(threshold), made: Arc::clone(&made) }), &WebAssembly::from(Builtins));
         js.enter(|a| {
             let native = a.context.native(a.mc, create_realm);
             a.set_named(a.context.global.into(), "createRealm", native.into())
         })
         .expect("installed");
-        let module = bytes(&chain(0, "(call $f4 (local.get 0))"));
-        let text = format!("{script}; new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module}))).exports.run(3)");
+        let text = format!("const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({}))).exports; {script}", bytes(wat));
         js.eval(&Source { text: &text, file: "both.js" }, ScriptKind::Classic).expect("it runs");
     });
-    [0, 1].map(|i| made[i].load(Ordering::Relaxed))
+    [0, 1, 2].map(|i| made[i].load(Ordering::Relaxed))
+}
+
+/// The functions of WebAssembly that are compiled when `script` runs first.
+fn compiled_after(script: &str) -> [u32; 3] {
+    compiled(0, &chain(0, "(call $f4 (local.get 0))"), &format!("{script}; e.run(3)"))
+}
+
+/// A large function takes long to compile, so each way into it waits for no other.
+#[test]
+fn a_function_is_compiled_for_what_it_is_hot_from() {
+    let wat = r#"(module (func (export "sum") (param $n i32) (result i32) (local $sum i32)
+        (block $done (loop $next
+            (br_if $done (i32.eqz (local.get $n)))
+            (local.set $sum (i32.add (local.get $sum) (local.get $n)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+            (br $next)))
+        (local.get $sum)))"#;
+    let sum = |n: u32, times: u32, of: u32| format!("let s = 0; for (let i = 0; i < {times}; i++) s += e.sum({n}); if (s !== {of}) throw s;");
+    assert_eq!(compiled(50, wat, &sum(0, 200, 0)), [1, 0, 0], "called");
+    assert_eq!(compiled(50, wat, &sum(1000, 1, 500_500)), [0, 1, 0], "looping");
+    assert_eq!(compiled(50, wat, &sum(10, 200, 11_000)), [1, 1, 0], "both");
 }
 
 /// Code of JavaScript is of one realm, and not compiled once there are two.
 #[test]
 fn webassembly_is_compiled_with_several_realms() {
-    assert_eq!(compiled_after("createRealm().eval('0')"), [6, 0]);
+    assert_eq!(compiled_after("createRealm().eval('0')"), [6, 0, 0]);
 }
 
 #[test]
 fn what_is_compiled_of_javascript_does_not_keep_webassembly_from_it() {
     let script = "function sum(o) { let s = 0; for (let i = 0; i < 100; i++) s += o.x; return s } sum({ x: 1 }); sum({ y: 1, x: 1.5 })";
-    assert_eq!(compiled_after(script), [6, 0]);
+    assert_eq!(compiled_after(script), [6, 0, 0]);
 }
 
 /// Programs of `wasm_programs.js` from other seeds: the number of each, its result, and its bytes. In machine code for arm64 they lost the upper half of a

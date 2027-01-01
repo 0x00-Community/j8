@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use j8builtins::Builtins;
-use j8executor::{Compiled, Entry, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
+use j8executor::{Compiled, Entry, Executor, Tier, Tiered, WasmJitFunction, WebAssembly};
 use j8framework::{CreateParams, Isolate, Source};
 use j8jit::{Jit, Machine};
 use j8platform::DefaultPlatform;
@@ -41,7 +41,7 @@ impl Tier for Counting {
         r
     }
 
-    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+    fn wasm(&self, f: WasmJitFunction) -> Compiled<u64> {
         let r = self.jit.wasm(f);
         self.count(matches!(r, Compiled::Ready(_)));
         r

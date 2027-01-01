@@ -248,7 +248,7 @@ fn access(op: Bc) -> Option<(Access, Rep, bool)> {
 /// A function and the registers it has here besides its own.
 #[derive(Clone, Copy)]
 pub struct WasmSource<'e> {
-    f: &'e WasmJitFunction<'e>,
+    f: &'e WasmJitFunction,
     /// The function's own registers.
     n: usize,
     /// The number globals it uses.
@@ -265,23 +265,23 @@ type Cells = Vec<(usize, usize)>;
 
 impl<'e> WasmSource<'e> {
     /// The number globals `f` uses, which `new` takes.
-    pub fn cells(f: &WasmJitFunction<'_>) -> Vec<u32> {
-        let used = f.code.insns.iter().filter(|w| matches!(w.op(), Some(Bc::GlobalGet | Bc::GlobalSet)) && Self::numeric(f, w.imm32()).is_some());
+    pub fn cells(f: &WasmJitFunction) -> Vec<u32> {
+        let used = f.code().insns.iter().filter(|w| matches!(w.op(), Some(Bc::GlobalGet | Bc::GlobalSet)) && Self::numeric(f, w.imm32()).is_some());
         used.map(|w| w.imm32()).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
-    pub fn new(f: &'e WasmJitFunction<'e>, cells: &'e [u32], looped: bool) -> Self {
+    pub fn new(f: &'e WasmJitFunction, cells: &'e [u32], looped: bool) -> Self {
         Self { f, n: f.registers.max(f.params) as usize, cells, looped }
     }
 
     /// The heads of the loops.
     pub fn heads(&self) -> Vec<u32> {
-        let targets = (0..).zip(&self.f.code.insns).flat_map(|(pc, _)| self.targets(pc).into_iter().filter(move |&t| t <= pc));
+        let targets = (0..).zip(&self.f.code().insns).flat_map(|(pc, _)| self.targets(pc).into_iter().filter(move |&t| t <= pc));
         targets.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     fn insn(&self, pc: u32) -> Insn {
-        self.f.code.insns[pc as usize]
+        self.f.code().insns[pc as usize]
     }
 
     fn at(pc: u32, off: i32) -> u32 {
@@ -289,7 +289,7 @@ impl<'e> WasmSource<'e> {
     }
 
     fn cases(&self, w: Insn) -> &'e [u32] {
-        match self.f.code.constants.get(usize::from(w.b())) {
+        match self.f.code().constants.get(usize::from(w.b())) {
             Some(Constant::JumpTable(t)) => t,
             _ => &[],
         }
@@ -315,7 +315,7 @@ impl<'e> WasmSource<'e> {
 
     /// Where what is thrown at `pc` may be caught, in order, and the first register that may get something of it.
     fn landings(&self, pc: u32) -> (Vec<u32>, usize) {
-        let catches = || self.f.handlers.iter().filter(|h| h.start <= pc && pc < h.end).flat_map(|h| h.catches.iter());
+        let catches = || self.f.handlers().iter().filter(|h| h.start <= pc && pc < h.end).flat_map(|h| h.catches.iter());
         let targets: BTreeSet<_> = catches().map(|c| c.target).collect();
         (targets.into_iter().collect(), catches().map(|c| c.land as usize).min().unwrap_or(self.n).min(self.n))
     }
@@ -347,8 +347,8 @@ impl<'e> WasmSource<'e> {
     }
 
     /// The type of global `g` when it is a number, whose word machine code reaches in place.
-    fn numeric(f: &WasmJitFunction<'_>, g: u32) -> Option<Rep> {
-        match f.globals.get(g as usize)? {
+    fn numeric(f: &WasmJitFunction, g: u32) -> Option<Rep> {
+        match f.globals().get(g as usize)? {
             WasmValType::I32 => Some(Rep::I32),
             WasmValType::I64 => Some(Rep::I64),
             WasmValType::F32 => Some(Rep::F32),
@@ -359,7 +359,7 @@ impl<'e> WasmSource<'e> {
 
     /// The registers global `g` takes from `d` on: a `v128` has two.
     fn span(&self, g: u32, d: usize) -> core::ops::Range<usize> {
-        let wide = matches!(self.f.globals.get(g as usize), Some(WasmValType::V128));
+        let wide = matches!(self.f.globals().get(g as usize), Some(WasmValType::V128));
         d..(d + 1 + usize::from(wide)).min(self.n)
     }
 
@@ -381,7 +381,7 @@ impl<'e> WasmSource<'e> {
 
     /// The registers an atomic operator takes its operands from, and whether the first of them gets a result.
     fn atomic(&self, op: Bc, w: Insn) -> Option<(core::ops::Range<usize>, bool)> {
-        let Some(Constant::Atomic(does)) = (op == Bc::MemoryAtomic).then(|| self.f.code.constants.get(usize::from(w.d())))? else { return None };
+        let Some(Constant::Atomic(does)) = (op == Bc::MemoryAtomic).then(|| self.f.code().constants.get(usize::from(w.d())))? else { return None };
         let n = match does.op {
             WasmAtomicOp::Fence => 0,
             WasmAtomicOp::Load => 1,
@@ -395,7 +395,7 @@ impl<'e> WasmSource<'e> {
     /// The access of a load or a store machine code does itself (memory 0, a known index width), and its offset.
     fn access(&self, op: Bc, w: Insn) -> Option<(Access, Rep, bool, u64)> {
         self.f.memory64?;
-        let (op, offset) = match (op, self.f.code.constants.get(usize::from(w.b()))) {
+        let (op, offset) = match (op, self.f.code().constants.get(usize::from(w.b()))) {
             (Bc::MemLoad | Bc::MemStore, Some(Constant::MemArg(m))) if m.memory == 0 => (m.op, m.offset),
             _ => (op, w.b().into()),
         };
@@ -633,7 +633,7 @@ impl<'e> WasmSource<'e> {
     }
 
     fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<Flow<Self>> {
-        let held: Vec<usize> = self.f.references.during(h.pc()).collect();
+        let held: Vec<usize> = self.f.references().during(h.pc()).collect();
         if !held.is_empty() {
             self.hold(h, &held)?;
         }
@@ -642,7 +642,7 @@ impl<'e> WasmSource<'e> {
         let s = if op == Bc::CallFunction {
             self.call_function(h, w.d().into(), window)?
         } else {
-            let (address, what) = match self.f.code.constants.get(usize::from(w.d())) {
+            let (address, what) = match self.f.code().constants.get(usize::from(w.d())) {
                 Some(&Constant::Indirect { table, ty }) if op == Bc::CallIndirect => (self.f.indirect, (u64::from(table) << 32) | u64::from(ty)),
                 _ if op == Bc::CallRef => (self.f.call_ref, 0),
                 _ => return Err("a call of nothing".into()),
@@ -992,7 +992,7 @@ impl<'e> Source for WasmSource<'e> {
     fn func(&self) {}
 
     fn instructions(&self) -> usize {
-        self.f.code.insns.len()
+        self.f.code().insns.len()
     }
 
     fn registers(&self) -> usize {
@@ -1025,7 +1025,7 @@ impl<'e> Source for WasmSource<'e> {
                 let window = Self::window(op, w).unwrap_or_default();
                 // What a handler gets below the window is there as it was when nothing is thrown.
                 let kept = self.landings(pc).1.min(window.start)..window.start;
-                let held: Vec<usize> = self.f.references.during(pc).filter(|&r| r < kept.start).collect();
+                let held: Vec<usize> = self.f.references().during(pc).filter(|&r| r < kept.start).collect();
                 s.writes.extend(held.iter().copied().chain(kept.start..self.registers()));
                 s.reads.extend(held.into_iter().chain(kept).chain(window));
             }
@@ -1132,7 +1132,7 @@ impl<'e> Source for WasmSource<'e> {
                 h.set(d, v);
             }
             Bc::LoadBits => {
-                let Some(&Constant::Bits(bits)) = self.f.code.constants.get(w.imm32() as usize) else { return Err("no constant".into()) };
+                let Some(&Constant::Bits(bits)) = self.f.code().constants.get(w.imm32() as usize) else { return Err("no constant".into()) };
                 let v = Self::bits(h, Rep::Word, bits);
                 h.set(d, v);
             }

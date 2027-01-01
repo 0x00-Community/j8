@@ -14,7 +14,7 @@ use j8framework::{Callback, Closure, ContextKind, Error, FuncId, JsEnv, JsObject
 
 use crate::ic::Ic;
 pub use crate::ic::{CallSeen, Elements, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
-use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Machine, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction, WasmMachine};
+use crate::{Args, Budget, Executor, Frame, Loaded, LoadedRef, Machine, Mutability, NO_IC, NO_RESULT, Opening, Outcome, State, Waiting, WasmJitFunction};
 
 /// An optimizing tier, for JavaScript and WebAssembly.
 ///
@@ -58,7 +58,7 @@ pub trait Tier {
 
     /// The machine code of WebAssembly function `f`, which is hot. It is asked for again until it is there or never will
     /// be.
-    fn wasm(&self, _f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+    fn wasm(&self, _f: WasmJitFunction) -> Compiled<u64> {
         Compiled::Never
     }
 }

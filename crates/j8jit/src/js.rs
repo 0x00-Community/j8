@@ -7,11 +7,11 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell, RefMut};
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
-use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WaitsAt, WasmJitFunction, WasmMachine};
+use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WaitsAt, WasmJitFunction};
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
 
@@ -203,7 +203,7 @@ struct State {
     /// The code that is being compiled in the background.
     pending: BTreeMap<(u32, Kind), Pending>,
     /// The WebAssembly functions that are, by address.
-    pending_wasm: BTreeMap<u64, wasm::Pending>,
+    pending_wasm: BTreeMap<wasm::Asked, wasm::Pending>,
     installed: Installed,
     hints: Hints,
     /// What `State::bytes` said last, in the heap's use.
@@ -603,12 +603,9 @@ impl Jit {
         self.st.borrow_mut().installed.place(code)
     }
 
-    pub(crate) fn take_wasm(&self, function: u64) -> Option<wasm::Pending> {
-        self.st.borrow_mut().pending_wasm.remove(&function)
-    }
-
-    pub(crate) fn keep_wasm(&self, function: u64, pending: wasm::Pending) {
-        self.st.borrow_mut().pending_wasm.insert(function, pending);
+    /// The WebAssembly functions that are being compiled.
+    pub(crate) fn pending_wasm(&self) -> RefMut<'_, BTreeMap<wasm::Asked, wasm::Pending>> {
+        RefMut::map(self.st.borrow_mut(), |st| &mut st.pending_wasm)
     }
 
     /// Builds the graph of `f`, with all that compiling and installing it needs of the realm.
@@ -801,7 +798,7 @@ impl Tier for Jit {
         NativeCallback::prepare(self, exe, a, callee, this)
     }
 
-    fn wasm(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
+    fn wasm(&self, f: WasmJitFunction) -> Compiled<u64> {
         self.wasm_code(f)
     }
 

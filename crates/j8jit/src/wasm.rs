@@ -1,94 +1,76 @@
 //! WebAssembly functions: a hot one is compiled by jellygas (`wasm_source`) and placed, and the executor calls the code.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use alloc::{format, vec};
-use core::any::Any;
 
-use j8executor::{Compiled, WasmCtx, WasmJitFunction, WasmMachine};
+use j8executor::{Compiled, WasmCtx, WasmEntrance, WasmJitFunction};
 use jellygas::{Backend, Graph, Host};
 
-use crate::background::{Answer, HOST, guarded};
+use crate::background::{Answer, HOST};
 use crate::js::{Jit, Work};
-use crate::wasm_source::{Wasm, WasmSource};
+use crate::wasm_source::WasmSource;
 
 /// A function that is being compiled in the background.
 pub struct Pending {
-    /// Keeps the address that names it its own (`WasmJitFunction::owner`).
+    /// Keeps the address that names it its own.
     #[expect(dead_code, reason = "held, not read")]
-    owner: Arc<dyn Any + Send + Sync>,
+    function: Arc<WasmJitFunction>,
     answer: Answer<Machine>,
 }
 
-/// The machine code of a function's graphs.
-type Machine = Result<Vec<jellygas::Compiled>, String>;
+/// Which function is compiled, and for what.
+pub type Asked = (u64, WasmEntrance);
 
-/// The graphs of a function: entered by a call and, when it has loops, at the head of the loop `WasmCtx::osr` names.
-fn graphs(f: &WasmJitFunction<'_>) -> Result<Vec<Graph<Wasm>>, String> {
-    if !HOST {
-        return Err(format!("no code is generated for {}", std::env::consts::ARCH));
-    }
-    let cells = WasmSource::cells(f);
-    let heads = WasmSource::new(f, &cells, true).heads();
-    let mut graphs = vec![Graph::build(&WasmSource::new(f, &cells, false), 0)?];
-    if !heads.is_empty() {
-        graphs.push(Graph::build_from(&WasmSource::new(f, &cells, true), &heads)?);
-    }
-    graphs.iter_mut().for_each(Graph::optimize);
-    Ok(graphs)
-}
+type Machine = Result<jellygas::Compiled, String>;
 
 /// No code of JavaScript has this number, so none has this one for an exit, of which there are none here.
 const FIRST: u64 = (u32::MAX as u64) << u32::BITS;
 
-/// They never go back to the interpreter and ask it themselves whether to go on, so the host is asked for nothing.
-fn compile(backend: &Backend, graphs: &[Graph<Wasm>], function: u64) -> Machine {
+/// The code never goes back to the interpreter and asks it itself whether to go on, so the host is asked for nothing.
+fn compile(backend: &Backend, f: &WasmJitFunction) -> Machine {
+    if !HOST {
+        return Err(format!("no code is generated for {}", std::env::consts::ARCH));
+    }
+    let (looped, cells) = (f.entrance == WasmEntrance::Loop, WasmSource::cells(f));
+    let source = WasmSource::new(f, &cells, looped);
+    let mut graph = if looped { Graph::build_from(&source, &source.heads())? } else { Graph::build(&source, 0)? };
+    graph.optimize();
     let host = Host { resume: 0, poll: 0, first: FIRST, values: <jellygas::Context>::AT };
-    (0..).zip(graphs).map(|(i, g): (u32, _)| backend.compile(g, &format!("wasm {function:x} {i}"), 2 + WasmCtx::PARAMS, &host)).collect()
+    backend.compile(&graph, &format!("wasm {:x} {:?}", f.this, f.entrance), 2 + WasmCtx::PARAMS, &host)
 }
 
 impl Jit {
-    pub(crate) fn wasm_code(&self, f: &WasmJitFunction<'_>) -> Compiled<WasmMachine> {
-        let made = match self.take_wasm(f.this) {
-            Some(mut p) => match p.answer.try_take() {
-                Some(made) => made,
-                None => {
-                    self.keep_wasm(f.this, p);
-                    return Compiled::Later;
-                }
-            },
+    pub(crate) fn wasm_code(&self, f: WasmJitFunction) -> Compiled<u64> {
+        let asked = (f.this, f.entrance);
+        let pending = self.pending_wasm().get_mut(&asked).map(|p| p.answer.try_take());
+        let made = match pending {
+            Some(None) => return Compiled::Later,
+            Some(Some(made)) => {
+                self.pending_wasm().remove(&asked);
+                made
+            }
             None => {
-                let graphs = match guarded(|| graphs(f)) {
-                    Some(Ok(graphs)) => graphs,
-                    Some(Err(e)) => return self.interpreted(&e),
-                    None => return Compiled::Never,
-                };
-                let this = f.this;
-                match self.work(move |c| compile(c.backend(), &graphs, this)) {
+                let function = Arc::new(f);
+                let f = Arc::clone(&function);
+                match self.work(move |c| compile(c.backend(), &f)) {
                     Work::Done(made) => made,
                     Work::Later(answer) => {
-                        self.keep_wasm(f.this, Pending { owner: Arc::clone(&f.owner), answer });
+                        self.pending_wasm().insert(asked, Pending { function, answer });
                         return Compiled::Later;
                     }
                 }
             }
         };
-        let placed = made.map(|codes| codes?.into_iter().map(|code| self.place(code)).collect::<Result<Vec<_>, _>>());
-        match placed {
-            Some(Ok(entries)) => {
-                let call = entries[0];
-                Compiled::Ready(WasmMachine { call, osr: entries.get(1).copied().unwrap_or(call) })
+        match made.map(|code| self.place(code?)) {
+            Some(Ok(entry)) => Compiled::Ready(entry),
+            Some(Err(why)) => {
+                if self.logs() {
+                    std::eprintln!("j8jit: a wasm function stays interpreted: {why}");
+                }
+                Compiled::Never
             }
-            Some(Err(e)) => self.interpreted(&e),
             None => Compiled::Never,
         }
-    }
-
-    fn interpreted(&self, why: &str) -> Compiled<WasmMachine> {
-        if self.logs() {
-            std::eprintln!("j8jit: a wasm function stays interpreted: {why}");
-        }
-        Compiled::Never
     }
 }
