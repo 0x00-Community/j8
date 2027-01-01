@@ -12,6 +12,7 @@ use j8framework::GcSlot;
 
 use super::entity::{Code, WasmInstance};
 use super::{Activation, MAX_DEPTH, WasmScalar, WasmStore};
+use crate::Compiled;
 
 /// Calls the macro `$then` with every instruction that only computes, every load (the number it reads, its type with the sign it is given, and the bits of
 /// that), and every store with the number it writes.
@@ -115,19 +116,20 @@ impl<'scope> WasmStore<'_, 'scope> {
         /// While it is being compiled.
         const LATER: u32 = 64;
         let Some(tier) = self.tier.filter(|_| !self.ctx.deep()) else { return u32::MAX };
-        match code.machine.get() {
-            Some(m) if m.osr == 0 => u32::MAX,
-            Some(_) => 0,
-            None => tier.threshold().checked_sub(code.loops.load(Ordering::Relaxed)).unwrap_or(LATER),
+        match code.looped.get() {
+            Compiled::Never => u32::MAX,
+            Compiled::Ready(_) => 0,
+            Compiled::Later => tier.threshold().checked_sub(code.loops.load(Ordering::Relaxed)).unwrap_or(LATER),
         }
     }
 
     /// Whether a call of `code` is for the interpreter; counts it when the tier may be asked for its machine code once there were more.
     fn stays(&self, code: &Code) -> bool {
         let Some(tier) = self.tier.filter(|_| !self.ctx.deep()) else { return true };
-        match code.machine.get() {
-            Some(m) => m.call == 0,
-            None => code.calls.load(Ordering::Relaxed) < tier.threshold() && code.calls.fetch_add(1, Ordering::Relaxed) < tier.threshold(),
+        match code.called.get() {
+            Compiled::Never => true,
+            Compiled::Ready(_) => false,
+            Compiled::Later => code.calls.load(Ordering::Relaxed) < tier.threshold() && code.calls.fetch_add(1, Ordering::Relaxed) < tier.threshold(),
         }
     }
 

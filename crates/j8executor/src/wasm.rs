@@ -25,7 +25,7 @@ use j8bytecode::{
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, SharedMemory, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
-pub use jit::{WasmCtx, WasmJitFunction, WasmMachine};
+pub use jit::{WasmCtx, WasmEntrance, WasmJitFunction};
 pub use js::{WasmMemoryHandle, WasmModuleHandle, WebAssembly};
 use types::{Hierarchy, Layout, Types};
 
@@ -748,7 +748,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 let instance = inst.get();
                 let code = instance.module.code(func.index);
                 if let Some(m) = WasmJit::jitted(self, &code) {
-                    return WasmJit::machine(self, m.call, instance, &code, fp);
+                    return WasmJit::machine(self, m, instance, &code, fp);
                 }
                 let frame = self.frame(instance, code, fp);
                 self.call(frame)
@@ -1284,7 +1284,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                             let i = i.get();
                             let code = i.module.code(callee.index);
                             if let Some(m) = WasmJit::jitted(self, &code) {
-                                self.leaving(frames, |s| WasmJit::machine(s, m.call, i, &code, fp))?;
+                                self.leaving(frames, |s| WasmJit::machine(s, m, i, &code, fp))?;
                             } else {
                                 let next = self.frame(i, code, fp);
                                 frames.push(next);

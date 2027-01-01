@@ -122,7 +122,7 @@ pub(super) struct Touched {
 impl<'e> WasmSource<'e> {
     /// The vector instruction at `w`, and its offset when it goes to memory 0.
     fn wide(&self, op: Bc, w: Insn) -> Option<(Bc, Option<u64>)> {
-        let (op, offset) = match (op, self.f.code.constants.get(usize::from(w.b()))) {
+        let (op, offset) = match (op, self.f.code().constants.get(usize::from(w.b()))) {
             (Bc::MemLoad | Bc::MemStore, Some(Constant::MemArg(m))) => (m.op, (m.memory == 0).then_some(m.offset)),
             _ => (op, Some(w.b().into())),
         };
@@ -350,7 +350,7 @@ impl<'e> WasmSource<'e> {
         }
         let v = match op {
             O::S128Const => {
-                let Some(&Constant::V128(k)) = self.f.code.constants.get(w.imm32() as usize) else { return Err("no constant".into()) };
+                let Some(&Constant::V128(k)) = self.f.code().constants.get(w.imm32() as usize) else { return Err("no constant".into()) };
                 [k, k >> 64].map(|half| Self::bits(h, Rep::I64, u64::try_from(half & u128::from(u64::MAX)).unwrap_or(0)))
             }
             O::S128Not => {
@@ -431,7 +431,7 @@ impl<'e> WasmSource<'e> {
                 v
             }
             O::I8x16Shuffle => {
-                let Some(&Constant::V128(k)) = self.f.code.constants.get(b) else { return Err("no constant".into()) };
+                let Some(&Constant::V128(k)) = self.f.code().constants.get(b) else { return Err("no constant".into()) };
                 let k = k.to_le_bytes();
                 // Of whole 32-bit lanes only
                 let whole = k.chunks(4).map(|c| (c[0] % 4 == 0 && c.iter().zip(0..).all(|(&x, i)| x == c[0] + i)).then_some(usize::from(c[0] / 4)));

@@ -9,7 +9,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::{Compiled, Tier};
 
@@ -301,11 +301,11 @@ unsafe fn enter(entry: u64, ctx: *mut WasmCtx<'_, '_>, io: *mut u64, inputs: usi
 }
 
 /// A function as a JIT sees it, with the addresses of the callbacks its machine code may call.
-pub struct WasmJitFunction<'a> {
-    pub code: &'a j8bytecode::Code,
-    /// Keeps the function, whose address is `this`, and all this refers to: held while it is compiled elsewhere, so that no other
-    /// function takes the address.
-    pub owner: Arc<dyn core::any::Any + Send + Sync>,
+/// It is all a compiler needs of the function, on whatever thread.
+pub struct WasmJitFunction {
+    /// Its address is `this`: as long as this is there no other function takes the address.
+    function: Arc<Code>,
+    pub entrance: WasmEntrance,
     /// Parameter words.
     pub params: u32,
     /// Result words.
@@ -318,11 +318,7 @@ pub struct WasmJitFunction<'a> {
     /// `entries[i]`, a word holding its machine entry once it has one.
     pub imports: u32,
     pub entries: u64,
-    /// The type of each global of the module.
-    pub globals: &'a [j8bytecode::WasmValType],
-    pub handlers: &'a [j8bytecode::WasmHandler],
-    /// The registers it has in its frame during a call, `filed` words before a `Held` that it has `WasmCtx::HELD` name meanwhile.
-    pub references: &'a j8bytecode::WasmReferences,
+    /// How many words its frame has for `references` before a `Held`, which it has `WasmCtx::HELD` name during a call.
     pub filed: usize,
     /// The function's `Code`, which `step` takes.
     pub this: u64,
@@ -336,12 +332,33 @@ pub struct WasmJitFunction<'a> {
     pub caught: u64,
 }
 
-/// The entries of a compiled function: `call` with the parameter words in `io` (and the first `WasmCtx::PARAMS` of
-/// them in registers), `osr` with every register in `io` and the instruction to resume at in `WasmCtx::osr`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WasmMachine {
-    pub call: u64,
-    pub osr: u64,
+impl WasmJitFunction {
+    pub fn code(&self) -> &j8bytecode::Code {
+        &self.function.code
+    }
+
+    /// The type of each global of the module.
+    pub fn globals(&self) -> &[j8bytecode::WasmValType] {
+        &self.function.globals
+    }
+
+    pub fn handlers(&self) -> &[j8bytecode::WasmHandler] {
+        &self.function.handlers
+    }
+
+    /// The registers it has in its frame during a call.
+    pub fn references(&self) -> &j8bytecode::WasmReferences {
+        &self.function.references
+    }
+}
+
+/// What machine code of a function is entered for. Each has code of its own, compiled once the function is hot from it: a large function takes long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WasmEntrance {
+    /// A call: its parameter words are in `io`, the first `WasmCtx::PARAMS` of them in registers too.
+    Call,
+    /// One of its loops: every register is in `io`, and `WasmCtx::osr` is the instruction to go on at.
+    Loop,
 }
 
 const TRAPS: [WasmTrap; 23] = [
@@ -506,8 +523,9 @@ impl WasmJit {
         let store = unsafe { ctx.store() };
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
-            let ready = instance.module.defined(callee.index).filter(|_| !ctx.deep()).and_then(|code| Some((code, *code.machine.get()?)));
-            if let Some((code, m)) = ready.filter(|(_, m)| m.call != 0) {
+            if let Some(code) = instance.module.defined(callee.index).filter(|_| !ctx.deep())
+                && let Compiled::Ready(m) = code.called.get()
+            {
                 return unsafe { Self::pass(ctx, instance, m, usize::from(code.code.params), args) };
             }
             let code = instance.module.code(callee.index);
@@ -533,41 +551,42 @@ impl WasmJit {
     ///
     /// # Safety
     /// As `invoke`.
-    unsafe fn pass<'scope>(ctx: &mut WasmCtx<'_, 'scope>, instance: &'scope WasmInstance<'scope>, m: WasmMachine, params: usize, args: *mut u64) -> u64 {
+    unsafe fn pass<'scope>(ctx: &mut WasmCtx<'_, 'scope>, instance: &'scope WasmInstance<'scope>, m: u64, params: usize, args: *mut u64) -> u64 {
         // What the context says of an instance stays right while only it runs.
         if core::ptr::eq(ctx.instance, instance) {
-            return unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+            return unsafe { enter(m, core::ptr::from_mut(ctx), args, params) };
         }
         ctx.enter(instance);
-        let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, params) };
+        let status = unsafe { enter(m, core::ptr::from_mut(ctx), args, params) };
         ctx.leave();
         status
     }
 
-    /// `code`'s machine code, compiling it once it is hot from calls.
-    pub fn jitted(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
-        Self::hot(store, code, &code.calls)
+    /// `code`'s machine code for a call, compiling it once it is hot from calls.
+    pub fn jitted(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<u64> {
+        Self::hot(store, code, WasmEntrance::Call)
     }
 
-    /// `code`'s machine code, compiling it once it is hot from loops.
-    fn looped(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
-        Self::hot(store, code, &code.loops)
-    }
-
-    fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
+    fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, entrance: WasmEntrance) -> Option<u64> {
         let tier = store.tier?;
         if store.ctx.deep() {
             return None;
         }
-        if let Some(&m) = code.machine.get() {
-            return (m.call != 0).then_some(m);
+        let (known, counter) = match entrance {
+            WasmEntrance::Call => (&code.called, &code.calls),
+            WasmEntrance::Loop => (&code.looped, &code.loops),
+        };
+        match known.get() {
+            Compiled::Ready(m) => return Some(m),
+            Compiled::Never => return None,
+            Compiled::Later => {}
         }
         if counter.fetch_add(1, Ordering::Relaxed) < tier.threshold() {
             return None;
         }
         let f = WasmJitFunction {
-            code: &code.code,
-            owner: Arc::clone(code) as Arc<dyn core::any::Any + Send + Sync>,
+            function: Arc::clone(code),
+            entrance,
             params: u32::from(code.code.params),
             results: code.outputs,
             registers: code.registers,
@@ -575,9 +594,6 @@ impl WasmJit {
             shared: code.shared,
             imports: code.imports,
             entries: code.entries,
-            globals: &code.globals,
-            handlers: &code.handlers,
-            references: &code.references,
             filed: code.filed(),
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
@@ -589,17 +605,11 @@ impl WasmJit {
             length: Self::length as *const () as usize as u64,
             caught: Self::caught as *const () as usize as u64,
         };
-        let m = match tier.wasm(&f) {
-            Compiled::Ready(m) => m,
-            Compiled::Later => return None,
-            Compiled::Never => WasmMachine::default(),
-        };
-        // Another isolate may have been first: the module is shared.
-        let m = *code.machine.get_or_init(|| m);
-        if let Some(cell) = code.entry() {
-            cell.store(m.call, Ordering::Release);
+        let Compiled::Ready(m) = known.settle(&tier.wasm(f)) else { return None };
+        if let Some(cell) = code.entry().filter(|_| entrance == WasmEntrance::Call) {
+            cell.store(m, Ordering::Release);
         }
-        (m.call != 0).then_some(m)
+        Some(m)
     }
 
     /// Runs `code`'s machine code `entry` as a call: the parameters are at `fp`, the results go there.
@@ -612,13 +622,13 @@ impl WasmJit {
     /// At a loop's back edge in the frame on top: continues it in machine code when the function is hot.
     pub fn osr<'scope>(store: &mut WasmStore<'_, 'scope>, frames: &mut Vec<Activation<'scope>>) -> Result<(), WasmTrap> {
         let Some(f) = frames.last() else { return Ok(()) };
-        let Some(m) = Self::looped(store, &f.code) else { return Ok(()) };
+        let Some(m) = Self::hot(store, &f.code, WasmEntrance::Loop) else { return Ok(()) };
         let (instance, fp, n, results) = (f.instance, f.fp, f.code.registers as usize, f.code.outputs as usize);
         store.ctx.osr = u64::try_from(f.pc).unwrap_or(u64::MAX);
         store.reserve(fp + results);
         // Its registers go there, and its handlers are asked there
         frames.pop();
-        store.leaving(frames, |s| Self::run(s, m.osr, instance, fp, [n, results]))
+        store.leaving(frames, |s| Self::run(s, m, instance, fp, [n, results]))
     }
 
     fn run<'scope>(store: &mut WasmStore<'_, 'scope>, entry: u64, instance: &'scope WasmInstance<'scope>, fp: usize, [inputs, outputs]: [usize; 2]) -> Result<(), WasmTrap> {

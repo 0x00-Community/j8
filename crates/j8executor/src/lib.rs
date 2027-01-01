@@ -42,8 +42,8 @@ pub use interrupt::Interrupter;
 pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, StringFeedback, Tier, Tiered, TypeHistory, WaitsAt};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
-    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmStore, WasmTable, WasmTag, WasmThrow,
+    CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmEntrance, WasmExtern, WasmFunc, WasmGlobal, WasmHost,
+    WasmInstance, WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmStore, WasmTable, WasmTag, WasmThrow,
     WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 

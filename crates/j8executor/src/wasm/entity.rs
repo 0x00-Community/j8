@@ -10,7 +10,8 @@ use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::types::Types;
-use super::{WasmMachine, WasmTrap, quick};
+use super::{WasmTrap, quick};
+use crate::jit::Compiled;
 
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
 const TAG_MASK: u64 = 0xFFFF << 48;
@@ -39,10 +40,42 @@ pub struct Code {
     pub globals: Arc<[j8bytecode::WasmValType]>,
     /// This function's machine entry in `entries`, if it is a defined function.
     entry: Option<usize>,
-    /// The machine code, once compiled (zero entries if it could not be).
-    pub machine: OnceBox<WasmMachine>,
+    /// Its machine code for calls, and how many there were.
+    pub called: Entrance,
     pub calls: AtomicU32,
+    /// Its machine code for going on in one of its loops, and how many rounds these made.
+    pub looped: Entrance,
     pub loops: AtomicU32,
+}
+
+/// Where machine code begins, once it is known whether there is any.
+#[derive(Default)]
+pub struct Entrance(AtomicU64);
+
+impl Entrance {
+    /// No code begins at an odd address.
+    const NEVER: u64 = 1;
+
+    #[inline]
+    pub fn get(&self) -> Compiled<u64> {
+        match self.0.load(Ordering::Acquire) {
+            0 => Compiled::Later,
+            Self::NEVER => Compiled::Never,
+            at => Compiled::Ready(at),
+        }
+    }
+
+    /// What is known from now on: `made`, unless another isolate was first, as modules are shared.
+    pub fn settle(&self, made: &Compiled<u64>) -> Compiled<u64> {
+        let to = match *made {
+            Compiled::Later => return self.get(),
+            Compiled::Never => Self::NEVER,
+            Compiled::Ready(at) => at,
+        };
+        // Either it is there now, or it was
+        let _ = self.0.compare_exchange(0, to, Ordering::AcqRel, Ordering::Acquire);
+        self.get()
+    }
 }
 
 impl Code {
@@ -63,8 +96,9 @@ impl Code {
             entries: entries.as_ptr() as usize as u64,
             globals: Arc::clone(globals),
             entry: index.filter(|&i| i < entries.len()).map(|i| core::ptr::from_ref(&entries[i]) as usize),
-            machine: OnceBox::default(),
+            called: Entrance::default(),
             calls: AtomicU32::new(0),
+            looped: Entrance::default(),
             loops: AtomicU32::new(0),
         }
     }
