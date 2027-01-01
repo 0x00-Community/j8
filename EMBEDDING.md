@@ -538,7 +538,15 @@ gone past the limit, not before:
 - The block or large object taken past the limit interrupts the running JS (5.7). On the JS thread the callback returns
   the new limit: JS goes on under it, and is terminated with `Error::Terminated` over it (also without a callback). V8
   instead crashes with out of memory when the callback does not raise the limit; j8 stops the JS and keeps the process.
-  This reaches an allocating loop in a module body or a promise callback, which never reach a safe point.
+  This reaches an allocating loop in a module body or a promise callback, which never reach a safe point. The limit's
+  interrupt does not wait for the next check: JS that comes back from a native call takes it at once, so a function the
+  host calls, which runs without a slice, stops near the limit too when it grows through natives (`new Array(n)`,
+  `fill`, `push`) in a few steps at a time.
+- A function the host calls from Rust (a timer or a listener a native invokes, `Scope::call` in `enter`) has a native
+  frame under it, and nothing is collected until it returns. So within one such call the heap may hold the limit and as
+  much again, garbage included: past that the isolate is terminated, even when little of it is live. V8 collects in
+  such a call; j8 does not yet, and a host whose callbacks make that much short-lived garbage in one call needs a
+  larger limit.
 - An interrupt that arrives while no JS runs (the host allocated outside JS) does nothing; the next safe point takes over.
 - At each safe point (after a turn or a slice) the isolate runs a full collection once the heap has grown by half the
   limit since the last one, then arms the limit again, so garbage left by earlier tasks does not count and a page whose

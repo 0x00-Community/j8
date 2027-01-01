@@ -165,6 +165,11 @@ impl Bell {
         self.ring();
     }
 
+    pub(crate) fn interrupt_pressing(self: &Arc<Self>) {
+        self.handle.0.interrupt_pressing();
+        self.ring();
+    }
+
     fn begin(&self) {
         self.outstanding.fetch_add(1, Ordering::AcqRel);
     }
@@ -1181,7 +1186,7 @@ impl<'p> EventLoop<'p> {
         let interrupter = self.interrupter();
         self.set.call(&self.bell, move |l| {
             let interrupt = move || {
-                interrupter.interrupt(|exe, a| {
+                interrupter.interrupt_pressing(|exe, a| {
                     if exe.is_running() {
                         a.check_heap_limit();
                     }
