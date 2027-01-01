@@ -455,6 +455,8 @@ pub struct GlobalIc {
     writable: Cell<bool>,
     /// For a script's binding, whose environment is in the property: its slot there. It stays there, and initialized.
     binding: Cell<Option<u32>>,
+    /// For an accessor, its getter.
+    getter: Cell<CallSeen>,
     keep: RefCell<Vec<Kept>>,
 }
 
@@ -485,6 +487,16 @@ impl GlobalIc {
         }
     }
 
+    /// The getter that gives it, which the global object has.
+    #[inline]
+    pub fn getter<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<JsObject<'scope>> {
+        if self.getter.get() == CallSeen::None {
+            return None;
+        }
+        let (o, at) = self.locate(scope, global)?;
+        o.get().props().read_accessor(at)?.get
+    }
+
     /// Stores `v`, if it is known where to.
     #[inline]
     pub fn set<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>, v: Value<'scope>) -> bool {
@@ -502,6 +514,7 @@ impl GlobalIc {
     pub fn fill<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>, name: &str, binding: Option<(usize, bool)>) {
         self.scope.set(0);
         self.binding.set(None);
+        self.getter.set(CallSeen::None);
         let mut keep = self.keep.borrow_mut();
         keep.clear();
         let (sd, gd) = (scope.get(), global.get());
@@ -514,10 +527,15 @@ impl GlobalIc {
                 self.binding.set(Some(i));
                 (None, at)
             }
-            (None, None) if !gd.props().is_dict() => match gd.position(name).filter(|&i| matches!(gd.props().slot(i), Slot::Data(_))) {
-                Some(at) => (Some(gd), at),
-                None => return,
-            },
+            (None, None) if !gd.props().is_dict() => {
+                let Some(at) = gd.position(name) else { return };
+                match gd.props().slot(at) {
+                    Slot::Data(_) => {}
+                    Slot::Accessor { get: Some(get), .. } => self.getter.set(get.into()),
+                    Slot::Accessor { get: None, .. } => return,
+                }
+                (Some(gd), at)
+            }
             _ => return,
         };
         let Ok(slot) = u32::try_from(at) else { return };
@@ -559,6 +577,8 @@ pub struct GlobalFeedback {
     pub writable: bool,
     /// For a script's binding, whose environment is in the property: its slot there.
     pub binding: Option<u32>,
+    /// For an accessor, the getter that was seen.
+    pub getter: Option<CallSeen>,
 }
 
 impl GlobalIc {
@@ -577,7 +597,14 @@ impl GlobalIc {
             EMPTY | DICT => return None,
             g => Some(self.kept(g)?),
         };
-        Some(GlobalFeedback { scope, global, slot: self.slot.get() as usize, writable: self.writable.get(), binding: self.binding.get() })
+        Some(GlobalFeedback {
+            scope,
+            global,
+            slot: self.slot.get() as usize,
+            writable: self.writable.get(),
+            binding: self.binding.get(),
+            getter: Some(self.getter.get()).filter(|&seen| seen != CallSeen::None),
+        })
     }
 }
 

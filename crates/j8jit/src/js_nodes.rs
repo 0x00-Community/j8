@@ -86,6 +86,8 @@ pub enum Helper {
     Construct,
     /// The name constant and the instruction, whose cache serves the load.
     GetNamed(FuncId, u32, u32),
+    /// The same when it runs no code of the script, else a miss.
+    PeekNamed(FuncId, u32, u32),
     SetNamed(FuncId, u32, u32, Store),
     CreateClosure(FuncId, u32),
     CreateContext(ShapeId, u32),
@@ -1012,9 +1014,7 @@ impl Expansion {
                     |c| Some(c.push(Op::Load(Access::WORD, cache, 8), Rep::Word)),
                     |c| {
                         let w = self.call(c, Helper::GlobalProbe(k), vec![cache]);
-                        let miss = Ops::shared(c, Shared::MISS);
-                        let right = Ops::is(c, Compare::Eq, miss, 0);
-                        Ops::check(c, right, true, fs, Reason::Func);
+                        Self::right(c, fs, Reason::Func);
                         Self::pending(c, fs);
                         Some(w)
                     },
@@ -1028,6 +1028,13 @@ impl Expansion {
                 None
             }
         }
+    }
+
+    /// Goes back when the runtime has missed.
+    fn right(c: Cursor, fs: Fs, reason: Reason) {
+        let miss = Ops::shared(c, Shared::MISS);
+        let right = Ops::is(c, Compare::Eq, miss, 0);
+        Ops::check(c, right, true, fs, reason);
     }
 
     /// Goes back when what was called has thrown.
@@ -1164,6 +1171,9 @@ impl Expansion {
                     None => self.call(c, h, words),
                 };
                 if let Some(fs) = fs {
+                    if matches!(h, Helper::PeekNamed(..)) {
+                        Self::right(c, fs, Reason::Shape);
+                    }
                     Self::pending(c, fs);
                 }
                 (h.rep() != Rep::None).then_some(w)
