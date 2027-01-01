@@ -3,7 +3,7 @@
 use super::errors::ErrorKind;
 use crate::ScopeLocal;
 use crate::ValueKind;
-use crate::{Error, IterKind, IteratorState, JsObject, JsString, Key, ObjectData, ObjectKind, PropertyKey, Scope, Value};
+use crate::{Error, IterKind, IteratorState, JsObject, JsString, Key, ObjectData, ObjectKind, PropertyKey, Scope, Slot, Value};
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -175,11 +175,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn iter_result(&self, value: Value<'scope>, done: bool) -> JsObject<'scope> {
-        let o = self.object();
-        let d = o.borrow_mut(self.mc);
-        o.set(self.mc, "value", value);
-        o.set(self.mc, "done", done.into());
-        drop(d);
+        let o = self.object_with(2);
+        o.fill(self.mc, self.context.iter_result, [Slot::Data(value), Slot::Data(done.into())]);
         o
     }
 
