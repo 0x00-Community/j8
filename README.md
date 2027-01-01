@@ -38,7 +38,7 @@ The times are the geometric mean over the 11 benchmarks of [samples/benchv8](sam
 
 ## Install
 
-j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nightly-2026-12-17`.
+j8 0.8 builds on stable Rust; the repository uses 1.101.0. On nightly the interpreter goes from instruction to instruction with tail calls, on stable with a loop.
 
 ```sh
 cargo add j8                                    # executor + builtins + standard platform

@@ -1,5 +1,4 @@
-# The toolchain CI builds with, so a new nightly does not change lints or formatting by surprise. mlirpass passes safe
-# extern functions as closures, which 1.100.1 refuses and nightlies from 2026-11-20 on compile.
+# The stable release the repository builds with, pinned so that a new one does not change lints or formatting by surprise.
 [toolchain]
-channel = "nightly-2026-12-17"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
