@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use j8builtins::Builtins;
 use j8executor::{Compiled, Entry, EventLoopSet, Executor, Tier, Tiered, WasmJitFunction, WasmMachine, WebAssembly};
-use j8framework::{ScriptKind, Source};
+use j8framework::{Error, Scope, ScriptKind, Source, Value};
 use j8jit::Jit;
 use j8platform::DefaultPlatform;
 
@@ -110,18 +110,37 @@ impl Tier for Counting {
     }
 }
 
-#[test]
-fn what_is_compiled_of_javascript_does_not_keep_webassembly_from_it() {
+/// `createRealm()`: the global object of a new realm.
+fn create_realm<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    Ok(a.create_realm(&Builtins).global.into())
+}
+
+/// The functions of WebAssembly that are compiled when `script` runs first, and those that are not.
+fn compiled_after(script: &str) -> [u32; 2] {
     let platform = DefaultPlatform::default();
     let made = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let js = set.spawn(Executor::default().with_tier(Counting { jit: Jit::from(0), made: Arc::clone(&made) }), &WebAssembly::from(Builtins));
-        let text = format!(
-            "function sum(o) {{ let s = 0; for (let i = 0; i < 100; i++) s += o.x; return s }} sum({{ x: 1 }}); sum({{ y: 1, x: 1.5 }});
-            new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({}))).exports.run(3)",
-            bytes(&chain(0, "(call $f4 (local.get 0))"))
-        );
+        js.enter(|a| {
+            let native = a.context.native(a.mc, create_realm);
+            a.set_named(a.context.global.into(), "createRealm", native.into())
+        })
+        .expect("installed");
+        let module = bytes(&chain(0, "(call $f4 (local.get 0))"));
+        let text = format!("{script}; new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({module}))).exports.run(3)");
         js.eval(&Source { text: &text, file: "both.js" }, ScriptKind::Classic).expect("it runs");
     });
-    assert_eq!([made[0].load(Ordering::Relaxed), made[1].load(Ordering::Relaxed)], [6, 0], "the compiled ones and the others");
+    [0, 1].map(|i| made[i].load(Ordering::Relaxed))
+}
+
+/// Code of JavaScript is of one realm, and not compiled once there are two.
+#[test]
+fn webassembly_is_compiled_with_several_realms() {
+    assert_eq!(compiled_after("createRealm().eval('0')"), [6, 0]);
+}
+
+#[test]
+fn what_is_compiled_of_javascript_does_not_keep_webassembly_from_it() {
+    let script = "function sum(o) { let s = 0; for (let i = 0; i < 100; i++) s += o.x; return s } sum({ x: 1 }); sum({ y: 1, x: 1.5 })";
+    assert_eq!(compiled_after(script), [6, 0]);
 }

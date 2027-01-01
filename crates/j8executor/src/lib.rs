@@ -865,7 +865,7 @@ pub struct Executor<'p> {
     kept_words: words::Kept,
     roots: RefCell<Option<j8framework::ScopeGlobal<'p, RootsBrand>>>,
     tier: Option<Box<dyn Tier + Send>>,
-    /// Whether functions go to the tier: machine code has one realm's pointers in it, so not once a second realm of an agent has code.
+    /// Whether functions of JavaScript go to the tier: their machine code has one realm's pointers in it, so not once a second realm of an agent has code.
     tiering: Cell<bool>,
     /// The tier's threshold.
     warm: u32,
@@ -945,6 +945,11 @@ impl Executor<'_> {
 
     pub(crate) fn tier(&self) -> Option<&dyn Tier> {
         self.tier.as_deref().filter(|_| self.tiering.get()).map(|t| t as &dyn Tier)
+    }
+
+    /// The tier for WebAssembly, whose machine code has nothing of a realm in it.
+    pub(crate) fn wasm_tier(&self) -> Option<&dyn Tier> {
+        self.tier.as_deref().map(|t| t as &dyn Tier)
     }
 
     #[must_use]
