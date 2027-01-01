@@ -695,3 +695,9 @@ fn intl_formats() {
 fn intl_host_locale_and_time_zone() {
     check(&Host { inner: DefaultPlatform::default(), locale: "de-DE", time_zone: "Asia/Shanghai" }, INTL_HOST);
 }
+
+/// A language may be five to eight letters long, which no data is for: `default` is what pages write.
+#[test]
+fn locales_of_long_languages() {
+    as_in_v8(include_str!("intl_locales.js"), include_str!("intl_locales.expected"));
+}
