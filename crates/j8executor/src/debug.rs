@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::ptr::NonNull;
 
 use crate::compiler::{Compile, DebugInfo};
 use j8bytecode::{CatchPrediction, FunctionKind, Unit as Module};
@@ -93,6 +94,8 @@ pub(crate) struct Debug<'p> {
     next: Cell<u32>,
     paused: Cell<bool>,
     requested: Cell<bool>,
+    /// What [`Self::watches`] said last.
+    watching: Cell<bool>,
     this_shape: Cell<Option<ShapeId>>,
 }
 
@@ -122,8 +125,14 @@ impl<'p> Debug<'p> {
             next: Cell::new(0),
             paused: Cell::new(false),
             requested: Cell::new(false),
+            watching: Cell::new(false),
             this_shape: Cell::new(None),
         }
+    }
+
+    /// Whether the debugger waits for something: a breakpoint, the end of a step, a pause or an exception.
+    fn watches(&self) -> bool {
+        self.requested.get() || self.stepping.get().is_some() || self.exceptions.get() != PauseOnExceptions::None || !self.requests.borrow().is_empty()
     }
 
     fn has_breakpoint(&self, site: Site) -> bool {
@@ -150,8 +159,10 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         self.scope.stack_trace(usize::MAX)
     }
 
+    /// The frame `index` of [`Self::frames`] when the interpreter runs it. Of one that machine code runs nothing is at hand.
     fn frame(&self, index: usize) -> Option<(&State<'scope>, &Frame)> {
-        self.exe.frames().nth(index)
+        let at = self.exe.runs(index)?.frame?;
+        self.exe.frames().find(|(_, f)| NonNull::from(*f) == at)
     }
 
     /// What `this` is in the frame; `None` before `super()` has given it.
@@ -240,11 +251,28 @@ impl Executor<'_> {
             return;
         }
         self.start_stepping(d, Stepping { action: Action::StepInto, level: 0 });
+        self.watch(d);
     }
 
     pub fn pause_on_exceptions(&self, mode: PauseOnExceptions) {
         if let Some(d) = &self.debug {
             d.exceptions.set(mode);
+            self.watch(d);
+        }
+    }
+
+    /// Whether code has to be interpreted for a debugger that waits for something.
+    pub(crate) fn watched(&self) -> bool {
+        self.debug.as_ref().is_some_and(|d| d.watching.get())
+    }
+
+    /// What the debugger waits for has changed.
+    fn watch(&self, d: &Debug<'_>) {
+        let now = d.watches();
+        if d.watching.replace(now) != now
+            && let Some(tier) = self.tier.as_deref()
+        {
+            tier.stand_by(now);
         }
     }
 
@@ -255,6 +283,7 @@ impl Executor<'_> {
         let mut r = Request { id, script: script.into(), line, column, site: None };
         let location = self.place(a, &mut r, 0);
         d.requests.borrow_mut().push(r);
+        self.watch(d);
         Some(Breakpoint { id, location })
     }
 
@@ -268,6 +297,7 @@ impl Executor<'_> {
         if let Some(site) = removed.and_then(|r| r.site) {
             self.disarm(d, site);
         }
+        self.watch(d);
     }
 
     fn place(&self, a: &Scope<'_, '_>, r: &mut Request, from: u32) -> Option<CallSite> {
@@ -471,5 +501,6 @@ impl Executor<'_> {
         if action != Action::Continue {
             self.start_stepping(d, Stepping { action, level });
         }
+        self.watch(d);
     }
 }

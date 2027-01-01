@@ -231,6 +231,11 @@ impl Ctx {
         // SAFETY: the values are this scope's, and nothing but the machine code of this context, which runs in it, takes them
         let collected = unsafe { &mut *(&raw mut self.collected).cast::<Vec<Vec<DeoptFrame<'scope>>>>() };
         let r = exe.jit_waits(a, context, collected, |a| f(a, true));
+        if self.collected.is_empty() && exe.jit_stands_by() && self.knows(usize::MAX) {
+            // A debugger began to wait for something meanwhile: it leaves as for a collection
+            // SAFETY: as above
+            self.collected = unsafe { core::mem::transmute::<Vec<Vec<DeoptFrame<'scope>>>, Vec<Vec<DeoptFrame<'static>>>>(self.written(self.jit(), a)) };
+        }
         if !self.collected.is_empty() {
             self.refresh_ptrs(a);
         }
@@ -690,7 +695,7 @@ fn poll(ctx: *mut Ctx) -> u64 {
     ctx.grant();
     if ctx.entry.is_null() {
         exe.owe_nested(a, 0);
-        return u64::from(a.stop.is_set());
+        return u64::from(a.stop.is_set() || exe.jit_stands_by());
     }
     let e = unsafe { ctx.entry() };
     u64::from(e.halts())

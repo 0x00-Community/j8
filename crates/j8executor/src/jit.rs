@@ -47,6 +47,10 @@ pub trait Tier {
         Vec::new()
     }
 
+    /// A debugger begins to wait for something, or no longer does. Until then it is not asked for machine code, and that which runs is to enter no other
+    /// and to leave at the next back edge or return to it.
+    fn stand_by(&self, _on: bool) {}
+
     /// Where the functions are that machine code runs in `context` and that wait for a call, innermost first, until `see` has enough.
     fn running(&self, _context: NonNull<()>, _see: &mut dyn FnMut(WaitsAt) -> ControlFlow<()>) -> ControlFlow<()> {
         ControlFlow::Continue(())
@@ -489,7 +493,8 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     /// pause.
     pub fn halts(&mut self) -> bool {
         self.exe.charge_owed(self.a, self.budget);
-        if self.budget.stop.is_set() { self.budget.refill() } else { self.budget.spent() }
+        let halts = if self.budget.stop.is_set() { self.budget.refill() } else { self.budget.spent() };
+        halts || self.exe.watched()
     }
 
     /// The running frame returned `v` at its `return` instruction `pc`: the interpreter runs that instruction with
@@ -729,6 +734,11 @@ impl Executor<'_> {
         self.raw.set(1);
         self.waits.0.set(outer);
         r
+    }
+
+    /// Whether machine code is to leave for the interpreter, as a debugger waits for something.
+    pub fn jit_stands_by(&self) -> bool {
+        self.watched()
     }
 
     /// Runs `f`, which is machine code in `context`, so that a stack trace finds what it calls from (`Tier::running`). When it was `entered` by the
