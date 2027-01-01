@@ -14,7 +14,7 @@ use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WasmJitFunction, Was
 use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
 
-use crate::background::{Answer, Background, Compilers, HOST, Worker, guarded};
+use crate::background::{Answer, Background, Compilers, HOST, Machine, Worker, guarded};
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Installed, Target};
 use crate::js_nodes::{Expanded, Expansion, Global, Helper, HelperCall, Host, Js, JsNode, Keeping, Place};
@@ -323,6 +323,13 @@ impl Jit {
         self
     }
 
+    /// Compiles with what others know of the `machine`, or come to know.
+    #[must_use]
+    pub fn with_machine(mut self, machine: &Machine) -> Self {
+        self.here = RefCell::new(machine.clone().into());
+        self
+    }
+
     /// Code `number >> 32` and the place in it.
     fn numbered(number: u64) -> (usize, usize) {
         let part = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
@@ -569,7 +576,7 @@ impl Jit {
 
     /// Has the compiler do `job`: now, or in the background.
     pub(crate) fn work<T: Send + 'static>(&self, job: impl FnOnce(&Compilers) -> T + Send + 'static) -> Work<T> {
-        match self.background.as_ref().and_then(|b| b.get_or_init(Background::start).as_ref()) {
+        match self.background.as_ref().and_then(|b| b.get_or_init(|| Background::start(self.here.borrow().machine().clone())).as_ref()) {
             Some(b) => b.submit(job).map_or(Work::Done(None), Work::Later),
             None => Work::Done(self.here.borrow_mut().run(job)),
         }
