@@ -24,21 +24,19 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The key's name when it is known statically.
-    pub(super) fn static_name(&self, key: &'a PropertyKey<'a>, computed: bool) -> Option<&'a str> {
-        if computed {
-            return None;
-        }
+    pub(super) fn static_name(&self, key: &'a PropertyKey<'a>) -> Option<&'a str> {
         match key {
             PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-            PropertyKey::StringLiteral(s) => Some(self.literal_name(s.value)),
-            PropertyKey::NumericLiteral(n) => Some(self.alloc.alloc_str(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::StaticStringLiteral(s) => Some(self.literal_name(s.value)),
+            PropertyKey::StaticNumericLiteral(n) => Some(self.alloc.alloc_str(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::StaticBigIntLiteral(n) => Some(n.value.as_str()),
             PropertyKey::PrivateIdentifier(id) => Some(Hidden::private(self.alloc, id)),
             _ => None,
         }
     }
 
-    pub(super) fn method_name(&self, key: &'a PropertyKey<'a>, computed: bool, kind: MethodDefinitionKind) -> &'a str {
-        let Some(n) = self.static_name(key, computed) else { return "" };
+    pub(super) fn method_name(&self, key: &'a PropertyKey<'a>, kind: MethodDefinitionKind) -> &'a str {
+        let Some(n) = self.static_name(key) else { return "" };
         match kind {
             MethodDefinitionKind::Get => self.alloc.alloc_str(&format!("get {n}")),
             MethodDefinitionKind::Set => self.alloc.alloc_str(&format!("set {n}")),
@@ -47,14 +45,12 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The pool index of a statically known key.
-    pub(super) fn static_key(&mut self, key: &'a PropertyKey<'a>, computed: bool) -> Option<Result<u16, Error>> {
-        if computed {
-            return None;
-        }
+    pub(super) fn static_key(&mut self, key: &'a PropertyKey<'a>) -> Option<Result<u16, Error>> {
         Some(match key {
             PropertyKey::StaticIdentifier(id) => Ok(self.name(id.name.as_str())),
-            PropertyKey::StringLiteral(s) => Ok(self.string_const(s.value)),
-            PropertyKey::NumericLiteral(n) => Ok(self.name(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::StaticStringLiteral(s) => Ok(self.string_const(s.value)),
+            PropertyKey::StaticNumericLiteral(n) => Ok(self.name(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::StaticBigIntLiteral(n) => Ok(self.name(n.value.as_str())),
             PropertyKey::PrivateIdentifier(id) => Err(self.unsupported(id.span, "private names")),
             _ => return None,
         })
@@ -240,11 +236,11 @@ impl<'a> Compiler<'a, '_> {
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor && !matches!(m.key, PropertyKey::PrivateIdentifier(_)) => {
-                    let key = match self.static_name(&m.key, m.computed) {
+                    let key = match self.static_name(&m.key) {
                         Some(n) => Some(n),
                         None => {
                             let k = self.temp();
-                            self.property_key_into(&m.key, true, k)?;
+                            self.property_key_into(&m.key, k)?;
                             if m.r#static {
                                 self.static_prototype_check(k);
                             }
@@ -256,7 +252,7 @@ impl<'a> Compiler<'a, '_> {
                         MethodDefinitionKind::Set => (MemberKind::Setter, Kind::Setter),
                         _ => (MemberKind::Method, Kind::Method),
                     };
-                    let fname = self.method_name(&m.key, m.computed, m.kind);
+                    let fname = self.method_name(&m.key, m.kind);
                     let v = self.temp();
                     let n = self.class_method(fname, m, fkind, m.r#static)?;
                     self.closure(v, n);
@@ -264,9 +260,9 @@ impl<'a> Compiler<'a, '_> {
                 }
                 ClassElement::PropertyDefinition(p) => {
                     statics |= p.r#static;
-                    if p.computed && !matches!(p.key, PropertyKey::PrivateIdentifier(_)) {
+                    if p.key.is_computed() {
                         let k = self.temp();
-                        self.property_key_into(&p.key, true, k)?;
+                        self.property_key_into(&p.key, k)?;
                         if p.r#static {
                             self.static_prototype_check(k);
                         }
@@ -299,7 +295,7 @@ impl<'a> Compiler<'a, '_> {
                 });
                 match found {
                     Some(m) => {
-                        let fname = self.method_name(&m.key, false, m.kind);
+                        let fname = self.method_name(&m.key, m.kind);
                         let kind = if want == MethodDefinitionKind::Get { Kind::Getter } else { Kind::Setter };
                         let f = self.class_method(fname, m, kind, statik)?;
                         self.closure(slot, f);
@@ -345,10 +341,10 @@ impl<'a> Compiler<'a, '_> {
         for e in &class.body.body {
             match e {
                 ClassElement::PropertyDefinition(p) if p.r#static == statik => {
-                    let fname = self.static_name(&p.key, p.computed);
+                    let fname = self.static_name(&p.key);
                     let key = match &p.key {
                         PropertyKey::PrivateIdentifier(id) => Some(Hidden::private(self.alloc, id)),
-                        _ if p.computed => Some(Hidden::field_key(self.alloc, p.span)),
+                        _ if p.key.is_computed() => Some(Hidden::field_key(self.alloc, p.span)),
                         _ => None,
                     };
                     let mark = self.mark();

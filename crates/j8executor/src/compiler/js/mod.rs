@@ -454,7 +454,8 @@ impl Compiler<'_, '_> {
         let mut program = ret.program;
         if kind == CodeKind::StrictEval {
             // It inherits strictness, early errors included
-            program.directives.push(Directive::new_use_strict(&AstBuilder::new(&allocator)));
+            let strict = Directive::new_use_strict(&AstBuilder::from_program(&allocator, &program));
+            program.directives.push(strict);
         }
         let program = &program;
         let checked = SemanticBuilder::new().with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);

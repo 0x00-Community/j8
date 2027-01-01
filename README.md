@@ -44,7 +44,6 @@ j8 0.7 needs nightly Rust, 2026-11-20 or later; the repository builds with `nigh
 cargo add j8                                    # executor + builtins + standard platform
 cargo add j8 --features jit                     # plus the JIT, for the architecture you build for
 cargo add j8 --features intl                    # plus Intl and the host time zone for Date (ICU4X code and data, about 17 MB)
-cargo add j8 --features crossheap               # Linux: share heap objects across processes
 cargo add j8 --no-default-features --features compiler   # JS ⇒ bytecode only
 ```
 
@@ -67,7 +66,7 @@ isolate.enter(&cx, &executor, |scope| {
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
 Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
 
-## Known issues in 0.7.3
+## Known issues in 0.8.0-stage.1
 
 - A function with a rest parameter (`...rest`), or one that uses `arguments`, is not compiled as a whole, and is much slower than one without.
 - A function that keeps leaving its machine code half-way can be slower than in the interpreter.

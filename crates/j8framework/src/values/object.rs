@@ -182,7 +182,7 @@ pub struct ObjectData<'scope> {
 
 impl<'scope> ObjectData<'scope> {
     pub fn ordinary(mc: &Mutation<'scope>, proto: Option<JsObject<'scope>>, capacity: usize) -> JsObject<'scope> {
-        mc.alloc_shareable(Object {
+        mc.alloc(Object {
             proto: GcSlot::from(proto),
             extra: GcSlot::default(),
             props: crate::Cells::with_capacity(mc, capacity),
@@ -202,7 +202,7 @@ impl<'scope> ObjectData<'scope> {
             (Some(_), fast) => (Some(Fast::bare(mc.alloc(fast))), called),
             (None, fast) => (Some(fast.with(mc, Data { rare: GcSlot::default(), state: Held::new(mc, state) })), called | Object::FLAG_DATA),
         };
-        let o = mc.alloc_shareable(Object { proto: GcSlot::from(proto), extra: GcSlot::from(extra), props: crate::Cells::with_capacity(mc, capacity), elements: Object::marked(class) });
+        let o = mc.alloc(Object { proto: GcSlot::from(proto), extra: GcSlot::from(extra), props: crate::Cells::with_capacity(mc, capacity), elements: Object::marked(class) });
         o.elements.marks.non_extensible.set(non_extensible);
         o.elements.marks.length_readonly.set(length_readonly);
         o.mark(flags);
@@ -449,32 +449,6 @@ const _: () = {
     beside(|_, d| &d.rare);
     beside(|_, d| &d.state);
 };
-
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-impl Object<'_> {
-    fn field_edges<T: paragc::Shared>(_: fn(&Self) -> &T, map: &mut paragc::EdgeMap, at: u32, offset: usize) {
-        T::edges(map, at + paragc::EdgeMap::offset(offset));
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "crossheap"))]
-unsafe impl paragc::Shared for Object<'_> {
-    fn edges(map: &mut paragc::EdgeMap, at: u32) {
-        use core::mem::offset_of;
-        Self::field_edges(|o| &o.proto, map, at, offset_of!(Object<'static>, proto));
-        Self::field_edges(|o| &o.extra, map, at, offset_of!(Object<'static>, extra));
-        Self::field_edges(|o| &o.props, map, at, offset_of!(Object<'static>, props));
-        Self::field_edges(|o| &o.elements, map, at, offset_of!(Object<'static>, elements));
-    }
-
-    fn shareable(&self) -> bool {
-        let class = self.class();
-        let unit = class & Class::UNIT_MASK;
-        let plain = class & (Class::PLAIN | Class::CALLABLE | Class::SYMBOLS) == Class::PLAIN;
-        let kind = (class & Class::ARRAY == 0 && unit == Class::UNIT_ORDINARY) || (class & Class::ARRAY != 0 && unit == Class::UNIT_DERIVED);
-        plain && kind && !self.in_dict() && self.extra.get().is_none()
-    }
-}
 
 const _: () = assert!(!core::mem::needs_drop::<Object<'static>>(), "objects need no destructor: sweeping skips them");
 
@@ -1174,7 +1148,7 @@ impl<'scope> Object<'scope> {
         };
         let state = ObjectState { kind: ObjectKind::RegExp(data), ..ObjectState::default() };
         let class = Class::of(&state.kind) | Class::unit(&state).unwrap_or(0);
-        let o = mc.alloc_shareable(Object { proto: GcSlot::from(Some(proto)), extra: GcSlot::from(Some(Fast::bare(shared.0))), props: crate::Cells::default(), elements: Object::marked(class) });
+        let o = mc.alloc(Object { proto: GcSlot::from(Some(proto)), extra: GcSlot::from(Some(Fast::bare(shared.0))), props: crate::Cells::default(), elements: Object::marked(class) });
         o.mark(Self::FLAG_FAST);
         o
     }

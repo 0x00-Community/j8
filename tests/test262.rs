@@ -22,7 +22,6 @@ const CASE_ENV: &str = "J8_TEST262_CASE";
 const UPDATE_ENV: &str = "J8_TEST262_UPDATE";
 const VERBOSE_ENV: &str = "J8_TEST262_VERBOSE";
 
-const CROSSHEAP_ENV: &str = "J8_TEST262_CROSSHEAP";
 /// `J8_TEST262_JIT=n`: run every case through the JIT with threshold `n`.
 const JIT_ENV: &str = "J8_TEST262_JIT";
 
@@ -291,15 +290,6 @@ impl Case {
             return self.run_async_atomics(&platform, strict, allow_atomics_wait);
         }
         let mut isolate = Isolate::new(&platform, agent::params(allow_atomics_wait));
-        let crossheap = std::env::var_os(CROSSHEAP_ENV).is_some();
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        let space = crossheap.then(|| paragc::CrossHeapSpace::reserve_fixed().expect("the fixed-address region is free"));
-        #[cfg(all(target_os = "linux", feature = "crossheap"))]
-        if let Some(space) = &space {
-            isolate.attach_cross_heap(unsafe { space.create_anonymous_unchecked(core::num::NonZeroUsize::MIN) }.expect("a cross-heap")).expect("attached");
-        }
-        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
-        assert!(!crossheap, "{CROSSHEAP_ENV} needs the crossheap feature on Linux");
         let executor = executor();
         let file = self.path.strip_prefix(Suite::test_dir()).unwrap_or(&self.path).display().to_string();
         let expected = self.meta.negative.as_ref();
@@ -317,9 +307,6 @@ impl Case {
             };
             if let Err(error) = executor.eval(&mut isolate, &cx, &Source { text: &harness, file: "[harness]" }) {
                 return (Outcome::Fail, format!("could not initialize harness: {error}"));
-            }
-            if crossheap {
-                isolate.collect();
             }
         }
         let r = if self.has(Flag::Module) {
@@ -351,9 +338,6 @@ impl Case {
             (Ok(_), Some(n)) => (Outcome::Fail, format!("expected {} ({} phase)", n.kind.name(), n.phase.name())),
             (Ok(_), None) => (Outcome::Pass, String::new()),
         });
-        if crossheap {
-            isolate.collect();
-        }
         if uses_agents && let Err(why) = agent::finish_main(outcome == Outcome::Pass) {
             return (Outcome::Fail, why);
         }

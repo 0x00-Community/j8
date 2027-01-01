@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use functable::{Executor, MultiThreadExecutor};
+use functable::{ExecBatch, Executor, MultiThreadExecutor};
 use j8framework::{Error, ModuleLoad, Platform, Scope, Task, TypedModuleLookup};
 use j8lockfree::OnceBox;
 
@@ -62,7 +62,11 @@ impl j8framework::Pool for DefaultPlatform {
     }
 
     fn run(&self, tasks: Vec<Task<'_>>) {
-        self.pool.get_or_init(|| MultiThreadExecutor::from(self.threads)).execute(tasks);
+        let mut batch = ExecBatch::new();
+        for task in tasks {
+            batch.add(task, None);
+        }
+        self.pool.get_or_init(|| MultiThreadExecutor::from(self.threads)).execute(batch);
     }
 }
 

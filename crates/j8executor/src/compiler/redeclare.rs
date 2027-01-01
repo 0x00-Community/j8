@@ -6,7 +6,7 @@
 use j8framework::Error;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingIdentifier, BindingPattern, BlockStatement, CatchClause, Class, ClassType, ForInStatement, ForOfStatement, ForStatement, FormalParameters, Function, FunctionType,
-    IfStatement, ImportDeclaration, ImportDeclarationSpecifier, ObjectProperty, Program, PropertyKind, Statement, StaticBlock, SwitchStatement, VariableDeclaration, VariableDeclarationKind,
+    IfStatement, ImportDeclaration, ImportDeclarationSpecifier, ObjectMethodProperty, Program, Statement, StaticBlock, SwitchStatement, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::SemanticBuilderReturn;
@@ -133,10 +133,10 @@ impl<'a> Visit<'a> for Redeclarations<'a> {
         self.code(&it.params, it.has_use_strict_directive(), true, |r| walk::walk_arrow_function_expression(r, it));
     }
 
-    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+    fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
         self.visit_property_key(&it.key);
-        self.method = it.method || it.kind != PropertyKind::Init;
-        self.visit_expression(&it.value);
+        self.method = true;
+        self.visit_function(&it.value, ScopeFlags::Function);
         self.method = false;
     }
 

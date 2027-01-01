@@ -687,37 +687,7 @@ let handle = j8::executor::WasmModuleHandle::of(value);        // None unless it
 let module = handle.module(a)?;                                // there: a module of the running realm, nothing compiled again
 ```
 
-## 10. Sharing objects across processes (Linux, feature `crossheap`)
-
-An isolate can take a paragc cross-heap (a heap in shared memory, reserved at the same fixed address in every process)
-as its old generation. Objects allocated with `alloc_shared` (types that are both `Trace` and paragc's `Shared`) move
-into it when they survive a young collection, and other processes find them by a 32-byte signature:
-
-```rust,ignore
-let space = paragc::CrossHeapSpace::reserve_fixed()?;
-isolate.attach_cross_heap(unsafe { space.create_unchecked("/dev/shm/my-heap", threads) }?)?;
-let cx = isolate.create_context(&j8builtins::Builtins);
-let ticket = isolate.enter(&cx, &executor, |scope| {
-    let gc = scope.mc.gc_scope().alloc_shared(Payload { value: 42, next: None.into() });
-    scope.shares.share(scope.mc, gc)
-});
-for (ticket, signature) in isolate.take_signatures() {
-    // send `<[u8; 32]>::from(signature?)` to another process
-}
-```
-
-j8 collects only between turns, so a shared object is promoted and signed when the `enter` that shared it returns.
-A signature keeps nothing alive: the receiver opens the same heap (`CrossHeapSpace::open_fd` with a passed descriptor)
-and calls `CrossHeapScope::resolve`, which gives `None` once the object is gone.
-
-Plain JS objects and arrays (no symbol or private keys, not callable, not in dictionary mode, not a prototype), their
-property and element stores, strings and shapes are shareable too: with a cross-heap attached they move into it at the
-first young collection they survive. Shapes keep their identity (their handle entries live in the cross-heap). Edges
-from a shared object to private ones (its prototype, a function in a property) stay private addresses that the owner
-keeps alive; other processes read them as empty. `J8_TEST262_CROSSHEAP=1` runs test262 with the harness promoted into a
-cross-heap before each test.
-
-## 11. Where to look in the samples
+## 10. Where to look in the samples
 
 | You want to … | Look at |
 |---|---|

@@ -231,33 +231,34 @@ impl Deferred {
         let again = || src.unsupported(0, "a function that does not parse again");
         let Some(Statement::ExpressionStatement(s)) = ret.program.body.first() else { return Err(again()) };
         let e = s.expression.without_parentheses();
-        let method = match e {
+        // An arrow is the one that is no function
+        let function = match e {
             Expression::ObjectExpression(o) => match o.properties.first() {
-                Some(ObjectPropertyKind::ObjectProperty(p)) => &p.value,
+                Some(ObjectPropertyKind::MethodProperty(m)) => Ok(&m.value),
                 _ => return Err(again()),
             },
-            e => e,
+            Expression::FunctionExpression(f) => Ok(f),
+            Expression::ArrowFunctionExpression(a) => Err(a),
+            _ => return Err(again()),
         };
         let checked = SemanticBuilder::new().build(&ret.program);
         let mut r = Resolver::script(&[], Decls::TOP_THIS, &allocator, None, self.around.strict, HashSet::default(), None);
-        match method {
-            Expression::FunctionExpression(f) => r.function(f, self.self_name),
-            Expression::ArrowFunctionExpression(a) => r.arrow(a),
-            _ => return Err(again()),
+        match function {
+            Ok(f) => r.function(f, self.self_name),
+            Err(a) => r.arrow(a),
         }
         r.written_once = Compiler::written_once(checked.semantic.scoping());
         let mut c = Compiler::new(src, &allocator, r, self.hidden, DebugInfo::Omit, long);
         let before = u32::try_from(self.before().len()).expect("a few bytes");
         (c.lazy, c.module, c.origin) = (true, self.module, self.text.start.wrapping_sub(before));
         (c.around, c.called_here) = (self.around.clone(), Some(before));
-        match method {
-            Expression::FunctionExpression(f) if self.is_method() => {
+        match function {
+            Ok(f) if self.is_method() => {
                 c.next_home = self.around.home;
                 c.method(name, f, self.flavor.kind)?
             }
-            Expression::FunctionExpression(f) => c.plain_function(f, self.self_name, name)?,
-            Expression::ArrowFunctionExpression(a) => c.arrow(a, name)?,
-            _ => return Err(again()),
+            Ok(f) => c.plain_function(f, self.self_name, name)?,
+            Err(a) => c.arrow(a, name)?,
         };
         Ok((!c.overflow).then(|| c.compiled()))
     }

@@ -5,8 +5,8 @@ use j8bytecode::{ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerplate, Op
 use j8framework::Error;
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
-    ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, StaticMemberExpression, TemplateElement,
-    UnaryOperator, UpdateExpression, UpdateOperator,
+    ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectMethodKind, ObjectMethodProperty, ObjectPropertyKind,
+    StaticMemberExpression, TemplateElement, UnaryOperator, UpdateExpression, UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -910,10 +910,8 @@ impl<'a> Compiler<'a, '_> {
     fn object(&mut self, o: &'a ObjectExpression<'a>, d: Reg) -> Result<(), Error> {
         let text = self.src.text;
         let uses_super = o.properties.iter().any(|p| {
-            matches!(p, ObjectPropertyKind::ObjectProperty(p)
-                if (p.method || p.kind != PropertyKind::Init)
-                    && (self.function_can_eval(p.value.span())
-                        || text[p.span.start as usize..p.span.end as usize].contains("super")))
+            matches!(p, ObjectPropertyKind::MethodProperty(m)
+                if self.function_can_eval(m.value.span) || text[m.span.start as usize..m.span.end as usize].contains("super"))
         });
         if !uses_super {
             return self.object_literal(o, false, d);
@@ -925,7 +923,6 @@ impl<'a> Compiler<'a, '_> {
         self.scoped(&decls, |c| c.object_literal(o, true, d))
     }
 
-    #[expect(clippy::too_many_lines, reason = "one case per kind of property, as V8's VisitObjectLiteral")]
     fn object_literal(&mut self, o: &'a ObjectExpression<'a>, home: bool, d: Reg) -> Result<(), Error> {
         if o.properties.is_empty() {
             self.e().wide(Op::NewObjectEmpty, d, 0);
@@ -935,10 +932,7 @@ impl<'a> Compiler<'a, '_> {
         let mut in_boilerplate = 0;
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { break };
-            if p.computed || p.kind != PropertyKind::Init || p.method {
-                break;
-            }
-            let Some(name) = self.static_name(&p.key, false) else { break };
+            let Some(name) = self.static_name(&p.key) else { break };
             if name == "__proto__" && !p.shorthand {
                 break;
             }
@@ -958,6 +952,10 @@ impl<'a> Compiler<'a, '_> {
         for (i, p) in o.properties.iter().enumerate() {
             let p = match p {
                 ObjectPropertyKind::ObjectProperty(p) => p,
+                ObjectPropertyKind::MethodProperty(m) => {
+                    self.object_method(m, home, d, v)?;
+                    continue;
+                }
                 ObjectPropertyKind::SpreadProperty(sp) => {
                     let args = self.temps(2);
                     self.mov(args, d);
@@ -969,76 +967,68 @@ impl<'a> Compiler<'a, '_> {
             };
             if i < in_boilerplate {
                 if self.literal_value(&p.value).is_none() {
-                    let name = self.static_name(&p.key, false).unwrap_or_default();
+                    let name = self.static_name(&p.key).unwrap_or_default();
                     self.expr_named(&p.value, name, v)?;
                     self.define_named(v, d, name);
                 }
                 continue;
             }
-            let accessor = p.kind != PropertyKind::Init;
-            if accessor || p.method {
-                let mkind = match p.kind {
-                    PropertyKind::Get => MethodDefinitionKind::Get,
-                    PropertyKind::Set => MethodDefinitionKind::Set,
-                    PropertyKind::Init => MethodDefinitionKind::Method,
-                };
-                let Expression::FunctionExpression(f) = &p.value else { return Err(self.unsupported(p.span, "method")) };
-                let fname = self.method_name(&p.key, p.computed, mkind);
-                let kind = match mkind {
-                    MethodDefinitionKind::Get => Kind::Getter,
-                    MethodDefinitionKind::Set => Kind::Setter,
-                    _ => Kind::Method,
-                };
-                if home {
-                    self.next_home = Some(Hidden::HOME);
-                }
-                self.next_source = Some(p.span);
-                let n = self.method(fname, f, kind)?;
-                if accessor {
-                    // DefineAccessorPropertyUnchecked(object, key, getter, setter, attributes)
-                    let args = self.temps(5);
+            match self.static_name(&p.key) {
+                Some("__proto__") if !p.shorthand => {
+                    let args = self.temps(2);
                     self.mov(args, d);
-                    self.property_key_into(&p.key, p.computed, args.offset(1))?;
-                    let (get, set) = if mkind == MethodDefinitionKind::Get { (args.offset(2), args.offset(3)) } else { (args.offset(3), args.offset(2)) };
-                    self.closure(get, n);
-                    self.null(set);
-                    self.int(args.offset(4), 0);
-                    self.runtime(Runtime::DefineAccessorPropertyUnchecked, args, 5);
+                    self.expr(&p.value, args.offset(1))?;
+                    self.runtime(Runtime::InternalSetPrototype, args, 2);
                     self.release(args);
-                    continue;
                 }
-                self.closure(v, n);
-            } else {
-                match self.static_name(&p.key, p.computed) {
-                    Some("__proto__") if !p.shorthand && !p.computed => {
-                        let args = self.temps(2);
-                        self.mov(args, d);
-                        self.expr(&p.value, args.offset(1))?;
-                        self.runtime(Runtime::InternalSetPrototype, args, 2);
-                        self.release(args);
-                        continue;
-                    }
-                    Some(n) => self.expr_named(&p.value, n, v)?,
-                    None => {}
+                Some(name) => {
+                    self.expr_named(&p.value, name, v)?;
+                    self.define_named(v, d, name);
                 }
-            }
-            match (self.static_name(&p.key, p.computed), p.computed) {
-                (Some(name), false) if !p.method => self.define_named(v, d, name),
-                _ => {
+                None => {
                     let key = self.temp();
-                    if p.method || self.static_name(&p.key, p.computed).is_some() {
-                        self.property_key_into(&p.key, p.computed, key)?;
-                    } else {
-                        self.property_key_into(&p.key, p.computed, key)?;
-                        self.expr(&p.value, v)?;
-                    }
-                    let named = p.computed && (p.method || Self::anonymous_function(&p.value));
-                    self.op(if named { Op::DefineInLiteralNamed } else { Op::DefineInLiteral }, v, d, key);
+                    self.property_key_into(&p.key, key)?;
+                    self.expr(&p.value, v)?;
+                    self.op(if Self::anonymous_function(&p.value) { Op::DefineInLiteralNamed } else { Op::DefineInLiteral }, v, d, key);
                     self.release(key);
                 }
             }
         }
         self.release(v);
+        Ok(())
+    }
+
+    /// Defines a method or an accessor of an object literal on `d`; `v` is free to use.
+    fn object_method(&mut self, m: &'a ObjectMethodProperty<'a>, home: bool, d: Reg, v: Reg) -> Result<(), Error> {
+        let (name_kind, kind) = match m.kind {
+            ObjectMethodKind::Get => (MethodDefinitionKind::Get, Kind::Getter),
+            ObjectMethodKind::Set => (MethodDefinitionKind::Set, Kind::Setter),
+            ObjectMethodKind::Method => (MethodDefinitionKind::Method, Kind::Method),
+        };
+        let name = self.method_name(&m.key, name_kind);
+        if home {
+            self.next_home = Some(Hidden::HOME);
+        }
+        self.next_source = Some(m.span);
+        let n = self.method(name, &m.value, kind)?;
+        if m.kind == ObjectMethodKind::Method {
+            self.closure(v, n);
+            let key = self.temp();
+            self.property_key_into(&m.key, key)?;
+            self.op(if m.key.is_computed() { Op::DefineInLiteralNamed } else { Op::DefineInLiteral }, v, d, key);
+            self.release(key);
+            return Ok(());
+        }
+        // DefineAccessorPropertyUnchecked(object, key, getter, setter, attributes)
+        let args = self.temps(5);
+        self.mov(args, d);
+        self.property_key_into(&m.key, args.offset(1))?;
+        let (get, set) = if m.kind == ObjectMethodKind::Get { (args.offset(2), args.offset(3)) } else { (args.offset(3), args.offset(2)) };
+        self.closure(get, n);
+        self.null(set);
+        self.int(args.offset(4), 0);
+        self.runtime(Runtime::DefineAccessorPropertyUnchecked, args, 5);
+        self.release(args);
         Ok(())
     }
 }

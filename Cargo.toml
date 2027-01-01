@@ -56,8 +56,6 @@ json = ["j8binding/json"]
 # In j8::binding: Node-API (the C interface native addons link against)
 napi = ["j8binding/napi"]
 full = ["runtime", "lockfree", "jit", "json", "napi", "intl"]
-# Cross-process JS objects (Linux only): a paragc cross-heap as the old generation, objects shared by signature
-crossheap = ["j8framework/crossheap"]
 
 [dev-dependencies]
 paragc.workspace = true
@@ -68,7 +66,7 @@ j8bytecode.workspace = true
 j8jit.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-wast = "263"
+wast = "264"
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
 [[test]]
@@ -151,11 +149,6 @@ path = "tests/buffer_memory.rs"
 [[test]]
 name = "reclaim"
 path = "tests/reclaim.rs"
-
-[[test]]
-name = "crossheap"
-path = "tests/crossheap.rs"
-required-features = ["crossheap"]
 
 [[test]]
 name = "semantics"
@@ -321,6 +314,10 @@ path = "tests/debugger.rs"
 
 
 [[test]]
+name = "bigint_keys"
+path = "tests/bigint_keys.rs"
+
+[[test]]
 name = "jit_memory"
 path = "tests/jit_memory.rs"
 required-features = ["jit"]
@@ -352,42 +349,42 @@ members = ["crates/*"]
 
 
 [workspace.package]
-version = "0.7.3"
+version = "0.8.0-stage.1"
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/0x00-Community/j8"
 
 [workspace.dependencies]
-j8framework = { version = "=0.7.3", path = "crates/j8framework" }
-j8platform = { version = "=0.7.3", path = "crates/j8platform" }
-j8builtins = { version = "=0.7.3", path = "crates/j8builtins" }
-j8bytecode = { version = "=0.7.3", path = "crates/j8bytecode" }
-j8executor = { version = "=0.7.3", path = "crates/j8executor" }
-j8jit = { version = "=0.7.3", path = "crates/j8jit" }
+j8framework = { version = "=0.8.0-stage.1", path = "crates/j8framework" }
+j8platform = { version = "=0.8.0-stage.1", path = "crates/j8platform" }
+j8builtins = { version = "=0.8.0-stage.1", path = "crates/j8builtins" }
+j8bytecode = { version = "=0.8.0-stage.1", path = "crates/j8bytecode" }
+j8executor = { version = "=0.8.0-stage.1", path = "crates/j8executor" }
+j8jit = { version = "=0.8.0-stage.1", path = "crates/j8jit" }
 jellygas = "0.3.0"
 dunce = "1"
-j8macros = { version = "=0.7.3", path = "crates/j8macros" }
-j8binding = { version = "=0.7.3", path = "crates/j8binding" }
+j8macros = { version = "=0.8.0-stage.1", path = "crates/j8macros" }
+j8binding = { version = "=0.8.0-stage.1", path = "crates/j8binding" }
 libm = "0.2"
 memchr = { version = "2", default-features = false }
-paragc = "0.8.5"
-functable = { version = "=0.3.2", default-features = false }
-j8lockfree = { version = "=0.7.3", path = "crates/j8lockfree" }
+paragc = "0.9.1"
+functable = { version = "0.4", default-features = false }
+j8lockfree = { version = "=0.8.0-stage.1", path = "crates/j8lockfree" }
 hashbrown = { version = "0.17", default-features = false }
 rustc-hash = { version = "2", default-features = false }
 ryu-js = { version = "1", default-features = false }
-num-bigint = { version = "0.4", default-features = false }
+num-bigint = { version = "0.5", default-features = false }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
-regress = { version = "0.12", default-features = false, features = ["alloc", "utf16"] }
+regress = { version = "0.13", default-features = false, features = ["alloc", "utf16"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
-oxc_allocator = "0.158"
-oxc_ast = "0.158"
-oxc_ast_visit = "0.158"
-oxc_parser = "0.158"
-oxc_span = "0.158"
-oxc_str = "0.158"
-oxc_semantic = "0.158"
-oxc_syntax = "0.158"
+oxc_allocator = "0.165"
+oxc_ast = "0.165"
+oxc_ast_visit = "0.165"
+oxc_parser = "0.165"
+oxc_span = "0.165"
+oxc_str = "0.165"
+oxc_semantic = "0.165"
+oxc_syntax = "0.165"
 icu_locale = { version = "~2.4", default-features = false, features = ["compiled_data"] }
 icu_locale_core = { version = "~2.4", default-features = false, features = ["alloc"] }
 icu_decimal = { version = "~2.4", default-features = false, features = ["compiled_data", "unstable"] }
@@ -403,9 +400,9 @@ icu_experimental = { version = "~0.7", default-features = false, features = ["co
 icu_provider = { version = "~2.4", default-features = false, features = ["sync"] }
 fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
 writeable = { version = "~0.6", default-features = false }
-jiff = { version = "~1.0", default-features = false, features = ["alloc"] }
+jiff = { version = "~1.2", default-features = false, features = ["alloc"] }
 jiff-tzdb = "~1.0"
-wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -188,8 +188,6 @@ pub struct Scope<'scope, 'x> {
     pub(crate) realms: &'x crate::Realms<'x>,
     /// Whether there are several, so that code that runs in the only one need not look which it is.
     pub(crate) several_realms: bool,
-    #[cfg(all(target_os = "linux", feature = "crossheap"))]
-    pub shares: &'x mut crate::Shares<'x>,
 }
 
 #[derive(Default)]
