@@ -835,11 +835,14 @@ struct Active(Cell<Option<NonNull<Running>>>);
 
 unsafe impl Send for Active {}
 
+/// The frames of each piece of machine code that one context runs, innermost last.
+type Pieces<'scope> = Vec<Vec<jit::DeoptFrame<'scope>>>;
+
 /// Machine code that waits for what it called, all of whose frames the tier knows ([`Executor::jit_waits`]).
 struct Waiting<'scope> {
     context: NonNull<()>,
     /// The frames to go on with once a collection ran, as for [`jit::DeoptFrame`]s of each piece of machine code, innermost last.
-    frames: NonNull<Vec<Vec<jit::DeoptFrame<'scope>>>>,
+    frames: NonNull<Pieces<'scope>>,
     outer: Option<NonNull<()>>,
 }
 
@@ -2053,7 +2056,7 @@ impl Executor<'_> {
     }
 
     /// The machine code that waits, innermost first: its context and its frames.
-    fn waiting<'scope>(&self, _a: &Scope<'scope, '_>) -> Vec<(NonNull<()>, NonNull<Vec<Vec<jit::DeoptFrame<'scope>>>>)> {
+    fn waiting<'scope>(&self, _a: &Scope<'scope, '_>) -> Vec<(NonNull<()>, NonNull<Pieces<'scope>>)> {
         let mut all = Vec::new();
         let mut at = self.waits.0.get();
         while let Some(w) = at {
