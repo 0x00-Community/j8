@@ -550,8 +550,10 @@ gone past the limit, not before:
   above isn't asked. To give buffers and memories more room, set `EventLoop::set_heap_room(Some(callback))`, a
   `Box<dyn FnMut(room, want) -> granted>`: from then on they are held to the room it grants, beside the limit, which is
   for the objects. It is asked while code runs, and again with a smaller `want` when a collection left much room unused.
-- Nothing is collected during a call into WebAssembly, so there the limit is twice its value: past it the isolate is
-  terminated, and a WebAssembly array that would go past it is a trap. `terminate()` ends such a call as it ends JS.
+- While a call into WebAssembly runs, the heap is collected only in the JS it calls, not in its own code, nor at all
+  under the start function of an instance. So in its own code the limit is twice its value: past it the isolate is
+  terminated, and a WebAssembly array that would go past it is a trap. `terminate()` ends such a call as it ends JS. A
+  host that drives a `WasmStore` itself gets the same with `collectable()` and `WasmHost::call_kept`.
 - Limit or not, a WebAssembly memory has at most 65,536 pages (4 GiB) with 32-bit addresses and 262,144 (16 GiB) with
   64-bit ones; asking for more, or for more than the system has, fails in the same way.
 - The limit needs an event loop: it is enforced by interrupts. `Isolate::set_heap_limit` is the piece the event loop

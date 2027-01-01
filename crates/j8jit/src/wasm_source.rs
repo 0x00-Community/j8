@@ -502,7 +502,7 @@ impl<'e> WasmSource<'e> {
     /// The address of a register in the register file.
     fn file(&self, h: &mut At<'_, 'e>, r: usize) -> R<V> {
         let index = |r: usize| u32::try_from(r).map_err(|e| format!("r{r}: {e}"));
-        h.reserve(index(self.n + 2)?);
+        h.reserve(index(self.f.filed + WasmCtx::HELD_WORDS)?);
         Ok(h.push(Op::Reserved(index(r)?), Rep::I64))
     }
 
@@ -611,7 +611,32 @@ impl<'e> WasmSource<'e> {
         Ok(())
     }
 
+    /// Has the collector find the references there are during the call the instruction makes: in the register file, which a `Held` behind it says of.
+    fn hold(&self, h: &mut At<'_, 'e>, held: &[usize]) -> R<()> {
+        self.spill(h, held.iter().copied())?;
+        let (outer, pc, code) = (Self::context(h, WasmCtx::HELD), Self::bits(h, Rep::I64, h.pc().into()), Self::bits(h, Rep::I64, self.f.this));
+        for (i, word) in (0..WasmCtx::HELD_WORDS).zip([outer, pc, code]) {
+            let at = self.file(h, self.f.filed + i)?;
+            Self::store_word(h, at, 0, word);
+        }
+        let (cx, here) = (Self::ctx(h), self.file(h, self.f.filed)?);
+        Self::store_word(h, cx, WasmCtx::HELD, here);
+        Ok(())
+    }
+
+    /// Ends it once the call is over, and takes the references from where the collector may have written others.
+    fn let_go(&self, h: &mut At<'_, 'e>, held: &[usize]) -> R<()> {
+        let here = self.file(h, self.f.filed)?;
+        let (outer, cx) = (h.push(Op::Load(Access::WORD, here, 0), Rep::I64), Self::ctx(h));
+        Self::store_word(h, cx, WasmCtx::HELD, outer);
+        self.unspill(h, held.iter().copied())
+    }
+
     fn call(&self, h: &mut At<'_, 'e>, op: Bc, w: Insn) -> R<Flow<Self>> {
+        let held: Vec<usize> = self.f.references.during(h.pc()).collect();
+        if !held.is_empty() {
+            self.hold(h, &held)?;
+        }
         let window = Self::window(op, w).ok_or("no call")?;
         let from = window.start;
         let s = if op == Bc::CallFunction {
@@ -628,6 +653,9 @@ impl<'e> WasmSource<'e> {
             let args = self.file(h, from)?;
             Self::callback(h, address, &[what, callee, args])
         };
+        if !held.is_empty() {
+            self.let_go(h, &held)?;
+        }
         // What lies above the window belongs to the callee; the results are at its start.
         let (targets, first) = self.landings(h.pc());
         if targets.is_empty() {
@@ -997,8 +1025,9 @@ impl<'e> Source for WasmSource<'e> {
                 let window = Self::window(op, w).unwrap_or_default();
                 // What a handler gets below the window is there as it was when nothing is thrown.
                 let kept = self.landings(pc).1.min(window.start)..window.start;
-                s.writes.extend(kept.start..self.registers());
-                s.reads.extend(kept.chain(window));
+                let held: Vec<usize> = self.f.references.during(pc).filter(|&r| r < kept.start).collect();
+                s.writes.extend(held.iter().copied().chain(kept.start..self.registers()));
+                s.reads.extend(held.into_iter().chain(kept).chain(window));
             }
             _ => {
                 if let Some((words, result)) = self.atomic(op, w) {

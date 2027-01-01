@@ -148,7 +148,7 @@ impl ModuleBuilder<'_> {
         }
         let words = at[1] - at[0];
         e.op(Op::ReturnN, 0, 0, words);
-        let f = WasmFunction { ty: u32::MAX, params: 0, results: 1, code: e.finish(0)?, handlers: alloc::boxed::Box::new([]) };
+        let f = WasmFunction { ty: u32::MAX, params: 0, results: 1, code: e.finish(0)?, ..WasmFunction::default() };
         self.module.inits.push(f);
         Ok(u32::try_from(self.module.inits.len() - 1).unwrap_or(0))
     }
@@ -158,7 +158,7 @@ impl ModuleBuilder<'_> {
         let mut e = Emitter::new(1, false);
         e.wide(Op::RefFunc, 0, f);
         e.op(Op::ReturnN, 0, 0, 1);
-        self.module.inits.push(WasmFunction { ty: u32::MAX, params: 0, results: 1, code: e.finish(0)?, handlers: alloc::boxed::Box::new([]) });
+        self.module.inits.push(WasmFunction { ty: u32::MAX, params: 0, results: 1, code: e.finish(0)?, ..WasmFunction::default() });
         Ok(u32::try_from(self.module.inits.len() - 1).unwrap_or(0))
     }
 }

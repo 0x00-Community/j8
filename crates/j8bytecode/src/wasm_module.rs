@@ -260,6 +260,28 @@ pub struct WasmFunction {
     /// `WasmCatch::target` count instructions.
     pub code: crate::Code,
     pub handlers: Box<[WasmHandler]>,
+    pub references: WasmReferences,
+}
+
+/// The registers that hold references while a function of another frame runs: what a collection then has to keep and to write back.
+#[derive(Clone, Debug, Default)]
+pub struct WasmReferences {
+    /// Those that hold nothing else, at any time.
+    pub always: Box<[u16]>,
+    /// For each call that leaves others on the operand stack, in order: its instruction, and they.
+    pub calls: Box<[(u32, Box<[u16]>)]>,
+}
+
+impl WasmReferences {
+    /// Those that hold one during the call at instruction `at`.
+    pub fn during(&self, at: u32) -> impl Iterator<Item = usize> + '_ {
+        let here = self.calls.binary_search_by_key(&at, |c| c.0).ok().and_then(|i| self.calls.get(i));
+        self.always.iter().chain(here.map_or(&[][..], |c| &*c.1)).map(|&r| r.into())
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(&*self.always) + self.calls.iter().map(|c| size_of_val(c) + size_of_val(&*c.1)).sum::<usize>()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,9 +357,9 @@ impl WasmSubType {
 
 impl WasmFunction {
     fn size(&self) -> usize {
-        let Self { ty: _, params: _, results: _, code, handlers } = self;
+        let Self { ty: _, params: _, results: _, code, handlers, references } = self;
         let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, depth: _, catches, delegate: _ }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
-        size_of::<Self>() + code.bytes() + handlers
+        size_of::<Self>() + code.bytes() + handlers + references.size()
     }
 }
 

@@ -42,8 +42,8 @@ pub use jit::{CallSeen, Compiled, DeoptFrame, Elements, Entry, Function as JitFu
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes,
-    WasmValue, WebAssembly,
+    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryHandle, WasmModuleHandle, WasmRef, WasmResults, WasmRunning, WasmStore, WasmTable, WasmTag, WasmThrow,
+    WasmTrap, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -2038,6 +2038,9 @@ impl Executor<'_> {
             values.push(st.message);
         }
         values.extend_from_slice(&a.handles);
+        for k in &mut a.kept {
+            k.each(&mut |v| values.push(*v));
+        }
         values.push(a.new_target);
         values.push(pending.unwrap_or(Value::Undefined));
         values.extend(a.joining().entries().iter().map(|&o| Value::from(o)));
@@ -2064,6 +2067,9 @@ impl Executor<'_> {
         }
         for h in &mut a.handles {
             *h = back.next().unwrap_or_default();
+        }
+        for k in &mut a.kept {
+            k.each(&mut |v| *v = back.next().unwrap_or_default());
         }
         a.new_target = back.next().unwrap_or_default();
         let thrown = back.next().unwrap_or_default();

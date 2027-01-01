@@ -314,6 +314,11 @@ path = "tests/wasm_calls.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "wasm_collected"
+path = "tests/wasm_collected.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "wasm_module"
 path = "tests/wasm_module.rs"
 required-features = ["jit"]

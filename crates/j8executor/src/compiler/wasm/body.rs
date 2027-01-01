@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, Fmt, Op, WasmAtomic, WasmAtomicOp, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
+use j8bytecode::{Arg, Constant, Fmt, Op, WasmAtomic, WasmAtomicOp, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType, WasmReferences};
 use wasmparser::{BlockType, Catch, CompositeInnerType, FuncValidator, FunctionBody, Operator, RefType, ValType, ValidatorResources, WasmModuleResources};
 
 use super::emit::{Emitter, Label};
@@ -88,11 +88,26 @@ pub(super) struct Body<'a, 'm> {
     results: u32,
     /// The registers after the locals that keep exceptions for `rethrow`.
     kept: core::ops::Range<u32>,
+    /// The `calls` of its [`WasmReferences`].
+    references: Vec<(u32, alloc::boxed::Box<[u16]>)>,
 }
 
 impl<'a, 'm> Body<'a, 'm> {
     pub(super) fn new(module: &'m [u8], v: FuncValidator<ValidatorResources>, func: FunctionBody<'a>) -> Self {
-        Self { module, v, func, e: Emitter::new(0, false), locals: Vec::new(), at: Vec::new(), post: Vec::new(), alias: Vec::new(), controls: Vec::new(), results: 0, kept: 0..0 }
+        Self {
+            module,
+            v,
+            func,
+            e: Emitter::new(0, false),
+            locals: Vec::new(),
+            at: Vec::new(),
+            post: Vec::new(),
+            alias: Vec::new(),
+            controls: Vec::new(),
+            results: 0,
+            kept: 0..0,
+            references: Vec::new(),
+        }
     }
 
     fn width(t: Option<ValType>) -> u32 {
@@ -164,6 +179,7 @@ impl<'a, 'm> Body<'a, 'm> {
         self.at.push(next);
         self.alias.clear();
         self.controls.clear();
+        self.references.clear();
         self.results = results;
         let result_words = self.v.resources().sub_type_at(ty).map_or(results, |t| Self::words(t.unwrap_func().results()));
         self.e.touch(next + result_words.max(1));
@@ -189,7 +205,20 @@ impl<'a, 'm> Body<'a, 'm> {
         }
         let handlers = core::mem::take(&mut e.handlers);
         let code = e.finish(u16::try_from(param_words).unwrap_or(u16::MAX))?;
-        Ok(WasmFunction { ty, params, results, code, handlers: handlers.into() })
+        let locals = (0..total).filter(|&i| matches!(self.v.get_local_type(i), Some(ValType::Ref(_)))).map(|i| self.locals[i as usize]);
+        // A register that does not fit is one of a function that was refused above
+        let always = locals.chain(self.kept.clone()).filter_map(|r| u16::try_from(r).ok()).collect();
+        let references = WasmReferences { always, calls: core::mem::take(&mut self.references).into() };
+        Ok(WasmFunction { ty, params, results, code, handlers: handlers.into(), references })
+    }
+
+    /// Notes which of the `below` operands under those of the call emitted next are references. The validator is past it: it left `results`.
+    fn note_references(&mut self, below: u32, results: u32) {
+        let is_reference = |s: &u32| matches!(self.v.get_operand_type((results + below - 1 - s) as usize), Some(Some(ValType::Ref(_))));
+        let held: alloc::boxed::Box<[u16]> = (0..below).filter(is_reference).filter_map(|s| u16::try_from(self.at[s as usize]).ok()).collect();
+        if !held.is_empty() {
+            self.references.push((self.e.pc(), held));
+        }
     }
 
     fn height(&self) -> u32 {
@@ -720,18 +749,27 @@ impl<'a, 'm> Body<'a, 'm> {
                 if r > 0 && matches!(op, Operator::Call { .. }) {
                     self.e.touch(self.post[(h - p + r) as usize]);
                 }
+                if matches!(op, Operator::Call { .. }) {
+                    self.note_references(h - p, r);
+                }
                 let o = if matches!(op, Operator::Call { .. }) { Op::CallFunction } else { Op::ReturnCall };
                 self.e.op(o, f, top - base, base);
             }
             Operator::CallIndirect { type_index, table_index } | Operator::ReturnCallIndirect { type_index, table_index } => {
-                let (p, _) = self.signature(type_index);
+                let (p, r) = self.signature(type_index);
+                if matches!(op, Operator::CallIndirect { .. }) {
+                    self.note_references(h - 1 - p, r);
+                }
                 let (base, index) = (self.at[(h - 1 - p) as usize], self.at[(h - 1) as usize]);
                 let k = self.e.constant(Constant::Indirect { table: table_index, ty: type_index });
                 let o = if matches!(op, Operator::CallIndirect { .. }) { Op::CallIndirect } else { Op::ReturnCallIndirect };
                 self.e.op(o, k, index - base, base);
             }
             Operator::CallRef { type_index } | Operator::ReturnCallRef { type_index } => {
-                let (p, _) = self.signature(type_index);
+                let (p, r) = self.signature(type_index);
+                if matches!(op, Operator::CallRef { .. }) {
+                    self.note_references(h - 1 - p, r);
+                }
                 let (base, callee) = (self.at[(h - 1 - p) as usize], self.at[(h - 1) as usize]);
                 let o = if matches!(op, Operator::CallRef { .. }) { Op::CallRef } else { Op::ReturnCallRef };
                 self.e.op(o, 0, callee - base, base);
