@@ -48,7 +48,8 @@ impl WasmCtx {
     pub const THREW: u64 = 2;
     pub const OUT_OF_BOUNDS: u64 = WasmTrap::OutOfBoundsMemory as u64;
     pub const UNSUPPORTED: u64 = WasmTrap::Unsupported as u64;
-    pub const NEST: u64 = 96;
+    /// How deep compiled code calls back into the store: each takes about 25 KB of the thread's stack in an unoptimized build.
+    pub const NEST: u64 = if cfg!(debug_assertions) { 24 } else { 96 };
     const INLINE_IO: usize = 16;
 
     fn new() -> Self {
