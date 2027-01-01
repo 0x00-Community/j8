@@ -156,3 +156,13 @@ fn exceptions_of_the_first_proposal_pass_between_script_and_module() {
     );
     with_js(false, &WebAssembly::from(Builtins), |js| assert_eq!(text(js, &script), "[true,true,42,2,-1,42,true,true,true,false]"));
 }
+
+/// Random programs with loops, jumps, tables and memory. The expected file has what V8 says of their results, as hashes of 50 each.
+#[test]
+fn programs_give_what_they_give_in_v8() {
+    let intrinsics = WebAssembly::from(Builtins);
+    for jit in [false, true] {
+        let got = with_js(jit, &intrinsics, |js| text(js, include_str!("wasm_programs.js")));
+        assert_eq!(got.trim_end(), include_str!("wasm_programs.expected").trim_end(), "compiled: {jit}");
+    }
+}

@@ -1,9 +1,9 @@
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use j8bytecode::{Decoded, WasmBytecode};
 
-use super::entity::{Code, WasmInstance};
+use super::code::Code;
+use super::entity::WasmInstance;
 use alloc::vec::Vec;
 
 use super::{Activation, WasmScalar, WasmStore, WasmTrap};
@@ -244,7 +244,7 @@ impl WasmJit {
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
             let code = instance.module.code(callee.index);
-            if let Some(WasmMachine { call: e, .. }) = WasmJit::jitted(store, &code) {
+            if let Some(WasmMachine { call: e, .. }) = WasmJit::jitted(store, code) {
                 ctx.enter(instance);
                 ctx.depth += 1;
                 let run: Entry = unsafe { core::mem::transmute::<usize, Entry>(usize::try_from(e).unwrap_or(0)) };
@@ -289,17 +289,14 @@ impl WasmJit {
 
     unsafe fn stepped(ctx: &mut WasmCtx, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
         let store = ctx.store();
-        let code = unsafe {
-            Arc::increment_strong_count(code);
-            Arc::from_raw(code)
-        };
+        let code: &'static Code = unsafe { &*code };
         let n = code.registers as usize;
         let fp = store.stack.len();
         let regs = unsafe { core::slice::from_raw_parts_mut(regs, n) };
         store.stack.extend_from_slice(regs);
         store.vstack.resize(fp + n, 0);
-        let act = Activation { instance: ctx.instance(), code, fp, pc: usize::try_from(pc).unwrap_or(usize::MAX) };
-        let r = store.step(act);
+        let act = Activation { instance: ctx.instance(), code: code.stepping(), fp, pc: usize::try_from(pc).unwrap_or(0) * 2 };
+        let r = store.call(act);
         regs.copy_from_slice(&store.stack[fp..fp + n]);
         store.truncate(fp);
         ctx.refresh();
@@ -316,15 +313,15 @@ impl<'a> WasmStore<'a, '_> {
 }
 
 impl WasmJit {
-    pub fn jitted(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
+    pub fn jitted(store: &WasmStore<'_, '_>, code: &Code) -> Option<WasmMachine> {
         WasmJit::hot(store, code, &code.calls)
     }
 
-    pub fn looped(store: &WasmStore<'_, '_>, code: &Arc<Code>) -> Option<WasmMachine> {
+    pub fn looped(store: &WasmStore<'_, '_>, code: &Code) -> Option<WasmMachine> {
         WasmJit::hot(store, code, &code.loops)
     }
 
-    fn hot(store: &WasmStore<'_, '_>, code: &Arc<Code>, counter: &AtomicU32) -> Option<WasmMachine> {
+    fn hot(store: &WasmStore<'_, '_>, code: &Code, counter: &AtomicU32) -> Option<WasmMachine> {
         let tier = store.tier?;
         if code.vector || !code.handlers.is_empty() || store.ctx.depth >= WasmCtx::NEST {
             return None;
@@ -335,18 +332,20 @@ impl WasmJit {
         if counter.fetch_add(1, Ordering::Relaxed) < tier.threshold() {
             return None;
         }
+        let f = code.bytecode();
+        let (ops, at) = Code::decode(f);
         let f = WasmJitFunction {
-            ops: &code.ops,
-            at: &code.at,
-            bits: &code.bits,
-            tables: &code.tables,
+            ops: &ops,
+            at: &at,
+            bits: &f.bits,
+            tables: &f.tables,
             params: code.params,
             results: code.results,
             registers: code.registers,
             memory64: code.memory64,
             imports: code.imports,
             entries: code.entries as u64,
-            code: Arc::as_ptr(code) as usize as u64,
+            code: core::ptr::from_ref(code) as usize as u64,
             step: WasmJit::step as *const () as usize as u64,
             scalar: WasmJit::scalar as *const () as usize as u64,
             call: WasmJit::call as *const () as usize as u64,
@@ -372,7 +371,7 @@ impl WasmJit {
 
     pub fn osr<'scope>(store: &mut WasmStore<'_, 'scope>, frames: &mut Vec<Activation<'scope>>) -> Result<(), WasmTrap> {
         let Some(f) = frames.last() else { return Ok(()) };
-        let Some(m) = WasmJit::looped(store, &f.code) else { return Ok(()) };
+        let Some(m) = WasmJit::looped(store, f.code) else { return Ok(()) };
         let (instance, fp, n) = (f.instance, f.fp, f.code.registers as usize);
         let results = f.code.results as usize;
         store.ctx.osr = u64::try_from(f.pc).unwrap_or(u64::MAX);

@@ -3,21 +3,24 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod atomic;
+mod code;
 mod entity;
 mod gc;
 mod jit;
 mod js;
+mod run;
 mod simd;
 mod types;
 
+use code::Code;
 pub use entity::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag,
     WasmTypes,
 };
-use entity::{Code, Held, Ptr};
-use gc::{Objects, WasmObject, Word};
+use entity::{Held, Ptr};
+use gc::{WasmObject, Word};
 use j8bytecode::{
-    Decoded, OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExport, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode,
+    OperandValue, WasmBytecode, WasmCatchKind, WasmCompositeType, WasmExport, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemoryType, WasmModule, WasmSegmentMode,
     WasmStorageType, WasmTableType, WasmValType,
 };
 use j8framework::{GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot};
@@ -255,8 +258,7 @@ impl<'scope> j8framework::Kept<'scope> for WasmRunning<'scope> {
         }
         for frame in &mut self.frames {
             object(&mut frame.instance, f);
-            let offset = frame.pc.checked_sub(1).and_then(|at| frame.code.ops.get(at)).map_or(u32::MAX, |d| u32::try_from(d.offset).unwrap_or(u32::MAX));
-            for register in frame.code.references.during(offset) {
+            for register in frame.code.references.during(frame.at()) {
                 let held = &mut self.stack[frame.fp + register as usize];
                 *held = word(*held, f);
             }
@@ -266,9 +268,16 @@ impl<'scope> j8framework::Kept<'scope> for WasmRunning<'scope> {
 
 struct Activation<'scope> {
     instance: &'scope WasmInstance<'scope>,
-    code: Arc<Code>,
+    code: &'scope Code,
     fp: usize,
     pc: usize,
+}
+
+impl Activation<'_> {
+    /// The place of the instruction under way
+    fn at(&self) -> u32 {
+        self.pc.checked_sub(1).and_then(|at| u32::try_from(at).ok()).unwrap_or(u32::MAX)
+    }
 }
 
 const MAX_DEPTH: usize = 50_000;
@@ -685,8 +694,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             Some(inst) => {
                 let instance = inst.get();
                 let code = instance.module.code(func.index);
-                if let Some(m) = WasmJit::jitted(self, &code) {
-                    return WasmJit::machine(self, m.call, instance, &code, fp);
+                if let Some(m) = WasmJit::jitted(self, code) {
+                    return WasmJit::machine(self, m.call, instance, code, fp);
                 }
                 let frame = self.frame(instance, code, fp);
                 self.call(frame)
@@ -745,11 +754,15 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         r
     }
 
-    fn frame(&mut self, instance: &'scope WasmInstance<'scope>, code: Arc<Code>, fp: usize) -> Activation<'scope> {
+    fn frame(&mut self, instance: &'scope WasmInstance<'scope>, code: &'scope Code, fp: usize) -> Activation<'scope> {
         let end = fp + code.registers as usize;
         self.reserve(end);
-        self.stack[fp + code.params as usize..end].fill(0);
-        self.vstack[fp + code.params as usize..end].fill(0);
+        // What is above the locals is written before it is read.
+        let own = fp + code.params as usize..fp + code.locals as usize;
+        self.stack[own.clone()].fill(0);
+        if code.vector {
+            self.vstack[own].fill(0);
+        }
         Activation { instance, code, fp, pc: 0 }
     }
 
@@ -824,7 +837,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     fn callee(&self, instance: &WasmInstance<'scope>, type_index: OperandValue, r: u64) -> Result<&'scope WasmFunc<'scope>, WasmTrap> {
         let f = Ptr::get::<WasmFunc<'scope>>(r).ok_or(WasmTrap::UninitializedElement)?;
-        if self.registry().sub(f.canon, instance.ty(type_index)) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
+        let wanted = instance.ty(type_index);
+        if f.canon == wanted || self.registry().sub(f.canon, wanted) { Ok(f) } else { Err(WasmTrap::IndirectCallTypeMismatch) }
     }
 
     fn throw(&mut self, instance: &WasmInstance<'scope>, tag: OperandValue, base: usize) -> WasmTrap {
@@ -877,7 +891,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let Some(exn) = WasmObject::get(self.thrown) else { return false };
         let tag = exn.aux();
         while let Some(f) = frames.last_mut() {
-            let at = f.pc.checked_sub(1).and_then(|i| f.code.ops.get(i)).map_or(u32::MAX, |d| u32::try_from(d.offset).unwrap_or(u32::MAX));
+            let at = f.at();
             let inst = f.instance;
             let mut deepest = u32::MAX;
             let around = f.code.handlers.iter().filter(|h| h.start <= at && at < h.end).filter(|h| {
@@ -893,7 +907,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             });
             if let Some(&c) = found {
                 let thrown = core::mem::take(&mut self.thrown);
-                let (fp, pc) = (f.fp, f.code.at[c.target as usize] as usize);
+                let (fp, pc) = (f.fp, c.target as usize);
                 f.pc = pc;
                 let mut land = fp + c.land as usize;
                 if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef) {
@@ -914,21 +928,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         false
     }
 
-    fn step(&mut self, act: Activation<'scope>) -> Result<(), WasmTrap> {
-        let start = act.pc;
-        let mut frames: Vec<Activation<'scope>> = vec![act];
-        loop {
-            match self.run(&mut frames, Some(start)) {
-                Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
-                r => return r,
-            }
-        }
-    }
-
     fn call(&mut self, frame: Activation<'scope>) -> Result<(), WasmTrap> {
         let mut frames: Vec<Activation<'scope>> = vec![frame];
         loop {
-            match self.run(&mut frames, None) {
+            match self.run(&mut frames) {
                 Err(WasmTrap::Exception) if self.catch(&mut frames) => {}
                 r => return r,
             }
@@ -969,14 +972,32 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
     }
 
+    /// Calls `callee` with its arguments from `fp` of the stack on, where its results will be: what is not the host's or compiled becomes the last frame.
+    fn call_function(&mut self, frames: &mut Vec<Activation<'scope>>, callee: &'scope WasmFunc<'scope>, fp: usize) -> Result<(), WasmTrap> {
+        self.tick()?;
+        let Some(instance) = callee.instance.get() else { return self.host(callee, fp, frames) };
+        if frames.len() >= MAX_DEPTH {
+            return Err(WasmTrap::CallStackExhausted);
+        }
+        let instance = instance.get();
+        let code = instance.module.code(callee.index);
+        if let Some(m) = WasmJit::jitted(self, code) {
+            return WasmJit::machine(self, m.call, instance, code, fp);
+        }
+        let frame = self.frame(instance, code, fp);
+        frames.push(frame);
+        Ok(())
+    }
+
+    /// Runs the bytecode `index` of those the last frame's code has for this, which [`WasmStore::run`] leaves to it.
     #[expect(
         clippy::too_many_lines,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
-        reason = "the interpreter loop: one arm per bytecode, with WebAssembly's wrapping and bit-level numeric semantics"
+        reason = "one arm per bytecode, with WebAssembly's wrapping and bit-level numeric semantics"
     )]
-    fn run(&mut self, frames: &mut Vec<Activation<'scope>>, mut single: Option<usize>) -> Result<(), WasmTrap> {
+    fn rare(&mut self, frames: &mut Vec<Activation<'scope>>, index: usize) -> Result<(), WasmTrap> {
         let mc = self.mc;
         macro_rules! r {
             ($f:expr, $o:expr) => {
@@ -1002,287 +1023,191 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         let i32s = |v: i32| u64::from(v.cast_unsigned());
         let u32s = |v: u32| u64::from(v);
-        while !frames.is_empty() {
-            if single.is_some_and(|s| frames.len() == 1 && frames[0].pc != s) {
-                return Ok(());
-            }
-            let Some(f) = frames.last_mut() else { break };
-            let Some(d) = f.code.ops.get(f.pc) else { return Err(WasmTrap::Unsupported) };
-            let d: &Decoded<WasmBytecode> = d;
-            let o = d.operands;
-            let at = f.pc;
-            f.pc += 1;
-            match d.bytecode {
-                WasmBytecode::Jump | WasmBytecode::JumpIfZero | WasmBytecode::JumpIfNonZero => {
-                    let taken = match d.bytecode {
-                        WasmBytecode::Jump => true,
-                        WasmBytecode::JumpIfZero => Slot(r!(f, o[0])).u32() == 0,
-                        _ => Slot(r!(f, o[0])).u32() != 0,
-                    };
-                    if taken {
-                        f.pc = f.code.target(d, if d.bytecode == WasmBytecode::Jump { o[0] } else { o[1] });
-                        if f.pc <= at {
-                            self.tick()?;
-                            if single.is_none() && self.tier.is_some() {
-                                WasmJit::osr(self, frames)?;
-                            }
-                        }
-                    }
-                }
-                WasmBytecode::BrOnNull | WasmBytecode::BrOnNonNull => {
-                    if (r!(f, o[0]) == 0) == (d.bytecode == WasmBytecode::BrOnNull) {
-                        f.pc = f.code.target(d, o[1]);
-                        if f.pc <= at {
-                            self.tick()?;
-                        }
-                    }
-                }
-                WasmBytecode::BrTable => {
-                    let idx = Slot(r!(f, o[0])).u32() as usize;
-                    let table = &f.code.tables[usize::try_from(o[1]).unwrap_or(0)];
-                    let byte = table[idx.min(table.len() - 1)] as usize;
-                    f.pc = f.code.at[byte] as usize;
-                    if f.pc <= at {
-                        self.tick()?;
-                    }
-                }
-                WasmBytecode::Mov => self.copy(f.fp + o[1] as usize, f.fp + o[0] as usize, 1),
-                WasmBytecode::Unreachable => return Err(WasmTrap::Unreachable),
-                WasmBytecode::Return => {
-                    let (fp, first, n) = (f.fp, f.fp + o[0] as usize, o[1] as usize);
-                    self.copy(first, fp, n);
-                    frames.pop();
-                }
-                WasmBytecode::CallFunction | WasmBytecode::ReturnCall | WasmBytecode::CallIndirect | WasmBytecode::ReturnCallIndirect | WasmBytecode::CallRef | WasmBytecode::ReturnCallRef => {
+        let Some(f) = frames.last_mut() else { return Ok(()) };
+        let code = f.code;
+        let d = &code.rare[index];
+        let o = &d.operands;
+        // A jump back is one of the ticks that the host is asked at.
+        macro_rules! go {
+            ($to:expr) => {{
+                let from = core::mem::replace(&mut f.pc, usize::try_from($to).unwrap_or(0));
+                if f.pc < from {
                     self.tick()?;
-                    let inst = f.instance;
-                    let (target, base) = match d.bytecode {
-                        WasmBytecode::CallFunction | WasmBytecode::ReturnCall => (inst.func(o[0]), o[1]),
-                        WasmBytecode::CallIndirect | WasmBytecode::ReturnCallIndirect => {
-                            let t = inst.table(o[1]);
-                            let i = t.index(r!(f, o[2]));
-                            let e = t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::UndefinedElement)?.get();
-                            (self.callee(inst, o[0], e)?, o[3])
-                        }
-                        _ => (Ptr::get::<WasmFunc<'scope>>(r!(f, o[1])).ok_or(WasmTrap::NullReference)?, o[2]),
-                    };
-                    let tail = matches!(d.bytecode, WasmBytecode::ReturnCall | WasmBytecode::ReturnCallIndirect | WasmBytecode::ReturnCallRef);
-                    let mut fp = f.fp + base as usize;
-                    if tail {
-                        let n = self.func_type(target).params.len();
-                        self.copy(fp, f.fp, n);
-                        fp = f.fp;
-                        frames.pop();
-                        if frames.is_empty() {
-                            single = None;
-                        }
-                    }
-                    match target.instance.get() {
-                        None => self.host(target, fp, frames)?,
-                        Some(i) => {
-                            if frames.len() >= MAX_DEPTH {
-                                return Err(WasmTrap::CallStackExhausted);
-                            }
-                            let i = i.get();
-                            let code = i.module.code(target.index);
-                            if let Some(m) = WasmJit::jitted(self, &code) {
-                                WasmJit::machine(self, m.call, i, &code, fp)?;
-                            } else {
-                                let a = self.frame(i, code, fp);
-                                frames.push(a);
-                            }
-                        }
-                    }
                 }
-                WasmBytecode::Select => {
-                    let from = if Slot(r!(f, o[3])).u32() != 0 { o[1] } else { o[2] };
-                    self.copy(f.fp + from as usize, f.fp + o[0] as usize, 1);
+            }};
+        }
+        match d.bytecode {
+            WasmBytecode::BrOnNull | WasmBytecode::BrOnNonNull => {
+                if (r!(f, o[0]) == 0) == (d.bytecode == WasmBytecode::BrOnNull) {
+                    go!(o[1]);
                 }
-                WasmBytecode::GlobalGet => {
-                    let (s, v) = f.instance.global(o[1]).get();
-                    r!(f, o[0]) = s;
-                    self.vstack[f.fp + o[0] as usize] = v;
-                }
-                WasmBytecode::GlobalSet => {
-                    let at = f.fp + o[1] as usize;
-                    f.instance.global(o[0]).set(mc, (self.stack[at], self.vstack[at]));
-                }
-                WasmBytecode::TableGet => {
-                    let t = f.instance.table(o[2]);
-                    let i = t.index(r!(f, o[1]));
-                    r!(f, o[0]) = t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::OutOfBoundsTable)?.get();
-                }
-                WasmBytecode::TableSet => {
-                    let t = f.instance.table(o[2]);
-                    let i = t.index(r!(f, o[0]));
-                    let v = r!(f, o[1]);
-                    t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::OutOfBoundsTable)?.set(mc.gc_scope(), v);
-                }
-                WasmBytecode::TableSize => r!(f, o[0]) = f.instance.table(o[1]).cells().len() as u64,
-                WasmBytecode::TableGrow => {
-                    let t = f.instance.table(o[3]);
-                    let (init, n) = (r!(f, o[1]), t.index(r!(f, o[2])));
-                    let old = Self::table_grown(mc, t, init, n, self.limits.as_ref());
-                    r!(f, o[0]) = t.index(old);
-                }
-                WasmBytecode::TableFill => {
-                    let t = f.instance.table(o[1]);
-                    let base = f.fp + o[0] as usize;
-                    let (i, v, n) = (t.index(self.stack[base]), self.stack[base + 1], t.index(self.stack[base + 2]));
-                    let (i, n) = (usize::try_from(i).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    let cells = t.cells();
-                    if i.checked_add(n).is_none_or(|e| e > cells.len()) {
-                        return Err(WasmTrap::OutOfBoundsTable);
-                    }
-                    for c in &cells[i..i + n] {
-                        c.set(mc.gc_scope(), v);
-                    }
-                }
-                WasmBytecode::TableCopy => {
-                    let (dt, st) = (f.instance.table(o[3]), f.instance.table(o[4]));
-                    let (dd, s, n) = (dt.index(r!(f, o[0])), st.index(r!(f, o[1])), r!(f, o[2]));
-                    let n = if dt.ty.table64 && st.ty.table64 { n } else { n & u64::from(u32::MAX) };
-                    let (dd, s, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(s).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    let (dst, src) = (dt.cells(), st.cells());
-                    if s.checked_add(n).is_none_or(|e| e > src.len()) || dd.checked_add(n).is_none_or(|e| e > dst.len()) {
-                        return Err(WasmTrap::OutOfBoundsTable);
-                    }
-                    let words: Vec<u64> = src[s..s + n].iter().map(WordSlot::get).collect();
-                    for (c, w) in dst[dd..dd + n].iter().zip(words) {
-                        c.set(mc.gc_scope(), w);
-                    }
-                }
-                WasmBytecode::TableInit => {
-                    let t = f.instance.table(o[3]);
-                    let (dd, s, n) = (t.index(r!(f, o[0])), Slot(r!(f, o[1])).u32(), Slot(r!(f, o[2])).u32());
-                    Self::table_init(mc, f.instance, u32::try_from(o[3]).unwrap_or(0), u32::try_from(o[4]).unwrap_or(0), dd, u64::from(s), u64::from(n))?;
-                }
-                WasmBytecode::ElemDrop => f.instance.elems[o[0] as usize].set(mc.gc_scope(), None),
-                WasmBytecode::DataDrop => f.instance.data[o[0] as usize].set(true),
-                WasmBytecode::Throw => {
-                    let (inst, base) = (f.instance, f.fp + o[1] as usize);
-                    return Err(self.throw(inst, o[0], base));
-                }
-                WasmBytecode::ThrowRef => {
-                    let w = r!(f, o[0]);
-                    if w == 0 {
-                        return Err(WasmTrap::NullReference);
-                    }
-                    self.thrown = w;
-                    return Err(WasmTrap::Exception);
-                }
-                WasmBytecode::BrOnCast | WasmBytecode::BrOnCastFail => {
-                    let ok = self.test(f.instance, r!(f, o[0]), o[3], o[1] & FLAG_TO_NULLABLE != 0);
-                    if ok == (d.bytecode == WasmBytecode::BrOnCast) {
-                        f.pc = f.code.target(d, o[4]);
-                        if f.pc <= at {
-                            self.tick()?;
-                        }
-                    }
-                }
-                WasmBytecode::MemoryInit => {
-                    let base = f.fp + o[0] as usize;
-                    let (dd, s, n) = (self.stack[base], Slot(self.stack[base + 1]).u32(), Slot(self.stack[base + 2]).u32());
-                    Self::memory_init(f.instance, u32::try_from(o[1]).unwrap_or(0), u32::try_from(o[2]).unwrap_or(0), dd, u64::from(s), u64::from(n))?;
-                }
-                WasmBytecode::MemoryCopy => {
-                    let (dm, sm) = (f.instance.memory(o[1]), f.instance.memory(o[2]));
-                    let base = f.fp + o[0] as usize;
-                    let (dd, s, n) = (dm.index(self.stack[base]), sm.index(self.stack[base + 1]), self.stack[base + 2]);
-                    let n = if dm.ty.memory64 && sm.ty.memory64 { n } else { n & u64::from(u32::MAX) };
-                    let (dd, s, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(s).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    if s.checked_add(n).is_none_or(|e| e > sm.data().len()) || dd.checked_add(n).is_none_or(|e| e > dm.data().len()) {
-                        return Err(WasmTrap::OutOfBoundsMemory);
-                    }
-                    if core::ptr::eq(dm, sm) {
-                        dm.data().copy_within(s..s + n, dd);
-                    } else {
-                        let src: Vec<u8> = sm.data()[s..s + n].to_vec();
-                        dm.data()[dd..dd + n].copy_from_slice(&src);
-                    }
-                }
-                WasmBytecode::MemoryFill => {
-                    let m = f.instance.memory(o[1]);
-                    let base = f.fp + o[0] as usize;
-                    let (dd, v, n) = (m.index(self.stack[base]), self.stack[base + 1] as u8, m.index(self.stack[base + 2]));
-                    let (dd, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
-                    let mem = m.data();
-                    if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
-                        return Err(WasmTrap::OutOfBoundsMemory);
-                    }
-                    mem[dd..dd + n].fill(v);
-                }
-                WasmBytecode::MemorySize => r!(f, o[0]) = f.instance.memory(o[1]).pages(),
-                WasmBytecode::MemoryGrow => {
-                    let m = f.instance.memory(o[2]);
-                    let n = m.index(r!(f, o[1]));
-                    let old = Self::grow(mc, m, n, self.limits.as_ref());
-                    if old == u64::MAX {
-                        self.poll()?;
-                    }
-                    r!(f, o[0]) = m.index(old);
-                }
-                WasmBytecode::I32Const | WasmBytecode::F32Const => r!(f, o[0]) = u32s(o[1] as u32),
-                WasmBytecode::I64Const => r!(f, o[0]) = o[1] as u64,
-                WasmBytecode::I64ConstPool | WasmBytecode::F64Const => {
-                    r!(f, o[0]) = f.code.bits[o[1] as usize];
-                }
-                WasmBytecode::RefNull => r!(f, o[0]) = 0,
-                WasmBytecode::RefFunc => r!(f, o[0]) = f.instance.funcs[o[1] as usize].get().map_or(0, Ptr::of),
-                WasmBytecode::I32LoadMem | WasmBytecode::F32LoadMem => load!(f, o, 4, |x| u32s(u32::from_le_bytes(x))),
-                WasmBytecode::I64LoadMem | WasmBytecode::F64LoadMem => load!(f, o, 8, |x| u64::from_le_bytes(x)),
-                WasmBytecode::I32LoadMem8S => load!(f, o, 1, |x| i32s(i32::from(x[0] as i8))),
-                WasmBytecode::I32LoadMem8U | WasmBytecode::I64LoadMem8U => load!(f, o, 1, |x| u64::from(x[0])),
-                WasmBytecode::I32LoadMem16S => load!(f, o, 2, |x| i32s(i32::from(i16::from_le_bytes(x)))),
-                WasmBytecode::I32LoadMem16U | WasmBytecode::I64LoadMem16U => load!(f, o, 2, |x| u64::from(u16::from_le_bytes(x))),
-                WasmBytecode::I64LoadMem8S => load!(f, o, 1, |x| i64::from(x[0] as i8) as u64),
-                WasmBytecode::I64LoadMem16S => load!(f, o, 2, |x| i64::from(i16::from_le_bytes(x)) as u64),
-                WasmBytecode::I64LoadMem32S => load!(f, o, 4, |x| i64::from(i32::from_le_bytes(x)) as u64),
-                WasmBytecode::I64LoadMem32U => load!(f, o, 4, |x| u64::from(u32::from_le_bytes(x))),
-                WasmBytecode::I32StoreMem | WasmBytecode::F32StoreMem | WasmBytecode::I64StoreMem32 => store!(f, o, 4),
-                WasmBytecode::I64StoreMem | WasmBytecode::F64StoreMem => store!(f, o, 8),
-                WasmBytecode::I32StoreMem8 | WasmBytecode::I64StoreMem8 => store!(f, o, 1),
-                WasmBytecode::I32StoreMem16 | WasmBytecode::I64StoreMem16 => store!(f, o, 2),
-                b if b.page_prefix().is_none() && (b as u16) >> 8 == 1 => {
-                    simd::Vector { store: self, fp: f.fp, instance: f.instance }.run(d, &f.code.bits)?;
-                }
-                b if (b as u16) >> 8 == 2 => atomic::Atomic { store: self, fp: f.fp, instance: f.instance }.run(d)?,
-                WasmBytecode::StructNew
-                | WasmBytecode::StructNewDefault
-                | WasmBytecode::StructGet
-                | WasmBytecode::StructGetS
-                | WasmBytecode::StructGetU
-                | WasmBytecode::StructSet
-                | WasmBytecode::ArrayNew
-                | WasmBytecode::ArrayNewDefault
-                | WasmBytecode::ArrayNewFixed
-                | WasmBytecode::ArrayNewData
-                | WasmBytecode::ArrayNewElem
-                | WasmBytecode::ArrayGet
-                | WasmBytecode::ArrayGetS
-                | WasmBytecode::ArrayGetU
-                | WasmBytecode::ArraySet
-                | WasmBytecode::ArrayLen
-                | WasmBytecode::ArrayFill
-                | WasmBytecode::ArrayCopy
-                | WasmBytecode::ArrayInitData
-                | WasmBytecode::ArrayInitElem
-                | WasmBytecode::RefTest
-                | WasmBytecode::RefTestNull
-                | WasmBytecode::RefCast
-                | WasmBytecode::RefCastNull
-                | WasmBytecode::AnyConvertExtern
-                | WasmBytecode::ExternConvertAny
-                | WasmBytecode::RefI31
-                | WasmBytecode::I31GetS
-                | WasmBytecode::I31GetU => {
-                    Objects { store: self, fp: f.fp, instance: f.instance }.run(d)?;
-                }
-                op => match WasmScalar::eval(op, r!(f, o[1]), self.stack.get(f.fp + o.all()[2] as usize).copied().unwrap_or(0))? {
-                    Some(v) => r!(f, o[0]) = v,
-                    None => return Err(WasmTrap::Unsupported),
-                },
             }
+            WasmBytecode::Unreachable => return Err(WasmTrap::Unreachable),
+            WasmBytecode::CallRef => {
+                let (callee, fp) = (Ptr::get::<WasmFunc<'scope>>(r!(f, o[1])).ok_or(WasmTrap::NullReference)?, f.fp + o[2] as usize);
+                self.call_function(frames, callee, fp)?;
+            }
+            WasmBytecode::ReturnCall | WasmBytecode::ReturnCallIndirect | WasmBytecode::ReturnCallRef => {
+                let instance = f.instance;
+                let (callee, base) = match d.bytecode {
+                    WasmBytecode::ReturnCall => (instance.func(o[0]), o[1]),
+                    WasmBytecode::ReturnCallIndirect => {
+                        let t = instance.table(o[1]);
+                        let i = t.index(r!(f, o[2]));
+                        let e = t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::UndefinedElement)?.get();
+                        (self.callee(instance, o[0], e)?, o[3])
+                    }
+                    _ => (Ptr::get::<WasmFunc<'scope>>(r!(f, o[1])).ok_or(WasmTrap::NullReference)?, o[2]),
+                };
+                let fp = f.fp;
+                let n = self.func_type(callee).params.len();
+                self.copy(fp + base as usize, fp, n);
+                frames.pop();
+                self.call_function(frames, callee, fp)?;
+            }
+            WasmBytecode::Select => {
+                let from = if Slot(r!(f, o[3])).u32() != 0 { o[1] } else { o[2] };
+                self.copy(f.fp + from as usize, f.fp + o[0] as usize, 1);
+            }
+            WasmBytecode::GlobalGet => {
+                let (s, v) = f.instance.global(o[1]).get();
+                r!(f, o[0]) = s;
+                self.vstack[f.fp + o[0] as usize] = v;
+            }
+            WasmBytecode::GlobalSet => {
+                let at = f.fp + o[1] as usize;
+                f.instance.global(o[0]).set(mc, (self.stack[at], self.vstack[at]));
+            }
+            WasmBytecode::TableGet => {
+                let t = f.instance.table(o[2]);
+                let i = t.index(r!(f, o[1]));
+                r!(f, o[0]) = t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::OutOfBoundsTable)?.get();
+            }
+            WasmBytecode::TableSet => {
+                let t = f.instance.table(o[2]);
+                let i = t.index(r!(f, o[0]));
+                let v = r!(f, o[1]);
+                t.cells().get(usize::try_from(i).unwrap_or(usize::MAX)).ok_or(WasmTrap::OutOfBoundsTable)?.set(mc.gc_scope(), v);
+            }
+            WasmBytecode::TableSize => r!(f, o[0]) = f.instance.table(o[1]).cells().len() as u64,
+            WasmBytecode::TableGrow => {
+                let t = f.instance.table(o[3]);
+                let (init, n) = (r!(f, o[1]), t.index(r!(f, o[2])));
+                let old = Self::table_grown(mc, t, init, n, self.limits.as_ref());
+                r!(f, o[0]) = t.index(old);
+            }
+            WasmBytecode::TableFill => {
+                let t = f.instance.table(o[1]);
+                let base = f.fp + o[0] as usize;
+                let (i, v, n) = (t.index(self.stack[base]), self.stack[base + 1], t.index(self.stack[base + 2]));
+                let (i, n) = (usize::try_from(i).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
+                let cells = t.cells();
+                if i.checked_add(n).is_none_or(|e| e > cells.len()) {
+                    return Err(WasmTrap::OutOfBoundsTable);
+                }
+                for c in &cells[i..i + n] {
+                    c.set(mc.gc_scope(), v);
+                }
+            }
+            WasmBytecode::TableCopy => {
+                let (dt, st) = (f.instance.table(o[3]), f.instance.table(o[4]));
+                let (dd, s, n) = (dt.index(r!(f, o[0])), st.index(r!(f, o[1])), r!(f, o[2]));
+                let n = if dt.ty.table64 && st.ty.table64 { n } else { n & u64::from(u32::MAX) };
+                let (dd, s, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(s).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
+                let (dst, src) = (dt.cells(), st.cells());
+                if s.checked_add(n).is_none_or(|e| e > src.len()) || dd.checked_add(n).is_none_or(|e| e > dst.len()) {
+                    return Err(WasmTrap::OutOfBoundsTable);
+                }
+                let words: Vec<u64> = src[s..s + n].iter().map(WordSlot::get).collect();
+                for (c, w) in dst[dd..dd + n].iter().zip(words) {
+                    c.set(mc.gc_scope(), w);
+                }
+            }
+            WasmBytecode::TableInit => {
+                let t = f.instance.table(o[3]);
+                let (dd, s, n) = (t.index(r!(f, o[0])), Slot(r!(f, o[1])).u32(), Slot(r!(f, o[2])).u32());
+                Self::table_init(mc, f.instance, u32::try_from(o[3]).unwrap_or(0), u32::try_from(o[4]).unwrap_or(0), dd, u64::from(s), u64::from(n))?;
+            }
+            WasmBytecode::ElemDrop => f.instance.elems[o[0] as usize].set(mc.gc_scope(), None),
+            WasmBytecode::DataDrop => f.instance.data[o[0] as usize].set(true),
+            WasmBytecode::Throw => {
+                let (inst, base) = (f.instance, f.fp + o[1] as usize);
+                return Err(self.throw(inst, o[0], base));
+            }
+            WasmBytecode::ThrowRef => {
+                let w = r!(f, o[0]);
+                if w == 0 {
+                    return Err(WasmTrap::NullReference);
+                }
+                self.thrown = w;
+                return Err(WasmTrap::Exception);
+            }
+            WasmBytecode::BrOnCast | WasmBytecode::BrOnCastFail => {
+                let ok = self.test(f.instance, r!(f, o[0]), o[3], o[1] & FLAG_TO_NULLABLE != 0);
+                if ok == (d.bytecode == WasmBytecode::BrOnCast) {
+                    go!(o[4]);
+                }
+            }
+            WasmBytecode::MemoryInit => {
+                let base = f.fp + o[0] as usize;
+                let (dd, s, n) = (self.stack[base], Slot(self.stack[base + 1]).u32(), Slot(self.stack[base + 2]).u32());
+                Self::memory_init(f.instance, u32::try_from(o[1]).unwrap_or(0), u32::try_from(o[2]).unwrap_or(0), dd, u64::from(s), u64::from(n))?;
+            }
+            WasmBytecode::MemoryCopy => {
+                let (dm, sm) = (f.instance.memory(o[1]), f.instance.memory(o[2]));
+                let base = f.fp + o[0] as usize;
+                let (dd, s, n) = (dm.index(self.stack[base]), sm.index(self.stack[base + 1]), self.stack[base + 2]);
+                let n = if dm.ty.memory64 && sm.ty.memory64 { n } else { n & u64::from(u32::MAX) };
+                let (dd, s, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(s).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
+                if s.checked_add(n).is_none_or(|e| e > sm.data().len()) || dd.checked_add(n).is_none_or(|e| e > dm.data().len()) {
+                    return Err(WasmTrap::OutOfBoundsMemory);
+                }
+                if core::ptr::eq(dm, sm) {
+                    dm.data().copy_within(s..s + n, dd);
+                } else {
+                    let src: Vec<u8> = sm.data()[s..s + n].to_vec();
+                    dm.data()[dd..dd + n].copy_from_slice(&src);
+                }
+            }
+            WasmBytecode::MemoryFill => {
+                let m = f.instance.memory(o[1]);
+                let base = f.fp + o[0] as usize;
+                let (dd, v, n) = (m.index(self.stack[base]), self.stack[base + 1] as u8, m.index(self.stack[base + 2]));
+                let (dd, n) = (usize::try_from(dd).unwrap_or(usize::MAX), usize::try_from(n).unwrap_or(usize::MAX));
+                let mem = m.data();
+                if dd.checked_add(n).is_none_or(|e| e > mem.len()) {
+                    return Err(WasmTrap::OutOfBoundsMemory);
+                }
+                mem[dd..dd + n].fill(v);
+            }
+            WasmBytecode::MemorySize => r!(f, o[0]) = f.instance.memory(o[1]).pages(),
+            WasmBytecode::MemoryGrow => {
+                let m = f.instance.memory(o[2]);
+                let n = m.index(r!(f, o[1]));
+                let old = Self::grow(mc, m, n, self.limits.as_ref());
+                if old == u64::MAX {
+                    self.poll()?;
+                }
+                r!(f, o[0]) = m.index(old);
+            }
+            WasmBytecode::I64Const => r!(f, o[0]) = o[1] as u64,
+            WasmBytecode::RefFunc => r!(f, o[0]) = f.instance.funcs[o[1] as usize].get().map_or(0, Ptr::of),
+            WasmBytecode::I32LoadMem | WasmBytecode::F32LoadMem => load!(f, o, 4, |x| u32s(u32::from_le_bytes(x))),
+            WasmBytecode::I64LoadMem | WasmBytecode::F64LoadMem => load!(f, o, 8, |x| u64::from_le_bytes(x)),
+            WasmBytecode::I32LoadMem8S => load!(f, o, 1, |x| i32s(i32::from(x[0] as i8))),
+            WasmBytecode::I32LoadMem8U | WasmBytecode::I64LoadMem8U => load!(f, o, 1, |x| u64::from(x[0])),
+            WasmBytecode::I32LoadMem16S => load!(f, o, 2, |x| i32s(i32::from(i16::from_le_bytes(x)))),
+            WasmBytecode::I32LoadMem16U | WasmBytecode::I64LoadMem16U => load!(f, o, 2, |x| u64::from(u16::from_le_bytes(x))),
+            WasmBytecode::I64LoadMem8S => load!(f, o, 1, |x| i64::from(x[0] as i8) as u64),
+            WasmBytecode::I64LoadMem16S => load!(f, o, 2, |x| i64::from(i16::from_le_bytes(x)) as u64),
+            WasmBytecode::I64LoadMem32S => load!(f, o, 4, |x| i64::from(i32::from_le_bytes(x)) as u64),
+            WasmBytecode::I64LoadMem32U => load!(f, o, 4, |x| u64::from(u32::from_le_bytes(x))),
+            WasmBytecode::I32StoreMem | WasmBytecode::F32StoreMem | WasmBytecode::I64StoreMem32 => store!(f, o, 4),
+            WasmBytecode::I64StoreMem | WasmBytecode::F64StoreMem => store!(f, o, 8),
+            WasmBytecode::I32StoreMem8 | WasmBytecode::I64StoreMem8 => store!(f, o, 1),
+            WasmBytecode::I32StoreMem16 | WasmBytecode::I64StoreMem16 => store!(f, o, 2),
+            b if (b as u16) >> 8 == 2 => atomic::Atomic { store: self, fp: f.fp, instance: f.instance }.run(d)?,
+            _ => return Err(WasmTrap::Unsupported),
         }
         Ok(())
     }

@@ -3,83 +3,24 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use j8bytecode::{Decoded, Decoder, OperandValue, WasmBytecode, WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmReferences, WasmTableType};
+use j8bytecode::{OperandValue, WasmGlobalType, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{WORD_POINTER_MIN, word_pointer};
 use j8framework::{Charge, Collect, GcSlot, IsoCell, Limits, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
+use super::WasmTrap;
+use super::code::{Code, Surroundings};
 use super::types::Types;
-use super::{WasmMachine, WasmTrap};
 
 pub const OBJECT_TAG: u64 = 0xFFFE << 48;
 const TAG_MASK: u64 = 0xFFFF << 48;
 
-pub struct Code {
-    pub ops: Vec<Decoded<WasmBytecode>>,
-    pub at: Vec<u32>,
-    pub bits: Box<[u64]>,
-    pub tables: Box<[Box<[u32]>]>,
-    pub handlers: Box<[WasmHandler]>,
-    pub params: u32,
-    pub results: u32,
-    pub registers: u32,
-    pub vector: bool,
-    pub references: WasmReferences,
-    pub memory64: Option<bool>,
-    pub jit: OnceBox<WasmMachine>,
-    pub calls: AtomicU32,
-    pub loops: AtomicU32,
-    pub imports: u32,
-    pub entries: usize,
-    entry: usize,
-}
-
-impl Code {
-    pub fn entry(&self) -> Option<&AtomicU64> {
-        (self.entry != 0).then(|| unsafe { &*(self.entry as *const AtomicU64) })
-    }
-
-    pub fn target(&self, d: &Decoded<WasmBytecode>, rel: OperandValue) -> usize {
-        let byte = usize::try_from(OperandValue::try_from(d.offset).unwrap_or(0) + rel).unwrap_or(0);
-        self.at.get(byte).map_or(usize::MAX, |&i| i as usize)
-    }
-}
-
-impl Code {
-    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], index: Option<usize>) -> Self {
-        let ops: Vec<Decoded<WasmBytecode>> = Decoder::<WasmBytecode>::from(&f.code[..]).map_while(Result::ok).collect();
-        let mut at = alloc::vec![u32::MAX; f.code.len() + 1];
-        for (i, d) in ops.iter().enumerate() {
-            at[d.offset] = u32::try_from(i).unwrap_or(u32::MAX);
-        }
-        Self {
-            ops,
-            at,
-            bits: f.bits.clone(),
-            tables: f.tables.clone(),
-            handlers: f.handlers.clone(),
-            params: f.params,
-            results: f.results,
-            registers: f.registers,
-            vector: f.vector,
-            references: f.references.clone(),
-            memory64,
-            jit: OnceBox::default(),
-            calls: AtomicU32::new(0),
-            loops: AtomicU32::new(0),
-            imports,
-            entries: entries.as_ptr() as usize,
-            entry: index.and_then(|i| entries.get(i)).map_or(0, |c| core::ptr::from_ref(c) as usize),
-        }
-    }
-}
-
 pub struct WasmCompiled {
     pub module: Arc<WasmModule>,
-    code: Box<[OnceBox<Arc<Code>>]>,
-    inits: Box<[OnceBox<Arc<Code>>]>,
+    code: Box<[OnceBox<Code>]>,
+    inits: Box<[OnceBox<Code>]>,
     entries: Box<[AtomicU64]>,
     imports: u32,
     #[expect(dead_code, reason = "only dropped along with the module")]
@@ -114,12 +55,16 @@ impl WasmCompiled {
         imported.or_else(|| self.module.memories.first().copied()).map(|m| m.memory64)
     }
 
-    pub fn code(&self, index: u32) -> Arc<Code> {
-        self.code[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.functions[index as usize], self.memory64(), self.imports, &self.entries, Some(index as usize)))).clone()
+    fn surroundings(&self) -> Surroundings<'_> {
+        Surroundings { module: &self.module, memory64: self.memory64(), imports: self.imports, entries: &self.entries }
     }
 
-    pub fn init(&self, index: u32) -> Arc<Code> {
-        self.inits[index as usize].get_or_init(|| Arc::new(Code::new(&self.module.inits[index as usize], self.memory64(), self.imports, &[], None))).clone()
+    pub fn code(&self, index: u32) -> &Code {
+        self.code[index as usize].get_or_init(|| Code::function(self.surroundings(), index as usize))
+    }
+
+    pub fn init(&self, index: u32) -> &Code {
+        self.inits[index as usize].get_or_init(|| Code::init(self.surroundings(), index as usize))
     }
 }
 

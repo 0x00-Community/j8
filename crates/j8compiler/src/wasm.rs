@@ -662,7 +662,7 @@ impl Body<'_, '_> {
             let h = self.height();
             let live = self.reachable();
             self.v.op(pos, &op)?;
-            vector |= self.v.get_operand_type(0) == Some(Some(ValType::V128));
+            vector |= (0..self.pushed(&op)).any(|i| self.v.get_operand_type(i) == Some(Some(ValType::V128)));
             self.operator(&op, at, h, live)?;
         }
         if self.v.control_stack_height() != 0 {
@@ -675,6 +675,7 @@ impl Body<'_, '_> {
             ty,
             params,
             results,
+            locals: e.locals,
             registers: e.registers + 1,
             code: e.enc.code.into(),
             bits: e.bits.into(),
@@ -683,6 +684,14 @@ impl Body<'_, '_> {
             vector,
             references: WasmReferences { always, calls: e.references.into() },
         })
+    }
+
+    /// How many of the operands on top an operator may have put there
+    fn pushed(&self, op: &Operator<'_>) -> usize {
+        match op {
+            Operator::Call { .. } | Operator::CallIndirect { .. } | Operator::CallRef { .. } | Operator::Catch { .. } | Operator::Else | Operator::End => self.height() as usize,
+            _ => 1,
+        }
     }
 
     /// Notes which of the `below` operands under those of the call emitted next are references. The validator is past it: it left `results`.

@@ -255,6 +255,8 @@ pub struct WasmFunction {
     pub ty: u32,
     pub params: u32,
     pub results: u32,
+    /// How many registers are the function's own, its parameters first. The others hold operands.
+    pub locals: u32,
     pub registers: u32,
     pub code: Box<[u8]>,
     pub bits: Box<[u64]>,
@@ -363,7 +365,7 @@ impl WasmSubType {
 
 impl WasmFunction {
     fn size(&self) -> usize {
-        let Self { ty: _, params: _, results: _, registers: _, code, bits, tables, handlers, vector: _, references } = self;
+        let Self { ty: _, params: _, results: _, locals: _, registers: _, code, bits, tables, handlers, vector: _, references } = self;
         let tables: usize = tables.iter().map(|t| size_of_val(t) + size_of_val(&**t)).sum();
         let handlers: usize = handlers.iter().map(|WasmHandler { start: _, end: _, depth: _, catches, delegate: _ }| size_of::<WasmHandler>() + size_of_val(&**catches)).sum();
         size_of::<Self>() + size_of_val(&**code) + size_of_val(&**bits) + tables + handlers + size_of_val(&*references.always) + size_of_val(&*references.calls)
