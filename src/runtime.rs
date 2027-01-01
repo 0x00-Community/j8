@@ -5,7 +5,7 @@ use std::time::Duration;
 pub use j8executor::Ticket;
 use j8executor::{EventLoop, EventLoopSet, Executor, WebAssembly};
 use j8framework::{
-    Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, ModuleLoad, ModuleLookup, Platform, Pool, Scope, ScopeGlobal, ScriptKind, Source, Task, TypedModuleLookup, Value, ValueBrand,
+    CreateParams, Error, ErrorKind, HeapLimitCallback, HeapRoomCallback, ModuleLoad, ModuleLookup, Platform, Pool, Scope, ScopeGlobal, ScriptKind, Source, Task, TypedModuleLookup, Value, ValueBrand,
 };
 
 pub trait Host {
@@ -110,14 +110,28 @@ pub struct Runtime<'p> {
 
 impl<'p> Runtime<'p> {
     pub fn on<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>) -> Result<Self, Error> {
-        Self::on_with::<H>(set, executor, |_| {})
+        Self::start::<H>(|wasm| set.spawn(executor, wasm), |_| {})
     }
 
     /// As [`Runtime::on`], with `setup` run in the new realm once the natives are installed and before the preludes run: where a host
     /// puts state of its own for this runtime (in the registry, `Glue::natives`) that its natives read while the preludes run.
     pub fn on_with<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>, setup: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) + Send) -> Result<Self, Error> {
+        Self::start::<H>(|wasm| set.spawn(executor, wasm), setup)
+    }
+
+    /// As [`Runtime::on`], with the isolate made from `params`, as [`EventLoopSet::spawn_with_params`] makes it: for example
+    /// `allow_atomics_wait`, which lets this runtime's scripts block in `Atomics.wait` (and its loop thread with them, so the other event loops on
+    /// that thread wait as long).
+    pub fn on_with_params<H: Host>(set: &EventLoopSet<'_, 'p>, executor: Executor<'p>, params: CreateParams) -> Result<Self, Error> {
+        Self::start::<H>(|wasm| set.spawn_with_params(executor, wasm, params), |_| {})
+    }
+
+    fn start<H: Host>(
+        spawn: impl FnOnce(&WebAssembly<j8builtins::Builtins>) -> EventLoop<'p>,
+        setup: impl for<'scope, 'x> FnOnce(&mut Scope<'scope, 'x>) + Send,
+    ) -> Result<Self, Error> {
         let wasm = WebAssembly::from(j8builtins::Builtins);
-        let rt = Self { js: set.spawn(executor, &wasm) };
+        let rt = Self { js: spawn(&wasm) };
         rt.enter(|a| {
             H::install(a);
             setup(a);
