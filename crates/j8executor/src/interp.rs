@@ -47,7 +47,7 @@ impl Executor<'_> {
         let at = st.f().insn;
         if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::Element) } {
             let f = st.f();
-            prepared.type_history(at).record(ic::Elements::of(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]));
+            prepared.type_history(at).record_element(st.regs[f.base + usize::from(w.a())], st.regs[f.base + usize::from(w.b())]);
         }
         if RECORD && const { matches!(Self::op_of(OP).spec().feedback(), FeedbackKind::TypeHistory | FeedbackKind::Element) } && prepared.type_history(at).settled() {
             Step::settle(prepared, at, self.debug.is_none());

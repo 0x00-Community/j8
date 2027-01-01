@@ -113,6 +113,26 @@ pub fn f16_to_f64(h: u16) -> f64 {
 }
 
 impl ElementKind {
+    /// The element at `at`; none of a BigInt.
+    ///
+    /// # Safety
+    /// There is an element of this kind, which may be unaligned.
+    #[inline]
+    unsafe fn read_number(self, at: *const u8) -> Option<f64> {
+        // SAFETY: as of this
+        unsafe { self.number_at(core::slice::from_raw_parts(at, self.size()), 0) }
+    }
+
+    /// Makes `x` the element at `at`; false, with nothing written, of a BigInt.
+    ///
+    /// # Safety
+    /// As of [`Self::read_number`], and nobody has a reference to it.
+    #[inline]
+    unsafe fn write_number(self, at: *mut u8, x: f64) -> bool {
+        // SAFETY: as of this
+        unsafe { self.put_number_at(core::slice::from_raw_parts_mut(at, self.size()), 0, x) }
+    }
+
     /// The element at byte `at` of `b`; none of a BigInt.
     #[inline]
     fn number_at(self, b: &[u8], at: usize) -> Option<f64> {
@@ -290,6 +310,12 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     pub fn typed_number(o: JsObject<'scope>, i: f64) -> Option<f64> {
         let i = index_of_number(i)? as usize;
+        if let Some(view) = o.get().typed_view()
+            && let Some(at) = view.at(i, false)
+        {
+            // SAFETY: an element of its kind is there
+            return unsafe { view.kind.read_number(at) };
+        }
         let (k, view) = Self::typed_array(o)?;
         let buffer = view.buffer.borrow();
         let ObjectKind::ArrayBuffer(b) = &buffer.kind else { return None };
@@ -302,6 +328,12 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     pub fn typed_put_number(&self, o: JsObject<'scope>, i: f64, x: f64) -> bool {
         let Some(i) = index_of_number(i) else { return false };
+        if let Some(view) = o.get().typed_view()
+            && let Some(at) = view.at(i as usize, true)
+        {
+            // SAFETY: an element of its kind is there, and nobody else of this agent looks at the bytes now
+            return unsafe { view.kind.write_number(at, x) };
+        }
         let Some((k, view)) = Self::typed_array(o) else { return false };
         let mut buffer = view.buffer.borrow_mut(self.mc);
         let ObjectKind::ArrayBuffer(b) = &mut buffer.kind else { return false };

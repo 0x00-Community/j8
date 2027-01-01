@@ -12,6 +12,8 @@ use j8executor::{CallSeen, Elements, Executor, GlobalFeedback, JitFunction, Prop
 use j8framework::{BinaryOp, CompareOp, FastInline, FastOut, FuncId, Layout, Lazy, ShapeKey, StorePath, UnaryOp, ValueBits};
 use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op, Overflowing, Rep, Source, Step, V};
 
+mod typed;
+
 use crate::js_flow::About;
 use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, Made, PROPERTIES, Store, VARIABLES};
 use crate::shared::{ARGS_WORDS, Kind, OBJECT_TAG, Reason, STRING_TAG, Shared};
@@ -511,7 +513,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             // One that no loop repeats is not worth the code for arrays
             0 if self.about.around(pc).next().is_some() => Element::Unknown,
             seen if seen & Elements::PRESENT != 0 => Element::Seen,
-            _ => Element::Never,
+            _ => self.typed_seen(pc).map_or(Element::Never, Element::Typed),
         }
     }
 
@@ -1664,8 +1666,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
             Bc::TypeOf => Self::helper(h, Helper::Unary(UnaryOp::Typeof), &[h.get(a)])?,
             Bc::InstanceOf => Self::helper(h, Helper::InstanceOf, &[h.get(a), h.get(b)])?,
             Bc::GetKeyed if let Some(v) = Self::element_of(h, h.get(a), h.get(b)) => v,
+            Bc::GetKeyed if let Some(v) = self.get_typed(h, h.get(a), h.get(b)) => v,
             Bc::GetKeyed => Self::helper(h, Helper::GetKeyed(self.f.id(), pc, self.element(pc)), &[h.get(a), h.get(b)])?,
             Bc::SetKeyed | Bc::SetKeyedSloppy => {
+                if self.set_typed(h, h.get(a), h.get(b), h.get(d)) {
+                    return Ok(Flow::Next);
+                }
                 Self::helper(h, Helper::SetKeyed(self.f.id(), pc, op == Bc::SetKeyed, self.element(pc)), &[h.get(a), h.get(b), h.get(d)])?;
                 return Ok(Flow::Next);
             }
