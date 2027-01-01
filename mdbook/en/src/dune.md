@@ -7,8 +7,8 @@ published `j8` as an embedder would: it is itself the complete example of [embed
 ## Install
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash                 # macOS, Linux
-powershell -c "irm https://j8.app238.com/install.ps1 | iex"     # Windows
+curl -fsSL https://j8.0x00.community/install | bash                 # macOS, Linux
+powershell -c "irm https://j8.0x00.community/install.ps1 | iex"     # Windows
 npm install -g @jabberwocky238/dune
 cargo install j8dune              # the name dune is taken on crates.io; then ln -s dune ~/.cargo/bin/dunx
 dune upgrade                      # replace itself with the latest GitHub release

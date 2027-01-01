@@ -65,7 +65,7 @@ isolate.enter(&cx, &executor, |scope| {
 ```
 
 Binding Rust types to JS: `#[j8::class]` / `#[j8::object]` / `#[j8::function]`, see [crates/j8macros/USAGE.md](crates/j8macros/USAGE.md).
-Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.app238.com).
+Writing a host: [EMBEDDING.md](EMBEDDING.md). Internals: [the book](https://j8.0x00.community).
 
 ## Known issues in 0.7.3
 

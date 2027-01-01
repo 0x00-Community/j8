@@ -6,7 +6,7 @@ dune (and its package runner dunx) ships as one prebuilt executable per platform
 ## macOS and Linux
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash
+curl -fsSL https://j8.0x00.community/install | bash
 ```
 
 The script picks the build for your machine (x64 or arm64; the native build under Rosetta),
@@ -16,19 +16,19 @@ to `PATH` in your shell's startup file (bash, zsh or fish).
 A given release:
 
 ```sh
-curl -fsSL https://j8.app238.com/install | bash -s v0.4.0
+curl -fsSL https://j8.0x00.community/install | bash -s v0.4.0
 ```
 
 ## Windows
 
 ```powershell
-powershell -c "irm https://j8.app238.com/install.ps1 | iex"
+powershell -c "irm https://j8.0x00.community/install.ps1 | iex"
 ```
 
 Installs `dune.exe` and `dunx.exe` to `%USERPROFILE%\.dune\bin` and adds it to the user `PATH`. A given release:
 
 ```powershell
-& ([scriptblock]::Create((irm https://j8.app238.com/install.ps1))) -Version v0.4.0
+& ([scriptblock]::Create((irm https://j8.0x00.community/install.ps1))) -Version v0.4.0
 ```
 
 ## npm
