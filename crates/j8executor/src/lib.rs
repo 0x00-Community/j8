@@ -1511,6 +1511,9 @@ impl Executor<'_> {
             return Ok(v);
         }
         let g = Value::Object(global);
+        if let Some(getter) = cache.getter(scope, global) {
+            return a.call(getter.into(), g, &[]);
+        }
         if !a.has_property(g, name)? {
             if inside_typeof {
                 return Ok(Value::Undefined);
@@ -1520,6 +1523,27 @@ impl Executor<'_> {
         let v = a.get_named(g, name)?;
         cache.fill(a.mc, scope, global, name, None);
         Ok(v)
+    }
+
+    /// The value of the global `name` when it can be read without running code of the script, and stays what it is until it is stored: what an
+    /// accessor gives, and what the global object only inherits, is none of that.
+    fn global_peek<'scope>(&self, a: &Scope<'scope, '_>, cache: &ic::GlobalIc, name: &str) -> Option<Value<'scope>> {
+        let (scope, global) = (a.context.script_scope, a.context.global);
+        if name == SCRIPT_THIS {
+            return Some(global.into());
+        }
+        if let Some(v) = cache.get(scope, global) {
+            return Some(v);
+        }
+        let (v, binding) = match self.script_slot(a, name) {
+            Some((e, i, mutability)) => (e.load(i), Some((i, mutability == Mutability::Mutable))),
+            None => (global.get().own(a.mc, name)?, None),
+        };
+        if matches!(v.kind(), ValueKind::Uninit) {
+            return None;
+        }
+        cache.fill(a.mc, scope, global, name, binding);
+        Some(v)
     }
 
     fn global_store<'scope>(&self, a: &mut Scope<'scope, '_>, cache: &ic::GlobalIc, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {

@@ -2,10 +2,11 @@
 
 use j8executor::PropertyFeedback;
 use j8framework::FastInline;
-use jellygas::{Flow as Gas, Rep, V};
+use jellygas::{Flow as Gas, Op, Rep, V};
 
 use super::{At, Flow, HINT_GENERIC, JsSource, R};
 use crate::js_nodes::{Helper, JsNode, Made};
+use crate::shared::Shared;
 
 impl<'e, 'p> JsSource<'e, 'p> {
     /// The read of a property of `obj` that calls a getter, for `dest`. `None` when none was seen, or the runtime is to call it.
@@ -40,6 +41,21 @@ impl<'e, 'p> JsSource<'e, 'p> {
         let Some(setter) = self.accessor(h, obj, &fb, true) else { return Ok(None) };
         self.u.seen.borrow_mut().codes.push(tf.id());
         self.call_known(h, tf, vec![setter, obj, v], self.nowhere())
+    }
+
+    /// The load of a global that the global object has a getter for, for `dest`; `None` as for [`Self::get_accessor`].
+    pub(super) fn global_accessor(&self, h: &mut At<'_, 'e, 'p>, dest: usize) -> R<Option<Flow<'e, 'p>>> {
+        let Some(fb) = self.f.global(h.pc() as usize).filter(|fb| !self.is_generic(h) && fb.scope == self.u.realm.scope && fb.global == self.u.realm.global) else {
+            return Ok(None);
+        };
+        let Some(tf) = fb.getter.and_then(|seen| self.target(seen)) else { return Ok(None) };
+        let fs = h.state();
+        let Some((base, at, access)) = self.global_property(h, &fb, fs) else { return Ok(None) };
+        let word = h.push(Op::Load(access, base, at), Rep::Word);
+        let getter = Self::js(h, JsNode::Accessor(word, false, fs), Rep::I64);
+        let global = self.realm(h, Shared::GLOBAL);
+        self.u.seen.borrow_mut().codes.push(tf.id());
+        self.call_known(h, tf, vec![getter, global], dest)
     }
 
     fn accessor_seen(&self, h: &At<'_, 'e, 'p>) -> Option<PropertyFeedback> {

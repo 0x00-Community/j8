@@ -981,7 +981,10 @@ impl<'e, 'p> JsSource<'e, 'p> {
         if self.u.log {
             std::eprintln!("j8jit: generic get {} at {:?}@{}", self.f.name(name), self.f.id(), h.pc());
         }
-        Self::helper(h, Helper::GetNamed(self.f.id(), Self::number_of(name)?, h.pc()), &[obj])
+        let (f, k, pc) = (self.f.id(), Self::number_of(name)?, h.pc());
+        // What was loaded for a call is loaded again when the call was expected to be another: no getter may run for it
+        let again = self.f.insn(pc as usize).op() == Some(Bc::CallNamed) && !self.is_generic(h);
+        Self::helper(h, if again { Helper::PeekNamed(f, k, pc) } else { Helper::GetNamed(f, k, pc) }, &[obj])
     }
 
     fn number_of(i: usize) -> R<u32> {
@@ -1474,7 +1477,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
 
     /// Where the global that the instruction names lies, by its feedback: an address and an offset, and whether it can be written.
     fn global_cell(&self, h: &mut At<'_, 'e, 'p>) -> R<Option<(V, i32, bool)>> {
-        let Some(fb) = self.f.global(h.pc() as usize).filter(|_| !self.is_generic(h)) else { return Ok(None) };
+        let Some(fb) = self.f.global(h.pc() as usize).filter(|fb| fb.getter.is_none() && !self.is_generic(h)) else { return Ok(None) };
         let cell = match fb.binding {
             Some(i) => {
                 if self.u.binds_script() {
@@ -1562,7 +1565,8 @@ impl<'e, 'p> JsSource<'e, 'p> {
             // or constructs what is not a script's, never for long. Of a script's binding none is kept, as the top level of the script stores it too.
             let fb = self.f.global(pc as usize);
             let bound = fb.as_ref().is_some_and(|g| g.binding.is_some());
-            if !inside_typeof && !bound && !self.about.stores.contains(self.f.name(name)) && (fb.is_none() || !self.about.constructs) {
+            let getter = fb.as_ref().is_some_and(|g| g.getter.is_some());
+            if !inside_typeof && !bound && !getter && !self.about.stores.contains(self.f.name(name)) && (fb.is_none() || !self.about.constructs) {
                 if self.u.binds_script() {
                     h.flush()?;
                 }
@@ -1794,7 +1798,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 Some((target, _)) => h.get(target),
                 None => Self::undefined(h),
             },
-            Bc::LoadGlobal | Bc::LoadGlobalTypeof => self.global(h, w.imm32() as usize, op == Bc::LoadGlobalTypeof)?,
+            Bc::LoadGlobal | Bc::LoadGlobalTypeof => {
+                if let Some(flow) = self.global_accessor(h, d)? {
+                    return Ok(flow);
+                }
+                self.global(h, w.imm32() as usize, op == Bc::LoadGlobalTypeof)?
+            }
             Bc::StoreGlobal | Bc::StoreGlobalSloppy => {
                 self.store_global(h, w.imm32() as usize, h.get(d))?;
                 return Ok(Flow::Next);
@@ -1820,6 +1829,19 @@ impl<'e, 'p> JsSource<'e, 'p> {
             Bc::Call => return self.call(h, b, a, d),
             Bc::Construct => return self.construct(h, b, a, d),
             Bc::CallSpread => return self.call_spread(h, b, a, d),
+            // What a getter gives is called as it is: to go back for another would run the getter again
+            Bc::CallNamed if self.f.property(pc as usize).is_some_and(|fb| fb.called.is_some()) => {
+                let callee = Self::helper(h, Helper::GetNamed(self.f.id(), Self::number_of(d)?, pc), &[h.get(b + 1)])?;
+                h.set(b, callee);
+                return Self::call_helper(h, Helper::Call, b, a, b);
+            }
+            Bc::CallGlobal if self.f.global(pc as usize).is_some_and(|fb| fb.getter.is_some()) => {
+                let callee = Self::helper(h, Helper::LoadGlobal(self.f.id(), pc, false), &[])?;
+                h.set(b, callee);
+                let undefined = Self::undefined(h);
+                h.set(b + 1, undefined);
+                return Self::call_helper(h, Helper::Call, b, a, b);
+            }
             Bc::CallNamed => {
                 let callee = self.get_named(h, h.get(b + 1), d)?;
                 let callee = h.real(callee)?;

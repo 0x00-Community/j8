@@ -488,12 +488,23 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // limit, and the next poll serves that instead of the poll after up to BUDGET_CHUNK more instructions
         ctx.poll_soon();
     }
-    if !keep && !matches!(h, Helper::ModF | Helper::ToBoolean | Helper::CreateClosure(..) | Helper::CreateContext(..) | Helper::ObjectLiteral(..) | Helper::Constant(..) | Helper::GlobalProbe(_)) {
+    if !keep
+        && !matches!(
+            h,
+            Helper::ModF
+                | Helper::ToBoolean
+                | Helper::CreateClosure(..)
+                | Helper::CreateContext(..)
+                | Helper::ObjectLiteral(..)
+                | Helper::Constant(..)
+                | Helper::GlobalProbe(_)
+                | Helper::PeekNamed(..)
+        )
+    {
         ctx.epoch = jit.bump();
     }
-    if let (Helper::GlobalProbe(_), Ok(GLOBAL_MISS)) = (h, &r) {
-        ctx.miss = 1;
-        return 0;
+    if let Helper::GlobalProbe(_) | Helper::PeekNamed(..) = h {
+        ctx.miss = u64::from(matches!(r, Ok(MISS)));
     }
     match (r, h) {
         (Ok(w), Helper::Direct(_, out)) if !ctx.collected.is_empty() => ctx.give(Ok(Some(unpack(out, w)))),
@@ -503,7 +514,7 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     }
 }
 
-const GLOBAL_MISS: u64 = u64::MAX;
+const MISS: u64 = u64::MAX;
 
 fn pack(out: j8framework::FastOut, v: Value<'_>) -> u64 {
     match out {
@@ -550,6 +561,7 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
         Helper::Call | Helper::CallSpread | Helper::Rest | Helper::Construct | Helper::Direct(..) | Helper::Fast(..) | Helper::InlinePush(_) => unreachable!("`dispatch` has the context they need"),
+        Helper::PeekNamed(f, k, pc) => exe.jit_function(f).peek_named(a, pc as usize, v(0), k as usize).map_or(MISS, Value::bits),
         Helper::GetNamed(f, k, pc) => exe.jit_function(f).get_named(a, pc as usize, v(0), k as usize)?.bits(),
         Helper::SetNamed(f, k, pc, store) => {
             let f = exe.jit_function(f);
@@ -610,11 +622,11 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         }
         Helper::GlobalProbe(k) => {
             let site = jit.site(k);
-            let v = exe.jit_global_load(a, site.func, site.pc as usize, false)?;
+            let Some(v) = exe.jit_global_peek(a, site.func, site.pc as usize) else { return Ok(MISS) };
             if let Some(want) = site.expect
                 && v.as_object().and_then(|o| o.closure()).is_none_or(|c| c.func != want)
             {
-                return Ok(GLOBAL_MISS);
+                return Ok(MISS);
             }
             if !exe.jit_global_is_let(a, site.func, site.pc as usize) {
                 unsafe {

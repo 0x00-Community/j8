@@ -160,6 +160,26 @@ impl<'scope> Scope<'scope, '_> {
         self.get_key(target, Key::Str(key), target)
     }
 
+    /// What [`Self::get_named`] gives when a value has it, and not an accessor, a proxy or another object that is asked in its own way.
+    pub fn peek_named(&self, target: Value<'scope>, key: &str) -> Option<Value<'scope>> {
+        // Of no array, string or typed array an element or the length
+        let name = key != "length" && key.starts_with(|c: char| c.is_ascii_lowercase() || c == '_' || c == '$');
+        let first = self.proto_of(target).filter(|_| name || target.as_string().is_none());
+        let mut next = Some(first?);
+        while let Some(o) = next {
+            let asked = || matches!(o.borrow().kind, ObjectKind::Proxy(_) | ObjectKind::ModuleNamespace(_) | ObjectKind::Opaque(_));
+            if !o.has_ordinary_properties() && (!name || asked()) {
+                return None;
+            }
+            match o.own_slot(self.mc, Key::Str(key)).map(|p| p.slot) {
+                Some(Slot::Data(v)) => return Some(v),
+                Some(Slot::Accessor { .. }) => return None,
+                None => next = o.proto(),
+            }
+        }
+        Some(Value::Undefined)
+    }
+
     /// [`Self::get_named`] for a caller that uses nothing it had once this returns: values may have moved.
     pub fn get_named_safe(&mut self, target: Value<'scope>, key: &str) -> Result<Value<'scope>, Error> {
         self.get_key_in(target, Key::Str(key), target, true)

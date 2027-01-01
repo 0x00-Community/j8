@@ -163,6 +163,20 @@ impl<'e> Function<'e> {
         }
     }
 
+    /// What [`Self::get_named`] gives when that runs no code of the script.
+    pub fn peek_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize) -> Option<Value<'scope>> {
+        let (o, name) = (obj.as_object(), self.name(k));
+        let ic = self.property_ic(pc);
+        if let Some(v) = o.zip(ic).and_then(|(o, ic)| ic.get(o)) {
+            return Some(v);
+        }
+        let v = a.peek_named(obj, name)?;
+        if let (Some(o), Some(ic)) = (o, ic) {
+            ic.fill_get(a.mc, o, name);
+        }
+        Some(v)
+    }
+
     /// Assigns the name constant `k` of `obj` as the instruction `pc` does, through its cache.
     pub fn set_named<'scope>(self, a: &mut Scope<'scope, '_>, pc: usize, obj: Value<'scope>, k: usize, v: Value<'scope>, strict: bool) -> Result<(), Error> {
         match self.property_ic(pc) {
@@ -378,7 +392,7 @@ impl Called {
         let (window, ret) = match w.op()? {
             Op::Call | Op::CallSpread | Op::Construct => (Some(b), Some(d)),
             Op::CallNamed | Op::CallGlobal => (Some(b), Some(b)),
-            Op::GetNamed => (None, Some(d)),
+            Op::GetNamed | Op::LoadGlobal | Op::LoadGlobalTypeof => (None, Some(d)),
             Op::SetNamed | Op::SetNamedSloppy => (None, None),
             _ => return None,
         };
@@ -769,6 +783,12 @@ impl Executor<'_> {
     pub fn jit_global_load<'scope>(&self, a: &mut Scope<'scope, '_>, f: FuncId, pc: usize, inside_typeof: bool) -> Result<Value<'scope>, Error> {
         let l = self.function(f);
         self.global_load(a, l.prepared().global_ic(pc), Self::global_at(l, pc), inside_typeof)
+    }
+
+    /// What [`Self::jit_global_load`] gives when that runs no code of the script, and the value stays until a global is stored.
+    pub fn jit_global_peek<'scope>(&self, a: &Scope<'scope, '_>, f: FuncId, pc: usize) -> Option<Value<'scope>> {
+        let l = self.function(f);
+        self.global_peek(a, l.prepared().global_ic(pc), Self::global_at(l, pc))
     }
 
     fn global_at(l: &Loaded, pc: usize) -> &str {

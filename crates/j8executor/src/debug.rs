@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use crate::compiler::{Compile, DebugInfo};
-use j8bytecode::{CatchPrediction, Unit as Module};
-use j8framework::{CallSite, Closure, ContextKind, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, Value, ValueKind};
+use j8bytecode::{CatchPrediction, FunctionKind, Unit as Module};
+use j8framework::{CallSite, Closure, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, FuncId, ObjectKind, Scope, ShapeId, Value, ValueKind};
 
-use crate::{Executor, Frame, Loaded, State};
+use crate::{Executor, Found, Frame, Loaded, SCRIPT_THIS as THIS, State};
 
 pub trait Debugger {
     fn paused(&self, p: &mut Paused<'_, '_, '_, '_>) -> Action;
@@ -93,6 +93,7 @@ pub(crate) struct Debug<'p> {
     next: Cell<u32>,
     paused: Cell<bool>,
     requested: Cell<bool>,
+    this_shape: Cell<Option<ShapeId>>,
 }
 
 impl From<ContextKind> for ScopeKind {
@@ -121,6 +122,7 @@ impl<'p> Debug<'p> {
             next: Cell::new(0),
             paused: Cell::new(false),
             requested: Cell::new(false),
+            this_shape: Cell::new(None),
         }
     }
 
@@ -152,9 +154,21 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         self.exe.frames().nth(index)
     }
 
+    /// What `this` is in the frame; `None` before `super()` has given it.
     pub fn this(&self, frame: usize) -> Option<Value<'scope>> {
         let (st, f) = self.frame(frame)?;
-        Some(st.regs[f.base + 1])
+        let func = &unsafe { f.loaded.get() }.func;
+        let top = func.source.is_none() && matches!(func.kind, FunctionKind::NormalFunction | FunctionKind::Module | FunctionKind::ModuleWithTopLevelAwait);
+        let v = if top || matches!(func.kind, FunctionKind::ArrowFunction | FunctionKind::AsyncArrowFunction) {
+            // That of the code around it, which keeps it for arrow functions as long as a debugger is there
+            match self.exe.lexical_slot(Executor::frame_env(st, f), THIS) {
+                Found::Slot(e, i, _) => e.load(i),
+                _ => self.scope.context.global.into(),
+            }
+        } else {
+            st.regs[f.base + 1]
+        };
+        Some(v).filter(|v| !matches!(v.kind(), ValueKind::Uninit))
     }
 
     pub fn scopes(&self, frame: usize) -> Vec<ScopeView<'scope>> {
@@ -177,7 +191,7 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
     }
 
     pub fn evaluate(&mut self, frame: usize, source: &str) -> Result<Value<'scope>, Error> {
-        let this = self.this(frame).unwrap_or(Value::Undefined);
+        let this = self.this(frame).unwrap_or(Value::Uninit);
         let Some((locals, parent, strict)) = self.frame(frame).map(|(st, f)| {
             let loaded = unsafe { f.loaded.get() };
             (Executor::locals(st, f, loaded), Executor::frame_env(st, f), loaded.func.strict)
@@ -188,11 +202,11 @@ impl<'scope, 'p> Paused<'_, 'scope, '_, 'p> {
         for (name, v) in &locals {
             self.scope.set_named(Value::Object(holder), name, *v)?;
         }
-        let env = Env::context(0, Value::Undefined, parent, None, Some(holder)).alloc(self.scope.mc);
+        let env = Env::context(1, this, parent, self.exe.this_shape(), Some(holder)).alloc(self.scope.mc);
         let module = Module::compile_direct(&j8framework::Source { text: source, file: crate::module::EVAL_FILE }, strict, false, DebugInfo::Record).map_err(|e| self.scope.raise(e))?;
         let main = self.exe.load(self.scope, module, alloc::sync::Arc::from(source));
         let callee = Value::Object(self.exe.function_object(self.scope, Closure::new(main, Some(env))));
-        self.scope.call(callee, this, &[])
+        self.scope.call(callee, Value::Undefined, &[])
     }
 }
 
@@ -205,6 +219,17 @@ impl<'p> Executor<'p> {
 }
 
 impl Executor<'_> {
+    /// The shape of a context that has just a `this`, for code that is evaluated in a frame.
+    fn this_shape(&self) -> Option<ShapeId> {
+        let kept = &self.debug.as_ref()?.this_shape;
+        if kept.get().is_none() {
+            let name = ContextName { name: THIS.into(), constant: true, lexical: true, parameter: None, function_name: false };
+            let shape = self.context_shapes.push(ContextShape { kind: ContextKind::Block, names: Box::new([name]) });
+            kept.set(u32::try_from(shape).ok().map(ShapeId));
+        }
+        kept.get()
+    }
+
     pub(crate) fn debug_info(&self) -> DebugInfo {
         if self.debug.is_some() { DebugInfo::Record } else { DebugInfo::Omit }
     }

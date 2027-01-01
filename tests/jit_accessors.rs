@@ -10,7 +10,7 @@ use j8jit::Jit;
 use j8platform::DefaultPlatform;
 
 /// What it shows, the body of a function and what it gives.
-const CASES: [(&str, &str, &str); 29] = [
+const CASES: [(&str, &str, &str); 56] = [
     (
         "getters of an object, a class, its base and its statics",
         "class A { constructor(x) { this.v = x; } get x() { return this.v; } get y() { return this.v * 2; } static get s() { return this.k; } }
@@ -210,6 +210,163 @@ const f = (x, y) => { const p = new P(x, y); p.len = 10; return p.len + p.a; }, 
         "class A { #v = 1; static #count = 0; get #p() { return this.#v; } set #p(x) { this.#v = x; A.#count++; } get p() { return this.#p; } set p(x) { this.#p = x; } static get count() { return A.#count; } static has(o) { return #v in o; } } class B extends A { #v = 50; get q() { return this.#v + this.p; } set q(x) { this.#v = x; this.p = x + 1; } }
 const a = new A(), b = new B(); let s = 0; for (let i = 0; i < 300; i++) { a.p = i; b.q = i; s += a.p + b.q + b.p; } let t; try { Object.getOwnPropertyDescriptor(A.prototype, 'p').get.call({}); } catch (e) { t = e.name; } return s + ' ' + A.count + t + A.has(b) + A.has({});",
         "180000 600TypeErrortruefalse",
+    ),
+    (
+        "a getter of the global object that gives a function",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0, s = 0; const f = () => 1; D('q1', { get() { n++; return f; } }); const c = new Function('return q1()');
+for (let i = 0; i < 400; i++) s += c(); return [n, s].join();",
+        "400,400",
+    ),
+    (
+        "a getter of the global object that gives another function each time",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0, s = 0; const h = [() => 1, () => 2, (x) => 3]; D('q2', { get() { return h[n++ % 3]; } }); const c = new Function('return q2(1)');
+for (let i = 0; i < 400; i++) s += c(); return [n, s].join();",
+        "400,799",
+    ),
+    (
+        "a getter of the global object that gives another value each time",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0, s = 0, t = 0; D('q3', { get() { return ++n; } }); const c = new Function('return q3'), two = new Function('return q3 * 1000 + q3'), none = new Function('q3; return 0');
+for (let i = 0; i < 400; i++) { s += c(); t += two(); none(); } return [n, s, t].join();",
+        "1600,319600,320320400",
+    ),
+    (
+        "a getter of the global object in a loop",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0; D('q4', { get() { return ++n; } }); const c = new Function('let s = 0; for (let i = 0; i < 300; i++) { s += q4; if (q4 % 7 === 0) s ^= 5; } return s'); return [c(), c(), n].join();",
+        "89958,269961,1200",
+    ),
+    (
+        "the receiver of a getter of the global object",
+        r#"const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let bad = 0; D('q5', { get() { 'use strict'; if (this !== globalThis) bad++; return 1; } }); D('q6', { get() { if (this !== globalThis) bad++; return 1; } });
+const c = new Function('return q5 + q6 + (typeof q5 === "number")'); let s = 0; for (let i = 0; i < 400; i++) s += c(); return [bad, s].join();"#,
+        "0,1200",
+    ),
+    (
+        "a global value that gets a getter and back",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0; globalThis.q7 = 5; const c = new Function('return q7'); let s = 0; for (let i = 0; i < 600; i++) { if (i === 200) D('q7', { get() { return n++; } }); if (i === 400) D('q7', { value: 7, writable: true }); if (i === 500) globalThis.q7 = 8; s += c(); } return [n, s].join();",
+        "200,22400",
+    ),
+    (
+        "one getter of the global object after another",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+const c = new Function('return q8'); let s = 0; for (let i = 0; i < 600; i++) { if (i % 150 === 0) D('q8', { get: i % 300 ? () => 3 : () => 10 }); s += c(); } return s;",
+        "3900",
+    ),
+    (
+        "a getter of the global object that throws",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0; D('q9', { get() { if (++n % 3 === 0) throw new Error('e' + n); return () => n; } }); const c = new Function('let v = 1; try { v = q9(); } catch (e) { return v + e.message; } return v');
+let s = ''; for (let i = 0; i < 400; i++) { const r = c(); if (i > 394) s += r + ' '; } return s + n;",
+        "1e396 397 398 1e399 400 400",
+    ),
+    (
+        "a getter of the global object that gives no function",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0; D('qa', { get() { return n++ & 1 ? () => 4 : n; } }); const c = new Function('try { return qa(); } catch (e) { return e.message; }'); let s = 0, t; for (let i = 0; i < 400; i++) { const r = c(); if (typeof r === 'number') s += r; else t = r; } return [n, s].join();",
+        "400,800",
+    ),
+    (
+        "a global that the prototype of the global object has",
+        "Object.prototype.qb = 3; const p = Object.prototype, c = new Function('return qb'), put = (o, v) => { o.qb = v; }; let s = 0; try { for (let i = 0; i < 400; i++) { s += c(); put(p, i); s += c(); } } finally { delete Object.prototype.qb; } return s;",
+        "159204",
+    ),
+    (
+        "a getter that the prototype of the global object has",
+        "let n = 0; Object.defineProperty(Object.prototype, 'qc', { configurable: true, get() { return ++n; } }); const c = new Function('return qc'); let s = 0; try { for (let i = 0; i < 400; i++) s += c(); } finally { delete Object.prototype.qc; } return [n, s].join();",
+        "400,80200",
+    ),
+    (
+        "a global stored through other ways",
+        "globalThis.qd = 1; const c = new Function('return qd'), put = (o, v) => { o.qd = v; }, key = (o, k, v) => { o[k] = v; }, own = new Function('v', 'qd = v; return qd'); const both = new Function('o', 'v', 'const a = qd; o.qd = v; return a * 1000 + qd');
+let s = 0; for (let i = 0; i < 400; i++) { put(globalThis, i); s += c(); key(globalThis, 'qd', i * 2); s += c(); s += own(i * 3); s += both(globalThis, i); } return s;",
+        "239958600",
+    ),
+    (
+        "a global taken away",
+        "globalThis.qe = 1; const c = new Function('try { return qe; } catch (e) { return e.message.length; }'), t = new Function('return typeof qe'); let s = 0, u = ''; for (let i = 0; i < 400; i++) { if (i === 200) delete globalThis.qe; if (i === 300) globalThis.qe = 'x'; s += +c() || 9; if (i % 130 === 0) u += t(); } return s + u;",
+        "2800numbernumberundefinedstring",
+    ),
+    (
+        "a setter of the global object",
+        "const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+let n = 0, v = 0; D('qf', { get() { n++; return v; }, set(x) { n += 1000; v = x + 1; } }); const c = new Function('x', 'qf = x; qf += 2; qf++; return qf'); let s = 0; for (let i = 0; i < 400; i++) s += c(i); return [n, v, s].join();",
+        "1201200,405,82200",
+    ),
+    (
+        "a global without a setter",
+        r#"const D = (n, d) => Object.defineProperty(globalThis, n, { configurable: true, ...d });
+D('qg', { get() { return 1; } }); const c = new Function('x', 'qg = x; return qg'), t = new Function('x', '"use strict"; try { qg = x; } catch (e) { return e.message; }'); let s = 0, m; for (let i = 0; i < 400; i++) { s += c(i); m = t(i); } return s + m;"#,
+        "400Cannot set property qg of #<Object> which has only a getter",
+    ),
+    (
+        "a method that a getter gives, another each time",
+        "let n = 0, s = 0, k = 0; const h = [() => 1, () => 2]; const o = { get g() { n++; return h[k++ & 1]; } }; const c = () => o.g(); for (let i = 0; i < 400; i++) s += c(); return [n, s].join();",
+        "400,600",
+    ),
+    (
+        "a method that a getter gives and what it gets",
+        "let n = 0; class A { constructor(v) { this.v = v; } get m() { n++; return this.v % 50 === 7 ? B : F; } } function F(a) { return this.v + a; } function B(a, b) { return this.v * 2 + arguments.length; }
+const c = (o, i) => o.m(i); let s = 0; for (let i = 0; i < 400; i++) s += c(new A(i), i); return [n, s].join();",
+        "400,159608",
+    ),
+    (
+        "a method that a getter gives to a string and a number",
+        "let n = 0, k = 0; const h = [function () { return this.length | 0; }, function () { return 5; }]; for (const P of [String, Number]) Object.defineProperty(P.prototype, 'qh', { configurable: true, get() { n++; return h[k++ >> 3 & 1]; } });
+const c = (o) => o.qh(); let s = 0; for (let i = 0; i < 400; i++) s += c(i & 1 ? 'abc' : i); delete String.prototype.qh; delete Number.prototype.qh; return [n, s].join();",
+        "400,1300",
+    ),
+    (
+        "methods of a proxy",
+        "let n = 0; const h = [() => 1, () => 2]; const o = new Proxy({}, { get(t, k, r) { n++; return h[n >> 2 & 1]; } }); const c = (o) => o.m(); let s = 0; for (let i = 0; i < 400; i++) s += c(o); return [n, s].join();",
+        "400,600",
+    ),
+    (
+        "methods behind a proxy",
+        "let n = 0; const h = [() => 1, () => 2]; const p = new Proxy({}, { get(t, k, r) { n++; return h[n >> 2 & 1]; } }), o = Object.create(p); o.x = 1; const c = (o) => o.m(); let s = 0; for (let i = 0; i < 400; i++) s += c(o); return [n, s].join();",
+        "400,600",
+    ),
+    (
+        "a proxy behind the global object",
+        "let n = 0; const was = Object.getPrototypeOf(globalThis); const h = [() => 1, () => 2]; const p = new Proxy(was, { has(t, k) { return k === 'qi' || Reflect.has(t, k); }, get(t, k, r) { if (k !== 'qi') return Reflect.get(t, k, r); n++; return h[n >> 2 & 1]; } });
+if (!Reflect.setPrototypeOf(globalThis, p)) return '400,599'; const c = new Function('return qi()'); let s = 0; try { for (let i = 0; i < 400; i++) s += c(); } finally { Object.setPrototypeOf(globalThis, was); } return [n, s].join();",
+        "400,600",
+    ),
+    (
+        "an accessor after many calls of a plain method",
+        "let n = 0; const h = [() => 1, () => 2, () => 3]; const o = { m: h[0] }, c = (o) => o.m(); let s = 0; for (let i = 0; i < 600; i++) { if (i === 200) Object.defineProperty(o, 'm', { configurable: true, get() { return h[n++ % 3]; } }); if (i === 400) Object.defineProperty(o, 'm', { value: h[1] }); s += c(o); } return [n, s].join();",
+        "200,999",
+    ),
+    (
+        "methods of many shapes, one with a getter",
+        "let n = 0; class A { m() { return 1; } } const os = []; for (let i = 0; i < 9; i++) { const a = new A(); a['k' + i] = i; os.push(a); } os[4] = { get m() { return n++ & 1 ? () => 10 : () => 20; } }; const c = (o) => o.m(); let s = 0; for (let i = 0; i < 900; i++) s += c(os[i % 9]); return [n, s].join();",
+        "100,2300",
+    ),
+    (
+        "effects of what an operand is, once each",
+        "let n = 0; const o = { valueOf() { n++; return n % 11 ? n : n + 0.5; } }, a = [1, 2, 3], k = { toString() { n++; return n & 1; } }; const c = (x, y) => x + y, m = (x, y) => x * y - x, g = (a, k) => a[k], p = (a, k, v) => { a[k] = v; }, l = (x, y) => x < y, u = (x) => -x, t = (x) => { let y = x; y++; return y; };
+let s = 0; for (let i = 0; i < 300; i++) { s += c(o, i) + m(o, 2) + g(a, k) + l(o, i) + u(o) + t(o); p(a, k, i & 3); s |= 0; } return [n, s, a].join();",
+        "2400,764069,3,2,3",
+    ),
+    (
+        "a getter in a chain of calls",
+        "let n = 0; const o = { k: 0, get self() { n++; return this; }, add(x) { this.k += x; return n % 13 === 0 ? { k: 0, get self() { n++; return o; }, add(y) { return o; } } : this; } }; const c = (o, i) => o.self.add(i).self.add(1).self.k; let s = 0; for (let i = 0; i < 400; i++) s += c(o, i); return [n, s].join();",
+        "1200,10746800",
+    ),
+    (
+        "conditional calls of what a getter gives",
+        "let n = 0; const h = [() => 1, undefined, () => 3]; const o = { get m() { return h[n++ % 3]; } }; const c = (o) => o.m?.() ?? 7, d = (o, a) => o.m === undefined ? 0 : o.m?.(...a) ?? 2; let s = 0; for (let i = 0; i < 400; i++) s += c(o) * 10 + d(o, [1, 2]); return [n, s].join();",
+        "1199,12778",
+    ),
+    (
+        "methods of arrays and others of many shapes",
+        r"const fs = ['slice', 'at', 'indexOf']; class M extends Array { at() { return 90; } } const os = [[1, 2], 'abc', new Uint8Array(3), new String('xyz'), new M(4), Object.assign([5], { at: () => 7 }), { at: () => 8 }, (function () { return Object.setPrototypeOf(arguments, Array.prototype); })(9, 9), new Float32Array(2), 'é\u4e00'];
+const c = (o) => o.at(0), sl = (o) => o.slice ? o.slice(1).length : 3, len = (o) => { try { return o.length(); } catch (e) { return 1; } }; let s = ''; for (let i = 0; i < 400; i++) { const o = os[i % os.length], r = c(o) + '' + sl(o) + len(o); if (i > 380) s += r + ' '; } return s;",
+        "a21 021 x21 9031 701 831 911 011 é11 111 a21 021 x21 9031 701 831 911 011 é11 ",
     ),
 ];
 
