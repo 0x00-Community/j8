@@ -515,22 +515,22 @@ gone past the limit, not before:
   as JIT helpers already do: one call can allocate far more than 1024 instructions of JS.
 - Besides the GC heap, the isolate's external memory counts: `heap_used() + external_memory()` is what the limit is
   held against. The bytes of buffers (from 256 bytes on; those an add-on or `j8::Bytes` makes too, not those of another
-  owner such as `napi_create_external_arraybuffer`) and WebAssembly memories are charged to it as they are made and
-  grown, and released when the collector frees them. What would go past the limit is refused with an error the script
-  can catch, and the isolate goes on: `new ArrayBuffer`, `resize`, `new WebAssembly.Memory`, `grow()` and
-  instantiation throw a `RangeError`, `memory.grow` returns -1. A memory asks the limit callback first, a buffer does
+  owner such as `napi_create_external_arraybuffer`), WebAssembly memories and the code of compiled modules are charged to
+  it as they are made and grown, and released when the collector frees them. What would go past the limit is refused with an error the script
+  can catch, and the isolate goes on: `new ArrayBuffer`, `resize`, `new WebAssembly.Memory`, `grow()`, compiling
+  and instantiation throw a `RangeError`, `memory.grow` returns -1. A memory asks the limit callback first, a buffer does
   not. A refusal asks for a full collection, and so does a lot taken since the last one, so what was dropped seldom
   makes the next one fail; straight-line code and compiled code that called JS through a helper have no safe point
   where it could run.
-- `EventLoop::set_heap_room(callback)` gives buffers and memories room of their own instead, so that a page with a
+- `EventLoop::set_heap_room(callback)` gives buffers, memories and modules room of their own instead, so that a page with a
   small limit can hold a large picture. `callback` is `Box<dyn FnMut(held, wanted) -> granted>`: it is asked when more
   is needed than was granted, and told when a collection leaves the room mostly unused (`wanted` is less than `held`),
   when the limit or the callback goes and when the isolate is dropped, so isolates can share a budget. The limit is
   then the GC heap's alone.
-- WebAssembly arrays, structures and tables keep their fields outside the GC heap, and a compiled module its code. From
+- WebAssembly arrays, structures and tables keep their fields outside the GC heap. From
   128 bytes on they are part of `heap_used()` (`Limits::held_memory` is their share), whether or not buffers have room
   of their own. One that would take the heap past twice the limit is
-  refused: a `RuntimeError` for an object, a `RangeError` for a table or a module, -1 from `table.grow`.
+  refused: a `RuntimeError` for an object, a `RangeError` for a table, -1 from `table.grow`.
 - A wasm call cannot be collected under (its frames hold values the collector does not see), so while one runs the
   limit is judged at twice its value at the guest's checks (5.7), as for compiled code that called JS through a helper.
 - A host charges its own memory the same way: `scope.limits().charge(mc, bytes)` returns a `j8framework::Charge` that

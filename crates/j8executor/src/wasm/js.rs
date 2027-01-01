@@ -15,7 +15,7 @@ use j8framework::{
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use super::entity::{Held, Ptr};
+use super::entity::Ptr;
 use super::gc::{WasmObject, Word};
 use super::types::{Hierarchy, Types};
 use super::{WasmCompiled, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance, WasmInstantiateError, WasmMemory, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTier, WasmTrap, WasmTypes};
@@ -702,8 +702,8 @@ impl Js {
     }
 
     fn counted(a: &Scope<'_, '_>, module: Arc<WasmModule>) -> Result<Arc<WasmCompiled>, Error> {
-        let held = Held::of(a.mc, Some(&a.limits()), module.size()).ok_or_else(|| Self::out_of_memory(a, "no memory for the module"))?;
-        Ok(Arc::new(WasmCompiled::counted(module, held)))
+        let charge = a.limits().charge(a.mc, module.size()).ok_or_else(|| Self::out_of_memory(a, "no memory for the module"))?;
+        Ok(Arc::new(WasmCompiled::counted(module, Some(charge))))
     }
 
     fn validate<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, _: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

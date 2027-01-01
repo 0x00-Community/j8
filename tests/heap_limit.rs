@@ -513,7 +513,12 @@ fn wasm_arrays_and_tables_count() {
     }
 }
 
-/// A compiled module counts until nothing uses it, so making them over and over does not take memory without end.
+fn outside(js: &EventLoop<'_>) -> usize {
+    left(js);
+    js.external_memory()
+}
+
+/// A compiled module counts as a buffer does until nothing uses it, so making them over and over does not take memory without end.
 #[test]
 fn compiled_modules_count() {
     let functions = "(func (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)) (i32.mul (i32.const 3)))".repeat(20_000);
@@ -521,15 +526,33 @@ fn compiled_modules_count() {
     limited_wasm(false, None, |js| {
         assert!(run(js, &format!("globalThis.bytes = {module};"), ScriptKind::Classic).is_ok());
         assert!(run(js, "globalThis.made = new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok());
-        let with = left(js);
+        let with = outside(js);
         assert!(run(js, "globalThis.made = null;", ScriptKind::Classic).is_ok());
-        let without = left(js);
+        let without = outside(js);
         assert!(with > without + 20_000 * 100, "{with} and {without}");
         assert!(run(js, "for (let i = 0; i < 40; i++) new WebAssembly.Module(bytes);", ScriptKind::Classic).is_ok(), "dropped ones are collected");
-        assert!(left(js) < without + 20_000 * 50);
+        assert!(outside(js) < without + 20_000 * 50);
         let r = run(js, "(() => { const kept = []; for (let i = 0; i < 1000; i++) kept.push(new WebAssembly.Module(bytes)) })()", ScriptKind::Classic);
         assert!(r.is_err(), "kept ones meet the limit");
-        assert!(left(js) < LIMIT / 2, "{}", js.heap_used());
+        assert!(outside(js) < LIMIT / 2, "{}", js.external_memory());
+    });
+}
+
+/// Where buffers have room of their own a module takes of it, so that one larger than the heap may become compiles, and one larger than the room does not.
+#[test]
+fn a_module_takes_the_room_of_buffers() {
+    let functions = "(func (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)) (i32.mul (i32.const 3)))".repeat(20_000);
+    let module = wasm(&format!("(module {functions})"));
+    limited_wasm(false, None, |js| {
+        assert!(run(js, &format!("globalThis.bytes = {module};"), ScriptKind::Classic).is_ok());
+        let heap = left(js) + (1 << 20);
+        js.set_heap_limit(NonZeroUsize::new(heap), None);
+        for (room, fits) in [(LIMIT, true), (1 << 20, false)] {
+            js.set_heap_room(Some(Box::new(move |granted, want| if want <= room { want } else { granted })));
+            let r = run(js, "new WebAssembly.Module(bytes);", ScriptKind::Classic);
+            assert_eq!(r.is_ok(), fits, "{room}: {:?}", r.err());
+            left(js);
+        }
     });
 }
 
@@ -542,13 +565,13 @@ fn types_and_instances_count() {
         const body = [...leb(2000), ...t]; return new Uint8Array([...b, 1, ...leb(body.length), ...body]) };";
     limited_wasm(false, None, |js| {
         assert!(run(js, &format!("globalThis.bytes = {types}; globalThis.made = new WebAssembly.Module(bytes);"), ScriptKind::Classic).is_ok());
-        let with = left(js);
+        let (with, code) = (left(js), outside(js));
         assert!(run(js, "new WebAssembly.Instance(made); globalThis.one = new WebAssembly.Instance(made)", ScriptKind::Classic).is_ok());
         let instance = left(js) - with;
         assert!((800_000..1_000_000).contains(&instance), "{instance}");
         assert!(run(js, "globalThis.made = globalThis.one = null;", ScriptKind::Classic).is_ok());
-        let without = left(js);
-        assert!(with > without + 200_000 * 40, "{with} and {without}");
+        let without = outside(js);
+        assert!(code > without + 200_000 * 40, "{code} and {without}");
     });
     for tried in
         ["new WebAssembly.Module(distinct(i))", "WebAssembly.validate(distinct(i))", "new WebAssembly.Tag({ parameters: Array.from({ length: 1000 }, (_, k) => i >> k % 13 & 1 ? 'i32' : 'i64') })"]

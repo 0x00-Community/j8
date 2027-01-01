@@ -93,18 +93,18 @@ impl From<WasmModule> for WasmCompiled {
 /// The bytecode is shared. What is made from it when it runs is not: machine code belongs to the tier that made it.
 impl From<Arc<WasmModule>> for WasmCompiled {
     fn from(module: Arc<WasmModule>) -> Self {
-        Self::counted(module, Held(None))
+        Self::counted(module, None)
     }
 }
 
 impl WasmCompiled {
-    /// The module in memory that `held` counts.
-    pub(super) fn counted(module: Arc<WasmModule>, held: Held) -> Self {
+    /// The module in memory that `charge` counts, beside the heap as a buffer's bytes are: it is made once, and large whatever the script then keeps.
+    pub(super) fn counted(module: Arc<WasmModule>, charge: Option<Charge>) -> Self {
         let code = module.functions.iter().map(|_| OnceBox::default()).collect();
         let inits = module.inits.iter().map(|_| OnceBox::default()).collect();
         let entries = module.functions.iter().map(|_| AtomicU64::new(0)).collect();
         let imports = u32::try_from(module.imports.iter().filter(|i| matches!(i.kind, j8bytecode::WasmImportKind::Func(_))).count()).unwrap_or(u32::MAX);
-        Self { module, code, inits, entries, imports, charge: held.0 }
+        Self { module, code, inits, entries, imports, charge }
     }
 
     fn memory64(&self) -> Option<bool> {
