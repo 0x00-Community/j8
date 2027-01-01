@@ -14,7 +14,7 @@ use jellygas::{Access, Binary, Compare, Convert, Fs, Here, Inlining, Memory, Op,
 
 use crate::js_flow::About;
 use crate::js_nodes::{Element, FIELD, Func, GLOBALS, Global, Helper, Js, JsNode, PROPERTIES, Store, VARIABLES};
-use crate::shared::{ARGS_WORDS, Kind, Reason, STRING_TAG, Shared};
+use crate::shared::{ARGS_WORDS, Kind, OBJECT_TAG, Reason, STRING_TAG, Shared};
 
 /// What leaving machine code has taught, by function and instruction.
 pub type Hints = BTreeMap<(u32, u32), u8>;
@@ -92,7 +92,7 @@ impl<'e, 'p> Unit<'e, 'p> {
             Kind::Native(n) => (Some(n.try_into().ok()?), false),
             _ => (None, f.constructs() || f.class_constructor()),
         };
-        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, within: None, entered: Cell::new(false) };
+        let mut s = JsSource { u: self, f, about: self.about(f), argc, construct, rest: 0, within: None, entered: Cell::new(false) };
         let start = match self.kind {
             Kind::Osr(at) => {
                 let &(head, _) = s.about.loops.iter().find(|x| x.1 as usize == at)?;
@@ -180,6 +180,8 @@ pub struct JsSource<'e, 'p> {
     /// How many arguments it is called with, when that is known.
     argc: Option<u32>,
     construct: bool,
+    /// How many arguments behind the parameters it is given, when it makes an array of them.
+    rest: usize,
     /// The first and the last instruction that is compiled, when not all are. What comes after the loops that are entered is left to the interpreter: it
     /// runs once, and a function it calls that is not compiled would run in an execution inside this code, which can neither pause nor collect.
     within: Option<(u32, u32)>,
@@ -380,6 +382,16 @@ impl<'e, 'p> JsSource<'e, 'p> {
         Self::is(h, Compare::Eq, v, w)
     }
 
+    fn is_object(h: &mut At<'_, 'e, 'p>, v: V) -> V {
+        if Self::is_virtual(h, v) || Self::rep(h, v) != Rep::Word {
+            return Self::flag(h, Self::is_virtual(h, v) || Self::rep(h, v) == Rep::I64);
+        }
+        let word = h.push(Op::Convert(Convert::Bits, v), Rep::I64);
+        let mask = h.push(Op::Bits(!ValueBits::PAYLOAD), Rep::I64);
+        let (tag, object) = (Self::binary(h, Binary::And, word, mask), h.push(Op::Bits(OBJECT_TAG), Rep::I64));
+        Self::is(h, Compare::Eq, tag, object)
+    }
+
     fn nullish(h: &mut At<'_, 'e, 'p>, v: V) -> V {
         let undefined = Self::is_word(h, v, ValueBits::UNDEFINED);
         let null = Self::is_word(h, v, ValueBits::NULL);
@@ -458,6 +470,12 @@ impl<'e, 'p> JsSource<'e, 'p> {
 }
 
 impl<'e, 'p> JsSource<'e, 'p> {
+    /// The registers of the arguments behind the parameters, behind all others.
+    fn given_rest(&self) -> core::ops::Range<usize> {
+        let end = self.registers();
+        end - self.rest..end
+    }
+
     /// The registers of `new.target` and the constructed `this`, behind the function's own.
     fn constructed(&self) -> Option<(usize, usize)> {
         let n = self.f.registers();
@@ -1088,14 +1106,15 @@ impl<'e, 'p> JsSource<'e, 'p> {
             }
             if let Some(tf) = self.known_target(pc) {
                 self.u.seen.borrow_mut().codes.push(tf.id());
-                if tf.plain()
+                let inner = if tf.plain() || tf.takes_rest() { self.inlined(h, tf, args, false) } else { None };
+                if (tf.plain() || inner.is_some())
                     && !tf.class_constructor()
                     && let Some(this) = self.receiver(h, tf, h.get(base + 1))
                 {
                     let p = Self::checked_callee(h, h.get(base), tf.id());
                     let given = (0..args).map(|i| h.get(base + 2 + i));
                     let words: Vec<V> = [p, this].into_iter().chain(given).collect();
-                    if let Some(callee) = self.inlined(h, tf, args, false) {
+                    if let Some(callee) = inner {
                         return Ok(Flow::Inline { callee, args: words, ret: dest });
                     }
                     if args <= NATIVE_ARGS {
@@ -1221,7 +1240,8 @@ impl<'e, 'p> JsSource<'e, 'p> {
         /// The size of a graph past which no more is built into it: compiling takes longer than in proportion to the size, and is done again after every
         /// wrong guess.
         const TOTAL: usize = 500;
-        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, within: None, entered: Cell::new(false) };
+        let rest = if tf.takes_rest() { args.saturating_sub(tf.params()) } else { 0 };
+        let callee = Self { u: self.u, f: tf, about: self.u.about(tf), argc: args.try_into().ok(), construct, rest, within: None, entered: Cell::new(false) };
         let size: usize = h.graph().blocks().map(|(_, b)| b.insts().len()).sum();
         (size <= TOTAL && self.hint(h.pc()) & HINT_NO_INLINE == 0 && callee.about.ok && h.may_inline(&callee)).then_some(callee)
     }
@@ -1236,7 +1256,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             let prototype = tf.prototype().filter(|fb| fb.depth == 0 && fb.to.is_none() && fb.shape.is_some());
             if (tf.constructs() || tf.class_constructor())
                 && !tf.derived()
-                && tf.registers_only()
+                && (tf.registers_only() || tf.takes_rest())
                 && let Some(fb) = prototype
                 && let Some(inner) = self.inlined(h, tf, args, true)
             {
@@ -1550,6 +1570,24 @@ impl<'e, 'p> JsSource<'e, 'p> {
                 Self::js(h, JsNode::Call(what, vec![], Some(fs)), Rep::Word)
             }
             Bc::NewArrayEmpty => Self::quiet(h, Helper::EmptyArray, vec![]),
+            Bc::NewRestParameter if h.level() == 0 => Self::quiet(h, Helper::Rest, vec![]),
+            Bc::NewRestParameter if self.rest > ARGS_WORDS => return Err(Stop::Unsupported),
+            Bc::NewRestParameter => {
+                let values = self.given_rest().map(|r| h.real(h.get(r))).collect::<Result<Vec<V>, String>>()?;
+                Self::quiet(h, if values.is_empty() { Helper::EmptyArray } else { Helper::Array }, values)
+            }
+            Bc::GetIterator => Self::helper(h, Helper::Iterator, &[h.get(a)])?,
+            Bc::Throw | Bc::ReThrow => {
+                Self::helper(h, Helper::Throw(op == Bc::ReThrow), &[h.get(a)])?;
+                // It never comes here
+                let fs = h.state();
+                h.push(Op::Deopt(fs), Rep::None);
+                return Ok(Flow::End);
+            }
+            Bc::JumpIfReceiver => {
+                let flag = Self::is_object(h, h.get(a));
+                return Ok(branch(flag, true));
+            }
             Bc::DefineKeyed | Bc::DefineInLiteral | Bc::SetInArrayLiteral | Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed => {
                 Self::helper(h, Helper::DefineKeyed(matches!(op, Bc::DefineInLiteralNamed | Bc::DefineKeyedNamed)), &[h.get(a), h.get(b), h.get(d)])?;
                 return Ok(Flow::Next);
@@ -1575,6 +1613,7 @@ impl<'e, 'p> JsSource<'e, 'p> {
             }
             Bc::Call => return self.call(h, b, a, d),
             Bc::Construct => return self.construct(h, b, a, d),
+            Bc::CallSpread => return Self::call_helper(h, Helper::CallSpread, b, a, d),
             Bc::CallNamed => {
                 let callee = self.get_named(h, h.get(b + 1), d)?;
                 let callee = h.real(callee)?;
@@ -1616,7 +1655,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     const DISTINCT: bool = true;
 
     fn func(&self) -> Func {
-        Func { id: self.f.id(), argc: self.argc, construct: self.construct }
+        Func { id: self.f.id(), argc: self.argc, construct: self.construct, rest: self.rest }
     }
 
     fn instructions(&self) -> usize {
@@ -1624,12 +1663,15 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
     }
 
     fn registers(&self) -> usize {
-        self.f.registers() + if self.construct { 2 } else { 0 }
+        self.f.registers() + if self.construct { 2 } else { 0 } + self.rest
     }
 
     fn step(&self, pc: u32) -> Step {
         let mut step = About::step(self.f, pc);
         step.reads.extend(self.constructed().into_iter().flat_map(|(target, this)| [target, this]));
+        if self.f.insn(pc as usize).op() == Some(Bc::NewRestParameter) {
+            step.reads.extend(self.given_rest());
+        }
         step
     }
 
@@ -1678,6 +1720,7 @@ impl<'e, 'p> Source for JsSource<'e, 'p> {
             h.set(r, v);
         }
         (n..).zip(&args[given..]).for_each(|(r, &v)| h.set(r, v));
+        self.given_rest().zip(&args[given - self.rest..]).for_each(|(r, &v)| h.set(r, v));
         Ok(())
     }
 

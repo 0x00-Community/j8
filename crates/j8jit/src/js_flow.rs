@@ -11,7 +11,7 @@ use jellygas::Step;
 
 /// What is known of a function before a graph of it is built.
 pub struct About {
-    /// It has no handlers and is no generator, and every jump leads to an instruction.
+    /// It is no generator, and every jump leads to an instruction.
     pub ok: bool,
     /// The head of every loop and the instruction that goes back to it.
     pub loops: Vec<(u32, u32)>,
@@ -23,7 +23,7 @@ pub struct About {
 
 impl From<JitFunction<'_>> for About {
     fn from(f: JitFunction<'_>) -> Self {
-        let mut about = Self { ok: !f.has_handlers(), loops: Vec::new(), stores: BTreeSet::new(), constructs: false };
+        let mut about = Self { ok: true, loops: Vec::new(), stores: BTreeSet::new(), constructs: false };
         for (pc, i) in (0..).zip(0..f.len()) {
             let w = f.insn(i);
             match w.op() {
@@ -81,7 +81,7 @@ impl About {
         writes.retain(|&x| x < registers);
         reads.sort_unstable();
         reads.dedup();
-        Step { reads, writes, targets: Self::targets(f, pc), seldom: Vec::new(), next: w.op().is_some_and(Self::falls) }
+        Step { reads, writes, targets: Self::targets(f, pc), seldom: f.handler(pc).into_iter().collect(), next: w.op().is_some_and(Self::falls) }
     }
 
     /// The registers an instruction reads and writes; `None` when it may read any.

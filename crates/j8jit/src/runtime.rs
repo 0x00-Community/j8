@@ -324,6 +324,11 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         return ctx.call(values[0], values[1], &values[2..]);
     }
     jit.reach(ctx.epoch);
+    if h == Helper::Rest {
+        // Only code that was entered with the frame asks
+        let rest = unsafe { ctx.entry() }.rest();
+        return Value::Object(unsafe { ctx.parts() }.1.array(rest)).bits();
+    }
     let mut buf = [0u64; ARGS_WORDS];
     if n > 4 {
         buf[..n].copy_from_slice(&ctx.args[..n]);
@@ -331,6 +336,15 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         buf[..4].copy_from_slice(&[a, b, c, d]);
     }
     let ops = &buf[..n.min(ARGS_WORDS)];
+    if h == Helper::CallSpread {
+        let values: Vec<Value<'_>> = ops.iter().map(|&w| unsafe { val(w) }).collect();
+        let (last, given) = values[2..].split_last().expect("what is spread");
+        let more = unsafe { ctx.parts() }.1.to_list(*last);
+        return match more {
+            Ok(more) => ctx.call(values[0], values[1], &[given, &more].concat()),
+            Err(err) => ctx.fail(err),
+        };
+    }
     let (exe, a) = unsafe { ctx.parts() };
     let mut keep = false;
     let r = helper(jit, exe, a, h, ops, ctx.epoch, &mut keep);
@@ -394,7 +408,7 @@ fn direct<'scope>(a: &mut Scope<'scope, '_>, index: u32, out: j8framework::FastO
 fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helper, ops: &[u64], epoch: u64, keep: &mut bool) -> Result<u64, Error> {
     let v = |i: usize| unsafe { val::<'scope>(ops.get(i).copied().unwrap_or(ValueBits::UNDEFINED)) };
     Ok(match h {
-        Helper::Call => unreachable!("`dispatch` makes calls"),
+        Helper::Call | Helper::CallSpread | Helper::Rest => unreachable!("`dispatch` has the context they need"),
         Helper::Construct => {
             let args: Vec<Value<'scope>> = (2..ops.len()).map(v).collect();
             a.construct(v(0), &args, v(1))?.bits()
@@ -414,6 +428,9 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
         Helper::RegExpLiteral(f, pat, bits) => exe.jit_regexp_literal(a, f, pat as usize, u16::try_from(bits).unwrap_or(0))?.bits(),
         Helper::ArrayLiteral(f, k) => exe.jit_array_literal(a, f, k as usize)?.bits(),
         Helper::EmptyArray => Value::Object(a.array(Vec::new())).bits(),
+        Helper::Array => Value::Object(a.array((0..ops.len()).map(v).collect())).bits(),
+        Helper::Iterator => a.iterator_object(v(0))?.bits(),
+        Helper::Throw(again) => return Err(if again { a.rethrow(v(0)) } else { a.throw_value(v(0)) }),
         Helper::DefineKeyed(named) => {
             Executor::jit_define_keyed(a, v(0), v(1), v(2), named)?;
             0
@@ -617,13 +634,15 @@ fn frames<'scope>(a: &mut Scope<'scope, '_>, d: &Exit) -> Vec<DeoptFrame<'scope>
         }
     }
     let frame = |f: &Frame<<Js as Language>::Func, Vec<Slot>>| {
-        let (own, constructed) = f.slots.split_at(f.slots.len() - if f.func.construct { 2 } else { 0 });
+        let (slots, rest) = f.slots.split_at(f.slots.len() - f.func.rest);
+        let (own, constructed) = slots.split_at(slots.len() - if f.func.construct { 2 } else { 0 });
         DeoptFrame {
             func: f.func.id,
             pc: f.pc as usize,
             regs: own.iter().map(slot).collect(),
             argc: f.func.argc.map_or(usize::MAX, |n| n as usize),
             construct: if let [target, this] = constructed { Some((slot(target), slot(this))) } else { None },
+            rest: rest.iter().map(slot).collect(),
         }
     };
     st.frames.iter().map(frame).collect()

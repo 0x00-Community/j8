@@ -276,6 +276,11 @@ path = "tests/jit_args.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_catches"
+path = "tests/jit_catches.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_intrinsics"
 path = "tests/jit_intrinsics.rs"
 required-features = ["jit"]

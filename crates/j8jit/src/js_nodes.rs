@@ -25,13 +25,16 @@ impl Language for Js {
     type Assumption = Infallible;
 }
 
-/// A function as a frame has it. Behind its registers a frame has `new.target` and the constructed `this`.
+/// A function as a frame has it. Behind its registers a frame has `new.target` and the constructed `this`, and then the arguments behind the parameters, when
+/// it makes an array of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Func {
     pub id: FuncId,
     /// How many arguments it was called with; `None` when the frame of the interpreter knows.
     pub argc: Option<u32>,
     pub construct: bool,
+    /// How many arguments behind the parameters the frame has.
+    pub rest: usize,
 }
 
 /// However it was called.
@@ -103,6 +106,15 @@ pub enum Helper {
     ToNumeric,
     LooseEquals,
     InstanceOf,
+    /// An array of these values.
+    Array,
+    /// An array of the arguments behind the parameters that the frame of the interpreter has.
+    Rest,
+    /// As `Call`, with what the last argument gives one after the other in its place.
+    CallSpread,
+    Iterator,
+    /// Throws the value, again or for the first time.
+    Throw(bool),
 }
 
 impl Helper {
@@ -110,7 +122,7 @@ impl Helper {
     pub fn is_quiet(self) -> bool {
         matches!(
             self,
-            Self::ModF | Self::ToBoolean | Self::StrictEquals | Self::Alloc(_) | Self::CreateClosure(..) | Self::CreateContext(..) | Self::ObjectLiteral(..) | Self::Constant(..) | Self::EmptyArray
+            Self::ModF | Self::ToBoolean | Self::StrictEquals | Self::Alloc(_) | Self::CreateClosure(..) | Self::CreateContext(..) | Self::ObjectLiteral(..) | Self::Constant(..) | Self::EmptyArray | Self::Array | Self::Rest
         )
     }
 
@@ -119,7 +131,7 @@ impl Helper {
             Self::ModF | Self::Direct(_, FastOut::Number) | Self::InlinePush(_) => Rep::F64,
             Self::ToBoolean | Self::Compare(_) | Self::StrictEquals | Self::LooseEquals | Self::InstanceOf | Self::Direct(_, FastOut::Bool) => Rep::Bool,
             Self::Alloc(_) => Rep::I64,
-            Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) => Rep::None,
+            Self::SetNamed(..) | Self::SetKeyed(..) | Self::DefineKeyed(_) | Self::StoreGlobal(..) | Self::Throw(_) => Rep::None,
             _ => Rep::Word,
         }
     }

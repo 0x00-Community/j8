@@ -253,16 +253,26 @@ impl<'e> Function<'e> {
         !self.0.class_constructor && self.registers_only()
     }
 
-    /// Neither a generator, an async function nor a function that keeps its arguments, extends its scope or catches:
-    /// a frame of it is its registers and its header, so a deoptimization can rebuild it (a class constructor may be
-    /// one).
+    /// Neither a generator, an async function nor a function that keeps its arguments or extends its scope: a frame of
+    /// it is its registers and its header, so a deoptimization can rebuild it (a class constructor may be one).
     pub fn registers_only(self) -> bool {
-        let l = self.0;
-        !(l.generator || l.asynchronous || l.body().extension || l.prepared().keeps_args) && l.body().code.handlers.is_empty()
+        self.rebuilds() && !self.0.prepared().keeps_args
     }
 
-    pub fn has_handlers(self) -> bool {
-        !self.0.body().code.handlers.is_empty()
+    /// As [`registers_only`](Self::registers_only), but for a rest parameter, which a deoptimization needs the arguments of.
+    pub fn takes_rest(self) -> bool {
+        let others = |w: &Insn| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::ConstructForward));
+        self.rebuilds() && self.0.prepared().keeps_args && !self.0.body().code.insns.iter().any(others)
+    }
+
+    fn rebuilds(self) -> bool {
+        let l = self.0;
+        !(l.generator || l.asynchronous || l.body().extension)
+    }
+
+    /// Where what the instruction `pc` throws is caught.
+    pub fn handler(self, pc: u32) -> Option<u32> {
+        self.0.body().code.handler_at(pc).map(|h| h.handler)
     }
 
     pub fn extension(self) -> bool {
@@ -311,6 +321,8 @@ pub struct DeoptFrame<'scope> {
     pub argc: usize,
     /// new.target and the constructed `this` when the frame constructs.
     pub construct: Option<(Value<'scope>, Value<'scope>)>,
+    /// The arguments behind the parameters, of a function that has yet to make an array of them.
+    pub rest: Vec<Value<'scope>>,
 }
 
 /// The interpreter's state while the tier runs a frame.
@@ -364,6 +376,12 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
 
     pub fn argc(&self) -> usize {
         self.st.f().argc
+    }
+
+    /// The arguments behind the parameters, of a running frame that keeps them.
+    pub fn rest(&self) -> Vec<Value<'scope>> {
+        let params = self.function().params();
+        self.st.f().args(&self.st.side).split_off(params.min(self.argc()))
     }
 
     pub fn depth(&self) -> usize {
@@ -513,11 +531,9 @@ impl Executor<'_> {
     /// Puts `frames` on top of `st`, whose running frame made the call.
     fn put_on<'scope>(st: &mut State<'scope>, regs: &[Value<'scope>], sides: &[Value<'scope>], frames: &[Frame]) {
         let f = *st.f();
-        let code = &unsafe { f.loaded.get() }.body().code;
-        assert!(code.handlers.is_empty(), "machine code that catches would take the hand-over for an exception");
-        let call = code.insns[f.pc];
+        let call = unsafe { f.loaded.get() }.body().code.insns[f.pc];
         let (base, ret) = match call.op() {
-            Some(Op::Call) => (call.b(), call.d()),
+            Some(Op::Call | Op::CallSpread) => (call.b(), call.d()),
             Some(Op::CallNamed | Op::CallGlobal) => (call.b(), call.b()),
             op => unreachable!("{op:?} hands nothing over"),
         };
@@ -537,8 +553,10 @@ impl Executor<'_> {
     }
 
     /// Pushes the frame of a call the tier had inlined into the running frame: the call instruction is the one
-    /// before the caller's `pc`, and the callee's window starts at its `base`.
+    /// before the caller's `pc`, and the callee's window starts at its `base`. What the callee throws, the caller throws
+    /// at the call: the next instruction may be one that another handler is for, or none.
     fn push_deopt<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, d: DeoptFrame<'scope>) {
+        st.f_mut().insn = st.f().pc - 1;
         let caller = *st.f();
         let call = unsafe { caller.loaded.get() }.body().code.insns[caller.pc - 1];
         let (base, ret) = match call.op() {
@@ -561,6 +579,11 @@ impl Executor<'_> {
         let side = st.side.len();
         let (nt, this) = d.construct.unwrap_or((Value::Undefined, Value::Uninit));
         st.side.extend_from_slice(&[nt, this]);
+        if !d.rest.is_empty() {
+            // The parameters are in its registers
+            st.side.resize(side + Frame::ARGS + usize::from(l.body().code.params), Value::Undefined);
+            st.side.extend_from_slice(&d.rest);
+        }
         let f = Frame { func: d.func, loaded: LoadedRef::from(l), pc: d.pc, insn: d.pc, base, top, ret, side, argc: d.argc, construct: d.construct.is_some() };
         st.frames.push(f);
         Self::fill(st, &f, d);
