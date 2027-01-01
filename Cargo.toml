@@ -200,6 +200,11 @@ path = "tests/jit_privates.rs"
 required-features = ["jit"]
 
 [[test]]
+name = "jit_dictionaries"
+path = "tests/jit_dictionaries.rs"
+required-features = ["jit"]
+
+[[test]]
 name = "jit_typed"
 path = "tests/jit_typed.rs"
 required-features = ["jit"]

@@ -17,10 +17,14 @@ const INDEX_AFTER: u32 = 4;
 
 pub(crate) const MAX_FAST: usize = 64;
 
-/// The most properties of a wide object (`Object::widen`) that a removed or redefined one leaves fast.
+/// The most properties of a wide object (`Object::widen`) that a removed or redefined one leaves fast, and of one that leaves
+/// its dictionary.
 const MAX_WIDE: usize = 1024;
 
 const INLINE: usize = 4;
+
+/// The most properties an object has in itself and one leaf behind it.
+pub(crate) const FLAT: usize = INLINE + Store::FAN;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Attrs(u8);
@@ -328,8 +332,9 @@ impl<'scope> Cells<'scope> {
     pub(crate) const INLINE_OFFSET: usize = core::mem::offset_of!(Cells<'static>, inline);
     pub(crate) const INLINE: usize = INLINE;
 
+    /// Room for `n` properties, as far as one leaf has it: where one lies goes by how many there are.
     pub(crate) fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
-        let store = (n > INLINE).then(|| Store::reserve(mc, n - INLINE).gc());
+        let store = (n > INLINE).then(|| Store::reserve(mc, n.min(FLAT) - INLINE).gc());
         Self { store: GcSlot::from(store), ..Self::default() }
     }
 }
@@ -664,6 +669,25 @@ impl<'a, 'scope> Props<'a, 'scope> {
 
     fn all(self) -> Vec<(SmallStr, Attrs, Slot<'scope>)> {
         (0..self.len()).map(|i| (self.key(i), self.attrs(i), self.slot(i))).collect()
+    }
+
+    /// Takes the properties from the dictionary into cells and under a shape again, unless there are too many: one it shares with
+    /// other objects when a property more would not make it a dictionary, and else one of its own.
+    pub(crate) fn settle(self, mc: &Mutation<'scope>, root: impl Fn() -> Option<ShapeRef<'scope>>) -> bool {
+        if self.len() > MAX_WIDE {
+            return false;
+        }
+        let all = self.all();
+        self.0.leave_dict();
+        if all.len() > MAX_FAST {
+            self.reshape(mc, all.into_iter());
+            return true;
+        }
+        self.0.cells().store.set(mc.gc_scope(), None);
+        for (k, a, slot) in all {
+            self.push(mc, &k, Property::from((slot, a)), &root);
+        }
+        true
     }
 
     pub fn replace(self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>) {

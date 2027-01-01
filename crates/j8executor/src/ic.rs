@@ -316,17 +316,18 @@ impl Ic {
         self.fill(mc, o, name);
     }
 
-    fn fill<'scope>(&self, _: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
-        self.find(o, name, |slot, data| match slot {
+    fn fill<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str) {
+        self.find(mc, o, name, |slot, data| match slot {
             Slot::Data(_) => Some((data, CallSeen::None)),
             Slot::Accessor { get, .. } => Some((Found::Called, get?.into())),
         });
     }
 
     /// Remembers where the property is when `found` says what to do with what is in its slot; it gets what is found if that is a value.
-    fn find<'scope>(&self, o: JsObject<'scope>, name: &str, found: impl Fn(Slot<'scope>, Found) -> Option<(Found, CallSeen)>) {
+    fn find<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, found: impl Fn(Slot<'scope>, Found) -> Option<(Found, CallSeen)>) {
         let d = o.get();
         let typed = d.element_kind().is_some();
+        d.settle(mc);
         if !Self::name_ok(name) || !(typed || d.is_plain()) || d.props().is_dict() {
             return;
         }
@@ -350,6 +351,7 @@ impl Ic {
         while let Some(p) = proto {
             let Some(c) = chain.get(depth) else { return };
             let d = p.get();
+            d.settle(mc);
             if !plain(d) {
                 return;
             }
@@ -376,15 +378,15 @@ impl Ic {
         }
     }
 
-    pub fn fill_set<'scope>(&self, _: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
+    pub fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
         self.note(Self::OBJECT);
-        if !Self::name_ok(name) || !before.plain {
-            return;
-        }
         let d = o.get();
+        if !Self::name_ok(name) || !before.plain {
+            return d.settle(mc);
+        }
         let at = d.props().position(name).filter(|&i| matches!(d.props().slot(i), Slot::Data(_)));
         let Some(i) = at else {
-            return self.find(o, name, |slot, _| match slot {
+            return self.find(mc, o, name, |slot, _| match slot {
                 Slot::Accessor { set, .. } => Some((Found::Called, set?.into())),
                 Slot::Data(_) => None,
             });
@@ -410,6 +412,7 @@ impl Ic {
         while let Some(p) = proto {
             let Some(c) = chain.get(depth) else { return };
             let pd = p.get();
+            pd.settle(mc);
             if !plain(pd) || pd.props().position(name).is_some() {
                 return;
             }
@@ -443,8 +446,9 @@ impl Ic {
 
     /// Remembers where the object has what the private name `key` stands for. An instruction that defined it tells what the
     /// object was `before`.
-    pub fn fill_private(&self, o: JsObject<'_>, key: JsSymbol<'_>, before: Option<Before>) {
+    pub fn fill_private<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, key: JsSymbol<'scope>, before: Option<Before>) {
         let d = o.get();
+        d.settle(mc);
         let Some(key) = key.get().private_key().filter(|_| plain(d)) else { return };
         let Some(i) = d.props().position(key.text()).filter(|&i| d.props().attrs(i).writable()) else { return };
         if self.private.get() != key.id() {
