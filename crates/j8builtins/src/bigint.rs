@@ -42,7 +42,7 @@ impl BigInts {
             ValueKind::Undefined => 10,
             r => a.to_int32(Value::from(r))?,
         };
-        let radix = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| a.throw(ErrorKind::Range, "toString() radix must be between 2 and 36"))?;
+        let radix = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| a.throw(ErrorKind::Range, "toString() radix argument must be between 2 and 36"))?;
         Ok(a.string(&a.bigint_text(&b.0, radix)?).into())
     }
 

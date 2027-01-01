@@ -6,7 +6,6 @@ use super::numbers::{modulo_u32, pow, remainder, to_int32};
 use crate::ScopeLocal;
 use crate::ValueKind;
 use crate::{Error, Numeric, ObjectKind, Scope, Value};
-use alloc::format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
@@ -263,8 +262,7 @@ impl<'scope> Scope<'scope, '_> {
 
     fn instance_of_in(&mut self, v: Value<'scope>, f: Value<'scope>, safe: bool) -> Result<bool, Error> {
         if f.as_object().is_none() {
-            let what = self.describe(f);
-            return Err(self.throw(ErrorKind::Type, &format!("Right-hand side of 'instanceof' is not an object: {what}")));
+            return Err(self.throw(ErrorKind::Type, "Right-hand side of 'instanceof' is not an object"));
         }
         let h = self.get_symbol(f, self.context.symbols.has_instance, f)?;
         if !h.is_nullish() {

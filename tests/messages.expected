@@ -1,0 +1,342 @@
+()=>{let {a}=n} TypeError: Cannot destructure property 'a' of 'n' as it is null.
+()=>{let {a:b}=n} TypeError: Cannot destructure property 'a' of 'n' as it is null.
+()=>{let {a:{b}}=o} ok
+()=>{let {q:{b}}=o} TypeError: Cannot read properties of undefined (reading 'b')
+()=>{let {}=n} TypeError: Cannot destructure 'n' as it is null.
+()=>{let {["a"]:x}=n} TypeError: Cannot destructure 'n' as it is null.
+()=>{let {...r}=n} TypeError: Cannot destructure 'n' as it is null.
+()=>{let {a,...r}=n} TypeError: Cannot destructure property 'a' of 'n' as it is null.
+()=>{let {a}=o.n} TypeError: Cannot destructure property 'a' of 'o.n' as it is null.
+()=>{let {a}=o.g.h} TypeError: Cannot destructure property 'a' of 'o.g.h' as it is undefined.
+()=>{let {a}=o["n"]} TypeError: Cannot destructure property 'a' of 'o.n' as it is null.
+()=>{let {a}=null} TypeError: Cannot destructure property 'a' of 'null' as it is null.
+()=>{let {a}=undefined} TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.
+()=>{(function({a}){})()} TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.
+()=>{(({a})=>{})()} TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.
+()=>{let a;({a}=n)} TypeError: Cannot destructure property 'a' of 'n' as it is null.
+()=>{let a;({a}=o.g.h)} TypeError: Cannot destructure property 'a' of 'o.g.h' as it is undefined.
+()=>{let a;({q:a}=u)} TypeError: Cannot destructure property 'q' of 'u' as it is undefined.
+()=>{const [{a}]=[]} TypeError: Cannot read properties of undefined (reading 'a')
+()=>{let {"a-b":c}=n} TypeError: Cannot destructure property 'a-b' of 'n' as it is null.
+()=>{let {1:c}=n} TypeError: Cannot destructure property '1' of 'n' as it is null.
+()=>{let {a}=(()=>null)()} TypeError: Cannot destructure property 'a' of '(intermediate value)(...)' as it is null.
+()=>{let {a}=f();function f(){}} TypeError: Cannot destructure property 'a' of 'f(...)' as it is undefined.
+()=>{const {a:{b:{c}}}={a:{}}} TypeError: Cannot read properties of undefined (reading 'c')
+()=>{(function(p){let {a}=p})()} TypeError: Cannot destructure property 'a' of 'p' as it is undefined.
+()=>o.f() TypeError: o.f is not a function
+()=>o["f"]() TypeError: o.f is not a function
+()=>o['x-y']() TypeError: o.x-y is not a function
+()=>o[1]() TypeError: o[1] is not a function
+()=>o[s]() TypeError: o[s] is not a function
+()=>o[o.a+"x"]() TypeError: o[(o.a + "x")] is not a function
+()=>o[u||"z"]() TypeError: o[(u || "z")] is not a function
+()=>this.q() TypeError: this.q is not a function
+()=>(function(){this.q()}).call({}) TypeError: this.q is not a function
+()=>o.g.h.i.j() TypeError: Cannot read properties of undefined (reading 'i')
+()=>o.g?.h() TypeError: o.g?.h is not a function
+()=>o.g?.["h"]() TypeError: o.g?.h is not a function
+()=>o?.f?.() TypeError: o?.f is not a function
+()=>(o.f)() TypeError: o.f is not a function
+()=>(0,o.f)() TypeError: (0 , o.f) is not a function
+()=>(o.f||o.g)() TypeError: (o.f || o.g) is not a function
+()=>o.g()() TypeError: o.g is not a function
+()=>(()=>1)()() TypeError: (intermediate value)(...) is not a function
+()=>(function foo(){})()() TypeError: (intermediate value)(...) is not a function
+()=>[1,2]() TypeError: [1,2] is not a function
+()=>({a:1})() TypeError: {(intermediate value)} is not a function
+()=>({a:1}).b() TypeError: {(intermediate value)}.b is not a function
+()=>[1,o].z() TypeError: [1,o].z is not a function
+()=>"str".z() TypeError: "str".z is not a function
+()=>'q"r'.z() TypeError: "q"r".z is not a function
+()=>(5).z() TypeError: 5.z is not a function
+()=>/re/g.z() TypeError: /re/g.z is not a function
+()=>true.z() TypeError: true.z is not a function
+()=>null.z() TypeError: Cannot read properties of null (reading 'z')
+()=>new Q().z() TypeError: (intermediate value).z is not a function
+()=>new Q(1,o).z() TypeError: (intermediate value).z is not a function
+()=>new Q().z.y() TypeError: Cannot read properties of undefined (reading 'y')
+()=>(await1=>1).z() TypeError: (intermediate value).z is not a function
+()=>(class A{}).z() TypeError: (intermediate value).z is not a function
+()=>(class{}).z() TypeError: (intermediate value).z is not a function
+()=>(function(){}).z() TypeError: (intermediate value).z is not a function
+()=>(-o.a)() TypeError: (-o.a) is not a function
+()=>(!o.a)() TypeError: (!o.a) is not a function
+()=>(typeof o)() TypeError: (typeof o) is not a function
+()=>(o.a++)() TypeError: (o.a++) is not a function
+()=>(n??u)() TypeError: (n ?? u) is not a function
+()=>(o.a&&u)() TypeError: (o.a && u) is not a function
+()=>(o.a+1)() TypeError: (o.a + 1) is not a function
+()=>(o.a===1)() TypeError: (o.a === 1) is not a function
+()=>("a" in o)() TypeError: ("a" in o) is not a function
+()=>new o.f() TypeError: o.f is not a constructor
+()=>new o.f TypeError: o.f is not a constructor
+()=>new n() TypeError: n is not a constructor
+()=>new (o.f)(1) TypeError: o.f is not a constructor
+()=>new (o.g.h)() TypeError: o.g.h is not a constructor
+()=>new (()=>{})() TypeError: (intermediate value) is not a constructor
+()=>new o["f"]() TypeError: o.f is not a constructor
+()=>new arr[0]() TypeError: arr[0] is not a constructor
+()=>new (function*(){})() TypeError: (intermediate value) is not a constructor
+()=>new ({m(){}}).m() TypeError: {(intermediate value)}.m is not a constructor
+()=>{for(const x of o.f);} TypeError: o.f is not iterable
+()=>{for(const x of {});} TypeError: {} is not iterable
+()=>[...o.f] TypeError: o.f is not iterable
+()=>[1,...n] TypeError: n is not iterable
+()=>Math.max(...5) TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+()=>Math.max(1,...o) TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+()=>new Q(...o) TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+()=>{const [a]={}} TypeError: {} is not iterable
+()=>{(function([a]){})(5)} TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>{(function([a]){})()} TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>{const [a]=null} TypeError: null is not iterable
+()=>{const [[a]]=[1]} TypeError: number 1 is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>{for(const x of 5);} TypeError: 5 is not iterable
+()=>{for(const x of o.f+1);} TypeError: (o.f + 1) is not iterable
+()=>{for(const x of (()=>1)());} TypeError: (intermediate value) is not a function or its return value is not iterable
+()=>o.f`x` TypeError: o.f is not a function
+()=>u`x` TypeError: u is not a function
+()=>u(...[1]) TypeError: u is not a function
+()=>new Function("let x; x()")() TypeError: x is not a function
+()=>{class C{get p(){return u()}} new C().p} TypeError: u is not a function
+()=>{class C{static s(){super.q()}} C.s()} TypeError: (intermediate value).q is not a function
+()=>{({m(){u()}}).m()} TypeError: u is not a function
+()=>{class C{x=u()} new C} TypeError: u is not a function
+()=>{class C{static x=o.f()}} TypeError: o.f is not a function
+()=>{class C extends Object{constructor(){super();super.zz()}} new C} TypeError: (intermediate value).zz is not a function
+()=>o.f(1).b.c() TypeError: o.f is not a function
+()=>arr.map(x=>x.foo()) TypeError: x.foo is not a function
+()=>arr.map(o.f) TypeError: number 2 is not a function
+()=>arr.forEach(u) TypeError: undefined is not a function
+()=>o.f.call(1) TypeError: o.f.call is not a function
+()=>o.a.bind() TypeError: o.a.bind is not a function
+()=>setTimeoutX(1) ReferenceError: setTimeoutX is not defined
+()=>o.toString.call.zz() TypeError: o.toString.call.zz is not a function
+()=>arr[arr.length-1]() TypeError: arr[(arr.length - 1)] is not a function
+()=>1 ok
+()=>(a=>a)(1)(2)(3) TypeError: (intermediate value)(...) is not a function
+()=>o[n]() TypeError: o[n] is not a function
+()=>o[true]() TypeError: o[true] is not a function
+()=>o.g[o]() TypeError: o.g[o] is not a function
+()=>o[()=>1]() TypeError: o[(intermediate value)] is not a function
+()=>(o,n)() TypeError: (o , n) is not a function
+()=>(void 0)() TypeError: (void 0) is not a function
+()=>n.a TypeError: Cannot read properties of null (reading 'a')
+()=>n.a=1 TypeError: Cannot set properties of null (setting 'a')
+()=>n[k] TypeError: Cannot read properties of null (reading '#<Object>')
+()=>n[k]=1 TypeError: Cannot set properties of null (setting '#<Object>')
+()=>n[s] TypeError: Cannot read properties of null (reading 'Symbol(q)')
+()=>n[s]=1 TypeError: Cannot set properties of null (setting 'Symbol(q)')
+()=>delete n.a TypeError: Cannot convert undefined or null to object
+()=>delete u[k] TypeError: Cannot convert undefined or null to object
+()=>n[1] TypeError: Cannot read properties of null (reading '1')
+()=>u[true] TypeError: Cannot read properties of undefined (reading 'true')
+()=>n["x"]=2 TypeError: Cannot set properties of null (setting 'x')
+()=>n[1.5] TypeError: Cannot read properties of null (reading '1.5')
+()=>n[[1]] TypeError: Cannot read properties of null
+()=>n.a++ TypeError: Cannot read properties of null (reading 'a')
+()=>{let {[k]:a}=n} TypeError: Cannot destructure 'n' as it is null.
+()=>n[function(){}] TypeError: Cannot read properties of null (reading 'function(){}')
+()=>n[u] TypeError: Cannot read properties of null (reading 'undefined')
+()=>n[""] TypeError: Cannot read properties of null (reading '')
+()=>n[1n] TypeError: Cannot read properties of null (reading '1')
+()=>n[1n<<6400n] TypeError: Cannot read properties of null (reading '<a very large BigInt>')
+()=>{"use strict"; F({a:1}).a=2} TypeError: Cannot assign to read only property 'a' of object '#<Object>'
+()=>{"use strict"; F([1])[0]=2} TypeError: Cannot assign to read only property '0' of object '[object Array]'
+()=>{"use strict"; F({[s]:1})[s]=2} TypeError: Cannot assign to read only property 'Symbol(q)' of object '#<Object>'
+()=>{"use strict"; F(new Q).z=2} TypeError: Cannot add property z, object is not extensible
+()=>{"use strict"; Math.PI=2} TypeError: Cannot assign to read only property 'PI' of object '#<Object>'
+()=>{"use strict"; (1).x=2} TypeError: Cannot create property 'x' on number '1'
+()=>{"use strict"; "abc"[0]="x"} TypeError: Cannot assign to read only property '0' of string 'abc'
+()=>{"use strict"; ({get a(){return 1}}).a=2} TypeError: Cannot set property a of #<Object> which has only a getter
+()=>{"use strict"; "abc".length=2} TypeError: Cannot assign to read only property 'length' of string 'abc'
+()=>{"use strict"; F(new Q).v=2} TypeError: Cannot assign to read only property 'v' of object '#<Q>'
+()=>{"use strict"; (function f(a){}).name="x"} TypeError: Cannot assign to read only property 'name' of function 'function f(a){}'
+()=>{"use strict"; [].concat.name="x"} TypeError: Cannot assign to read only property 'name' of function 'function concat() { [native code] }'
+()=>{"use strict"; F([1,2]).length=0} TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+()=>{"use strict"; F([1,2]).push(3)} TypeError: Cannot add property 2, object is not extensible
+()=>{"use strict"; new Map([[1,2]]).size=3} TypeError: Cannot set property size of #<Map> which has only a getter
+()=>{"use strict"; true.x=1} TypeError: Cannot create property 'x' on boolean 'true'
+()=>{"use strict"; s.x=1} TypeError: Cannot create property 'x' on symbol 'Symbol(q)'
+()=>{"use strict"; 1n.x=1} TypeError: Cannot create property 'x' on bigint '1'
+()=>{"use strict"; "s".x=1} TypeError: Cannot create property 'x' on string 's'
+()=>{"use strict"; "s"[s]=1} TypeError: Cannot create property 'Symbol(q)' on string 's'
+()=>{"use strict"; new Proxy({},{set(){return false}}).x=1} TypeError: 'set' on proxy: trap returned falsish for property 'x'
+()=>{"use strict"; delete new Proxy({},{deleteProperty(){return false}}).x} TypeError: 'deleteProperty' on proxy: trap returned falsish for property 'x'
+()=>{"use strict"; ({get [s](){}})[s]=1} TypeError: Cannot set property Symbol(q) of #<Object> which has only a getter
+()=>{"use strict"; delete F({a:1}).a} TypeError: Cannot delete property 'a' of #<Object>
+()=>{"use strict"; delete F([1])[0]} TypeError: Cannot delete property '0' of [object Array]
+()=>{"use strict"; delete [].length} TypeError: Cannot delete property 'length' of [object Array]
+()=>{"use strict"; Object.defineProperty(F({}),"a",{value:1})} TypeError: Cannot define property a, object is not extensible
+()=>{"use strict"; Object.defineProperty(F({a:1}),"a",{value:2})} TypeError: Cannot redefine property: a
+()=>{"use strict"; undefinedVar=1} ReferenceError: undefinedVar is not defined
+()=>undefinedVar ReferenceError: undefinedVar is not defined
+()=>o.zz() TypeError: o.zz is not a function
+()=>o.g.h() TypeError: o.g.h is not a function
+()=>o.g.h.i() TypeError: Cannot read properties of undefined (reading 'i')
+()=>u() TypeError: u is not a function
+()=>(1)() TypeError: 1 is not a function
+()=>"s"() TypeError: "s" is not a function
+()=>new o.zz() TypeError: o.zz is not a constructor
+()=>new (()=>{}) TypeError: (intermediate value) is not a constructor
+()=>new n TypeError: n is not a constructor
+()=>o.a.b.c() TypeError: Cannot read properties of undefined (reading 'c')
+()=>arr[0]() TypeError: arr[0] is not a function
+()=>arr[o.a]() TypeError: arr[o.a] is not a function
+()=>o?.f() TypeError: o?.f is not a function
+()=>(function(){})()() TypeError: (intermediate value)(...) is not a function
+()=>{for(const x of o);} TypeError: o is not iterable
+()=>[...o] TypeError: o is not iterable
+()=>[...n] TypeError: n is not iterable
+()=>Math.max(...o) TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+()=>{const [a]=o} TypeError: o is not iterable
+()=>{const [a]=u} TypeError: u is not iterable
+()=>{const [a]=5} TypeError: 5 is not iterable
+()=>new Set(5) TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>new Map([1]) TypeError: Iterator value 1 is not an entry object
+()=>new Map(5) TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>new Q().m.call ok
+()=>Q() TypeError: Class constructor Q cannot be invoked without 'new'
+()=>new Promise TypeError: Promise resolver undefined is not a function
+()=>new Promise("x") TypeError: Promise resolver x is not a function
+()=>Promise() TypeError: Promise constructor cannot be invoked without 'new'
+()=>[].map("x") TypeError: string "x" is not a function
+()=>[].map() TypeError: undefined is not a function
+()=>[].forEach(o) TypeError: object is not a function
+()=>[].reduce((a,b)=>a) TypeError: Reduce of empty array with no initial value
+()=>[].sort(1) TypeError: The comparison function must be either a function or undefined: 1
+()=>arr.find(n) TypeError: object null is not a function
+()=>"a".repeat(-1) RangeError: Invalid count value: -1
+()=>new Array(-1) RangeError: Invalid array length
+()=>arr.length=-1 RangeError: Invalid array length
+()=>(1).toFixed(101) RangeError: toFixed() digits argument must be between 0 and 100
+()=>(1).toString(1) RangeError: toString() radix argument must be between 2 and 36
+()=>(1).toPrecision(0) RangeError: toPrecision() argument must be between 1 and 100
+()=>(1).toExponential(-1) RangeError: toExponential() argument must be between 0 and 100
+()=>"a" in "b" TypeError: Cannot use 'in' operator to search for 'a' in b
+()=>"a" in 5 TypeError: Cannot use 'in' operator to search for 'a' in 5
+()=>s in "x" TypeError: Cannot use 'in' operator to search for 'Symbol(q)' in x
+()=>1 instanceof 1 TypeError: Right-hand side of 'instanceof' is not an object
+()=>1 instanceof {} TypeError: Right-hand side of 'instanceof' is not callable
+()=>1 instanceof (()=>{}) ok
+()=>P.r({}) TypeError: Cannot read private member #x from an object whose class did not declare it
+()=>P.w({}) TypeError: Cannot write private member #x to an object whose class did not declare it
+()=>P.h(1) TypeError: Cannot use 'in' operator to search for '#x' in 1
+()=>P.sg(new P) TypeError: '#g' was defined without a setter
+()=>P.sm(new P) TypeError: Private method '#m' is not writable
+()=>""+s TypeError: Cannot convert a Symbol value to a string
+()=>+s TypeError: Cannot convert a Symbol value to a number
+()=>s+1 TypeError: Cannot convert a Symbol value to a number
+()=>+1n TypeError: Cannot convert a BigInt value to a number
+()=>1n+1 TypeError: Cannot mix BigInt and other types, use explicit conversions
+()=>BigInt(1.5) RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+()=>BigInt("x") SyntaxError: Cannot convert x to a BigInt
+()=>BigInt(n) TypeError: Cannot convert null to a BigInt
+()=>BigInt(u) TypeError: Cannot convert undefined to a BigInt
+()=>BigInt(s) TypeError: Cannot convert Symbol(q) to a BigInt
+()=>1n/0n RangeError: Division by zero
+()=>2n**-1n RangeError: Exponent must be positive
+()=>1n>>>0n TypeError: BigInts have no unsigned right shift, use >> instead
+()=>Math.max(1n) TypeError: Cannot convert a BigInt value to a number
+()=>`${s}` TypeError: Cannot convert a Symbol value to a string
+()=>({})+{toString(){return {}},valueOf(){return {}}} TypeError: Cannot convert object to primitive value
+()=>JSON.parse("{a") SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+()=>JSON.parse("") SyntaxError: Unexpected end of JSON input
+()=>JSON.parse("[1,]") SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+()=>JSON.parse('{"a":1,}') SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+()=>JSON.parse("undefined") SyntaxError: "undefined" is not valid JSON
+()=>JSON.parse('{"a":tru}') SyntaxError: Unexpected token '}', "{"a":tru}" is not valid JSON
+()=>JSON.stringify(1n) TypeError: Do not know how to serialize a BigInt
+()=>JSON.parse('"\n"') SyntaxError: Bad control character in string literal in JSON at position 1 (line 1 column 2)
+()=>JSON.parse('{"a":1} x') SyntaxError: Unexpected non-whitespace character after JSON at position 8 (line 1 column 9)
+()=>Object.defineProperty(1,"a",{}) TypeError: Object.defineProperty called on non-object
+()=>Object.defineProperty({},"a",1) TypeError: Property description must be an object: 1
+()=>Object.defineProperty({},"a",{get:1}) TypeError: Getter must be a function: 1
+()=>Object.create(1) TypeError: Object prototype may only be an Object or null: 1
+()=>Object.setPrototypeOf({},1) TypeError: Object prototype may only be an Object or null: 1
+()=>Object.setPrototypeOf(F({}),{}) TypeError: #<Object> is not extensible
+()=>Object.setPrototypeOf(n,{}) TypeError: Object.setPrototypeOf called on null or undefined
+()=>Object.fromEntries(5) TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator))
+()=>Object.fromEntries([1]) TypeError: Iterator value 1 is not an entry object
+()=>Object.assign(n) TypeError: Cannot convert undefined or null to object
+()=>Object.keys(n) TypeError: Cannot convert undefined or null to object
+()=>Object.entries(u) TypeError: Cannot convert undefined or null to object
+()=>{const a={},b=Object.create(a);Object.setPrototypeOf(a,b)} TypeError: Cyclic __proto__ value
+()=>{class E extends 5{}} TypeError: Class extends value 5 is not a constructor or null
+()=>{class E extends o{}} TypeError: Class extends value #<Object> is not a constructor or null
+()=>{class E extends (()=>{}){}} TypeError: Class extends value ()=>{} is not a constructor or null
+()=>{class E extends Q{constructor(){}} new E} ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+()=>{class E extends Q{constructor(){super();super()}} new E} ReferenceError: Super constructor may only be called once
+()=>{class E extends Q{constructor(){return 1}} new E} TypeError: Derived constructors may only return object or undefined
+()=>{const c=1;c=2} TypeError: Assignment to constant variable.
+()=>{lt;let lt} ReferenceError: Cannot access 'lt' before initialization
+()=>{function f(a=b,b){} f()} ReferenceError: Cannot access 'b' before initialization
+()=>Reflect.ownKeys(1) TypeError: Reflect.ownKeys called on non-object
+()=>Reflect.construct(1) TypeError: 1 is not a constructor
+()=>Reflect.apply(1) TypeError: Function.prototype.apply was called on 1, which is a number and not a function
+()=>Reflect.get(1,"a") TypeError: Reflect.get called on non-object
+()=>new Proxy(1,{}) TypeError: Cannot create proxy with a non-object as target or handler
+()=>new WeakMap().set(1,1) TypeError: Invalid value used as weak map key
+()=>new WeakSet().add(1) TypeError: Invalid value used in weak set
+()=>new WeakRef(1) TypeError: WeakRef: invalid target
+()=>Symbol.keyFor(1) TypeError: 1 is not a symbol
+()=>new Symbol TypeError: Symbol is not a constructor
+()=>Date.prototype.getTime.call({}) TypeError: this is not a Date object.
+()=>new Date(NaN).toISOString() RangeError: Invalid time value
+()=>new RegExp("a","gg") SyntaxError: Invalid flags supplied to RegExp constructor 'gg'
+()=>"a".matchAll(/a/) TypeError: String.prototype.matchAll called with a non-global RegExp argument
+()=>"a".replaceAll(/a/,"") TypeError: String.prototype.replaceAll called with a non-global RegExp argument
+()=>"a".normalize("x") RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+()=>String.fromCodePoint(-1) RangeError: Invalid code point -1
+()=>decodeURIComponent("%") URIError: URI malformed
+()=>"a".startsWith(/a/) TypeError: First argument to String.prototype.startsWith must not be a regular expression
+()=>Number.prototype.toFixed.call("a") TypeError: Number.prototype.toFixed requires that 'this' be a Number
+()=>new Uint16Array(new ArrayBuffer(3)) RangeError: byte length of Uint16Array should be a multiple of 2
+()=>new Uint16Array(new ArrayBuffer(4),1) RangeError: start offset of Uint16Array should be a multiple of 2
+()=>new Uint8Array(new ArrayBuffer(4),5) RangeError: Start offset 5 is outside the bounds of the buffer
+()=>new Uint8Array(new ArrayBuffer(4),1,9) RangeError: Invalid typed array length: 9
+()=>new Uint8Array(1).set([1,2]) RangeError: offset is out of bounds
+()=>new Uint8Array(1).set([1],-1) RangeError: offset is out of bounds
+()=>new DataView(1) TypeError: First argument to DataView constructor must be an ArrayBuffer
+()=>new DataView(new ArrayBuffer(1),2) RangeError: Start offset 2 is outside the bounds of the buffer
+()=>new DataView(new ArrayBuffer(1)).getInt16(0) RangeError: Offset is outside the bounds of the DataView
+()=>Uint8Array(1) TypeError: Constructor Uint8Array requires 'new'
+()=>Map() TypeError: Constructor Map requires 'new'
+()=>new Uint8Array(1).with(4,1) RangeError: Invalid typed array index
+()=>{const g=(function*(){g.next()})();g.next()} TypeError: Generator is already running
+()=>{const it={[Symbol.iterator](){return 1}};for(const x of it);} TypeError: Result of the Symbol.iterator method is not an object
+()=>{const it={[Symbol.iterator](){return {next(){return 1}}}};for(const x of it);} TypeError: Iterator result 1 is not an object
+()=>{const it={[Symbol.iterator](){return {}}};for(const x of it);} TypeError: undefined is not a function
+()=>[].values().map(1) TypeError: number 1 is not a function
+()=>new Iterator TypeError: Abstract class Iterator not directly constructable
+()=>(function r(){r()})() RangeError: Maximum call stack size exceeded
+SyntaxError: Unexpected end of JSON input
+SyntaxError: Unexpected token 'a', "a" is not valid JSON
+SyntaxError: Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)
+SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+SyntaxError: Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)
+SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError: Unterminated string in JSON at position 3 (line 1 column 4)
+SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)
+SyntaxError: Unexpected end of JSON input
+SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+SyntaxError: Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+SyntaxError: Unexpected end of JSON input
+SyntaxError: Unexpected token 'x', "trux" is not valid JSON
+SyntaxError: Unexpected non-whitespace character after JSON at position 5 (line 1 column 6)
+SyntaxError: "undefined" is not valid JSON
+SyntaxError: Unexpected token 'u', "[undefined]" is not valid JSON
+SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)
+SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+SyntaxError: Exponent part is missing a number in JSON at position 3 (line 1 column 4)
+SyntaxError: Bad control character in string literal in JSON at position 2 (line 1 column 3)
+SyntaxError: Bad escaped character in JSON at position 2 (line 1 column 3)
+SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
+SyntaxError: Unexpected end of JSON input
+SyntaxError: "[object Object]" is not valid JSON
+SyntaxError: Unexpected token '<', "<!DOCTYPE "... is not valid JSON
+SyntaxError: Expected ',' or '}' after property value in JSON at position 9 (line 1 column 10)
+SyntaxError: Expected double-quoted property name in JSON at position 15 (line 5 column 1)
+SyntaxError: Unexpected token 'x', "[xxxxxxxxxx"... is not valid JSON
+SyntaxError: Unexpected token 'x', ..."xxxxxxxx",xxxxxxxxxx"... is not valid JSON

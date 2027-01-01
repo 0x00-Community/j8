@@ -165,7 +165,7 @@ impl Executor<'_> {
             Op::ToString => st.regs[d] = a.to_string_safe(st.regs[x])?.into(),
             Op::ToName => {
                 let v = st.regs[x];
-                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.to_string_safe(v)?.into() };
+                st.regs[d] = a.to_property_key_safe(v)?.into();
             }
             Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
             _ => return Ok(None),
@@ -349,7 +349,7 @@ impl Executor<'_> {
             Op::DeleteStrict | Op::DeleteSloppy => {
                 let ok = a.delete_keyed(st.regs[x], st.regs[y])?;
                 if op == Op::DeleteStrict && !ok {
-                    return Err(a.throw(ErrorKind::Type, "Cannot delete a non-configurable property"));
+                    return Err(a.delete_failure(st.regs[x], st.regs[y]));
                 }
                 st.regs[d] = Value::Bool(ok);
             }

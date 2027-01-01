@@ -199,6 +199,15 @@ pub struct SourcePosition {
     pub source: u32,
 }
 
+impl SourcePosition {
+    /// Set in `source` where a pattern takes a value apart: null and undefined have a message of their own there.
+    pub const PATTERN: u32 = 1 << 31;
+
+    pub fn place(self) -> u32 {
+        self.source & !Self::PATTERN
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalVariable {
     pub name: Box<str>,

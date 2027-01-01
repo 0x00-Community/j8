@@ -578,6 +578,19 @@ fn what_the_last_match_was() {
     as_in_v8(include_str!("regexp_last.js"), include_str!("regexp_last.expected"));
 }
 
+/// What an error says: which expression of the source could not be called, iterated, taken apart or changed.
+#[test]
+fn messages_as_in_v8() {
+    as_in_v8(include_str!("messages.js"), include_str!("messages.expected"));
+}
+
+/// An error whose message is the error itself is shown without looking into it for ever.
+#[test]
+fn an_error_in_its_own_message() {
+    let text = "(() => { const e = new Error('x'); e.message = e; try { null[e]; } catch (f) { return f.message; } })()";
+    as_in_v8(text, "Cannot read properties of null (reading 'Error: [object Object]')\n");
+}
+
 #[test]
 fn switches_over_integers() {
     as_in_v8(include_str!("switch.js"), include_str!("switch.expected"));

@@ -12,6 +12,7 @@ use super::expr::Element;
 use super::{Compiler, Place};
 use crate::compiler::emit::{Label, Reg};
 use crate::compiler::scope::{Hidden, THIS};
+use crate::compiler::wording::call_position;
 
 /// How the arguments were laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,7 +107,7 @@ impl<'a> Compiler<'a, '_> {
         if !c.optional && laid == Spread::None && callee.is_specific_id("eval") {
             self.resolve_possibly_direct_eval(w, n, c.span);
         }
-        let at = self.call_position(&c.callee);
+        let at = call_position(self.src.text, &c.callee);
         self.at(at);
         match (fused, laid) {
             (Fused::Named(name), _) => {
@@ -211,16 +212,6 @@ impl<'a> Compiler<'a, '_> {
 
     fn resolve_place(&self, name: &'a str) -> Place<'a> {
         self.lookup(name).0
-    }
-
-    /// The source position a call reports.
-    fn call_position(&self, callee: &Expression<'_>) -> u32 {
-        match callee {
-            Expression::Identifier(id) => id.span.start,
-            Expression::StaticMemberExpression(m) => m.property.span.start,
-            Expression::PrivateFieldExpression(p) => p.field.span.start,
-            e => self.arguments_start(e.span().end),
-        }
     }
 
     /// `d = ` the native-context function `f` applied to the operands.

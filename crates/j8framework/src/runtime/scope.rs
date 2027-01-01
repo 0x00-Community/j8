@@ -90,6 +90,16 @@ pub trait Invoke<'scope> {
         crate::CallSite::default()
     }
 
+    /// What to say when the code that runs takes `value`, null or undefined, apart with a pattern; None when it does not.
+    fn taken_apart(&self, _agent: &Scope<'scope, '_>, _value: Value<'scope>) -> Option<alloc::string::String> {
+        None
+    }
+
+    /// What to say when the code that runs iterates `value` and it cannot be; None when a built-in function does.
+    fn iterated(&self, _agent: &Scope<'scope, '_>, _value: Value<'scope>) -> Option<alloc::string::String> {
+        None
+    }
+
     /// What `Function.prototype.toString` shows of a script's function; None for one of a host's entry module, which
     /// scripts see as they see the engine's own functions.
     fn source_text(&self, _agent: &Scope<'scope, '_>, _closure: &crate::Closure<'scope>) -> Option<alloc::string::String> {
@@ -412,6 +422,11 @@ impl<'scope> Scope<'scope, '_> {
     /// Below this address of the native stack [`Self::check_stack`] throws.
     pub fn stack_limit(&self) -> usize {
         self.stack_limit
+    }
+
+    /// Whether `size` bytes of the stack are left.
+    pub fn has_stack(&self, size: usize) -> bool {
+        Self::stack_address().saturating_sub(size) > self.stack_limit
     }
 
     #[inline]

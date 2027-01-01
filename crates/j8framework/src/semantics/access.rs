@@ -5,7 +5,7 @@ use super::numbers::{IndexText, index_of_number, index_of_str, number_text};
 use super::proxy::Exotic;
 use crate::ScopeLocal;
 use crate::ValueKind;
-use crate::{Descriptor, Error, HiddenSurrogates, JsObject, JsString, JsSymbol, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Descriptor, Error, HiddenSurrogates, JsObject, JsSymbol, Key, ObjectData, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -64,8 +64,7 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     pub(super) fn get_key_in(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         if holder.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(holder, "read", &k));
+            return Err(self.cannot_read(holder, self.key_value(key)));
         }
         if let (ValueKind::String(s), Key::Str(k)) = (holder.kind(), key) {
             if k == "length" {
@@ -149,10 +148,6 @@ impl<'scope> Scope<'scope, '_> {
         self.get_key_in(target, Key::Str(key), target, true)
     }
 
-    pub fn property_key(&mut self, key: Value<'scope>) -> Result<JsString<'scope>, Error> {
-        self.to_string(key)
-    }
-
     pub fn get_symbol(&mut self, holder: Value<'scope>, key: JsSymbol<'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         self.get_key(holder, Key::Sym(key), receiver)
     }
@@ -177,8 +172,7 @@ impl<'scope> Scope<'scope, '_> {
     #[inline]
     fn set_key_in(&mut self, target: Value<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, receiver: Value<'scope>, put: Put) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(target, "set", &k));
+            return Err(self.cannot_set(target, self.key_value(key)));
         }
         match self.proto_of(target) {
             Some(o) => self.object_set_in(o, key, value, receiver, put),
@@ -255,12 +249,7 @@ impl<'scope> Scope<'scope, '_> {
             return self.private_has(target, k);
         }
         let Some(o) = target.as_object() else {
-            let what = match key.kind() {
-                ValueKind::Symbol(_) => String::from("a symbol"),
-                k => format!("'{}'", &**self.to_string(k.into())?),
-            };
-            let t = self.to_string(target)?;
-            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for {what} in {}", &**t)));
+            return Err(self.throw(ErrorKind::Type, &format!("Cannot use 'in' operator to search for '{}' in {}", self.describe(key), self.describe(target))));
         };
         let k = self.to_property_key(key)?;
         self.has_key(o, k.key())
@@ -287,8 +276,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn delete_keyed(&mut self, target: Value<'scope>, key: Value<'scope>) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "delete", &k));
+            return Err(self.throw(ErrorKind::Type, "Cannot convert undefined or null to object"));
         }
         let k = self.to_property_key(key)?;
         self.delete_key(target, k.key())
@@ -296,8 +284,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub(crate) fn delete_key(&mut self, target: Value<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         if target.is_nullish() {
-            let k = self.key_text(key);
-            return Err(self.nullish_error(target, "delete", &k));
+            return Err(self.throw(ErrorKind::Type, "Cannot convert undefined or null to object"));
         }
         let o = self.to_object(target)?;
         self.delete_property(o, key)
@@ -361,8 +348,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(self.unit_string(u).into());
         }
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "read", &k));
+            return Err(self.cannot_read(target, key));
         }
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -392,7 +378,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn set_named_in(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, put: Put) -> Result<(), Error> {
-        if self.try_set_named_in(target, key, value, put)? { Ok(()) } else { Err(self.set_failure(target, key)) }
+        if self.try_set_named_in(target, key, value, put)? { Ok(()) } else { Err(self.set_failure(target, Key::Str(key))) }
     }
 
     pub(crate) fn try_set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<bool, Error> {
@@ -425,8 +411,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(true);
         }
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "set", &k));
+            return Err(self.cannot_set(target, key));
         }
         if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -445,15 +430,9 @@ impl<'scope> Scope<'scope, '_> {
 
     #[inline]
     fn set_keyed_in(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>, put: Put) -> Result<(), Error> {
-        if self.try_set_keyed_in(target, key, value, put)? {
-            Ok(())
-        } else {
-            let k = match key.kind() {
-                ValueKind::Symbol(s) => self.symbol_descriptive(s),
-                k => self.to_string(k.into())?,
-            };
-            Err(self.read_only(k.name()))
-        }
+        // Only once, although a message needs it too
+        let key = if key.as_object().is_some() && !target.is_nullish() { self.to_property_key(key)?.into() } else { key };
+        if self.try_set_keyed_in(target, key, value, put)? { Ok(()) } else { Err(self.set_keyed_failure(target, key)) }
     }
 
     pub fn put_named(&mut self, target: Value<'scope>, key: &str, value: Value<'scope>, strict: bool) -> Result<(), Error> {
@@ -492,12 +471,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub(crate) fn define_key(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, prop: Property<'scope>) -> Result<(), Error> {
-        if self.define_own_property(o, key, prop.into())? {
-            Ok(())
-        } else {
-            let k = self.key_text(key);
-            Err(self.throw(ErrorKind::Type, &format!("Cannot define property {k}, object is not extensible")))
-        }
+        if self.define_own_property(o, key, prop.into())? { Ok(()) } else { Err(self.define_failure(o, key)) }
     }
 
     pub fn has_property(&mut self, target: Value<'scope>, key: &str) -> Result<bool, Error> {
@@ -588,7 +562,11 @@ impl<'scope> Scope<'scope, '_> {
     pub fn delete_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<(), Error> {
         self.awake_for_index()?;
         let k = Self::index_key(i);
-        if self.delete_property(o, Key::Str(&k))? { Ok(()) } else { Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{k}' of {}", "[object Array]"))) }
+        if self.delete_property(o, Key::Str(&k))? {
+            return Ok(());
+        }
+        let k = self.string(&k);
+        Err(self.delete_failure(o.into(), k.into()))
     }
 
     pub fn create_index(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
@@ -619,15 +597,13 @@ impl<'scope> Scope<'scope, '_> {
         Ok(o.is_array())
     }
 
-    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[JsString<'scope>]) -> Result<(), Error> {
+    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[PropertyKey<'scope>]) -> Result<(), Error> {
         if src.is_nullish() {
             return Ok(());
         }
         let from = self.to_object(src)?;
         for k in self.own_property_keys(from)? {
-            if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| **e == *s)
-            {
+            if exclude.iter().any(|&e| Value::from(e) == Value::from(k)) {
                 continue;
             }
             let key = k.key();

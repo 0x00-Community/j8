@@ -5,7 +5,9 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, RegExpLast, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
+use j8framework::{
+    Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, RegExpLast, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value,
+};
 use j8framework::{ScopeLocal, Static};
 
 use crate::buffer::Buffers;
@@ -2194,8 +2196,7 @@ impl Regexps {
             return Ok(None);
         }
         if !a.is_callable(f) {
-            let t = a.describe(f);
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not a function")));
+            return Err(a.not_callable(f));
         }
         Ok(Some(f))
     }

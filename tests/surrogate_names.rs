@@ -94,7 +94,7 @@ const CASES: &[(&str, &str)] = &[
     ),
     ("'abc'.replace(/(?<x>b)/, '[$<\\ud800>$<x>]')", "a[b]c"),
     // text to read shows them as U+FFFD
-    ("(() => { 'use strict'; try { Object.freeze(all())['\\ud800'] = 1; } catch (e) { return e.message; } })()", "Cannot assign to read only property '\u{fffd}'"),
+    ("(() => { 'use strict'; try { Object.freeze(all())['\\ud800'] = 1; } catch (e) { return e.message; } })()", "Cannot assign to read only property '\u{fffd}' of object '#<Object>'"),
     ("(() => { try { null['\\ud800']; } catch (e) { return e.message; } })()", "Cannot read properties of null (reading '\u{fffd}')"),
 ];
 

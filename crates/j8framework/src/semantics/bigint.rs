@@ -267,7 +267,7 @@ impl<'scope> Scope<'scope, '_> {
             BinaryOp::Rem => a % b,
             BinaryOp::Exp => {
                 if b.is_negative() {
-                    return Err(self.throw(ErrorKind::Range, "Exponent must be non-negative"));
+                    return Err(self.throw(ErrorKind::Range, "Exponent must be positive"));
                 }
                 if a.is_zero() || a.abs().is_one() {
                     a.pow(b.to_u32().unwrap_or(if b.is_even() { 2 } else { 1 }))

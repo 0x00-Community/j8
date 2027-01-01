@@ -254,6 +254,23 @@ fn functions_of_an_entry_module_show_as_native_ones() {
     });
 }
 
+/// An error says which expression failed, but not in the host's own code.
+#[test]
+fn errors_in_an_entry_module_do_not_show_its_source() {
+    let platform = Child::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Child::runtime(set, Executor::default()).expect("runtime");
+        let glue = "export default () => { const secret = { inner: 1 }, gone = null;
+            globalThis.host = [() => secret.missing(), () => new secret.inner(), () => { for (const x of secret); }, () => { const { hidden } = gone }, () => Math.max(...secret)] }";
+        rt.boot_module(glue, "entry.mjs").expect("boots");
+        let text = "const own = { inner: 1 }; [...host, () => own.missing()].map(f => { try { f() } catch (e) { return e.message } }).join('|')";
+        let shown = rt.eval(text, "read.js").unwrap_or_else(|_| panic!("{}", rt.exception_text()));
+        let shown = rt.text(&shown);
+        assert!(!["secret", "gone"].iter().any(|word| shown.contains(word)), "{shown}");
+        assert!(shown.ends_with("|own.missing is not a function"), "{shown}");
+    });
+}
+
 #[test]
 fn script_cannot_change_a_native_module_the_host_also_uses() {
     let platform = Child::platform(DefaultPlatform::default());

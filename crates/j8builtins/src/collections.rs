@@ -207,7 +207,7 @@ impl Collections {
     }
 
     fn callback<'scope>(a: &Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
-        if a.is_callable(f) { Ok(()) } else { Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(f)))) }
+        if a.is_callable(f) { Ok(()) } else { Err(a.not_callable(f)) }
     }
 
     fn map_get_or_insert<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -272,9 +272,7 @@ impl Collections {
     fn for_each<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Self::shape(SET), false)?;
         let f = args.at(0);
-        if !a.is_callable(f) {
-            return Err(a.throw(ErrorKind::Type, "callback is not a function"));
-        }
+        Self::callback(a, f)?;
         let cb = a.callback(f, args.at(1));
         let era = Self::with(a, o, |c| c.era(a.mc));
         // The callback can be collected in: what the loop goes on with stays among the handles
