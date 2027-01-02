@@ -1125,7 +1125,7 @@ impl Regexps {
                 let text: &str = &s;
                 a.piece(s, &text[from..to]).into()
             }
-            Units::Wide(wide) => Self::text(a, wide, Some(from..to)),
+            Units::Wide(_) => a.slice_units(s, from..to).into(),
         }
     }
 

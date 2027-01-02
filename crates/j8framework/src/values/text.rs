@@ -223,6 +223,9 @@ impl TextBuilder {
 
 const VIEW_MIN: usize = 32;
 
+/// How many code units lie between two signs of a buffer, see [`JsStr::signs`].
+const SIGN: usize = 256;
+
 #[repr(C)]
 #[derive(Collect)]
 pub struct JsStr<'scope> {
@@ -231,6 +234,7 @@ pub struct JsStr<'scope> {
     units: u32,
     // Only private heaps reuse the capacity field as the byte offset of a view.
     cap_or_start: u32,
+    // How much of a buffer is taken; of a view, the code units before its first one.
     used: AtomicU32,
 }
 
@@ -375,11 +379,11 @@ impl<'scope> JsStr<'scope> {
         self.units().get(i)
     }
 
-    /// The code units of a string that is not all ASCII. A view that has some starts at its buffer's first one ([`JsStr::extend_wide`] makes no other).
+    /// The code units of a string that is not all ASCII.
     #[expect(clippy::cast_ptr_alignment)]
     pub fn wide(&self) -> Option<&[u16]> {
-        let own = self.buf.as_ref().map_or(self, |b| ScopeLocal::get(*b));
-        (!self.unit_ascii()).then(|| unsafe { core::slice::from_raw_parts(own.tail().add(own.capacity().next_multiple_of(2)).cast::<u16>(), self.utf16_len()) })
+        let (own, before) = (self.buf.as_ref().map_or(self, |b| ScopeLocal::get(*b)), self.units_before());
+        (!self.unit_ascii()).then(|| unsafe { core::slice::from_raw_parts(own.tail().add(own.capacity().next_multiple_of(2)).cast::<u16>().add(before), self.utf16_len()) })
     }
 
     /// The code units, or the bytes of a name, a buffer of `cap` bytes has room for when it was made for `len` bytes and `n` of them: the spare is shared
@@ -436,10 +440,16 @@ impl<'scope> JsStr<'scope> {
             None => (0, [0; NAME_HEAD], 0),
         };
         let s = Self { buf: None, len: n(len)?, units: n(units)?, cap_or_start: n(cap)? | mark, used: AtomicU32::new(n(len)?) };
-        let tail = head.checked_add(wide).and_then(|to| to.checked_add(behind)).ok_or(StringTooLong)?;
+        let text = head.checked_add(wide).and_then(|to| to.checked_add(behind)).ok_or(StringTooLong)?;
+        // A name makes up what is behind the units otherwise
+        let signs = if name.is_none() { Self::signs(head, wide / 2) } else { (text, 0) };
+        let tail = if signs.1 == 0 { text } else { signs.0.checked_add(signs.1 * size_of::<AtomicU32>()).ok_or(StringTooLong)? };
         Self::try_place(mc, s, tail, |t| {
             let (bytes, rest) = t.split_at_mut(head);
             let (code, rest) = rest.split_at_mut(wide);
+            if signs.1 != 0 {
+                rest.fill(MaybeUninit::new(0));
+            }
             let to = name.map_or(0, |name| Self::write(rest, &name_head) + name.len);
             fill(&mut bytes[..len], &mut code[..wide.min(2 * units)], &mut rest[to.min(NAME_HEAD)..to]);
         })
@@ -572,9 +582,61 @@ impl<'scope> JsStr<'scope> {
             return of;
         }
         match of.units() {
+            Units::Ascii(b) if b[r.clone()].len() >= VIEW_MIN => Self::view_within(mc, of, [r.start, 0], [r.len(); 2]),
             Units::Ascii(b) => Self::alloc_known(mc, core::str::from_utf8(&b[r]).unwrap_or_default(), true),
-            Units::Wide(w) => Self::alloc_units(mc, &w[r]),
+            Units::Wide(w) => Self::view_units(mc, of, w, r.clone()).unwrap_or_else(|| Self::alloc_units(mc, &w[r])),
         }
+    }
+
+    /// The code units `r` of `of`, which are `w` and not ASCII, as a view of its buffer, unless it has a name of its own or a pair of surrogates is cut.
+    fn view_units(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, w: &[u16], r: core::ops::Range<usize>) -> Option<ScopeLocal<'scope, Self>> {
+        let cut = |at: usize| w.get(at).is_some_and(|u| (0xDC00..0xE000).contains(u));
+        if w[r.clone()].len() < VIEW_MIN || of.named() || cut(r.start) || cut(r.end) {
+            return None;
+        }
+        let (own, start) = Self::backing(of);
+        let first = of.units_before();
+        let (from, to) = (own.bytes_before(first + r.start), own.bytes_before(first + r.end));
+        Some(Self::view_within(mc, of, [from - start, r.start], [to - from, r.len()]))
+    }
+
+    /// The code units of a view's buffer before its first one.
+    fn units_before(&self) -> usize {
+        if self.buf.is_some() { self.used.load(AtomicOrdering::Relaxed) as usize } else { 0 }
+    }
+
+    /// Where a buffer without a name of its own keeps how many bytes there are before every `SIGN`th code unit but the first, 0 for what is not known
+    /// yet, and how many of these it has for `units` code units.
+    fn signs(head: usize, units: usize) -> (usize, usize) {
+        ((head + 2 * units).next_multiple_of(align_of::<AtomicU32>()), units / SIGN)
+    }
+
+    /// How many bytes the first `n` code units of a buffer have that is not ASCII and has no name of its own. They are counted once.
+    #[expect(clippy::cast_ptr_alignment)]
+    fn bytes_before(&self, n: usize) -> usize {
+        debug_assert!(self.buf.is_none() && !self.unit_ascii() && !self.named());
+        let head = self.capacity().next_multiple_of(2);
+        let (at, count) = Self::signs(head, Self::room(self.byte_len(), self.utf16_len(), self.capacity()));
+        let (units, signs) = unsafe { (core::slice::from_raw_parts(self.tail().add(head).cast::<u16>(), n), core::slice::from_raw_parts(self.tail().add(at).cast::<AtomicU32>(), count)) };
+        let signs = &signs[..count.min(n / SIGN)];
+        let known = signs.iter().rposition(|sign| sign.load(AtomicOrdering::Relaxed) != 0).map_or(0, |i| i + 1);
+        let mut bytes = known.checked_sub(1).map_or(0, |i| signs[i].load(AtomicOrdering::Relaxed) as usize);
+        for (sign, units) in signs.iter().zip(units.as_chunks::<SIGN>().0).skip(known) {
+            bytes += Self::bytes_of(units);
+            sign.store(u32::try_from(bytes).unwrap_or(0), AtomicOrdering::Relaxed);
+        }
+        bytes + Self::bytes_of(&units[signs.len() * SIGN..])
+    }
+
+    /// How many bytes code units without lone surrogates have as UTF-8.
+    fn bytes_of(units: &[u16]) -> usize {
+        units.iter().map(|&u| 1 + usize::from(u >= 0x80) + usize::from(u >= 0x800) - usize::from((0xD800..0xE000).contains(&u))).sum()
+    }
+
+    /// The text of so many bytes and code units in `of` after so many, which has no name of its own.
+    fn view_within(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, [skip, before]: [usize; 2], [len, units]: [usize; 2]) -> ScopeLocal<'scope, Self> {
+        let (own, start) = Self::backing(of);
+        Self::view(mc, own, start + skip, of.units_before() + before, len, units, None)
     }
 
     pub fn concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> ScopeLocal<'scope, Self> {
@@ -673,7 +735,10 @@ impl<'scope> JsStr<'scope> {
             return None;
         }
         let (own, start) = Self::backing(a);
-        debug_assert!(start == 0 && !own.unit_ascii(), "a view with units of its own starts at its buffer's start");
+        if start != 0 {
+            return None;
+        }
+        debug_assert!(!own.unit_ascii(), "a buffer has the units of its views");
         debug_assert!(own.named() == first.named, "a view has a name of its own when its buffer has");
         let (end, total, name) = (first.bytes.len(), first.units.len() + extra.units.len(), first.named_with(extra));
         let (len, cap) = (own.byte_len(), own.capacity());
@@ -694,7 +759,7 @@ impl<'scope> JsStr<'scope> {
                 core::ptr::copy_nonoverlapping(extra.name.as_ptr().cast(), tail.add(own.name_at() + first.name.len()), extra.name.len());
             }
         }
-        Some(Self::view(mc, own, start, end + extra.bytes.len(), total, name))
+        Some(Self::view(mc, own, start, 0, end + extra.bytes.len(), total, name))
     }
 
     /// `a` with the ASCII text `bytes` after it, written into the room of its own buffer when that has it. Both are ASCII.
@@ -711,15 +776,16 @@ impl<'scope> JsStr<'scope> {
         let (from, to) = (u32::try_from(end).ok()?, u32::try_from(end + bytes.len()).ok()?);
         own.used.compare_exchange(from, to, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed).ok()?;
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), own.as_ptr().cast_mut().add(1).cast::<u8>().add(end), bytes.len()) };
-        Some(Self::view(mc, own, start, a.byte_len() + bytes.len(), a.byte_len() + bytes.len(), None))
+        Some(Self::view(mc, own, start, 0, a.byte_len() + bytes.len(), a.byte_len() + bytes.len(), None))
     }
 
+    /// The text of `len` bytes and `units` code units that starts in the buffer `own` at byte `start`, after `before` code units.
     #[inline]
-    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize, units: usize, name: Option<Named>) -> ScopeLocal<'scope, Self> {
+    fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, before: usize, len: usize, units: usize, name: Option<Named>) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let mark = if name.is_some() { Self::NAMED } else { 0 };
         let head = name.map(|name| Self::name_head(name).unwrap_or_else(|StringTooLong| panic!("a name is shorter than 2 GiB")));
-        let view = Self { buf: Some(own), len: n(len), units: n(units), cap_or_start: n(start) | mark, used: AtomicU32::new(0) };
+        let view = Self { buf: Some(own), len: n(len), units: n(units), cap_or_start: n(start) | mark, used: AtomicU32::new(n(before)) };
         Self::place(mc, view, head.map_or(0, |head| head.len()), |t| {
             Self::write(t, head.as_ref().map_or(&[], |head| head));
         })
@@ -730,9 +796,12 @@ impl<'scope> JsStr<'scope> {
         let at = piece.as_ptr().addr().checked_sub(text.as_ptr().addr()).filter(|&at| at + piece.len() <= text.len());
         match at {
             Some(_) if piece.len() == text.len() => of,
-            Some(at) if of.unit_ascii() && piece.len() >= VIEW_MIN => {
-                let (own, start) = Self::backing(of);
-                Self::view(mc, own, start + at, piece.len(), piece.len(), None)
+            Some(at) if of.unit_ascii() && piece.len() >= VIEW_MIN => Self::view_within(mc, of, [at, 0], [piece.len(); 2]),
+            // Most of the text, as what `trim` leaves: to count what is around it is less work than to copy it
+            Some(at) if !of.named() && piece.len() >= VIEW_MIN.max(text.len() - piece.len()) => {
+                let count = |text: &str| text.encode_utf16().count();
+                let (before, after) = (count(&text[..at]), count(&text[at + piece.len()..]));
+                Self::view_within(mc, of, [at, before], [piece.len(), of.utf16_len() - before - after])
             }
             _ => Self::alloc_known(mc, piece, of.unit_ascii()),
         }
@@ -950,6 +1019,7 @@ impl<'a> Units<'a> {
 mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::String;
+    use alloc::vec::Vec;
     use core::num::NonZeroUsize;
 
     use super::{HiddenSurrogates, JsStr};
@@ -1073,6 +1143,68 @@ mod tests {
         assert_eq!(s.as_str(), String::from_utf16_lossy(want), "the bytes");
         assert_eq!(s.name(), HiddenSurrogates::hide(want.iter().copied()), "the name");
         assert_eq!(&*JsStr::named_by(mc, s.name()), s, "the string of that name");
+    }
+
+    /// Slices, trimmed texts and joins of texts of all sorts, and of each other, have the code units, bytes and name they should.
+    #[test]
+    fn parts_of_parts_are_what_their_units_say() {
+        let parts: [&[u16]; 9] = [&[0x61; 40], &[0x20; 3], &[0xE9; 35], &[0x4E2D, 0x61], &[0xD83D, 0xDE00], &[0xD83D], &[0xDE00, 0x62], &[0x62; 200], &[0xDBFF, 0xDFFF]];
+        let mut seed = 7_u32;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        with_heap(|mc| {
+            let mut views = 0;
+            for round in 0..400 {
+                // Lone and hidden surrogates in every fourth one only: a text with a name of its own is copied
+                let kinds = if round % 4 == 0 { 9 } else { 5 };
+                let mut want: Vec<u16> = (0..=next(12)).flat_map(|_| parts[next(kinds)]).copied().collect();
+                let mut s = JsStr::alloc_units(mc, &want);
+                for _ in 0..12 {
+                    match next(4) {
+                        0 => {
+                            let extra = parts[next(kinds)];
+                            s = JsStr::concat(mc, s, JsStr::alloc_units(mc, extra));
+                            want.extend_from_slice(extra);
+                        }
+                        1 if !s.lone_surrogates() => {
+                            s = JsStr::piece(mc, s, s.as_str().trim_matches([' ', 'a']));
+                            want = String::from_utf16_lossy(&want).trim_matches([' ', 'a']).encode_utf16().collect();
+                        }
+                        _ => {
+                            let (a, b) = (next(want.len() + 1), next(want.len() + 1));
+                            let (a, b) = if next(2) == 0 { (a.min(b), a.max(b)) } else { (a.min(3), want.len() - b.min(3).min(want.len() - a.min(3))) };
+                            s = JsStr::slice_units(mc, s, a..b);
+                            want = want[a..b].to_vec();
+                        }
+                    }
+                    same(mc, s.get(), &want);
+                    views += usize::from(s.buf.is_some() && !s.unit_ascii());
+                }
+            }
+            assert!(views > 500, "{views} views of text that is not ASCII");
+        });
+    }
+
+    #[test]
+    fn a_long_text_taken_from_the_front_is_not_copied() {
+        with_heap(|mc| {
+            let text: Vec<u16> = (0..5000).map(|i| if i % 7 == 0 { 0x4E2D } else { 0x61 }).collect();
+            let whole = JsStr::alloc_units(mc, &text);
+            let mut rest = whole;
+            while rest.utf16_len() > 100 {
+                rest = JsStr::slice_units(mc, rest, 3..rest.utf16_len());
+                assert!(rest.buf.is_some_and(|own| core::ptr::eq(own.get(), whole.get())), "a view of the first text");
+            }
+            same(mc, rest.get(), &text[text.len() - rest.utf16_len()..]);
+            for i in 0..2000 {
+                let (from, n) = (i * 7919 % 4900, 32 + i % 60);
+                same(mc, JsStr::slice_units(mc, whole, from..from + n).get(), &text[from..from + n]);
+            }
+        });
     }
 
     #[test]
