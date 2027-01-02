@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use super::numbers::index_of_number;
-use crate::{ElementKind, Error, ErrorKind, JsObject, ObjectKind, Scope, Value, ViewData};
+use crate::{ElementKind, Error, ErrorKind, Hint, JsObject, ObjectKind, Scope, Value, ViewData};
 
 const TWO_32: f64 = 4_294_967_296.0;
 
@@ -396,6 +396,19 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn to_element(&mut self, k: ElementKind, v: Value<'scope>) -> Result<Element, Error> {
         if k.is_bigint() { Ok(Element::BigInt(self.to_bigint(v)?)) } else { Ok(Element::Number(self.to_number(v)?)) }
+    }
+
+    /// [`Self::typed_set`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn typed_set_safe(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
+        if v.as_object().is_none() {
+            return self.typed_set(o, i, v);
+        }
+        let Some((_, view)) = Self::typed_array(o) else { return Ok(()) };
+        self.require_mutable_buffer(view.buffer)?;
+        let mut held = [o.into()];
+        let v = self.keeping(&mut held, |a| a.to_primitive_safe(v, Hint::Number))?;
+        let Some(o) = held[0].as_object() else { unreachable!("held as an object") };
+        self.typed_set(o, i, v)
     }
 
     pub fn typed_set(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {

@@ -197,18 +197,20 @@ struct LocaleJoin;
 impl LocaleJoin {
     /// The name of what is joined, see [`j8framework::JsStr::name`].
     fn join<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, len: f64, args: &[Value<'scope>]) -> Result<alloc::string::String, Error> {
-        let passed: alloc::vec::Vec<Value<'scope>> = (0..LOCALE_ARGS).map(|i| args.at(i)).collect();
+        // What is joined, and then what each call is given
+        let mut held: alloc::vec::Vec<Value<'scope>> = core::iter::once(o.into()).chain((0..LOCALE_ARGS).map(|i| args.at(i))).collect();
         let mut out = j8framework::TextBuilder::new();
         let mut k = 0.0;
         while k < len {
             if k > 0.0 {
                 out.push(',').map_err(|_| a.string_too_long())?;
             }
-            let v = a.get_index(o.into(), k)?;
+            let v = a.get_index(held[0], k)?;
             if !v.is_nullish() {
                 let f = a.get_named(v, "toLocaleString")?;
-                let s = a.call(f, v, &passed)?;
-                let s = a.to_string(s)?;
+                let passed = held[1..].to_vec();
+                let s = a.holding(&mut held, |a| a.call(f, v, &passed)).0?;
+                let s = a.keeping(&mut held, |a| a.to_string_safe(s))?;
                 out.push_js(&s).map_err(|_| a.string_too_long())?;
             }
             k += 1.0;

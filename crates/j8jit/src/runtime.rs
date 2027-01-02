@@ -449,13 +449,22 @@ fn dispatch(ctx: *mut Ctx, id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         let (&last, given) = words.split_last().expect("what is spread");
         let (exe, a) = unsafe { ctx.parts() };
         let last = unsafe { passed(last) };
-        let more = match if last.is_nullish() { Err(exe.not_spread(a, last)) } else { a.spread(last) } {
+        let plain = if last.is_nullish() { Err(exe.not_spread(a, last)) } else { a.elements_of(last) };
+        let mut values: Vec<Value<'_>> = given.iter().map(|&w| unsafe { passed(w) }).collect();
+        let scripted = matches!(plain, Ok(None));
+        let more = match plain {
+            Ok(Some(more)) => Ok(more),
+            Ok(None) => ctx.wait(a, waits, |a, safe| a.keeping(&mut values, |a| a.spread(last, safe))),
+            Err(err) => Err(err),
+        };
+        let more = match more {
             Ok(more) => more,
             Err(err) => return ctx.fail(err),
         };
         let n = given.len() + more.len();
-        if n > ARGS_WORDS {
-            let values: Vec<Value<'_>> = given.iter().map(|&w| unsafe { passed(w) }).chain(more).collect();
+        if scripted || n > ARGS_WORDS {
+            // What ran for it may have been collected in
+            values.extend(more);
             return ctx.call(values[0], values[1], &values[2..], waits);
         }
         ctx.args[..given.len()].copy_from_slice(given);

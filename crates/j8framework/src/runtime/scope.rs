@@ -187,6 +187,55 @@ pub trait Kept<'scope> {
     fn each(&mut self, f: &mut dyn FnMut(&mut Value<'scope>));
 }
 
+/// A function a native calls in a loop, in which can be collected each time: what the native goes on with is in `held`, which is kept right.
+/// It can put more among the handles, above them, for as long as the loop runs.
+pub struct Repeated<'scope, const N: usize> {
+    pub held: [Value<'scope>; N],
+    cb: Callback<'scope>,
+    at: usize,
+    generation: u64,
+    quiet: bool,
+}
+
+impl<'scope, const N: usize> Repeated<'scope, N> {
+    /// Calls it. What runs another script between two calls says so with [`Self::interrupted`].
+    #[inline]
+    pub fn call(&mut self, a: &mut Scope<'scope, '_>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if a.mc.generation() != self.generation {
+            self.renew(a);
+        }
+        let args = &args[..self.cb.passed().unwrap_or(args.len()).min(args.len())];
+        a.handles[self.at..self.at + N].copy_from_slice(&self.held);
+        let (r, moved) = a.safely(|a| if self.quiet { self.cb.again(a, args) } else { self.cb.call(a, args) });
+        self.quiet = true;
+        if moved {
+            self.held.copy_from_slice(&a.handles[self.at..self.at + N]);
+            self.renew(a);
+        }
+        r
+    }
+
+    /// Another script has run since the last call.
+    #[inline]
+    pub fn interrupted(&mut self) {
+        self.quiet = false;
+    }
+
+    /// One step of the iterator held at `at` with its `next` after it.
+    pub fn step(&mut self, a: &mut Scope<'scope, '_>, at: usize) -> Result<Option<Value<'scope>>, Error> {
+        self.quiet = false;
+        a.iterator_step_held(&mut self.held, at)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn renew(&mut self, a: &mut Scope<'scope, '_>) {
+        self.cb = a.callback(a.handles[self.at + N], a.handles[self.at + N + 1]);
+        self.generation = a.mc.generation();
+        self.quiet = false;
+    }
+}
+
 pub struct Scope<'scope, 'x> {
     pub mc: &'x Mutation<'scope>,
     pub platform: &'x dyn Platform,
@@ -548,6 +597,18 @@ impl<'scope> Scope<'scope, '_> {
         let r = f(self);
         held.copy_from_slice(&self.handles[mark..mark + held.len()]);
         self.handles.truncate(mark);
+        r
+    }
+
+    /// Runs the loop `f` of a native, which calls `callee` with `this` again and again and goes on with `held`: see [`Repeated`].
+    pub fn repeating<const N: usize, R>(&mut self, held: [Value<'scope>; N], callee: Value<'scope>, this: Value<'scope>, f: impl FnOnce(&mut Self, &mut Repeated<'scope, N>) -> R) -> R {
+        let at = self.handles.len();
+        self.handles.extend_from_slice(&held);
+        self.handles.extend([callee, this]);
+        let cb = self.callback(callee, this);
+        let generation = self.mc.generation();
+        let r = f(self, &mut Repeated { held, cb, at, generation, quiet: false });
+        self.handles.truncate(at);
         r
     }
 

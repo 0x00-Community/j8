@@ -3,7 +3,7 @@ use core::cmp::Ordering;
 use core::ops::Range;
 use j8framework::ValueKind;
 
-use j8framework::{Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeLocal, Slot, TextBuilder, Value, ViewData};
+use j8framework::{Element, ElementKind, Error, ErrorKind, IterKind, JsObject, ObjectData, ObjectKind, Property, Repeated, Scope, ScopeLocal, Slot, TextBuilder, Value, ViewData};
 
 use crate::buffer::Buffers;
 use crate::{Args, Installer};
@@ -74,7 +74,6 @@ impl Typed {
         ElementKind::ALL.iter().position(|&k| k == kind).unwrap_or(0)
     }
 
-    #[expect(clippy::too_many_lines, reason = "the spec initializes from four kinds of argument in one place")]
     fn construct<'scope, const K: usize>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
         let kind = ElementKind::ALL[K];
@@ -147,47 +146,57 @@ impl Typed {
             return Ok(out.into());
         }
         let proto = a.proto_from_ctor(new_target, |c| c.typed_protos[K])?;
+        if let Some(values) = a.elements_of(first)? {
+            return Self::create_of(a, kind, proto, values);
+        }
         let using = a.get_symbol(first, a.context.symbols.iterator, first)?;
-        let values = if using.is_nullish() {
-            None
-        } else {
-            if !a.is_callable(using) {
-                return Err(a.throw(ErrorKind::Type, "Symbol.iterator is not a function"));
-            }
-            let iterator = a.call(using, first, &[])?;
-            if iterator.as_object().is_none() {
-                return Err(a.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
-            }
-            let next = a.get_named(iterator, "next")?;
-            let it = j8framework::IterRecord { iterator, next };
-            let mut out = Vec::new();
-            while let Some(v) = a.iterator_step(it)? {
-                out.push(v);
-            }
-            Some(out)
-        };
-        let out = match values {
-            Some(values) => {
-                let out = Self::create(a, kind, proto, values.len())?;
-                for (i, v) in (0..).zip(values) {
-                    a.typed_set(out, f64::from(i), v)?;
-                }
-                out
-            }
-            None => {
-                let len = a.length_of_array_like(first)?;
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "result of ToLength")]
-                let out = Self::create(a, kind, proto, len as usize)?;
-                let mut k = 0.0;
-                while k < len {
-                    let v = a.get_index(first, k)?;
-                    a.typed_set(out, k, v)?;
-                    k += 1.0;
-                }
-                out
-            }
-        };
+        if using.is_nullish() {
+            let len = a.length_of_array_like(first)?;
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "result of ToLength")]
+            let out = Self::create(a, kind, proto, len as usize)?;
+            return Self::fill_from(a, out, 0.0, first, len);
+        }
+        let mut held = [proto.into()];
+        let values = a.listed_by(&mut held, using, first)?;
+        let Some(proto) = held[0].as_object() else { unreachable!("held as an object") };
+        Self::create_of(a, kind, proto, values)
+    }
+
+    fn create_of<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, proto: JsObject<'scope>, values: Vec<Value<'scope>>) -> Result<Value<'scope>, Error> {
+        let out = Self::create(a, kind, proto, values.len())?;
+        if values.iter().any(|v| v.as_object().is_some()) {
+            // What converts them can be collected in
+            let len = Self::f(values.len());
+            let list = a.array(values);
+            return Self::fill_from(a, out, 0.0, list.into(), len);
+        }
+        for (i, v) in (0..).zip(values) {
+            a.typed_set(out, f64::from(i), v)?;
+        }
         Ok(out.into())
+    }
+
+    /// Puts the first `len` elements of `source` into `target` from `offset` on, and gives `target` back.
+    fn fill_from<'scope>(a: &mut Scope<'scope, '_>, target: JsObject<'scope>, offset: f64, source: Value<'scope>, len: f64) -> Result<Value<'scope>, Error> {
+        let (mut target, mut source) = (target, source);
+        let mut k = 0.0;
+        while k < len {
+            let v = a.get_index(source, k)?;
+            if v.as_object().is_some() {
+                let mut held = [target.into(), source];
+                a.keeping(&mut held, |a| a.typed_set_safe(target, offset + k, v))?;
+                (target, source) = (Self::held_object(held[0]), held[1]);
+            } else {
+                a.typed_set(target, offset + k, v)?;
+            }
+            k += 1.0;
+        }
+        Ok(target.into())
+    }
+
+    fn held_object(v: Value<'_>) -> JsObject<'_> {
+        let Some(o) = v.as_object() else { unreachable!("held as an object") };
+        o
     }
 
     fn abstract_ctor<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -233,41 +242,45 @@ impl Typed {
             return Err(a.not_callable(mapper));
         }
         let using = if source.is_nullish() { Value::Undefined } else { a.get_symbol(source, a.context.symbols.iterator, source)? };
-        let values = if using.is_nullish() {
+        let listed = !using.is_nullish();
+        let mut held = [this, mapper, this_arg];
+        let (like, len) = if listed {
+            let values = a.listed_by(&mut held, using, source)?;
+            let len = Self::f(values.len());
+            (a.array(values), len)
+        } else {
             let like = a.to_object(source)?;
-            let len = a.length_of_array_like(like.into())?;
+            (like, a.length_of_array_like(like.into())?)
+        };
+        let [this, mapper, this_arg] = held;
+        let (target, _, _) = Self::create_from_ctor(a, this, &[len.into()], true)?;
+        if !mapping {
+            return Self::fill_from(a, target, 0.0, like.into(), len);
+        }
+        a.repeating([like.into(), target.into()], mapper, this_arg, |a, mapper| {
             let mut k = 0.0;
-            let (target, _, _) = Self::create_from_ctor(a, this, &[len.into()], true)?;
             while k < len {
-                let v = a.get_index(like.into(), k)?;
-                let v = if mapping { a.call(mapper, this_arg, &[v, k.into()])? } else { v };
-                a.set_index(target.into(), k, v)?;
+                let v = a.get_index(mapper.held[0], k)?;
+                // What is no list made here can have getters
+                if !listed {
+                    mapper.interrupted();
+                }
+                let v = mapper.call(a, &[v, k.into()])?;
+                Self::put(a, mapper, 1, k, v)?;
                 k += 1.0;
             }
-            return Ok(target.into());
-        } else {
-            if !a.is_callable(using) {
-                return Err(a.throw(ErrorKind::Type, "Symbol.iterator is not a function"));
-            }
-            let iterator = a.call(using, source, &[])?;
-            if iterator.as_object().is_none() {
-                return Err(a.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
-            }
-            let next = a.get_named(iterator, "next")?;
-            let it = j8framework::IterRecord { iterator, next };
-            let mut out = Vec::new();
-            while let Some(v) = a.iterator_step(it)? {
-                out.push(v);
-            }
-            out
-        };
-        let len = values.len();
-        let (target, _, _) = Self::create_from_ctor(a, this, &[Self::usize_value(len)], true)?;
-        for (k, v) in (0..).zip(values) {
-            let v = if mapping { a.call(mapper, this_arg, &[v, f64::from(k).into()])? } else { v };
-            a.set_index(target.into(), f64::from(k), v)?;
+            Ok(mapper.held[1])
+        })
+    }
+
+    /// Sets element `k` of the typed array held at `at` to what the function gave for it.
+    fn put<'scope, const N: usize>(a: &mut Scope<'scope, '_>, calls: &mut Repeated<'scope, N>, at: usize, k: f64, v: Value<'scope>) -> Result<(), Error> {
+        if v.as_object().is_none() {
+            return a.set_index(calls.held[at], k, v);
         }
-        Ok(target.into())
+        calls.interrupted();
+        let target = Self::held_object(calls.held[at]);
+        a.keeping(&mut calls.held, |a| a.typed_set_safe(target, k, v))
     }
 
     fn of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -345,13 +358,15 @@ impl Typed {
             return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(f))));
         }
         let out = Self::species_create(a, o, kind, &[Self::usize_value(len)], true)?;
-        for k in 0..len {
-            let index = Self::f(k);
-            let value = a.get_index(o.into(), index)?;
-            let mapped = a.call(f, this_arg, &[value, index.into(), o.into()])?;
-            a.set_index(out.into(), index, mapped)?;
-        }
-        Ok(out.into())
+        a.repeating([o.into(), out.into()], f, this_arg, |a, calls| {
+            for k in 0..len {
+                let index = Self::f(k);
+                let value = a.get_index(calls.held[0], index)?;
+                let mapped = calls.call(a, &[value, index.into(), calls.held[0]])?;
+                Self::put(a, calls, 1, index, mapped)?;
+            }
+            Ok(calls.held[1])
+        })
     }
 
     fn visit<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Visit) -> Result<Value<'scope>, Error> {
@@ -360,35 +375,39 @@ impl Typed {
         if !a.is_callable(f) {
             return Err(a.not_callable(f));
         }
-        let mut kept = Vec::new();
         let backward = matches!(how, Visit::FindLast | Visit::FindLastIndex);
-        for i in 0..len {
-            let k = if backward { len - 1 - i } else { i };
-            #[expect(clippy::cast_precision_loss, reason = "length is far below 2^53")]
-            let kf = k as f64;
-            let v = a.get_index(o.into(), kf)?;
-            let r = a.call(f, this_arg, &[v, kf.into(), o.into()])?;
-            match how {
-                Visit::Filter if a.to_boolean(r) => kept.push(v),
-                Visit::Some if a.to_boolean(r) => return Ok(true.into()),
-                Visit::Every if !a.to_boolean(r) => return Ok(false.into()),
-                Visit::Find | Visit::FindLast if a.to_boolean(r) => return Ok(v),
-                Visit::FindIndex | Visit::FindLastIndex if a.to_boolean(r) => return Ok(kf.into()),
-                _ => {}
-            }
-        }
-        Ok(match how {
-            Visit::ForEach | Visit::Find | Visit::FindLast => Value::Undefined,
-            Visit::FindIndex | Visit::FindLastIndex => (-1.0).into(),
-            Visit::Some => false.into(),
-            Visit::Every => true.into(),
-            Visit::Filter => {
-                let out = Self::species_create(a, o, kind, &[Self::usize_value(kept.len())], true)?;
-                for (k, v) in (0..).zip(kept) {
-                    a.set_index(out.into(), f64::from(k), v)?;
+        a.repeating([o.into(), Value::Undefined], f, this_arg, |a, calls| {
+            // What a filter keeps is among the handles from here on
+            let kept = a.handles.len();
+            for i in 0..len {
+                let k = Self::f(if backward { len - 1 - i } else { i });
+                let v = a.get_index(calls.held[0], k)?;
+                calls.held[1] = v;
+                let r = calls.call(a, &[v, k.into(), calls.held[0]])?;
+                let (v, hit) = (calls.held[1], a.to_boolean(r));
+                match how {
+                    Visit::Filter if hit => a.handles.push(v),
+                    Visit::Some if hit => return Ok(true.into()),
+                    Visit::Every if !hit => return Ok(false.into()),
+                    Visit::Find | Visit::FindLast if hit => return Ok(v),
+                    Visit::FindIndex | Visit::FindLastIndex if hit => return Ok(k.into()),
+                    _ => {}
                 }
-                out.into()
             }
+            Ok(match how {
+                Visit::ForEach | Visit::Find | Visit::FindLast => Value::Undefined,
+                Visit::FindIndex | Visit::FindLastIndex => (-1.0).into(),
+                Visit::Some => false.into(),
+                Visit::Every => true.into(),
+                Visit::Filter => {
+                    let kept = a.handles.split_off(kept);
+                    let out = Self::species_create(a, Self::held_object(calls.held[0]), kind, &[Self::usize_value(kept.len())], true)?;
+                    for (k, v) in (0..).zip(kept) {
+                        a.set_index(out.into(), f64::from(k), v)?;
+                    }
+                    out.into()
+                }
+            })
         })
     }
 }
@@ -432,13 +451,15 @@ impl Typed {
             i = 1;
             a.get_index(o.into(), Self::f(index(0)))?
         };
-        while i < len {
-            let k = Self::f(index(i));
-            let v = a.get_index(o.into(), k)?;
-            acc = a.call(f, Value::Undefined, &[acc, v, k.into(), o.into()])?;
-            i += 1;
-        }
-        Ok(acc)
+        a.repeating([o.into()], f, Value::Undefined, |a, calls| {
+            while i < len {
+                let k = Self::f(index(i));
+                let v = a.get_index(calls.held[0], k)?;
+                acc = calls.call(a, &[acc, v, k.into(), calls.held[0]])?;
+                i += 1;
+            }
+            Ok(acc)
+        })
     }
 
     fn f(n: usize) -> f64 {
@@ -617,12 +638,8 @@ impl Typed {
         Ok(out.into())
     }
 
-    fn order<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, x: Value<'scope>, y: Value<'scope>) -> Result<Ordering, Error> {
-        if f != Value::Undefined {
-            let r = a.call(f, Value::Undefined, &[x, y])?;
-            return Ok(a.to_number(r)?.partial_cmp(&0.0).unwrap_or(Ordering::Equal));
-        }
-        Ok(match (x.kind(), y.kind()) {
+    fn order<'scope>(x: Value<'scope>, y: Value<'scope>) -> Ordering {
+        match (x.kind(), y.kind()) {
             (ValueKind::Number(p), ValueKind::Number(q)) => match (p.is_nan(), q.is_nan()) {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
@@ -632,7 +649,7 @@ impl Typed {
             },
             (ValueKind::BigInt(p), ValueKind::BigInt(q)) => p.0.cmp(&q.0),
             _ => Ordering::Equal,
-        })
+        }
     }
 
     fn numeric_order(x: f64, y: f64) -> Ordering {
@@ -644,33 +661,60 @@ impl Typed {
         }
     }
 
-    fn sorted<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, v: Vec<Value<'scope>>) -> Result<Vec<Value<'scope>>, Error> {
+    /// The elements in order, by `f` when there is one. It can be collected in: `held` is kept right.
+    fn sorted<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, mut v: Vec<Value<'scope>>, held: &mut JsObject<'scope>) -> Result<Vec<Value<'scope>>, Error> {
         if v.len() <= 1 {
             return Ok(v);
         }
-        if f == Value::Undefined && v.iter().all(|x| x.is_number()) {
+        if f != Value::Undefined {
+            return a.repeating([(*held).into()], f, Value::Undefined, |a, calls| {
+                let at = a.handles.len();
+                let mut source: Vec<usize> = (at..at + v.len()).collect();
+                let mut target = source.clone();
+                a.handles.append(&mut v);
+                Self::merge_sort(a, calls, &mut source, &mut target)?;
+                *held = Self::held_object(calls.held[0]);
+                Ok(target.into_iter().map(|i| a.handles[i]).collect())
+            });
+        }
+        if v.iter().all(|x| x.is_number()) {
             let mut xs: Vec<f64> = v.iter().map(|x| x.as_number().unwrap_or(0.0)).collect();
             a.par().sort_by(&mut xs, &|x, y| Self::numeric_order(*x, *y), &|| a.stop.is_terminating());
             a.check_stop()?;
             return Ok(xs.into_iter().map(Value::Number).collect());
         }
-        let mut right = v;
-        let left = right.drain(..right.len() / 2).collect();
-        let (left, right) = (Self::sorted(a, f, left)?, Self::sorted(a, f, right)?);
-        let mut out = Vec::with_capacity(left.len() + right.len());
-        let (mut l, mut r) = (left.into_iter().peekable(), right.into_iter().peekable());
-        while let (Some(&x), Some(&y)) = (l.peek(), r.peek()) {
-            if Self::order(a, f, x, y)? == Ordering::Greater {
-                out.push(y);
-                r.next();
-            } else {
-                out.push(x);
-                l.next();
-            }
+        v.sort_by(|x, y| Self::order(*x, *y));
+        a.check_stop()?;
+        Ok(v)
+    }
+
+    /// Sorts the handles whose places are in both `source` and `target`, more than one, into `target`.
+    fn merge_sort<'scope>(a: &mut Scope<'scope, '_>, calls: &mut Repeated<'scope, 1>, source: &mut [usize], target: &mut [usize]) -> Result<(), Error> {
+        let middle = source.len() / 2;
+        if middle > 1 {
+            Self::merge_sort(a, calls, &mut target[..middle], &mut source[..middle])?;
         }
-        out.extend(l);
-        out.extend(r);
-        Ok(out)
+        if source.len() - middle > 1 {
+            Self::merge_sort(a, calls, &mut target[middle..], &mut source[middle..])?;
+        }
+        let (mut left, mut right) = source.split_at(middle);
+        for to in target {
+            let after = match (left.first(), right.first()) {
+                (Some(&x), Some(&y)) => {
+                    let r = calls.call(a, &[a.handles[x], a.handles[y]])?;
+                    if r.as_object().is_some() {
+                        calls.interrupted();
+                    }
+                    a.to_number(r)? > 0.0
+                }
+                (None, _) => true,
+                (_, None) => false,
+            };
+            let from = if after { &mut right } else { &mut left };
+            let Some((&first, rest)) = from.split_first() else { unreachable!("as long as both together") };
+            (*to, *from) = (first, rest);
+        }
+        Ok(())
     }
 
     fn comparator<'scope>(a: &Scope<'scope, '_>, f: Value<'scope>) -> Result<(), Error> {
@@ -682,10 +726,11 @@ impl Typed {
 
     fn sort<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::comparator(a, args.at(0))?;
-        let (o, kind, view, len) = Self::validate_write(a, this)?;
+        let (mut o, kind, view, len) = Self::validate_write(a, this)?;
         let values = Self::elements(a, kind, &view, len);
         a.work(values.len().saturating_mul(values.len().max(2).ilog2() as usize) / 4)?;
-        let sorted = Self::sorted(a, args.at(0), values)?;
+        let sorted = Self::sorted(a, args.at(0), values, &mut o)?;
+        let Some((kind, view)) = Scope::typed_array(o) else { unreachable!("checked above") };
         let len = Scope::view_length(&view, kind.size()).unwrap_or(0);
         Self::write_all(a, kind, &view, &sorted[..len.min(sorted.len())]);
         Ok(o.into())
@@ -694,10 +739,10 @@ impl Typed {
     fn to_sorted<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::comparator(a, args.at(0))?;
         let (_, kind, view, len) = Self::validate(a, this)?;
-        let out = Self::create(a, kind, a.context.typed_protos[Self::index_of_kind(kind)], len)?;
+        let mut out = Self::create(a, kind, a.context.typed_protos[Self::index_of_kind(kind)], len)?;
         let values = Self::elements(a, kind, &view, len);
         a.work(values.len().saturating_mul(values.len().max(2).ilog2() as usize) / 4)?;
-        let sorted = Self::sorted(a, args.at(0), values)?;
+        let sorted = Self::sorted(a, args.at(0), values, &mut out)?;
         let (_, ov) = Scope::typed_array(out).expect("just created");
         Self::write_all(a, kind, &ov, &sorted);
         Ok(out.into())
@@ -847,12 +892,7 @@ impl Typed {
         if offset == f64::INFINITY || slen + offset > Self::f(tlen) {
             return Err(a.throw(ErrorKind::Range, "offset is out of bounds"));
         }
-        let mut k = 0.0;
-        while k < slen {
-            let v = a.get_index(src.into(), k)?;
-            a.typed_set(target, offset + k, v)?;
-            k += 1.0;
-        }
+        Self::fill_from(a, target, offset, src.into(), slen)?;
         Ok(Value::Undefined)
     }
 

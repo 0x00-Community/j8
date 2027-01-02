@@ -514,7 +514,7 @@ impl Dates {
         if !a.is_callable(f) {
             return Err(a.throw(ErrorKind::Type, "toISOString is not a function"));
         }
-        a.call(f, o.into(), &[])
+        a.call_safe(f, o.into(), &[])
     }
 
     fn value_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

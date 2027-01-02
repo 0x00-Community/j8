@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use j8framework::ValueKind;
 
 use j8framework::{Error, ErrorKind, HelperKind, HelperState, IterRecord, IteratorHelper, JsObject, Key, ObjectData, ObjectKind, Property, Scope, Slot, Value};
@@ -117,6 +116,15 @@ impl Helpers {
     }
 
     pub(crate) fn flattenable<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, strings: bool) -> Result<IterRecord<'scope>, Error> {
+        Self::flattenable_in(a, v, strings, false)
+    }
+
+    /// [`Self::flattenable`] for a caller that uses nothing it had once this returns: values may have moved.
+    fn flattenable_safe<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, strings: bool) -> Result<IterRecord<'scope>, Error> {
+        Self::flattenable_in(a, v, strings, true)
+    }
+
+    fn flattenable_in<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, strings: bool, safe: bool) -> Result<IterRecord<'scope>, Error> {
         match v.kind() {
             ValueKind::Object(_) => {}
             ValueKind::String(_) if strings => {}
@@ -126,19 +134,42 @@ impl Helpers {
             }
         }
         let method = a.get_symbol(v, a.context.symbols.iterator, v)?;
-        let iterator = if method.is_nullish() { v } else { a.call(method, v, &[])? };
+        let iterator = match (method.is_nullish(), safe) {
+            (true, _) => v,
+            (_, true) => a.call_safe(method, v, &[])?,
+            (_, false) => a.call(method, v, &[])?,
+        };
         if iterator.as_object().is_none() {
             return Err(a.throw(ErrorKind::Type, "the iterator is not an object"));
         }
         Self::direct(a, iterator)
     }
 
-    fn step<'scope>(a: &mut Scope<'scope, '_>, h: &mut IteratorHelper<'scope>) -> Result<Option<Value<'scope>>, Error> {
-        let under = h.underlying;
+    /// One step of a helper, the object `o`, which can be collected in: both `o` and `h` are kept right.
+    fn step<'scope>(a: &mut Scope<'scope, '_>, o: &mut JsObject<'scope>, h: &mut IteratorHelper<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let inner = h.inner.unwrap_or(IterRecord { iterator: Value::Undefined, next: Value::Undefined });
+        let mut held = [h.underlying.iterator, h.underlying.next, inner.iterator, inner.next, h.f, (*o).into(), Value::Undefined];
+        let r = Self::step_held(a, &mut held, h);
+        let [iterator, next, inner, inner_next, f, this, _] = held;
+        h.underlying = IterRecord { iterator, next };
+        h.inner = h.inner.map(|_| IterRecord { iterator: inner, next: inner_next });
+        h.f = f;
+        if let Some(this) = this.as_object() {
+            *o = this;
+        }
+        r
+    }
+
+    /// [`Self::step`] with what `h` names in `held`, where it stays right. Of `h.inner` only that there is one counts.
+    fn step_held<'scope>(a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>; 7], h: &mut IteratorHelper<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        const UNDER: usize = 0;
+        const INNER: usize = 2;
+        const F: usize = 4;
+        const VALUE: usize = 6;
         loop {
             match h.kind {
                 HelperKind::Take if h.remaining == 0.0 => {
-                    a.iterator_close(under.iterator)?;
+                    a.iterator_close(held[UNDER])?;
                     return Ok(None);
                 }
                 HelperKind::Drop => {
@@ -146,20 +177,18 @@ impl Helpers {
                         if h.remaining != f64::INFINITY {
                             h.remaining -= 1.0;
                         }
-                        if a.iterator_step(under)?.is_none() {
+                        if a.iterator_step_held(held, UNDER)?.is_none() {
                             return Ok(None);
                         }
                     }
                 }
-                HelperKind::FlatMap => {
-                    if let Some(inner) = h.inner {
-                        let r = a.iterator_step(inner);
-                        match Self::close_on(a, under.iterator, r)? {
-                            Some(v) => return Ok(Some(v)),
-                            None => {
-                                h.inner = None;
-                                continue;
-                            }
+                HelperKind::FlatMap if h.inner.is_some() => {
+                    let r = a.iterator_step_held(held, INNER);
+                    match Self::close_on(a, held[UNDER], r)? {
+                        Some(v) => return Ok(Some(v)),
+                        None => {
+                            h.inner = None;
+                            continue;
                         }
                     }
                 }
@@ -168,29 +197,26 @@ impl Helpers {
             if h.kind == HelperKind::Take && h.remaining != f64::INFINITY {
                 h.remaining -= 1.0;
             }
-            let Some(v) = a.iterator_step(under)? else { return Ok(None) };
-            let counter = h.counter;
+            let Some(v) = a.iterator_step_held(held, UNDER)? else { return Ok(None) };
+            if matches!(h.kind, HelperKind::Take | HelperKind::Drop) {
+                return Ok(Some(v));
+            }
+            held[VALUE] = v;
+            let args = [v, h.counter.into()];
+            h.counter += 1.0;
+            let f = held[F];
+            let r = a.holding(held, |a| a.call(f, Value::Undefined, &args)).0;
+            let r = Self::close_on(a, held[UNDER], r)?;
             match h.kind {
-                HelperKind::Take | HelperKind::Drop => return Ok(Some(v)),
-                HelperKind::Map => {
-                    let r = a.call(h.f, Value::Undefined, &[v, counter.into()]);
-                    let mapped = Self::close_on(a, under.iterator, r)?;
-                    h.counter += 1.0;
-                    return Ok(Some(mapped));
-                }
-                HelperKind::Filter => {
-                    let r = a.call(h.f, Value::Undefined, &[v, counter.into()]);
-                    let selected = Self::close_on(a, under.iterator, r)?;
-                    h.counter += 1.0;
-                    if a.to_boolean(selected) {
-                        return Ok(Some(v));
-                    }
-                }
+                HelperKind::Map => return Ok(Some(r)),
+                HelperKind::Filter if a.to_boolean(r) => return Ok(Some(held[VALUE])),
                 HelperKind::FlatMap => {
-                    let r = a.call(h.f, Value::Undefined, &[v, counter.into()]).and_then(|m| Self::flattenable(a, m, false));
-                    h.inner = Some(Self::close_on(a, under.iterator, r)?);
-                    h.counter += 1.0;
+                    let inner = a.keeping(held, |a| Self::flattenable_safe(a, r, false));
+                    let inner = Self::close_on(a, held[UNDER], inner)?;
+                    (held[INNER], held[INNER + 1]) = (inner.iterator, inner.next);
+                    h.inner = Some(inner);
                 }
+                _ => {}
             }
         }
     }
@@ -219,14 +245,14 @@ impl Helpers {
         if let Some(o) = Self::joint(this) {
             return Joints::next(a, o);
         }
-        let (o, mut h) = Self::helper(a, this)?;
+        let (mut o, mut h) = Self::helper(a, this)?;
         match h.state {
             HelperState::Running => return Err(a.throw(ErrorKind::Type, "Generator is already running")),
             HelperState::Done => return Ok(a.iter_result(Value::Undefined, true).into()),
             HelperState::Start | HelperState::Suspended => {}
         }
         Self::store(a, o, IteratorHelper { state: HelperState::Running, ..h });
-        let r = Self::step(a, &mut h);
+        let r = Self::step(a, &mut o, &mut h);
         h.state = if matches!(r, Ok(Some(_))) { HelperState::Suspended } else { HelperState::Done };
         Self::store(a, o, h);
         match r? {
@@ -263,20 +289,23 @@ impl Helpers {
     fn reduce<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
         let it = Self::consumer(a, this, f, "reduce")?;
-        let (mut acc, mut counter) = if args.len() >= 2 {
-            (args[1], 0.0)
-        } else {
-            match a.iterator_step(it)? {
-                Some(v) => (v, 1.0),
-                None => return Err(a.throw(ErrorKind::Type, "Reduce of empty iterator with no initial value")),
+        let first = args.get(1).copied();
+        a.repeating([it.iterator, it.next, first.unwrap_or_default()], f, Value::Undefined, |a, calls| {
+            let mut counter = 0.0;
+            if first.is_none() {
+                let Some(v) = calls.step(a, 0)? else {
+                    return Err(a.throw(ErrorKind::Type, "Reduce of empty iterator with no initial value"));
+                };
+                calls.held[2] = v;
+                counter = 1.0;
             }
-        };
-        while let Some(v) = a.iterator_step(it)? {
-            let r = a.call(f, Value::Undefined, &[acc, v, counter.into()]);
-            acc = Self::close_on(a, it.iterator, r)?;
-            counter += 1.0;
-        }
-        Ok(acc)
+            while let Some(v) = calls.step(a, 0)? {
+                let r = calls.call(a, &[calls.held[2], v, counter.into()]);
+                calls.held[2] = Self::close_on(a, calls.held[0], r)?;
+                counter += 1.0;
+            }
+            Ok(calls.held[2])
+        })
     }
 
     fn join<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -289,16 +318,19 @@ impl Helpers {
         let it = Self::direct(a, this)?;
         let mut out = j8framework::TextBuilder::new();
         let mut first = true;
-        while let Some(v) = a.iterator_step(it)? {
-            if !core::mem::take(&mut first) {
+        let mut held = [it.iterator, it.next, separator.into()];
+        while let Some(v) = a.iterator_step_held(&mut held, 0)? {
+            if !core::mem::take(&mut first)
+                && let ValueKind::String(separator) = held[2].kind()
+            {
                 let fits = out.push_js(&separator).map_err(|_| a.string_too_long());
-                Self::close_on(a, it.iterator, fits)?;
+                Self::close_on(a, held[0], fits)?;
             }
             if !v.is_nullish() {
-                let piece = a.to_string(v);
-                let piece = Self::close_on(a, it.iterator, piece)?;
+                let piece = a.keeping(&mut held, |a| a.to_string_safe(v));
+                let piece = Self::close_on(a, held[0], piece)?;
                 let fits = out.push_js(&piece).map_err(|_| a.string_too_long());
-                Self::close_on(a, it.iterator, fits)?;
+                Self::close_on(a, held[0], fits)?;
             }
         }
         Ok(a.try_name_string(out.name())?.into())
@@ -316,11 +348,12 @@ impl Helpers {
             return Err(Self::reject(a, this, ErrorKind::Range, &alloc::format!("{what} must be positive")));
         }
         let it = Self::direct(a, this)?;
-        while let Some(v) = a.iterator_step(it)? {
+        let mut held = [it.iterator, it.next, args.at(0)];
+        while let Some(v) = a.iterator_step_held(&mut held, 0)? {
             if skipped > 0.0 {
                 skipped -= 1.0;
-            } else if v == args.at(0) || v.same_value(args.at(0)) {
-                a.iterator_close(it.iterator)?;
+            } else if v == held[2] || v.same_value(held[2]) {
+                a.iterator_close(held[0])?;
                 return Ok(true.into());
             }
         }
@@ -330,49 +363,50 @@ impl Helpers {
     fn to_array<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let this = Self::this_object(a, this, "toArray")?;
         let it = Self::direct(a, this)?;
-        let mut out = Vec::new();
-        while let Some(v) = a.iterator_step(it)? {
-            out.push(v);
-        }
-        Ok(a.array(out).into())
+        let list = a.listed(it)?;
+        Ok(a.array(list).into())
     }
 
     fn for_each<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
         let it = Self::consumer(a, this, f, "forEach")?;
-        let mut counter = 0.0;
-        while let Some(v) = a.iterator_step(it)? {
-            let r = a.call(f, Value::Undefined, &[v, Value::from(counter)]);
-            Self::close_on(a, it.iterator, r)?;
-            counter += 1.0;
-        }
-        Ok(Value::Undefined)
+        a.repeating([it.iterator, it.next], f, Value::Undefined, |a, calls| {
+            let mut counter = 0.0;
+            while let Some(v) = calls.step(a, 0)? {
+                let r = calls.call(a, &[v, Value::from(counter)]);
+                Self::close_on(a, calls.held[0], r)?;
+                counter += 1.0;
+            }
+            Ok(Value::Undefined)
+        })
     }
 
     fn probe<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Probe) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
         let it = Self::consumer(a, this, f, how.name())?;
-        let mut counter = 0.0;
-        while let Some(v) = a.iterator_step(it)? {
-            let r = a.call(f, Value::Undefined, &[v, Value::from(counter)]);
-            let hit = Self::close_on(a, it.iterator, r)?;
-            let hit = a.to_boolean(hit);
-            let out = match (how, hit) {
-                (Probe::Some, true) => Some(Value::Bool(true)),
-                (Probe::Every, false) => Some(Value::Bool(false)),
-                (Probe::Find, true) => Some(v),
-                _ => None,
-            };
-            if let Some(out) = out {
-                a.iterator_close(it.iterator)?;
-                return Ok(out);
+        a.repeating([it.iterator, it.next, Value::Undefined], f, Value::Undefined, |a, calls| {
+            let mut counter = 0.0;
+            while let Some(v) = calls.step(a, 0)? {
+                calls.held[2] = v;
+                let r = calls.call(a, &[v, Value::from(counter)]);
+                let hit = Self::close_on(a, calls.held[0], r)?;
+                let out = match (how, a.to_boolean(hit)) {
+                    (Probe::Some, true) => Some(Value::Bool(true)),
+                    (Probe::Every, false) => Some(Value::Bool(false)),
+                    (Probe::Find, true) => Some(calls.held[2]),
+                    _ => None,
+                };
+                if let Some(out) = out {
+                    a.iterator_close(calls.held[0])?;
+                    return Ok(out);
+                }
+                counter += 1.0;
             }
-            counter += 1.0;
-        }
-        Ok(match how {
-            Probe::Some => false.into(),
-            Probe::Every => true.into(),
-            Probe::Find => Value::Undefined,
+            Ok(match how {
+                Probe::Some => false.into(),
+                Probe::Every => true.into(),
+                Probe::Find => Value::Undefined,
+            })
         })
     }
 
@@ -389,7 +423,7 @@ impl Helpers {
     }
 
     fn from<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let rec = Self::flattenable(a, args.at(0), true)?;
+        let rec = Self::flattenable_safe(a, args.at(0), true)?;
         let inherits = match rec.iterator.kind() {
             ValueKind::Object(it) => {
                 let mut cur = a.get_prototype_of(it)?;
@@ -423,7 +457,7 @@ impl Helpers {
 
     fn wrapped_next<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let r = Self::wrapped(a, this)?;
-        a.call(r.next, r.iterator, &[])
+        a.call_safe(r.next, r.iterator, &[])
     }
 
     fn wrapped_return<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -432,7 +466,7 @@ impl Helpers {
         if ret.is_nullish() {
             return Ok(a.iter_result(Value::Undefined, true).into());
         }
-        a.call(ret, r.iterator, &[])
+        a.call_safe(ret, r.iterator, &[])
     }
 
     fn tag_get<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

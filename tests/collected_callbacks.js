@@ -1,0 +1,57 @@
+const out = [];
+// Much garbage, for a collection in a good part of the callbacks that go on after it.
+function churn(v) { for (let i = 0; i < 2000; i++) globalThis.made = [i, { x: i }, 'k' + i]; return v; }
+const S = (k) => ({ s: 'v' + k, a: [k, k + 0.5] });
+const J = (v) => JSON.stringify(v, (k, x) => typeof x === 'bigint' ? x + 'n' : x instanceof Map ? [...x] : ArrayBuffer.isView(x) ? [...x] : x);
+const N = 24;
+const src = Array.from({ length: N }, (_, i) => (i * 7919) % 101);
+function* gen(f = S) { for (let i = 0; i < N; i++) { churn(); yield f(i); } }
+const T = (name, f) => { let r; try { r = J(f()); } catch (e) { r = 'E ' + e; } out.push(name + ' ' + r); };
+T('tmap', () => new Float64Array(src).map((x, i, a) => churn(x * 2 + a.length + i)));
+T('tmapobj', () => new Int32Array(src).map((x) => ({ valueOf: () => churn(x + 1) })));
+T('tbig', () => new BigInt64Array(src.map(BigInt)).map((x, i) => churn(x * 3n - BigInt(i))));
+T('tfilter', () => new BigInt64Array(src.map(BigInt)).filter((x) => churn(x % 2n === 0n)));
+T('tfind', () => new BigInt64Array(src.map(BigInt)).find((x) => churn(x === 77n)));
+T('tfindlast', () => new Uint8Array(src).findLastIndex((x) => churn(x === 77)));
+T('tsome', () => [new Uint8Array(src).some((x) => churn(x > 1000)), new Uint8Array(src).every((x) => churn(x < 1000))]);
+T('treduce', () => new Uint8Array(src).reduce((a, x, i) => churn([...a, { x, i }].slice(-5)), []));
+T('treduceRight', () => new Uint8Array(src).reduceRight((a, x) => churn(a + ',' + x)));
+T('tsort', () => new Uint8Array(src).sort((a, b) => churn(b - a)));
+T('tsortbig', () => new BigInt64Array(src.map(BigInt)).sort((a, b) => churn(a < b ? 1 : a > b ? -1 : 0)));
+T('tsortobj', () => new Uint8Array(src).toSorted((a, b) => ({ valueOf: () => churn(a - b) })));
+T('tfrom', () => Float32Array.from(gen((i) => i), (x, i) => churn(x + i / 2)));
+T('tfromlike', () => Float32Array.from({ length: 20, get 3() { return churn(9) } }, (x, i) => churn(x ?? i)));
+T('tnew', () => new Uint16Array(gen((i) => ({ valueOf: () => churn(i * 2) }))));
+T('tset', () => { const t = new Uint16Array(N + 2); t.set(src.map((x) => ({ valueOf: () => churn(x) })), 2); return t; });
+T('tstore', () => { const t = new Uint16Array(5); for (let i = 0; i < 5; i++) t[i] = { valueOf: () => churn(i + 1) }; return t; });
+T('imap', () => gen().map((x, i) => churn({ x, i })).filter((o) => churn(o.i % 3)).take(25).drop(3).flatMap((o) => churn([o, o.i, S(o.i)])).toArray());
+T('iforeach', () => { const r = []; gen().forEach((x, i) => { churn(); r.push([x, i]); }); return r; });
+T('ireduce', () => gen().reduce((a, x) => churn({ s: a.s.slice(-9) + x.s, p: a.a })));
+T('ireduce2', () => gen().reduce((a, x) => churn([...a.slice(-2), x]), []));
+T('isome', () => [gen().some((x) => churn(x.s === 'v20')), gen().every((x) => churn(x)), gen().find((x) => churn(x.s === 'v22'))]);
+T('isorted', () => gen().map((x) => churn(x.s)).toArray().sort());
+T('group', () => Object.groupBy(gen(), (x, i) => churn(i % 4 ? 'k' + i % 4 : Symbol.iterator.toString())));
+T('groupmap', () => Map.groupBy(gen(), (x, i) => churn(i % 5 ? i % 5 : -0)));
+T('insert', () => { const m = new Map(); const r = []; for (let i = 0; i < 30; i++) r.push(m.getOrInsertComputed?.('k' + i % 7, (k) => churn({ k, i })) ?? (m.has('k' + i % 7) ? m.get('k' + i % 7) : (m.set('k' + i % 7, { k: 'k' + i % 7, i }), m.get('k' + i % 7)))); return [r, m]; });
+T('spread', () => ((...a) => a)(1, S(1), 'x', ...gen()));
+T('spreadm', () => { const o = { t: S(5), f(...a) { return [this.t, a.length, a.at(-1)]; } }; const r = []; for (let i = 0; i < 20; i++) r.push(o.f(S(i), ...gen())); return r; });
+T('spreadnew', () => { class C { constructor(...a) { this.a = a.slice(-2); this.n = new.target.name; } } return new C(S(1), ...gen()); });
+T('spreadhot', () => { const f = (a, b, c) => [a, b, c]; let r; for (let i = 0; i < 300; i++) r = f(S(i), ...[1, 2].values()); return r; });
+T('asort', () => src.map((x) => ({ toString: () => churn('s' + x), x })).sort());
+T('asort2', () => src.map((x) => [x, x + 1]).sort());
+T('locale', () => src.slice(0, 20).map((x) => ({ toLocaleString: () => churn('s' + x) })).toLocaleString());
+T('ijoin', () => gen((i) => ({ toString: () => churn('j' + i) })).toArray().join('|'));
+Object.defineProperty(globalThis, 'zgl', { get() { return churn({ n: S(3) }); }, configurable: true });
+T('global', () => { const r = []; for (let i = 0; i < 40; i++) r.push(zgl); return r.length + J(r.at(-1)); });
+T('stack', () => { const s = new DisposableStack(); const r = []; for (let i = 0; i < 30; i++) { s.defer(() => { churn(); r.push(S(i)); }); s.adopt(S(i), (x) => { churn(); r.push(x); }); } s.dispose(); return r; });
+T('using', () => { const r = []; for (let i = 0; i < 20; i++) { using x = { v: S(i), [Symbol.dispose]() { churn(); r.push(this.v); } }; } return r; });
+class P2 extends Promise { static resolve(v) { churn(); return super.resolve(v); } then(a, b) { churn(); return super.then(a, b); } }
+const done = [];
+const W = (name, p) => done.push(p.then((v) => name + ' ' + J(v), (e) => name + ' E ' + e + J(e.errors)));
+W('all', Promise.all(gen((i) => i % 2 ? Promise.resolve(S(i)) : S(i))));
+W('all2', P2.all(gen((i) => P2.resolve(S(i)))));
+W('settled', P2.allSettled(gen((i) => i % 2 ? Promise.reject(S(i)) : S(i))));
+W('any', P2.any(gen((i) => Promise.reject(S(i)))));
+W('race', P2.race(gen((i) => new Promise((f) => i === 15 && f(S(i))))));
+W('fa', Array.fromAsync(gen(), async (x, i) => churn([x, i])));
+Promise.all(done).then((d) => { globalThis.told = [...out, ...d].join('\n'); });

@@ -2206,12 +2206,12 @@ impl Regexps {
         if arg.as_object().is_some()
             && let Some(f) = Self::method_of(a, arg, sym)?
         {
-            return a.call(f, arg, &[o]);
+            return a.call_safe(f, arg, &[o]);
         }
         let s = a.to_string(o)?;
         let rx = Self::create(a, arg, flags)?;
         let f = a.get_symbol(rx.into(), sym, rx.into())?;
-        a.call(f, rx.into(), &[s.into()])
+        a.call_safe(f, rx.into(), &[s.into()])
     }
 
     fn string_match<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -2403,7 +2403,7 @@ impl Regexps {
         if sep.as_object().is_some()
             && let Some(f) = Self::method_of(a, sep, a.context.symbols.split)?
         {
-            return a.call(f, sep, &[o, args.at(1)]);
+            return a.call_safe(f, sep, &[o, args.at(1)]);
         }
         Strings::split(a, this, args)
     }

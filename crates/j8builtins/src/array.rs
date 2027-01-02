@@ -1405,7 +1405,10 @@ impl Arrays {
                     n.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
                 }
                 None => {
-                    let (s, t) = (a.to_string(x)?, a.to_string(y)?);
+                    let mut later = [y];
+                    let mut s = [a.keeping(&mut later, |a| a.to_string_safe(x))?.into()];
+                    let t = a.keeping(&mut s, |a| a.to_string_safe(later[0]))?;
+                    let ValueKind::String(s) = s[0].kind() else { unreachable!("held as a string") };
                     s.encode_utf16().cmp(t.encode_utf16())
                 }
             },
