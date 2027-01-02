@@ -193,53 +193,48 @@ fn one_quota_by_weight() {
     });
 }
 
-struct Delayed {
-    after: Duration,
-    started: Option<Arc<AtomicBool>>,
-    ready_at: std::sync::mpsc::Sender<Instant>,
+/// Host work that, once armed, asks to be polled again each time it is, and is ready on its `ready_at`-th poll since: it notes when
+/// each of those polls came. Before it is armed it waits, so that no poll comes before the script it watches.
+struct EveryCheck {
+    armed: GateSide,
+    polls: Arc<Mutex<Vec<Instant>>>,
+    ready_at: usize,
 }
 
-impl Future for Delayed {
+impl Future for EveryCheck {
     type Output = j8framework::Settle;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &self.started {
-            Some(done) if done.load(Ordering::Acquire) => {
-                let _ = self.ready_at.send(Instant::now());
-                Poll::Ready(Box::new(|_| Ok(j8framework::Value::from(7.0))))
-            }
-            Some(_) => Poll::Pending,
-            None => {
-                let (done, waker, after) = (Arc::new(AtomicBool::new(false)), cx.waker().clone(), self.after);
-                let flag = Arc::clone(&done);
-                std::thread::spawn(move || {
-                    std::thread::sleep(after);
-                    flag.store(true, Ordering::Release);
-                    waker.wake();
-                });
-                self.started = Some(done);
-                Poll::Pending
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let (armed, waker) = &self.armed;
+        if !armed.load(Ordering::Acquire) {
+            *waker.lock().expect("the waker") = Some(cx.waker().clone());
+            if !armed.load(Ordering::Acquire) {
+                return Poll::Pending;
             }
         }
+        let mut polls = self.polls.lock().expect("the polls");
+        polls.push(Instant::now());
+        if polls.len() >= self.ready_at {
+            return Poll::Ready(Box::new(|_| Ok(j8framework::Value::from(7.0))));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
 #[test]
 fn the_queue_is_checked_between_slices_of_a_script() {
+    const READY_AT: usize = 8;
     let platform = DefaultPlatform::default();
     EventLoopSet::scope(&platform, NonZeroUsize::MIN, |set| {
         let lp = set.spawn(Executor::default(), &Builtins);
-        // The future's delay follows the script's own speed, so the script still has most of its run left when the
-        // future is ready, on a fast release build as on a slow debug one
-        let measured = Instant::now();
-        lp.eval(&Source { text: &format!("{{ {} }}", long(0)), file: "measure.js" }, ScriptKind::Classic).expect("runs");
-        let after = measured.elapsed() / 5;
-        let (ready_at, ready) = std::sync::mpsc::channel();
-        let delayed = Delayed { after, started: None, ready_at };
+        let polls = Arc::new(Mutex::new(Vec::new()));
+        let armed: GateSide = (Arc::default(), Arc::default());
+        let work = EveryCheck { armed: (Arc::clone(&armed.0), Arc::clone(&armed.1)), polls: Arc::clone(&polls), ready_at: READY_AT };
         lp.enter(move |a| {
             let promise = a.new_promise();
             let (resolve, reject) = a.promise_resolvers(promise);
-            let job = j8framework::AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(delayed));
+            let job = j8framework::AsyncJob::new(a.global(resolve.into()), a.global(reject.into()), Box::pin(work));
             assert!(a.spawn(job).is_ok(), "the event loop takes host work");
             let p = a.global(promise.into());
             let v = a.local(&p);
@@ -248,11 +243,16 @@ fn the_queue_is_checked_between_slices_of_a_script() {
         lp.eval(&Source { text: "globalThis.log = []; p.then(v => log.push('settled ' + v + ' after ' + log.join()));", file: "a.js" }, ScriptKind::Classic).expect("runs");
         let started = Instant::now();
         let t = lp.submit(&Source { text: &format!("{}; log.push('long done'); n", long(0)), file: "long.js" }, ScriptKind::Classic);
+        armed.0.store(true, Ordering::Release);
+        if let Some(waker) = armed.1.lock().expect("the waker").take() {
+            waker.wake();
+        }
         let g = lp.wait(t).expect("runs");
         let finished = Instant::now();
         assert_eq!(text(&lp, &g), long_value(0));
-        let ready = ready.try_recv().expect("the future was polled ready");
-        assert!(ready < finished && finished - ready > (finished - started) / 4, "polled at {:?} of a {:?} script", ready - started, finished - started);
+        let polls = polls.lock().expect("the polls").clone();
+        let during = polls.iter().filter(|&&at| started < at && at < finished).count();
+        assert!(during >= READY_AT / 2, "{during} of {} polls came while the script ran", polls.len());
         lp.run().expect("settles");
         let log = lp.eval(&Source { text: "log.join(' | ')", file: "b.js" }, ScriptKind::Classic).expect("runs");
         assert_eq!(text(&lp, &log), "long done | settled 7 after long done");
