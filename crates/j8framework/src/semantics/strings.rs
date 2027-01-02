@@ -132,9 +132,7 @@ impl<'scope> Scope<'scope, '_> {
         crate::JsStr::try_concat_ascii(self.mc, s, digits.as_str().as_bytes(), number_first)
     }
 
-    const STRING_CONSTANTS: usize = 1024;
-
-    pub fn constant_string(&self, func: u32, slot: u32, text: &str) -> JsString<'scope> {
+    pub fn constant_string(&self, strings: ConstantStringsKey, slot: u32, text: &str) -> JsString<'scope> {
         if let [b] = text.as_bytes()
             && *b < 128
         {
@@ -143,10 +141,10 @@ impl<'scope> Scope<'scope, '_> {
         if text.is_empty() {
             return self.context.empty;
         }
-        self.intern_constant(func, slot, || self.string(text))
+        self.intern_constant(strings, slot, || self.string(text))
     }
 
-    pub fn constant_units(&self, func: u32, slot: u32, units: &[u16]) -> JsString<'scope> {
+    pub fn constant_units(&self, strings: ConstantStringsKey, slot: u32, units: &[u16]) -> JsString<'scope> {
         if let &[u] = units
             && u < 128
         {
@@ -155,24 +153,53 @@ impl<'scope> Scope<'scope, '_> {
         if units.is_empty() {
             return self.context.empty;
         }
-        self.intern_constant(func, slot, || self.string_units(units))
+        self.intern_constant(strings, slot, || self.string_units(units))
     }
 
-    fn intern_constant(&self, func: u32, slot: u32, make: impl FnOnce() -> JsString<'scope>) -> JsString<'scope> {
-        let key = (func, slot);
-        if let Some(s) = self.context.string_constants.get().get(&key).copied() {
+    /// The string of constant `slot`, kept in the function's [`ConstantStrings`] from its first load.
+    fn intern_constant(&self, strings: ConstantStringsKey, slot: u32, make: impl FnOnce() -> JsString<'scope>) -> JsString<'scope> {
+        let strings = unsafe { strings.0.get::<ConstantStrings<'scope>>() };
+        let Some(cell) = strings.0.get(slot as usize) else { return make() };
+        if let Some(s) = cell.get() {
             return s;
         }
         let s = make();
-        if self.context.string_constants.get().len() < Self::STRING_CONSTANTS {
-            self.context.string_constants.update(self.mc, |m| {
-                let mut m = m.clone();
-                if m.len() < Self::STRING_CONSTANTS {
-                    m.insert(key, s);
-                }
-                m
-            });
-        }
+        cell.set(self.mc.gc_scope(), Some(s));
         s
+    }
+}
+
+/// The strings of one function's string constants, a slot per constant, each made on the first load of its constant.
+/// The function holds it, as a handle, so the strings live as long as its code.
+pub struct ConstantStrings<'scope>(alloc::boxed::Box<[crate::GcSlot<'scope, crate::JsStr<'scope>>]>);
+
+impl ConstantStrings<'_> {
+    /// Strings for a function of `constants` constants, for [`Scope::constant_string`].
+    pub fn alloc(mc: &crate::Mutation<'_>, constants: usize) -> ConstantStringsKey {
+        ConstantStringsKey(crate::Code::new(mc.gc_scope().alloc_handle(ConstantStrings((0..constants).map(|_| crate::GcSlot::default()).collect()))))
+    }
+}
+
+unsafe impl crate::Trace for ConstantStrings<'_> {
+    fn trace(&self, t: &mut crate::Tracer<'_>) {
+        self.0.iter().for_each(|s| s.trace(t));
+    }
+
+    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        self.0.iter_mut().for_each(|s| s.relocate(t));
+    }
+}
+
+/// A function's [`ConstantStrings`]: what it keeps, and traces, to hold them.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstantStringsKey(crate::Code);
+
+unsafe impl crate::Trace for ConstantStringsKey {
+    fn trace(&self, t: &mut crate::Tracer<'_>) {
+        self.0.trace(t);
+    }
+
+    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        self.0.relocate(t);
     }
 }
