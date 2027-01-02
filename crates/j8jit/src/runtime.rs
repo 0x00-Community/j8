@@ -642,8 +642,8 @@ fn helper<'scope>(jit: &Jit, exe: &Executor, a: &mut Scope<'scope, '_>, h: Helpe
             0
         }
         Helper::Constant(f, k) => match exe.jit_function(f).constant(k as usize) {
-            Some(j8bytecode::Constant::String(s)) => Value::String(a.constant_string(f.0, k, s)).bits(),
-            Some(j8bytecode::Constant::Utf16(u)) => Value::String(a.constant_units(f.0, k, u)).bits(),
+            Some(j8bytecode::Constant::String(s)) => Value::String(a.constant_string(exe.jit_function(f).constant_strings(a), k, s)).bits(),
+            Some(j8bytecode::Constant::Utf16(u)) => Value::String(a.constant_units(exe.jit_function(f).constant_strings(a), k, u)).bits(),
             _ => exe.jit_constant(a, f, k as usize).bits(),
         },
         Helper::Concat => {

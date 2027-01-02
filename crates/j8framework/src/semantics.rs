@@ -30,4 +30,5 @@ pub use numbers::number_text;
 pub(crate) use numbers::{MAX_SAFE_INTEGER, index_of_str, parse_number};
 pub use operators::{BinaryOp, CompareOp, Numbers, UnaryOp};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
+pub use strings::{ConstantStrings, ConstantStringsKey};
 pub use typed::{Element, f16_to_f64, f64_to_f16};

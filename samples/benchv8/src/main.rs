@@ -4,7 +4,7 @@ use std::time::Instant;
 #[path = "../check.rs"]
 mod check;
 
-const BENCHES: [(&str, &str); 11] = [
+const BENCHES: [(&str, &str); 12] = [
     ("fib", include_str!("../bench/fib.js")),
     ("loop", include_str!("../bench/loop.js")),
     ("objects", include_str!("../bench/objects.js")),
@@ -16,6 +16,7 @@ const BENCHES: [(&str, &str); 11] = [
     ("collections", include_str!("../bench/collections.js")),
     ("json", include_str!("../bench/json.js")),
     ("regexp", include_str!("../bench/regexp.js")),
+    ("constants", include_str!("../bench/constants.js")),
 ];
 
 const DEFAULT_RUNS: usize = 5;
