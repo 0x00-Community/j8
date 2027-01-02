@@ -479,8 +479,25 @@ pub struct WasmInstance<'scope> {
     pub elems: Box<[GcSlot<'scope, WasmCells<'scope>>]>,
     pub data: Box<[IsoCell<bool>]>,
     pub js: WordSlot<'scope>,
+    pub(super) places: Static<Places>,
     /// For the lists of all these.
     pub(super) held: Static<Held>,
+}
+
+/// The address of each global's word, for machine code: 0 for a reference or a `v128`. The collector may move globals, so these are good until the next
+/// collection.
+pub(super) struct Places {
+    /// The heap's generation they were looked up in, `NEVER` before.
+    generation: IsoCell<u64>,
+    at: Box<[IsoCell<u64>]>,
+}
+
+impl Places {
+    const NEVER: u64 = u64::MAX;
+
+    pub(super) fn new(globals: usize) -> Self {
+        Self { generation: IsoCell::new(Self::NEVER), at: (0..globals).map(|_| IsoCell::new(0)).collect() }
+    }
 }
 
 macro_rules! entity {
@@ -513,6 +530,24 @@ impl<'scope> WasmInstance<'scope> {
     pub fn data(&self, i: impl TryInto<usize>) -> &[u8] {
         let i = i.try_into().unwrap_or(usize::MAX);
         if self.data[i].get() { &[] } else { &self.module.module.data[i].bytes }
+    }
+
+    /// Where machine code finds the address of each global's word, in generation `now` of the heap.
+    pub(super) fn places(&self, now: u64) -> *const IsoCell<u64> {
+        let places = &self.places;
+        if places.generation.get() != now {
+            for (at, g) in places.at.iter().zip(&self.globals) {
+                at.set(match g.get().map(ScopeLocal::get) {
+                    Some(g) if !g.is_ref() && g.ty.content != j8bytecode::WasmValType::V128 => g.value.as_ptr() as usize as u64,
+                    _ => 0,
+                });
+            }
+            // While it is being instantiated some are not there yet
+            if self.globals.iter().all(|g| g.get().is_some()) {
+                places.generation.set(now);
+            }
+        }
+        places.at.as_ptr()
     }
 
     pub fn ty(&self, i: impl TryInto<usize>) -> u32 {
