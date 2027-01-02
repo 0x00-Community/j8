@@ -55,6 +55,10 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 - **内联小函数**（深度上限 3，函数体不超过 80 条指令，递归最多 2 层），去优化时连被内联的帧一起重建；
   别的调用走已编译代码或运行时；
 - **对象先虚拟化**：这里新建的对象字段只记在编译器里，直到有谁需要对象本身才真正分配（逃逸分析）；
+- **属性按 shape 找**：一处读取只见过一种 shape 时，找属性只剩一个守卫；见过两到四种时逐个试（`FoundIn`），确知还有更多种时才在
+  都不符后问运行时（`Found`）；
+- **没跑过的不编**：解释器跑过的函数里，缓存没有痕迹的属性访问、调用和全局量是一个出口。代码走到那里就由解释器接着跑，走到若干次
+  之后按见过的重编；
 - **上下文槽**读写都留在值里，只在别人可能看到时才写回；
 - **OSR 进来的循环剥一次皮**：一轮分配、下一轮就替换掉的东西根本不会存在。
 
@@ -64,6 +68,7 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 |---|---|
 | 装箱 / 拆箱 | `Box`、`Untag`、`UnboxInt(v, fs)`（守卫：是 int32 且不是 −0）、`UnboxFloat` |
 | 守卫 | `CheckObject`、`CheckShape`、`CheckFunc`（闭包跑的是某个函数）、`CheckNotHole` |
+| 判断 | `Truthy`、`Same`（`===`）、`Equal`（`==`；守卫：两边都不需要转换） |
 | 内存 | `ContextCell`、`StoreCell`（必要时带写屏障）、`Global` |
 | 调用 | `Call(helper, …)`（运行时函数）、`CallJit`（调已编译代码） |
 
@@ -102,7 +107,8 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 | 原因 | 提示 |
 |---|---|
 | int32 推测失败 | 那里下次用 double（`HINT_FLOAT`） |
-| 类型 / shape 不符 | 那里下次走通用路径（`HINT_GENERIC`） |
+| 类型 / shape 不符 | 那里下次走通用路径（`HINT_GENERIC`）；属性读取先改用缓存知道的全部 shape（`HINT_SHAPES`） |
+| 走到没跑过的地方 | 下次编译它（`HINT_SEEN`）；不计入下面的 24 次 |
 | 被调函数不是推测的那个 | 不内联 + 通用（`HINT_NO_INLINE`） |
 | 遇到 JIT 不编的字节码 | 被内联的调用下次不内联；函数自己的代码就此放弃 |
 

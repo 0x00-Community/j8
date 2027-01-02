@@ -803,8 +803,12 @@ impl Executor<'_> {
 
     /// The caller uses nothing it had once this returns, but for what the registers hold: a setter can be collected in.
     pub(super) fn set_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, obj: Value<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
-        let Some(o) = obj.as_object() else { return a.put_named_safe(obj, name, v, strict) };
+        let Some(o) = obj.as_object() else {
+            ic.note_run();
+            return a.put_named_safe(obj, name, v, strict);
+        };
         if !ic.set(a.mc, o, v, true) {
+            ic.note_run();
             let before = ic::Before::from(o);
             let generation = a.mc.generation();
             a.put_named_safe(obj, name, v, strict)?;
@@ -817,6 +821,7 @@ impl Executor<'_> {
 
     pub(super) fn define_named<'scope>(a: &mut Scope<'scope, '_>, ic: &ic::Ic, o: j8framework::JsObject<'scope>, name: &str, v: Value<'scope>) -> Result<(), Error> {
         if !ic.set(a.mc, o, v, false) {
+            ic.note_run();
             let before = ic::Before::from(o);
             a.define(o, name, Property::data(v))?;
             ic.fill_set(a.mc, o, name, before, false);
@@ -831,6 +836,7 @@ impl Executor<'_> {
             ValueKind::Object(ob) => match ic.get(ob) {
                 Some(v) => v,
                 None => {
+                    ic.note_run();
                     let v = a.get_named_safe(obj, name)?;
                     if a.mc.generation() == before {
                         ic.fill_get(a.mc, ob, name);
@@ -845,6 +851,7 @@ impl Executor<'_> {
             ValueKind::String(_) => match ic.string_value(a.context.string_proto) {
                 Some(v) => v,
                 None => {
+                    ic.note_run();
                     let v = a.get_named_safe(obj, name)?;
                     if a.mc.generation() == before {
                         ic.fill_primitive(a.mc, a.context.string_proto, name);
@@ -852,7 +859,10 @@ impl Executor<'_> {
                     v
                 }
             },
-            _ => a.get_named_safe(obj, name)?,
+            _ => {
+                ic.note_run();
+                a.get_named_safe(obj, name)?
+            }
         })
     }
 
@@ -867,6 +877,7 @@ impl Executor<'_> {
         if let Some(v) = o.and_then(|o| ic.get_private(o, key)) {
             return Ok(v);
         }
+        ic.note_run();
         if let Some(o) = o {
             ic.fill_private(a.mc, o, key, None);
         }
@@ -881,6 +892,7 @@ impl Executor<'_> {
             }
             ic.fill_private(a.mc, o, key, None);
         }
+        ic.note_run();
         a.private_has(obj, key)
     }
 
@@ -892,6 +904,7 @@ impl Executor<'_> {
             }
             ic.fill_private(a.mc, o, key, None);
         }
+        ic.note_run();
         a.private_set(obj, key, v)
     }
 
@@ -901,6 +914,7 @@ impl Executor<'_> {
         if o.is_some_and(|o| ic.set_private(a.mc, o, key, v)) {
             return Ok(());
         }
+        ic.note_run();
         let before = o.map(ic::Before::from);
         a.private_define(obj, key, Property::data(v))?;
         if let Some(o) = o {

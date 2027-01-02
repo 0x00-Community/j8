@@ -176,6 +176,17 @@ impl Entry {
         Some(PropertyFeedback { shape: self.shape.get(), slot, depth: chain.len(), chain, to, typed: self.typed.get(), called })
     }
 
+    /// Where the objects of its shape have the property, as long as that is a value.
+    fn way(&self) -> Option<PropertyWay> {
+        let slot = match self.found.get() {
+            Found::Own | Found::Inherited => Some(self.slot.get() as usize),
+            Found::Absent => None,
+            Found::Nothing | Found::Adds | Found::Called => return None,
+        };
+        let chain = self.levels().iter().map(Cell::get).collect::<Option<Vec<_>>>()?;
+        Some(PropertyWay { shape: self.shape.get(), typed: self.typed.get(), chain, slot })
+    }
+
     fn trace_keys(&self, t: &mut Tracer<'_>) {
         [&self.shape, &self.to].into_iter().chain(&self.chain).filter_map(Cell::get).for_each(|k| k.trace(t));
     }
@@ -194,6 +205,8 @@ pub struct Ic {
     seen: Cell<u8>,
     /// How many private names it was of: a class has others each time it is made.
     names: Cell<u8>,
+    /// The access was made.
+    ran: Cell<bool>,
     /// The number of the private name it is of, or 0.
     private: Cell<u64>,
 }
@@ -213,8 +226,18 @@ impl Ic {
         self.seen.set(self.seen.get() | receiver);
     }
 
+    /// Takes note that the access is made, by one that did not find here what it is of.
+    pub fn note_run(&self) {
+        self.ran.set(true);
+    }
+
+    pub fn has_run(&self) -> bool {
+        self.ran.get()
+    }
+
     #[inline]
     pub fn note_length(&self) {
+        self.note_run();
         self.note(Self::STRING_LENGTH);
     }
 
@@ -486,6 +509,20 @@ impl Ic {
         (self.seen.get() & !Self::CALLED == Self::OBJECT).then(|| self.recorded()).flatten()
     }
 
+    /// Where the load found the property in what it met.
+    pub fn ways(&self) -> PropertyWays {
+        let seen = self.seen.get();
+        let found = || self.entries().filter(|e| e.found.get() != Found::Nothing);
+        let ways: Vec<_> = found().filter_map(Entry::way).collect();
+        let all = seen == Self::OBJECT && ways.len() == found().count();
+        PropertyWays { ways, arrays: seen & Self::ARRAY_LENGTH != 0, strings: seen & Self::STRING_LENGTH != 0, all }
+    }
+
+    /// Whether it was of the length of arrays only.
+    pub fn is_array_length(&self) -> bool {
+        self.seen.get() == Self::ARRAY_LENGTH
+    }
+
     pub fn string_feedback(&self) -> Option<StringFeedback> {
         match self.seen.get() {
             Self::STRING_LENGTH => Some(StringFeedback::Length),
@@ -521,10 +558,21 @@ pub struct GlobalIc {
     binding: Cell<Option<u32>>,
     /// For an accessor, its getter.
     getter: Cell<CallSeen>,
+    /// The access was made.
+    ran: Cell<bool>,
     keep: RefCell<Vec<Kept>>,
 }
 
 impl GlobalIc {
+    /// Takes note that the access is made, by one that did not find here where the global is.
+    pub fn note_run(&self) {
+        self.ran.set(true);
+    }
+
+    pub fn has_run(&self) -> bool {
+        self.ran.get()
+    }
+
     #[inline]
     pub fn locate<'scope>(&self, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<(JsObject<'scope>, usize)> {
         let want = self.scope.get();
@@ -625,6 +673,29 @@ pub struct PropertyFeedback {
     pub typed: bool,
     /// The property is an accessor, whose function this is.
     pub called: Option<CallSeen>,
+}
+
+/// Where the objects of one shape have a property.
+#[derive(Clone)]
+pub struct PropertyWay {
+    pub shape: Option<ShapeKey>,
+    /// They are typed arrays.
+    pub typed: bool,
+    /// The prototypes up to the one that has it, or all there are when none has.
+    pub chain: Vec<ShapeKey>,
+    pub slot: Option<usize>,
+}
+
+/// What a load of a property met.
+#[derive(Clone)]
+pub struct PropertyWays {
+    pub ways: Vec<PropertyWay>,
+    /// It was of the length of an array.
+    pub arrays: bool,
+    /// It was of the length of a string.
+    pub strings: bool,
+    /// There was nothing else, as far as it is known.
+    pub all: bool,
 }
 
 #[derive(Clone)]

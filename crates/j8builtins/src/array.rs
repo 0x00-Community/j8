@@ -358,6 +358,9 @@ impl Arrays {
     }
 
     fn pop<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(v) = Self::pop0(a, this) {
+            return Ok(v);
+        }
         let (o, len) = Self::target(a, this)?;
         if len == 0.0 {
             Self::set_length(a, o, 0.0)?;

@@ -3,7 +3,7 @@
 use j8framework::{ElementKind, Layout};
 use jellygas::{Binary, Compare, Convert, Fs, Miss, Op, Rep, Unary, V};
 
-use super::{Cursor, Ops, element_access};
+use super::{Cursor, Else, Ops, element_access};
 use crate::shared::Reason;
 
 impl Ops {
@@ -43,7 +43,7 @@ impl Ops {
     }
 
     pub(super) fn typed_count(c: Cursor, p: V, fs: Fs) -> V {
-        let x = Self::callable(c, p, Layout::FAST_TYPED_TAG, fs, Reason::Shape);
+        let x = Self::callable(c, p, Layout::FAST_TYPED_TAG, Else::Back(fs, Reason::Shape));
         let tracks = Self::narrow(c, x, Layout::TYPED_TRACKS, 1);
         let fixed = Self::is(c, Compare::Eq, tracks, 0);
         Self::check(c, fixed, true, fs, Reason::Shape);

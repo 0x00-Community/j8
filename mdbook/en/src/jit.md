@@ -62,6 +62,12 @@ holds; `js_source.rs` speculates on what the inline caches saw.
   their frames rebuilt on a deopt; other calls go to compiled code or the runtime;
 - **objects stay virtual**: fields of objects made here are only tracked by the compiler until something needs the
   object itself (escape analysis);
+- **a property is found by shape**: where a load met objects of one shape, a guard is left of finding it; where it met
+  two to four, the code tries one after the other (`FoundIn`), and asks the runtime only when it knows that there are
+  more (`Found`);
+- **what never ran is left out**: in a function the interpreter has run, a property access, a call or a global without a
+  trace in its cache is an exit. When code gets there the interpreter goes on, and after some such exits the function is
+  compiled anew with what was seen;
 - **context slots** read and written here are kept in values and written back only when someone else could look;
 - **a loop entered on-stack is peeled once**: what one iteration allocates and the next replaces never exists.
 
@@ -71,6 +77,7 @@ holds; `js_source.rs` speculates on what the inline caches saw.
 |---|---|
 | boxing | `Box`, `Untag`, `UnboxInt(v, fs)` (guard: an int32, not −0), `UnboxFloat` |
 | guards | `CheckObject`, `CheckShape`, `CheckFunc` (the closure runs a given function), `CheckNotHole` |
+| questions | `Truthy`, `Same` (`===`), `Equal` (`==`; guard: neither side has to be converted) |
 | memory | `ContextCell`, `StoreCell` (with a write barrier when needed), `Global` |
 | calls | `Call(helper, …)` (runtime functions), `CallJit` (compiled code) |
 
@@ -115,7 +122,8 @@ interpreter goes on. The JIT leaves a hint by reason:
 | Reason | Hint |
 |---|---|
 | int32 speculation failed | doubles there next time (`HINT_FLOAT`) |
-| type / shape mismatch | the generic path there next time (`HINT_GENERIC`) |
+| type / shape mismatch | the generic path there next time (`HINT_GENERIC`); for a load of a property first all shapes its cache knows (`HINT_SHAPES`) |
+| reached what had not run | it is compiled next time (`HINT_SEEN`); this does not count as one of the 24 below |
 | the callee was not the one speculated | no inlining + generic (`HINT_NO_INLINE`) |
 | bytecode the JIT doesn't compile | that inlined call isn't inlined next time; a function's own code is given up |
 

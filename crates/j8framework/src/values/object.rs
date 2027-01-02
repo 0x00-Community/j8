@@ -892,7 +892,7 @@ impl<'scope> Object<'scope> {
     const FLAG_FAST: u8 = 4;
     const FLAG_DATA: u8 = 8;
     pub(crate) const FLAG_DICT: u8 = 16;
-    const FLAG_SPARSE: u8 = 32;
+    pub(crate) const FLAG_SPARSE: u8 = 32;
     const FLAG_RARE: u8 = 64;
     pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
 
@@ -1177,7 +1177,11 @@ impl<'scope> Object<'scope> {
             && let Some(i) = crate::index_of_str(k)
             && (i as usize) < self.elements.len()
         {
-            self.spill(mc, i as usize);
+            let (at, n) = (i as usize, self.elements.len());
+            // Those behind it become properties. It does not: a property that goes makes a dictionary of them
+            self.spill(mc, at + 1);
+            self.elements.truncate(mc, at);
+            self.raise_sparse_length(mc, u32::try_from(n).unwrap_or(u32::MAX));
         }
         if let Some(i) = self.position(k) {
             self.props().remove(mc, i);

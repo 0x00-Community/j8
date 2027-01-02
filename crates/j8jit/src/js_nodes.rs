@@ -4,6 +4,7 @@
 //! A `Rep::Word` is a JavaScript value, a `Rep::I64` in a register the address of an object, and a context always a word. An operand can be of any type
 //! a register has; what needs a word boxes it where that is needed.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,6 +15,10 @@ use j8framework::{BinaryOp, CompareOp, ElementKind, FastOut, FuncId, Layout, Sha
 use jellygas::{Access, Binary, Compare, Convert, Effect, Fs, Graph, Language, Memory, Miss, Node, Op, Rep, V};
 
 mod typed;
+mod ways;
+mod words;
+
+pub use ways::{Spot, Way, Ways};
 
 use crate::shared::{ACCESSOR_TAG, ARGS_WORDS, CONTEXT_TAG, INT_TAG, OBJECT_TAG, Reason, Record, STRING_TAG, SYMBOL_TAG, Shared};
 
@@ -240,6 +245,18 @@ pub enum JsNode {
     CheckNotLazy(V, Fs),
     CheckFunc(V, FuncId, Fs),
     CheckNative(V, u64, Fs),
+    /// `Boolean(v)`.
+    Truthy(V),
+    /// `===`.
+    Same(V, V),
+    /// `==`; goes back when one is to be converted for it.
+    Equal(V, V, Fs),
+    /// A property of the value, which is found in one of these ways, or else by this.
+    Found(V, Box<Ways>, Helper, Fs),
+    /// The same of an object; goes back when it is found in none of them.
+    FoundIn(V, Box<Ways>, Fs),
+    /// How many elements an array has.
+    ArrayLength(V, Fs),
     /// The shape of an object, which is a typed array or else none.
     CheckShape(V, Option<ShapeKey>, bool, Fs),
     /// The address of the getter of the accessor the word is, or of its setter.
@@ -287,10 +304,14 @@ macro_rules! operands {
             | JsNode::CheckNative(a, ..)
             | JsNode::CheckShape(a, ..)
             | JsNode::Accessor(a, ..)
+            | JsNode::Truthy(a)
+            | JsNode::Found(a, ..)
+            | JsNode::FoundIn(a, ..)
+            | JsNode::ArrayLength(a, _)
             | JsNode::TypedCount(a, _)
             | JsNode::TypedBytes(a, ..)
             | JsNode::ContextCell(a, _) => $f(a),
-            JsNode::StoreCell(a, _, b, _) | JsNode::TypedLength(a, b) => {
+            JsNode::StoreCell(a, _, b, _) | JsNode::TypedLength(a, b) | JsNode::Same(a, b) | JsNode::Equal(a, b, _) => {
                 $f(a);
                 $f(b);
             }
@@ -332,6 +353,10 @@ impl Node for JsNode {
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
             | Self::Accessor(.., fs)
+            | Self::Equal(.., fs)
+            | Self::Found(.., fs)
+            | Self::FoundIn(.., fs)
+            | Self::ArrayLength(_, fs)
             | Self::TypedCount(_, fs)
             | Self::TypedBytes(.., fs)
             | Self::CallJit(.., fs)
@@ -356,6 +381,10 @@ impl Node for JsNode {
             | Self::CheckNative(.., fs)
             | Self::CheckShape(.., fs)
             | Self::Accessor(.., fs)
+            | Self::Equal(.., fs)
+            | Self::Found(.., fs)
+            | Self::FoundIn(.., fs)
+            | Self::ArrayLength(_, fs)
             | Self::TypedCount(_, fs)
             | Self::TypedBytes(.., fs)
             | Self::Global(.., fs) => *fs = to,
@@ -365,7 +394,7 @@ impl Node for JsNode {
 
     fn effect(&self) -> Effect {
         match self {
-            Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) => Effect::Pure,
+            Self::Realm(..) | Self::Plain(_) | Self::Pass(_) | Self::Box(_) | Self::BoxContext(_) | Self::Untag(_) | Self::Truthy(_) | Self::Same(..) => Effect::Pure,
             Self::ContextCell(..) | Self::TypedLength(..) => Effect::Read(STRUCTURE),
             Self::UnboxInt(..)
             | Self::UnboxFloat(..)
@@ -375,14 +404,16 @@ impl Node for JsNode {
             | Self::CheckString(..)
             | Self::CheckPrivate(..)
             | Self::CheckNotHole(..)
-            | Self::CheckNotLazy(..) => Effect::Guard,
-            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::Accessor(..) | Self::TypedCount(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
+            | Self::CheckNotLazy(..)
+            | Self::Equal(..) => Effect::Guard,
+            Self::CheckFunc(..) | Self::CheckNative(..) | Self::CheckShape(..) | Self::Accessor(..) | Self::ArrayLength(..) | Self::TypedCount(..) | Self::TypedBytes(..) => Effect::Look(STRUCTURE),
+            Self::FoundIn(..) => Effect::Look(STRUCTURE.and(PROPERTIES)),
             Self::Global(_, _, memory, _) => Effect::Look(*memory),
             Self::Call(h, ..) if h.is_quiet() => Effect::Fixed,
             Self::StoreCell(.., memory) => Effect::Write(*memory),
             Self::GlobalStored => Effect::Write(GLOBALS),
             Self::Link => Effect::Write(Memory::NONE),
-            Self::Enter(_) | Self::Call(..) | Self::CallJit(..) => Effect::Write(Memory::ALL),
+            Self::Enter(_) | Self::Call(..) | Self::Found(..) | Self::CallJit(..) => Effect::Write(Memory::ALL),
         }
     }
 }
@@ -489,6 +520,25 @@ type Cursor<'c, 'g> = &'c mut jellygas::Cursor<'g, Js>;
 
 /// How the operations are put, in short.
 struct Ops;
+
+/// Where machine code goes when it meets what it has no way for.
+#[derive(Clone, Copy)]
+enum Else {
+    /// Back to the interpreter.
+    Back(Fs, Reason),
+    /// To the other way of an attempt.
+    Miss(Miss),
+}
+
+impl Else {
+    /// Goes there unless `x` is `want`.
+    fn unless(self, c: Cursor, x: V, want: bool) {
+        match self {
+            Self::Back(fs, why) => Ops::check(c, x, want, fs, why),
+            Self::Miss(miss) => c.unless(x, want, miss),
+        }
+    }
+}
 
 impl Ops {
     fn bits(c: Cursor, x: u64, rep: Rep) -> V {
@@ -689,31 +739,40 @@ impl Ops {
     // ---- objects ----
 
     /// What the object at `p` has beside it, which has the tag `want`: what it calls, or its elements.
-    fn callable(c: Cursor, p: V, want: u8, fs: Fs, why: Reason) -> V {
+    fn callable(c: Cursor, p: V, want: u8, or: Else) -> V {
         let x = Self::load(c, p, Layout::OBJECT_CALL);
         let x = Self::untag(c, x);
         let some = Self::is(c, Compare::Ne, x, 0);
-        Self::check(c, some, true, fs, why);
+        or.unless(c, some, true);
         let tag = Self::narrow(c, x, 0, 1);
         let right = Self::is(c, Compare::Eq, tag, want.into());
-        Self::check(c, right, true, fs, why);
+        or.unless(c, right, true);
         x
     }
 
-    fn check_shape(c: Cursor, p: V, shape: Option<ShapeKey>, typed: bool, fs: Fs) {
+    fn has_shape(c: Cursor, p: V, shape: Option<ShapeKey>) -> V {
         let have = Self::load(c, p, Layout::OBJECT_SHAPE);
-        let right = Self::is(c, Compare::Eq, have, shape.map_or(0, |s| s.id() as u64));
-        Self::check(c, right, true, fs, Reason::Shape);
+        Self::is(c, Compare::Eq, have, shape.map_or(0, |s| s.id() as u64))
+    }
+
+    /// What a shape leaves open: that the object is a typed array or else none, and that one without a shape has no dictionary.
+    fn of_shape(c: Cursor, p: V, shape: Option<ShapeKey>, typed: bool, or: Else) {
         if typed {
-            Self::callable(c, p, Layout::FAST_TYPED_TAG, fs, Reason::Shape);
+            Self::callable(c, p, Layout::FAST_TYPED_TAG, or);
         } else {
             let plain = Self::has_bit(c, p, Layout::OBJECT_CLASS, Layout::OBJECT_PLAIN_BIT);
-            Self::check(c, plain, true, fs, Reason::Shape);
+            or.unless(c, plain, true);
         }
         if shape.is_none() {
             let dict = Self::has_bit(c, p, Layout::OBJECT_FLAGS, Layout::OBJECT_DICT_BIT);
-            Self::check(c, dict, false, fs, Reason::Shape);
+            or.unless(c, dict, false);
         }
+    }
+
+    fn check_shape(c: Cursor, p: V, shape: Option<ShapeKey>, typed: bool, or: Else) {
+        let right = Self::has_shape(c, p, shape);
+        or.unless(c, right, true);
+        Self::of_shape(c, p, shape, typed, or);
     }
 
     fn context_cell(c: Cursor, cx: V, i: u32) -> V {
@@ -804,7 +863,7 @@ impl Expansion {
 
     /// Replaces the nodes of JavaScript in `g`.
     pub fn run(mut self, g: &mut Graph<Js>) -> Expanded {
-        let calls = g.blocks().flat_map(|(_, b)| b.insts()).filter(|&&v| matches!(g.inst(v).op, Op::Language(JsNode::Call(.., Some(_)) | JsNode::CallJit(..))));
+        let calls = g.blocks().flat_map(|(_, b)| b.insts()).filter(|&&v| matches!(g.inst(v).op, Op::Language(JsNode::Call(.., Some(_)) | JsNode::Found(..) | JsNode::CallJit(..))));
         if let Some(most) = calls.map(|&v| self.keeps(g, v).unwrap_or(0)).max() {
             self.made.linked = true;
             g.reserve(u32::try_from(most).expect("a few") + Record::VALUES.cast_unsigned() / 8);
@@ -969,14 +1028,14 @@ impl Expansion {
                 None
             }
             JsNode::CheckFunc(p, f, fs) => {
-                let x = Ops::callable(c, p, Layout::FAST_CLOSURE_TAG, fs, Reason::Func);
+                let x = Ops::callable(c, p, Layout::FAST_CLOSURE_TAG, Else::Back(fs, Reason::Func));
                 let id = Ops::narrow(c, x, Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC, 4);
                 let right = Ops::is(c, Compare::Eq, id, f.0.into());
                 Ops::check(c, right, true, fs, Reason::Func);
                 None
             }
             JsNode::CheckNative(p, native, fs) => {
-                let x = Ops::callable(c, p, Layout::FAST_NATIVE_TAG, fs, Reason::Shape);
+                let x = Ops::callable(c, p, Layout::FAST_NATIVE_TAG, Else::Back(fs, Reason::Shape));
                 let f = Ops::load(c, x, Layout::FAST_NATIVE_FN);
                 let right = Ops::is(c, Compare::Eq, f, native);
                 Ops::check(c, right, true, fs, Reason::Shape);
@@ -985,8 +1044,19 @@ impl Expansion {
             JsNode::TypedBytes(p, kind, write, fs) => Some(Ops::typed_bytes(c, p, kind, write, fs)),
             JsNode::TypedLength(p, _) => Some(Ops::typed_length(c, p)),
             JsNode::TypedCount(p, fs) => Some(Ops::typed_count(c, p, fs)),
+            JsNode::Truthy(v) => self.truthy(c, v),
+            JsNode::Same(a, b) => self.same(c, a, b),
+            JsNode::Equal(a, b, fs) => self.equal(c, a, b, fs),
+            JsNode::ArrayLength(p, fs) => {
+                let array = Ops::has_bit(c, p, Layout::OBJECT_CLASS, Layout::OBJECT_ARRAY_BIT);
+                Ops::check(c, array, true, fs, Reason::Shape);
+                let n = Ops::array_length(c, p, Else::Back(fs, Reason::Shape));
+                let short = Ops::is(c, Compare::Le, n, u64::from(u32::MAX));
+                Ops::check(c, short, false, fs, Reason::Shape);
+                Some(n)
+            }
             JsNode::CheckShape(p, shape, typed, fs) => {
-                Ops::check_shape(c, p, shape, typed, fs);
+                Ops::check_shape(c, p, shape, typed, Else::Back(fs, Reason::Shape));
                 None
             }
             JsNode::Accessor(v, set, fs) => {
@@ -1007,6 +1077,8 @@ impl Expansion {
                 None
             }
             JsNode::Call(h, ref args, fs) => self.helper(c, h, args, fs),
+            JsNode::Found(v, ref ways, h, fs) => c.attempt(Rep::Word, |c, miss| Some(Ops::found(c, v, ways, Else::Miss(miss))), |c| self.helper(c, h, &[v], Some(fs))),
+            JsNode::FoundIn(v, ref ways, fs) => Some(Ops::found(c, v, ways, Else::Back(fs, Reason::Shape))),
             JsNode::CallJit(f, at, ref args, fs) => {
                 let mut words = vec![Ops::context(c)];
                 words.extend(args.iter().map(|&x| Ops::passed(c, x)).collect::<Vec<_>>());

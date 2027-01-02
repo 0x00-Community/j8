@@ -33,6 +33,7 @@ impl Attrs {
     const ENUMERABLE: u8 = 1;
     const WRITABLE: u8 = 1 << 1;
     const CONFIGURABLE: u8 = 1 << 2;
+    const ACCESSOR: u8 = 1 << 3;
 
     pub fn enumerable(self) -> bool {
         self.0 & Self::ENUMERABLE != 0
@@ -48,10 +49,13 @@ impl Attrs {
 }
 
 impl From<&Property<'_>> for Attrs {
-    /// An accessor is never writable here, so that a writable property of a shape is data.
+    /// A shape tells accessors from values, so that who knows the shape of an object knows what is in its slots. An accessor is never writable here.
     fn from(p: &Property<'_>) -> Self {
-        let writable = p.writable && matches!(p.slot, Slot::Data(_));
-        Self((u8::from(p.enumerable) * Self::ENUMERABLE) | (u8::from(writable) * Self::WRITABLE) | (u8::from(p.configurable) * Self::CONFIGURABLE))
+        let what = match p.slot {
+            Slot::Data(_) => u8::from(p.writable) * Self::WRITABLE,
+            Slot::Accessor { .. } => Self::ACCESSOR,
+        };
+        Self(what | (u8::from(p.enumerable) * Self::ENUMERABLE) | (u8::from(p.configurable) * Self::CONFIGURABLE))
     }
 }
 
