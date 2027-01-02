@@ -36,7 +36,12 @@ j8::EventLoopSet::scope(&platform, NonZeroUsize::new(8).unwrap(), |set| {
   它的 isolate、执行器、暂停的脚本和挂起的 future 一起走。
 - **统一配额。** 每个回合跑集合的切片步数（`set.set_slice`）乘以事件循环的权重（`EventLoop::set_weight`），每
   `set.set_check` 步检查一次队列；`set.loads()`、`set.spent()`、`EventLoop::spent()` 显示活都花在了哪里，`EventLoop::busy()`
-  （也有 `Runtime::busy()`）给出它的任务、借出的作用域和中断占用的墙钟时间，任意线程都能读、不用等它。长脚本不会
+  （也有 `Runtime::busy()`）给出它的任务、借出的作用域和中断占用的墙钟时间，任意线程都能读、不用等它。
+  `EventLoop::busy_reader()`（也有 `Runtime::busy_reader()`）给出可交给看门狗线程的 `BusyReader`：`total()` 是这个事件循环
+  实际占用的线程 CPU 时间，`turn()` 是它最久未结束的任务的 CPU 时间，任务结束后归零；等 CPU 的时间两者都不算。`wall()` 是
+  `busy()` 计的墙钟时间，正在跑的切片也算到此刻为止。Windows 上
+  线程 CPU 时间取线程的周期数（`QueryThreadCycleTime`）除以每个进程测一次的时间戳计数器频率，做法同 Chromium 的
+  `base::ThreadTicks`，不用按 15.6 ms 一拍计的 `GetThreadTimes`。长脚本不会
   卡住同线程的其他事件循环。
 
 宿主怎么用它写异步绑定，见[异步与 Promise](async.md)。

@@ -2003,6 +2003,154 @@ fn busy_counts_the_wall_time_each_runtime_runs_and_reads_from_any_thread() {
     });
 }
 
+/// What a thread's CPU clock may read over the wall time of the slices it ran in: a tick of the clock, and on Windows a share of that wall time,
+/// since the clock there is the thread's cycle count over a rate of the time stamp counter measured once, not counted in nanoseconds.
+const CPU_TICK: std::time::Duration = std::time::Duration::from_millis(1);
+const CPU_SHARE: f64 = if cfg!(windows) { 0.05 } else { 0.0 };
+
+fn cpu_within(cpu: std::time::Duration, wall: std::time::Duration, ticks: u32) -> bool {
+    cpu <= wall + wall.mul_f64(CPU_SHARE) + CPU_TICK * ticks
+}
+
+#[test]
+fn a_busy_reader_tells_the_cpu_time_of_a_runtime_and_of_its_unfinished_task_from_any_thread() {
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let busy = Base::runtime(set, Executor::default()).unwrap();
+        let idle = Base::runtime(set, Executor::default()).unwrap();
+        let (reader, resting) = (busy.busy_reader(), idle.busy_reader());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (turns, totals) = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let (mut turns, mut totals) = (Vec::new(), Vec::new());
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    turns.push(reader.turn());
+                    totals.push(reader.total());
+                    std::thread::yield_now();
+                }
+                (turns, totals)
+            });
+            busy.eval("let sum = 0; for (let i = 0; i < 2e7; i++) sum += i % 7; sum", "busy.js").unwrap();
+            idle.eval("1", "idle.js").unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert!(totals.windows(2).all(|pair| pair[0] <= pair[1]), "the total only grows");
+        let longest = turns.iter().max().copied().unwrap_or_default();
+        assert!(longest >= std::time::Duration::from_millis(5), "the long task was seen while it ran: {longest:?}");
+        assert_eq!(reader.turn(), std::time::Duration::ZERO, "a finished task is no turn any more");
+        let (spent, rested) = (reader.total(), resting.total());
+        assert!(spent >= std::time::Duration::from_millis(20), "ran for {spent:?}");
+        assert!(rested <= spent / 4 + CPU_TICK, "idle for {rested:?} against {spent:?}");
+        assert!(cpu_within(spent, busy.busy(), 4), "each slice's CPU time is read inside its wall time, so it is no more: {spent:?} against {:?}", busy.busy());
+        for _ in 0..20 {
+            busy.eval("{ let n = 0; for (let i = 0; i < 2e5; i++) n += i; n }", "short.js").unwrap();
+            assert_eq!(reader.turn(), std::time::Duration::ZERO, "each short task starts its turn again");
+        }
+        assert!(reader.total() > spent, "and adds to the total");
+    });
+}
+
+#[test]
+fn an_unsliced_task_reads_no_more_cpu_time_than_its_one_slice_of_wall_time_and_a_tick() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let (cpu, wall) = (reader.total(), rt.busy());
+        let spun = rt.submit_enter(|a| {
+            let start = std::time::Instant::now();
+            let mut n = 0u64;
+            while start.elapsed() < std::time::Duration::from_millis(200) {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+            j8::IntoJs::into_js("spun", a)
+        });
+        spun.take().unwrap();
+        let (spent, took) = (reader.total().saturating_sub(cpu), rt.busy().saturating_sub(wall));
+        assert!(spent > std::time::Duration::ZERO, "the closure ran on the loop's thread: {spent:?}");
+        assert!(cpu_within(spent, took, 1), "a closure runs in one slice, so its CPU time is within that slice's wall time: {spent:?} against {took:?}");
+    });
+}
+
+#[test]
+fn a_busy_reader_counts_the_wall_time_of_a_slice_while_it_runs_and_then_what_busy_counts() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let before = reader.wall();
+        assert_eq!(before, rt.busy(), "between slices the wall time is what busy() counts");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let walls = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let mut walls = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    walls.push(reader.wall());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                walls
+            });
+            let spun = rt.submit_enter(|a| {
+                let start = std::time::Instant::now();
+                let mut n = 0u64;
+                while start.elapsed() < std::time::Duration::from_millis(300) {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
+                j8::IntoJs::into_js("spun", a)
+            });
+            spun.take().unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        let after = reader.wall();
+        assert_eq!(after, rt.busy(), "once the slice is over, wall() is busy()");
+        assert!(walls.windows(2).all(|pair| pair[0] <= pair[1]), "the wall time only grows");
+        let (low, high) = (before + std::time::Duration::from_millis(50), after.saturating_sub(std::time::Duration::from_millis(50)));
+        assert!(walls.iter().any(|wall| (low..=high).contains(wall)), "the slice was counted while it ran: {before:?} .. {after:?}, read {walls:?}");
+        assert!(cpu_within(reader.total(), after, 4), "the CPU time stays within the wall time");
+    });
+}
+
+#[test]
+fn an_async_task_that_never_settles_but_yields_between_pieces_of_work_starts_its_turn_again_each_time() {
+    let platform = Base::platform(DefaultPlatform::default());
+    let threads = std::num::NonZeroUsize::new(2).unwrap();
+    j8::EventLoopSet::scope(&platform, threads, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let serve = "globalThis.wake = null; globalThis.served = 0;
+            (async () => { for (;;) { let n = 0; for (let i = 0; i < 1e6; i++) n += i % 3; served++; await new Promise((r) => { wake = r; }); } })();
+            'serving'";
+        assert_eq!(rt.text(&rt.eval(serve, "serve.js").unwrap()), "serving");
+        let before = reader.total();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let turns = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let mut turns = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    turns.push(reader.turn());
+                    std::thread::yield_now();
+                }
+                turns
+            });
+            for _ in 0..30 {
+                rt.eval("wake(); served", "wake.js").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        assert_eq!(rt.text(&rt.eval("served", "served.js").unwrap()), "31", "the task served every wake and still has not settled");
+        let spent = reader.total().saturating_sub(before);
+        let longest = turns.iter().max().copied().unwrap_or_default();
+        assert!(spent > std::time::Duration::ZERO, "the pieces of work ran");
+        assert!(longest * 3 <= spent, "each piece is a turn of its own, not one that grows across the awaits (a CPU clock may tick by {CPU_TICK:?}): {longest:?} against {spent:?}");
+        assert_eq!(reader.turn(), std::time::Duration::ZERO, "back at the event loop, no turn is running");
+    });
+}
+
 fn note(a: &mut j8::frame::Scope<'_, '_>, what: &str) -> Result<(), j8::frame::Error> {
     let global = a.context.global.into();
     let note = a.get_named(global, "note")?;

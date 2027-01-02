@@ -43,7 +43,12 @@ j8::EventLoopSet::scope(&platform, NonZeroUsize::new(8).unwrap(), |set| {
 - **One quota.** Every turn runs the set's slice of steps (`set.set_slice`) times the event loop's weight
   (`EventLoop::set_weight`), checking the queue every `set.set_check` steps; `set.loads()`, `set.spent()` and
   `EventLoop::spent()` show where the work went, and `EventLoop::busy()` (also `Runtime::busy()`) the wall time its
-  tasks, lent scopes and interrupts took, read from any thread without waiting. A long script doesn't hold up the other event loops on its thread.
+  tasks, lent scopes and interrupts took, read from any thread without waiting. `EventLoop::busy_reader()` (also
+  `Runtime::busy_reader()`) gives a `BusyReader` for a watchdog: `total()` is the thread CPU time the loop ran and
+  `turn()` that of its longest unfinished task, back to zero once it finishes; time spent waiting for the CPU is in
+  neither. `wall()` is the wall time `busy()` counts, with the slice running now as far as it has got. On Windows the thread's CPU time is its cycle count (`QueryThreadCycleTime`) over a time stamp counter rate
+  measured once per process, as Chromium's `base::ThreadTicks` does, not `GetThreadTimes`, which counts in 15.6 ms
+  ticks. A long script doesn't hold up the other event loops on its thread.
 
 How hosts write async bindings on it: [Async and promises](async.md).
 
