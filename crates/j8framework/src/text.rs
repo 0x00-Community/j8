@@ -148,10 +148,10 @@ impl Hash for SmallStr {
 
 const EXTEND_MIN: usize = 128;
 
-/// How much longer than a part the rest of a string that is not all ASCII may be for the part to be a view of it.
-const OUTSIDE_MAX: usize = 8;
-
 const VIEW_MIN: usize = 32;
+
+/// How many code units lie between two signs of an owner that is not all ASCII, see [`JsStr::signs`].
+const SIGN: usize = 256;
 
 #[repr(C)]
 #[derive(Collect)]
@@ -331,9 +331,13 @@ impl<'scope> JsStr<'scope> {
     fn own(mc: &Mutation<'scope>, len: usize, units: usize, cap: usize, fill: impl FnOnce(Tail<'_>, Tail<'_>)) -> ScopeLocal<'scope, Self> {
         let (wide, room) = if len == units { (0, 0) } else { (2 * units, 2 * (units + cap - len)) };
         let head = if wide == 0 { cap } else { cap.next_multiple_of(2) };
-        Self::place(mc, Self::header(len, units, cap, 0), head + room, |t| {
+        let (at, signs) = Self::signs(head, room / 2);
+        let tail = if signs == 0 { head + room } else { at + signs * size_of::<AtomicU32>() };
+        Self::place(mc, Self::header(len, units, cap, 0), tail, |t| {
             let (bytes, rest) = t.split_at_mut(head);
-            fill(&mut bytes[..len], &mut rest[..wide]);
+            let (units, signs) = rest.split_at_mut(room);
+            signs.fill(MaybeUninit::new(0));
+            fill(&mut bytes[..len], &mut units[..wide]);
         })
     }
 
@@ -483,19 +487,40 @@ impl<'scope> JsStr<'scope> {
         units.iter().map(|&u| 1 + usize::from(u >= 0x80) + usize::from(u >= 0x800 && !(0xD800..0xE000).contains(&u))).sum()
     }
 
-    /// A long part of a string that is not all ASCII, without a copy. Where it is in the text is counted from the ends of the
-    /// string: not worth it for a small part from the middle of a long one.
+    /// A part of a string that is not all ASCII, without a copy.
     fn wide_view(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, w: &[u16], r: &core::ops::Range<usize>) -> Option<ScopeLocal<'scope, Self>> {
         let part = w.get(r.clone())?;
-        let outside = w.len() - part.len();
         let splits = |at: usize| at > 0 && (0xD800..0xDC00).contains(&w[at - 1]) && w.get(at).is_some_and(|u| (0xDC00..0xE000).contains(u));
-        if part.len() < VIEW_MIN || outside > part.len().saturating_mul(OUTSIDE_MAX) || of.named() || splits(r.start) || splits(r.end) {
+        if part.len() < VIEW_MIN || of.named() || splits(r.start) || splits(r.end) {
             return None;
         }
-        let before = Self::text_len(&w[..r.start]);
-        let len = of.byte_len() - before - Self::text_len(&w[r.end..]);
-        let (own, start) = Self::backing(of);
-        Some(Self::view(mc, own, start + before, len, of.unit_start() + r.start, part.len()))
+        let (own, _) = Self::backing(of);
+        let first = of.unit_start();
+        let (from, to) = (own.bytes_before(first + r.start), own.bytes_before(first + r.end));
+        Some(Self::view(mc, own, from, to - from, first + r.start, part.len()))
+    }
+
+    /// Where an owner with room for `units` code units behind `head` bytes keeps how many bytes there are before every `SIGN`th of them but the first, 0
+    /// for what is not known yet, and how many of these it has.
+    fn signs(head: usize, units: usize) -> (usize, usize) {
+        ((head + 2 * units).next_multiple_of(align_of::<AtomicU32>()), units / SIGN)
+    }
+
+    /// How many bytes the first `n` code units of an owner have that is not all ASCII and has no name of its own. They are counted once.
+    #[expect(clippy::cast_ptr_alignment)]
+    fn bytes_before(&self, n: usize) -> usize {
+        debug_assert!(self.buf.is_none() && !self.unit_ascii() && !self.named());
+        let head = self.capacity().next_multiple_of(2);
+        let (at, count) = Self::signs(head, self.utf16_len() + self.capacity() - self.byte_len());
+        let units = unsafe { core::slice::from_raw_parts(self.wide_start(), n) };
+        let signs = unsafe { core::slice::from_raw_parts(self.tail().wrapping_add(at).cast::<AtomicU32>(), count.min(n / SIGN)) };
+        let known = signs.iter().rposition(|sign| sign.load(AtomicOrdering::Relaxed) != 0).map_or(0, |i| i + 1);
+        let mut bytes = known.checked_sub(1).map_or(0, |i| signs[i].load(AtomicOrdering::Relaxed) as usize);
+        for (sign, units) in signs.iter().zip(units.as_chunks::<SIGN>().0).skip(known) {
+            bytes += Self::text_len(units);
+            sign.store(Self::length(bytes), AtomicOrdering::Relaxed);
+        }
+        bytes + Self::text_len(&units[signs.len() * SIGN..])
     }
 
     /// The code unit a string starts at in what it is a view of.
@@ -881,7 +906,7 @@ impl<'a> Units<'a> {
 mod tests {
     use core::num::NonZeroUsize;
 
-    use super::JsStr;
+    use super::{HiddenSurrogates, JsStr};
     use crate::{Heap, Mutation};
 
     fn with_heap(f: impl FnOnce(&Mutation<'_>)) {
@@ -991,6 +1016,79 @@ mod tests {
             let pre = JsStr::concat_ascii(mc, fresh, b"n", true);
             assert_eq!(pre.capacity(), pre.byte_len(), "a prepend has no spare an append could not claim");
             assert_eq!(pre.as_str(), &("n".to_owned() + &"x".repeat(200)), "the digits come first");
+        });
+    }
+
+    fn same<'scope>(mc: &Mutation<'scope>, s: &JsStr<'scope>, want: &[u16]) {
+        assert!(s.units().iter().eq(want.iter().copied()), "the units");
+        assert_eq!(s.utf16_len(), want.len(), "the unit count");
+        let lone = char::decode_utf16(want.iter().copied()).any(|c| c.is_err());
+        assert_eq!(s.lone_surrogates(), lone, "a lone surrogate or not");
+        assert_eq!(s.as_str(), String::from_utf16_lossy(want), "the bytes");
+        assert_eq!(s.name(), HiddenSurrogates::hide(want.iter().copied()), "the name");
+        assert_eq!(&*JsStr::named_by(mc, s.name()), s, "the string of that name");
+    }
+
+    /// Slices, trimmed texts and joins of texts of all sorts, and of each other, have the code units, bytes and name they should.
+    /// Slices, trimmed texts and joins of texts of all sorts, and of each other, have the code units, bytes and name they should.
+    #[test]
+    fn parts_of_parts_are_what_their_units_say() {
+        let parts: [&[u16]; 9] = [&[0x61; 40], &[0x20; 3], &[0xE9; 35], &[0x4E2D, 0x61], &[0xD83D, 0xDE00], &[0xD83D], &[0xDE00, 0x62], &[0x62; 200], &[0xDBFF, 0xDFFF]];
+        let mut seed = 7_u32;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        with_heap(|mc| {
+            let mut views = 0;
+            for round in 0..400 {
+                // Lone and hidden surrogates in every fourth one only: a text with a name of its own is copied
+                let kinds = if round % 4 == 0 { 9 } else { 5 };
+                let mut want: Vec<u16> = (0..=next(12)).flat_map(|_| parts[next(kinds)]).copied().collect();
+                let mut s = JsStr::alloc_units(mc, &want);
+                for _ in 0..12 {
+                    match next(4) {
+                        0 => {
+                            let extra = parts[next(kinds)];
+                            s = JsStr::concat(mc, s, JsStr::alloc_units(mc, extra));
+                            want.extend_from_slice(extra);
+                        }
+                        1 if !s.lone_surrogates() => {
+                            s = JsStr::piece(mc, s, s.as_str().trim_matches([' ', 'a']));
+                            want = String::from_utf16_lossy(&want).trim_matches([' ', 'a']).encode_utf16().collect();
+                        }
+                        _ => {
+                            let (a, b) = (next(want.len() + 1), next(want.len() + 1));
+                            let (a, b) = if next(2) == 0 { (a.min(b), a.max(b)) } else { (a.min(3), want.len() - b.min(3).min(want.len() - a.min(3))) };
+                            s = JsStr::slice_units(mc, s, a..b);
+                            want = want[a..b].to_vec();
+                        }
+                    }
+                    same(mc, s.get(), &want);
+                    views += usize::from(s.buf.is_some() && !s.unit_ascii());
+                }
+            }
+            assert!(views > 500, "{views} views of text that is not ASCII");
+        });
+    }
+
+    #[test]
+    fn a_long_text_taken_from_the_front_is_not_copied() {
+        with_heap(|mc| {
+            let text: Vec<u16> = (0..5000).map(|i| if i % 7 == 0 { 0x4E2D } else { 0x61 }).collect();
+            let whole = JsStr::alloc_units(mc, &text);
+            let mut rest = whole;
+            while rest.utf16_len() > 100 {
+                rest = JsStr::slice_units(mc, rest, 3..rest.utf16_len());
+                assert!(rest.buf.is_some_and(|own| core::ptr::eq(own.get(), whole.get())), "a view of the first text");
+            }
+            same(mc, rest.get(), &text[text.len() - rest.utf16_len()..]);
+            for i in 0..2000 {
+                let (from, n) = (i * 7919 % 4900, 32 + i % 60);
+                same(mc, JsStr::slice_units(mc, whole, from..from + n).get(), &text[from..from + n]);
+            }
         });
     }
 }
