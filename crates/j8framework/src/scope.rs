@@ -438,7 +438,8 @@ impl<'scope> Scope<'scope, '_> {
     /// `HostGetCodeForEval` and `HostEnsureCanCompileWasmBytes`), and what it throws thrown in place of that:
     ///
     /// - `gate("eval", value)`, for `eval(value)` with a string or an object: gives the text that is run, or anything but
-    ///   a string when `value` is none, which `eval` then gives back;
+    ///   a string when `value` is an object that is not code, which `eval` then gives back (a string without an answer
+    ///   in text is an `EvalError`);
     /// - `gate("function", source, ...args)`, for `new Function(...args)` and its like, of which `source` is the whole text;
     /// - `gate("wasm")`, before bytes become a WebAssembly module (`WebAssembly.validate` makes none).
     ///
@@ -449,10 +450,16 @@ impl<'scope> Scope<'scope, '_> {
 
     /// What the gate makes of `args`, whose first is the kind and second the code; the code itself without one.
     pub fn pass_code_gate(&mut self, kind: &str, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let Some(gate) = *self.context.code_gate.get() else { return Ok(args.first().copied().unwrap_or_default()) };
-        let kind = Value::String(self.string(kind));
-        let args: alloc::vec::Vec<_> = core::iter::once(kind).chain(args.iter().copied()).collect();
-        self.call(gate.into(), Value::Undefined, &args)
+        let code = args.first().copied().unwrap_or_default();
+        let Some(gate) = *self.context.code_gate.get() else { return Ok(code) };
+        let text = |v: Value<'scope>| matches!(v.kind(), crate::ValueKind::String(_));
+        let name = Value::String(self.string(kind));
+        let given: alloc::vec::Vec<_> = core::iter::once(name).chain(args.iter().copied()).collect();
+        let answer = self.call(gate.into(), Value::Undefined, &given)?;
+        if kind == "eval" && text(code) && !text(answer) {
+            return Err(self.throw(crate::ErrorKind::Eval, "The code gate gave no text to evaluate"));
+        }
+        Ok(answer)
     }
 
     pub fn eval_code(&mut self, src: &str, kind: CodeKind) -> Result<Value<'scope>, Error> {

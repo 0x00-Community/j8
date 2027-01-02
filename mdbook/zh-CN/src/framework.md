@@ -122,7 +122,7 @@ JIT 机器码不在自己的帧里跑闭包：它在检查点去优化，由解�
 
 | 调用 | 在什么之前 | 返回值 |
 |---|---|---|
-| `gate("eval", value)` | `eval(value)`，直接和间接的都算，参数是字符串或对象 | 要运行的文本；不是字符串时 `eval` 原样返回 `value` |
+| `gate("eval", value)` | `eval(value)`，直接和间接的都算，参数是字符串或对象 | 要运行的文本；对一个对象答的不是字符串，`eval` 原样返回它，对一段文本则抛 `EvalError` |
 | `gate("function", source, ...args)` | `new Function(...args)`，以及生成器、异步函数的构造函数 | 不看 |
 | `gate("wasm")` | 字节编译成 WebAssembly 模块；`WebAssembly.validate` 不产生模块，不问 | 不看 |
 

@@ -132,7 +132,7 @@ builds its Content Security Policy and Trusted Types on it. What the gate throws
 
 | Call | Before | What it returns |
 |---|---|---|
-| `gate("eval", value)` | `eval(value)`, direct or not, with a string or an object | the text that runs; anything but a string has `eval` give `value` back |
+| `gate("eval", value)` | `eval(value)`, direct or not, with a string or an object | the text that runs; for an object, anything but a string has `eval` give `value` back; for a string it is an `EvalError` |
 | `gate("function", source, ...args)` | `new Function(...args)` and the constructors of generator and async functions | nothing that is looked at |
 | `gate("wasm")` | bytes become a WebAssembly module; `WebAssembly.validate` makes none | nothing that is looked at |
 

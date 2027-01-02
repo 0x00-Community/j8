@@ -357,6 +357,11 @@ fn a_gate_is_asked_before_text_or_bytes_become_code() {
             attempt(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])));
             attempt(() => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])));
             const before = asked.length;
+            for (const answer of [undefined, null, false, {}]) {
+                gate.set(() => answer);
+                attempt(() => direct('1'));
+                attempt(() => indirect('1'));
+            }
             gate.set(undefined);
             attempt(() => eval('\"no\"'));
             [tried.join(), asked.length === before, asked.filter((a) => a.startsWith('function'))[0].replace(/\\s+/g, ' '), asked.slice(0, 2).join(';')].join('|');
@@ -364,7 +369,7 @@ fn a_gate_is_asked_before_text_or_bytes_become_code() {
         let r = rt.eval(src, "gate.js").expect("runs");
         assert_eq!(
             rt.text(&r),
-            "8,9,EvalError,true,5,undefined,2,EvalError,3,EvalError,EvalError,EvalError,true,no|true|function (function anonymous(a ) { return a }) a return a|eval local + 1;eval <local + 2>"
+            "8,9,EvalError,true,5,undefined,2,EvalError,3,EvalError,EvalError,EvalError,true,EvalError,EvalError,EvalError,EvalError,EvalError,EvalError,EvalError,EvalError,no|true|function (function anonymous(a ) { return a }) a return a|eval local + 1;eval <local + 2>"
         );
     });
 }
