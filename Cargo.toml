@@ -469,7 +469,7 @@ j8binding = { version = "=0.8.0-stage.2", path = "crates/j8binding" }
 libm = "0.2"
 libc = "0.2"
 memchr = { version = "2", default-features = false }
-paragc = "0.9.2"
+paragc = { git = "https://github.com/0x00-Community/paragc", rev = "5b3a93410c366eafdf23ffb492219b2e3da24f99" }
 functable = { version = "0.4.1", default-features = false }
 j8lockfree = { version = "=0.8.0-stage.2", path = "crates/j8lockfree" }
 hashbrown = { version = "0.17", default-features = false }
