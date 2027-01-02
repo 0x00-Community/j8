@@ -2891,10 +2891,14 @@ impl Executor<'_> {
             Runtime::ResolvePossiblyDirectEval => {
                 let (callee, source) = (arg(0), arg(1));
                 let real = matches!(callee.kind(), ValueKind::Object(o) if ScopeLocal::ptr_eq(o, a.context.eval));
-                let ValueKind::String(s) = source.kind() else { return Ok(callee) };
                 if !real {
                     return Ok(callee);
                 }
+                let source = match source.kind() {
+                    ValueKind::String(_) | ValueKind::Object(_) => a.pass_code_gate("eval", &[source])?,
+                    _ => return Ok(callee),
+                };
+                let ValueKind::String(s) = source.kind() else { return Ok(callee) };
                 let (caller, strict) = j8compiler::EvalCaller::decode(arg(3).as_number());
                 let src = s.source_text();
                 let parameters = match arg(4).as_number().filter(|index| *index >= 1.0) {

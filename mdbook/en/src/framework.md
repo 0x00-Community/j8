@@ -124,6 +124,20 @@ the pending interrupt. Termination only reads and changes its own bits, so it wo
 With nothing pending the checkpoints read the byte once, as before; both requests are handled behind the branch that a
 set byte already takes.
 
+## Asking before text becomes code
+
+`Scope::set_code_gate(Some(function))` has `function` asked before a script of the realm makes code of its own
+(`HostEnsureCanCompileStrings`, `HostGetCodeForEval` and `HostEnsureCanCompileWasmBytes` of the standards). An embedder
+builds its Content Security Policy and Trusted Types on it. What the gate throws is thrown in place of the compiling.
+
+| Call | Before | What it returns |
+|---|---|---|
+| `gate("eval", value)` | `eval(value)`, direct or not, with a string or an object | the text that runs; anything but a string has `eval` give `value` back |
+| `gate("function", source, ...args)` | `new Function(...args)` and the constructors of generator and async functions | nothing that is looked at |
+| `gate("wasm")` | bytes become a WebAssembly module; `WebAssembly.validate` makes none | nothing that is looked at |
+
+Code that the embedder compiles itself does not pass the gate. `None` takes it away.
+
 ## Heap limit
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` limits the bytes the GC heap holds (paragc's `Heap::effective`: what

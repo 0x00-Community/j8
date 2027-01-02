@@ -311,3 +311,60 @@ fn enumerable_object_methods_are_copied_by_spread() {
         assert_eq!(rt.text(&r), "twice,answer 8 42 seen 1");
     });
 }
+
+struct Gate;
+
+#[j8::object("gate")]
+impl Gate {
+    fn set<'scope>(a: &mut Scope<'scope, '_>, gate: Value<'scope>) {
+        a.set_code_gate(gate.as_object());
+    }
+}
+
+j8::runtime! {
+    Gated {
+        globals: [Gate],
+    }
+}
+
+#[test]
+fn a_gate_is_asked_before_text_or_bytes_become_code() {
+    let platform = Gated::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Gated::runtime(set, Executor::default()).expect("runtime");
+        let src = "
+            const asked = [], tried = [];
+            const Trusted = class { constructor(text) { this.text = text } };
+            gate.set((kind, ...rest) => {
+                asked.push([kind, ...rest.map((r) => r instanceof Trusted ? '<' + r.text + '>' : typeof r === 'object' ? 'object' : r)].join(' '));
+                if (kind === 'wasm' || /\\bno\\b/.test(rest[0].text ?? rest[0])) throw new EvalError('refused');
+                return kind === 'eval' && rest[0] instanceof Trusted ? rest[0].text : typeof rest[0] === 'string' ? rest[0] : undefined;
+            });
+            const attempt = (f) => { try { tried.push(f()) } catch (e) { tried.push(e.name) } };
+            function direct(code) { const local = 7; return eval(code) }
+            const indirect = eval, plain = {};
+            attempt(() => direct('local + 1'));
+            attempt(() => direct(new Trusted('local + 2')));
+            attempt(() => direct('no'));
+            attempt(() => direct(plain) === plain);
+            attempt(() => direct(5));
+            attempt(() => indirect('typeof local'));
+            attempt(() => indirect(new Trusted('1 + 1')));
+            attempt(() => indirect('no'));
+            attempt(() => new Function('a', 'return a')(3));
+            attempt(() => Function('no'));
+            attempt(() => (async () => {}).constructor('no'));
+            attempt(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])));
+            attempt(() => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])));
+            const before = asked.length;
+            gate.set(undefined);
+            attempt(() => eval('\"no\"'));
+            [tried.join(), asked.length === before, asked.filter((a) => a.startsWith('function'))[0].replace(/\\s+/g, ' '), asked.slice(0, 2).join(';')].join('|');
+        ";
+        let r = rt.eval(src, "gate.js").expect("runs");
+        assert_eq!(
+            rt.text(&r),
+            "8,9,EvalError,true,5,undefined,2,EvalError,3,EvalError,EvalError,EvalError,true,no|true|function (function anonymous(a ) { return a }) a return a|eval local + 1;eval <local + 2>"
+        );
+    });
+}

@@ -114,6 +114,20 @@ JIT 机器码不在自己的帧里跑闭包：它在检查点去优化，由解�
 终止字节有两种用途：低位存终止状态（已请求、展开中），另一位表示有待处理的中断。终止只读写自己的位，和待处理的中断并存时行为
 不变。没有请求时检查点仍只读一次这个字节；两种请求都在字节非零才进入的那个分支里处理。
 
+## 文本变成代码之前先问
+
+`Scope::set_code_gate(Some(function))` 让引擎在该 realm 的脚本自己造代码之前先调用 `function`（对应标准里的
+`HostEnsureCanCompileStrings`、`HostGetCodeForEval` 和 `HostEnsureCanCompileWasmBytes`）。嵌入方用它实现内容安全策略
+和 Trusted Types。它抛出什么，原来的编译就改为抛出什么。
+
+| 调用 | 在什么之前 | 返回值 |
+|---|---|---|
+| `gate("eval", value)` | `eval(value)`，直接和间接的都算，参数是字符串或对象 | 要运行的文本；不是字符串时 `eval` 原样返回 `value` |
+| `gate("function", source, ...args)` | `new Function(...args)`，以及生成器、异步函数的构造函数 | 不看 |
+| `gate("wasm")` | 字节编译成 WebAssembly 模块；`WebAssembly.validate` 不产生模块，不问 | 不看 |
+
+嵌入方自己编译的代码不经过它。传 `None` 就撤掉。
+
 ## 堆上限
 
 `EventLoop::set_heap_limit(Some(bytes), callback)` 限制 GC 堆持有的字节（paragc 的 `Heap::effective`：对象占的字节，还没回收的

@@ -30,6 +30,11 @@ impl Functions {
             }
         };
         let src = alloc::format!("({prefix} anonymous({}\n) {{\n{body}\n}})", params_text.join(","));
+        if a.context.code_gate.get().is_some() {
+            let source = Value::String(a.string(&src));
+            let given: Vec<_> = core::iter::once(source).chain(args.iter().copied()).collect();
+            a.pass_code_gate("function", &given)?;
+        }
         let f = a.eval_text(&src, CodeKind::Eval, hidden)?;
         if let Some(fo) = f.as_object()
             && new_target != Value::Undefined
@@ -58,7 +63,14 @@ impl Functions {
     }
 
     fn eval<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        match args.at(0).kind() {
+        let given = match args.at(0) {
+            v if matches!(v.kind(), ValueKind::String(_) | ValueKind::Object(_)) => match a.pass_code_gate("eval", &[v])? {
+                code if matches!(code.kind(), ValueKind::String(_)) => code,
+                _ => v,
+            },
+            v => v,
+        };
+        match given.kind() {
             ValueKind::String(s) => {
                 let src = s.source_text();
                 let hidden = s.lone_surrogates();

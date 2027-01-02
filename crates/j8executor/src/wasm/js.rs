@@ -789,7 +789,8 @@ impl Js {
         Ok(())
     }
 
-    fn compile_bytes<'scope>(a: &Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
+    fn compile_bytes<'scope>(a: &mut Scope<'scope, '_>, realm: Realm<'scope>, bytes: &[u8], options: Options) -> Result<Compiled, Error> {
+        a.pass_code_gate("wasm", &[])?;
         let module = WasmModule::compile_wasm(bytes).map_err(|e: WasmError| Self::error(a, realm, ERROR_COMPILE, &e.message))?;
         Self::check(a, realm, &module, &options)?.map_err(|e| Self::error(a, realm, ERROR_COMPILE, &e))?;
         Ok(Compiled { code: Self::counted(a, Arc::new(module))?, options })

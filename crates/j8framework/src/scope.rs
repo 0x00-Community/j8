@@ -434,6 +434,27 @@ impl<'scope> Scope<'scope, '_> {
         Ok(self.create_from_ctor(new_target, fallback, crate::ObjectKind::Primitive(v))?.into())
     }
 
+    /// Has `gate` called before a script of this realm makes code of its own (`HostEnsureCanCompileStrings`,
+    /// `HostGetCodeForEval` and `HostEnsureCanCompileWasmBytes`), and what it throws thrown in place of that:
+    ///
+    /// - `gate("eval", value)`, for `eval(value)` with a string or an object: gives the text that is run, or anything but
+    ///   a string when `value` is none, which `eval` then gives back;
+    /// - `gate("function", source, ...args)`, for `new Function(...args)` and its like, of which `source` is the whole text;
+    /// - `gate("wasm")`, before bytes become a WebAssembly module (`WebAssembly.validate` makes none).
+    ///
+    /// What the embedder itself has compiled does not pass it.
+    pub fn set_code_gate(&mut self, gate: Option<JsObject<'scope>>) {
+        self.context.code_gate.set(self.mc, gate);
+    }
+
+    /// What the gate makes of `args`, whose first is the kind and second the code; the code itself without one.
+    pub fn pass_code_gate(&mut self, kind: &str, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let Some(gate) = *self.context.code_gate.get() else { return Ok(args.first().copied().unwrap_or_default()) };
+        let kind = Value::String(self.string(kind));
+        let args: alloc::vec::Vec<_> = core::iter::once(kind).chain(args.iter().copied()).collect();
+        self.call(gate.into(), Value::Undefined, &args)
+    }
+
     pub fn eval_code(&mut self, src: &str, kind: CodeKind) -> Result<Value<'scope>, Error> {
         self.eval_text(src, kind, false)
     }

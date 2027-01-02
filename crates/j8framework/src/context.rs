@@ -122,6 +122,8 @@ pub struct Context<'scope> {
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     /// `Array.prototype.values`, which is what iterates arrays unless a script replaced it.
     pub array_values: Cow<'scope, Option<JsObject<'scope>>>,
+    /// See [`crate::Scope::set_code_gate`].
+    pub code_gate: Cow<'scope, Option<JsObject<'scope>>>,
     pub builtin_nexts: Cow<'scope, [Option<JsObject<'scope>>; 4]>,
     /// What the interfaces of `WebAssembly` share in this realm, once they are installed.
     pub web_assembly: Cow<'scope, Option<JsObject<'scope>>>,
@@ -369,6 +371,7 @@ impl<'scope> Context<'scope> {
             regexp_last: RegExpLast::default(),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             array_values: Cow::new(mc, None),
+            code_gate: Cow::new(mc, None),
             builtin_nexts: Cow::new(mc, [None; 4]),
             web_assembly: Cow::new(mc, None),
             host: Cow::new(mc, None),
