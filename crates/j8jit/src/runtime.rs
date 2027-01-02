@@ -9,6 +9,7 @@ use jellygas::{Context, Frame, Language, Rep, Slot};
 
 use crate::js::{Exit, Jit};
 use crate::js_nodes::{Element, Helper, HelperCall, Js, Made, Store};
+use crate::js_source::{NATIVE_ARGS, REGISTER_ARGS};
 use crate::shared::{ARGS_WORDS, INT_TAG, OBJECT_TAG, Reason, Record, Shared};
 use crate::sysv::sysv;
 
@@ -150,6 +151,15 @@ impl Ctx {
     /// stack check asks `j8_enter`.
     pub fn expect_outermost(&mut self) {
         self.stack_floor = u64::MAX;
+    }
+
+    /// Runs the native code at `code` of a function with so many parameters, and with the arguments that `arg` gives.
+    pub unsafe fn run(&mut self, code: usize, callee: u64, this: u64, arg: impl Fn(usize) -> u64, params: usize) -> u64 {
+        for i in REGISTER_ARGS..params {
+            self.args[2 + i] = arg(i);
+        }
+        let f = unsafe { core::mem::transmute::<usize, NativeFn>(code) };
+        unsafe { f(self, callee, this, arg(0), arg(1), arg(2)) }
     }
 
     pub fn refresh_ptrs(&mut self, a: &Scope<'_, '_>) {
@@ -377,15 +387,15 @@ sysv! {
 }
 
 /// The native code of the function a call is of and the words to enter it with. `None` when the interpreter has to make the call: there is
-/// no code yet, it is no function, a primitive receiver is to be wrapped, or it is given arguments its code does not take.
+/// no code yet, it is no function, or a primitive receiver is to be wrapped. Arguments behind those in registers are in the context then.
 #[inline]
-fn compiled(ctx: &Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64; 5])> {
+fn compiled(ctx: &mut Ctx, n: usize, [a, b, c, d]: [u64; 4]) -> Option<(usize, [u64; 5])> {
     let in_context = n > 4;
     // First, as a host's function goes no further
     let callee = if in_context { ctx.args[0] } else { a };
     let target = ctx.jit().native_code(unsafe { passed(callee) }.as_object()?.closure()?.func)?;
-    if n > 5 && target.has_more {
-        return None;
+    if target.has_more {
+        ctx.args[n.max(2 + REGISTER_ARGS)..].fill(ValueBits::UNDEFINED);
     }
     let mut this = if in_context { ctx.args[1] } else { b };
     if target.wraps_this {
@@ -879,14 +889,22 @@ sysv! {
 
 fn interp(ctx: *mut Ctx, callee: u64, this: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    let given = ctx.args;
     let jit = ctx.jit();
     jit.reach(ctx.epoch);
     let (exe, a) = unsafe { ctx.parts() };
-    let (f, t, args) = unsafe { (val(callee), passed(this), [passed(a0), passed(a1), passed(a2)]) };
+    let (f, t) = unsafe { (val(callee), passed(this)) };
     if let Some(c) = f.as_object().and_then(|o| o.closure()) {
         jit.native_hot(exe, a, c.func);
     }
-    let n = f.as_object().and_then(|o| o.closure()).map_or(3, |c| exe.jit_function(c.func).params()).min(3);
+    let n = f.as_object().and_then(|o| o.closure()).map_or(REGISTER_ARGS, |c| exe.jit_function(c.func).params()).min(NATIVE_ARGS);
+    let args: [Value<'_>; NATIVE_ARGS] = core::array::from_fn(|i| match i {
+        0 => unsafe { passed(a0) },
+        1 => unsafe { passed(a1) },
+        2 => unsafe { passed(a2) },
+        _ if i < n => unsafe { passed(given[2 + i]) },
+        _ => Value::Undefined,
+    });
     ctx.call(f, t, &args[..n], true)
 }
 

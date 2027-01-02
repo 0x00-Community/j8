@@ -9,7 +9,7 @@ use j8framework::{Callback, Error, FuncId, Scope, Value, ValueBits};
 
 use crate::js::Jit;
 use crate::js_source::NATIVE_ARGS;
-use crate::runtime::{self, Ctx, NativeFn};
+use crate::runtime::{self, Ctx};
 
 pub struct NativeCallback {
     jit: *const Jit,
@@ -75,14 +75,10 @@ impl NativeCallback {
             ctx.epoch = jit.bump();
         }
         let word = |i: usize| args.get(i).filter(|_| i < cb.arity).map_or(ValueBits::UNDEFINED, |v| v.bits());
-        let words = [word(0), word(1), word(2)];
         let r = exe.jit_call(a, me.func, safe, |a| {
             ctx.again(a);
             let context: *mut Ctx = &raw mut **ctx;
-            exe.jit_running(NonNull::from(&mut **ctx).cast(), false, || unsafe {
-                let code: NativeFn = core::mem::transmute::<usize, NativeFn>(code);
-                code(context, cb.callee.bits(), cb.this.bits(), words[0], words[1], words[2])
-            })
+            exe.jit_running(NonNull::from(&mut **ctx).cast(), false, || unsafe { (*context).run(code, cb.callee.bits(), cb.this.bits(), word, cb.arity) })
         });
         let r = match r {
             Ok(r) => r,

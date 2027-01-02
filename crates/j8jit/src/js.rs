@@ -13,14 +13,14 @@ use core::ptr::NonNull;
 
 use j8bytecode::Op as Bytecode;
 use j8executor::{Compiled, DeoptFrame, Entry, Tier, Tiered, WaitsAt, WasmJitFunction};
-use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value};
+use j8framework::{Callback, ExternalCharge, FuncId, Mutation, Scope, ShapeKey, Value, ValueBits};
 use jellygas::{Backend, Context, FrameState, Graph, Op, Rep, V};
 
 use crate::background::{Answer, Background, Compilers, HOST, Machine, Worker, guarded};
 use crate::callback::NativeCallback;
 use crate::entries::{Entries, Installed, Target};
 use crate::js_nodes::{Expanded, Expansion, Global, Helper, HelperCall, Host, Js, JsNode, Keeping, Place};
-use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, HINT_SEEN, HINT_SHAPES, Hints, NATIVE_ARGS, Realm, Unit};
+use crate::js_source::{HINT_FLOAT, HINT_GENERIC, HINT_NO_INLINE, HINT_SEEN, HINT_SHAPES, Hints, NATIVE_ARGS, REGISTER_ARGS, Realm, Unit};
 use crate::runtime::{self, Ctx};
 use crate::shared::{Kind, Reason, Record, Shared};
 use crate::sysv::sysv;
@@ -203,7 +203,7 @@ impl Job {
         self.graph.optimize();
         let expanded = Expansion::new(host, first, self.keeping).run(&mut self.graph);
         // The context, and the callee, its receiver and the arguments or the window and the header of a frame
-        let params = if matches!(self.kind, Kind::Native(_)) { 3 + NATIVE_ARGS } else { 3 };
+        let params = if matches!(self.kind, Kind::Native(_)) { 3 + REGISTER_ARGS } else { 3 };
         let host = jellygas::Host { resume: runtime::j8_deopt as *const () as usize, poll: runtime::j8_poll as *const () as usize, first, values: Context::<Shared>::AT };
         let code = backend.compile(&self.graph, &self.name, params, &host)?;
         Ok(Made { code, states: self.graph.into_states(), expanded })
@@ -588,7 +588,7 @@ impl Jit {
         match r {
             Compiled::Ready(addr) => {
                 let function = exe.jit_function(f);
-                st.entries.set(f, Target { code: addr, wraps_this: function.wraps_this(), has_more: function.params() > formals });
+                st.entries.set(f, Target { code: addr, wraps_this: function.wraps_this(), has_more: function.params() > REGISTER_ARGS });
                 Self::cell(&mut st, f).set(addr as u64);
                 st.count(a.mc);
                 self.installs.set(self.installs.get() + 1);
@@ -769,16 +769,13 @@ impl Jit {
 
     fn run_native(&self, e: &mut Entry<'_, '_, '_, '_, '_>, addr: usize) -> Tiered {
         let window = e.window();
-        let given = e.function().params().min(e.argc());
+        let params = e.function().params();
+        let given = params.min(e.argc());
         let word = |i: usize| unsafe { (*window.add(i)).bits() };
-        let words: [u64; NATIVE_ARGS] = core::array::from_fn(|i| if i < given { word(2 + i) } else { j8framework::ValueBits::UNDEFINED });
         let (callee, this) = (word(0), word(1));
         let run = |ctx: &mut Ctx| {
             ctx.expect_outermost();
-            unsafe {
-                let f: runtime::NativeFn = core::mem::transmute::<usize, runtime::NativeFn>(addr);
-                f(core::ptr::from_mut(ctx), callee, this, words[0], words[1], words[2])
-            }
+            unsafe { ctx.run(addr, callee, this, |i| if i < given { word(2 + i) } else { ValueBits::UNDEFINED }, params) }
         };
         self.within(e, run).0
     }
@@ -816,10 +813,10 @@ impl Jit {
         (Tiered::Resumed, steps)
     }
 
-    /// Whether `e`'s frame can run native code: a plain call with at most three arguments.
+    /// Whether `e`'s frame can run native code: a plain call of a function with not too many parameters.
     fn native_entry(e: &Entry<'_, '_, '_, '_, '_>) -> bool {
         let f = e.function();
-        f.plain() && !f.class_constructor() && !e.constructing() && f.params() <= 3
+        f.plain() && !f.class_constructor() && !e.constructing() && f.params() <= NATIVE_ARGS
     }
 }
 

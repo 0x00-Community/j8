@@ -51,7 +51,7 @@ pub struct Target {
     pub code: usize,
     /// The function finds the global object for an undefined receiver, and an object for a primitive one.
     pub wraps_this: bool,
-    /// The function has more parameters than its code takes: it finds `undefined` in the others, so that only a call that leaves them out can enter it.
+    /// The function has more parameters than there are registers for: it finds the others in the context.
     pub has_more: bool,
 }
 

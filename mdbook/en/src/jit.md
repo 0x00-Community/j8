@@ -33,8 +33,8 @@ let executor = j8executor::Executor::default().with_tier(Rc::new(j8jit::Jit::def
 | `Osr(at)` | loop header `at` has jumped back often enough | on the current frame, entering mid-loop |
 | `Native(n)` | compiled code calls compiled code | straight to the callee's code, **no interpreter frame** |
 
-Plain functions (not class constructors, not called with `new`, at most 3 formals) get a native entry: arguments in
-registers, an int32 argument or result in a word with a tag of its own. Compiled code calls through a cell of the callee's
+Plain functions (not class constructors, not called with `new`, at most 14 formals) get a native entry: the first three
+arguments in registers and the others in words of the context, an int32 argument or result in a word with a tag of its own. Compiled code calls through a cell of the callee's
 that has the address of its machine code, or that of the interpreter while there is none.
 
 Script and eval top-level code runs once: it isn't compiled on entry, only its hot loops are (OSR).
