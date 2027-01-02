@@ -436,6 +436,7 @@ struct Running {
     clock: Arc<ThreadClock>,
     from: Duration,
     turn: Option<Arc<Turn>>,
+    started: Instant,
 }
 
 impl Running {
@@ -479,7 +480,7 @@ impl<'b> Busy<'b> {
                 cpu.turns.retain(|known| known.upgrade().is_some_and(|t| !t.done.load(Ordering::Relaxed)));
                 cpu.turns.push(Arc::downgrade(turn));
             }
-            cpu.running = Some(Running { clock, from, turn: turn.cloned() });
+            cpu.running = Some(Running { clock, from, turn: turn.cloned(), started: at });
         }
         Self { bell, at, timed: timed && cpu.running.is_some() }
     }
@@ -496,7 +497,10 @@ impl Drop for Busy<'_> {
                     turn.spent.fetch_add(spent, Ordering::Relaxed);
                 }
             }
+            // Under the lock, as the slice leaves `running`: `wall()` counts it once, live or settled
+            self.bell.busy_nanos.fetch_add(nanos(self.at.elapsed()), Ordering::Relaxed);
             drop(cpu);
+            return;
         }
         self.bell.busy_nanos.fetch_add(nanos(self.at.elapsed()), Ordering::Relaxed);
     }
@@ -514,6 +518,15 @@ impl BusyReader {
         let cpu = self.0.cpu();
         let now = cpu.running.as_ref().map_or(Duration::ZERO, Running::so_far);
         Duration::from_nanos(self.0.cpu_nanos.load(Ordering::Relaxed)) + now
+    }
+
+    /// The wall time the event loop's thread has spent running it, as [`EventLoop::busy`] counts it, with the slice running
+    /// now as far as it has got: a watchdog compares it with [`BusyReader::total`] to tell a thread that waits for the CPU
+    /// from one that runs. Like `total()`, it never goes back.
+    pub fn wall(&self) -> Duration {
+        let cpu = self.0.cpu();
+        let now = cpu.running.as_ref().map_or(Duration::ZERO, |running| running.started.elapsed());
+        Duration::from_nanos(self.0.busy_nanos.load(Ordering::Relaxed)) + now
     }
 
     /// The CPU time spent in the task that has run longest without finishing: zero when none is unfinished, and it starts again from zero for

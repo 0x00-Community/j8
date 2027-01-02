@@ -2075,6 +2075,45 @@ fn an_unsliced_task_reads_no_more_cpu_time_than_its_one_slice_of_wall_time_and_a
 }
 
 #[test]
+fn a_busy_reader_counts_the_wall_time_of_a_slice_while_it_runs_and_then_what_busy_counts() {
+    let platform = Base::platform(DefaultPlatform::default());
+    j8::EventLoopSet::scope(&platform, std::num::NonZeroUsize::MIN, |set| {
+        let rt = Base::runtime(set, Executor::default()).unwrap();
+        let reader = rt.busy_reader();
+        let before = reader.wall();
+        assert_eq!(before, rt.busy(), "between slices the wall time is what busy() counts");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let walls = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                let mut walls = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    walls.push(reader.wall());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                walls
+            });
+            let spun = rt.submit_enter(|a| {
+                let start = std::time::Instant::now();
+                let mut n = 0u64;
+                while start.elapsed() < std::time::Duration::from_millis(300) {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
+                j8::IntoJs::into_js("spun", a)
+            });
+            spun.take().unwrap();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            watcher.join().unwrap()
+        });
+        let after = reader.wall();
+        assert_eq!(after, rt.busy(), "once the slice is over, wall() is busy()");
+        assert!(walls.windows(2).all(|pair| pair[0] <= pair[1]), "the wall time only grows");
+        let (low, high) = (before + std::time::Duration::from_millis(50), after.saturating_sub(std::time::Duration::from_millis(50)));
+        assert!(walls.iter().any(|wall| (low..=high).contains(wall)), "the slice was counted while it ran: {before:?} .. {after:?}, read {walls:?}");
+        assert!(cpu_within(reader.total(), after, 4), "the CPU time stays within the wall time");
+    });
+}
+
+#[test]
 fn an_async_task_that_never_settles_but_yields_between_pieces_of_work_starts_its_turn_again_each_time() {
     let platform = Base::platform(DefaultPlatform::default());
     let threads = std::num::NonZeroUsize::new(2).unwrap();
