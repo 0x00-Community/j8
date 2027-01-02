@@ -44,7 +44,32 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn enqueue_job(&self, job: Job<'scope>) {
+        let context = self.async_context();
+        // A reaction has the context of its `then` already, and a cleanup belongs to none
+        let job = if matches!(job, Job::Thenable { .. } | Job::Import { .. }) && !matches!(context.kind(), ValueKind::Undefined) { Job::Within { job: self.mc.alloc(job), context } } else { job };
         self.context.agent.jobs.push(self.mc, job);
+    }
+
+    /// The value of the last [`Self::set_async_context`].
+    pub fn async_context(&self) -> Value<'scope> {
+        *self.context.agent.async_context.borrow()
+    }
+
+    /// Sets a value of the host's that follows the code of this agent across `await`, `then` and `import()`: whatever goes on later does so with the value
+    /// there was when it began to wait. `undefined` is for none, as at the start of every task and for jobs without one. What `AsyncLocalStorage` is made from.
+    pub fn set_async_context(&mut self, context: Value<'scope>) {
+        *self.context.agent.async_context.borrow_mut(self.mc) = context;
+    }
+
+    /// Sets the context `job` belongs to, and gives the job itself.
+    fn in_its_context(&mut self, job: Job<'scope>) -> Job<'scope> {
+        let (job, context) = match job {
+            Job::Within { job, context } => (*job, context),
+            Job::Reaction { reaction: Reaction::Within { reaction, context }, value, rejected } => (Job::Reaction { reaction: *reaction, value, rejected }, context),
+            job => (job, Value::Undefined),
+        };
+        self.set_async_context(context);
+        job
     }
 
     fn settle(&mut self, promise: JsObject<'scope>, value: Value<'scope>, rejected: bool) {
@@ -101,6 +126,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn perform_then(&mut self, promise: JsObject<'scope>, reaction: Reaction<'scope>) {
+        let context = self.async_context();
+        let reaction = if matches!(context.kind(), ValueKind::Undefined) { reaction } else { Reaction::Within { reaction: self.mc.alloc(reaction), context } };
         let (settled, late) = {
             let mut d = promise.borrow_mut(self.mc);
             let ObjectKind::Promise { state, reactions, handled } = &mut d.kind else { return };
@@ -245,16 +272,16 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    pub(crate) fn run_job(&mut self, job: Job<'scope>) -> Result<(), Error> {
-        self.run_job_in(job, false)
-    }
-
     pub fn run_job_safe(&mut self, job: Job<'scope>) -> Result<(), Error> {
         self.run_job_in(job, true)
     }
 
     fn run_job_in(&mut self, job: Job<'scope>, safe: bool) -> Result<(), Error> {
         match job {
+            Job::Within { .. } | Job::Reaction { reaction: Reaction::Within { .. }, .. } => {
+                let job = self.in_its_context(job);
+                self.run_job_in(job, safe)
+            }
             Job::Reaction { reaction: Reaction::Await { coroutine }, value, rejected } => self.drive(coroutine, if rejected { Resume::Throw } else { Resume::Next }, value, safe),
             Job::Reaction { reaction: Reaction::Host { hook }, value, rejected } => match hook.0.try_borrow_mut().and_then(|mut h| h.take()) {
                 Some(reaction) => (reaction.0)(self, value, rejected),
@@ -350,12 +377,22 @@ impl<'scope> Scope<'scope, '_> {
     /// an error. For what drains the job queue (the event loop, [`Scope::run_jobs`]).
     #[doc(hidden)]
     pub fn begin_checkpoint(&mut self) {
+        self.set_async_context(Value::Undefined);
         let mut checkpoint = self.context.agent.checkpoint.borrow_mut(self.mc);
         checkpoint.fresh = true;
         checkpoint.due = false;
     }
 
+    /// The next microtask, whose async context is set for it.
     pub fn next_job(&mut self) -> Option<Job<'scope>> {
+        let Some(job) = self.next_queued() else {
+            self.set_async_context(Value::Undefined);
+            return None;
+        };
+        Some(self.in_its_context(job))
+    }
+
+    fn next_queued(&mut self) -> Option<Job<'scope>> {
         if let Some(job) = self.checkpoint_hook(|c| core::mem::take(&mut c.fresh)) {
             return Some(job);
         }
@@ -389,19 +426,25 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn run_jobs(&mut self) -> Result<(), Error> {
-        self.begin_checkpoint();
-        while let Some(job) = self.next_job() {
-            self.run_job(job)?;
-        }
-        Ok(())
+        self.run_jobs_in(false)
     }
 
     pub fn run_jobs_safe(&mut self) -> Result<(), Error> {
-        self.begin_checkpoint();
-        while let Some(job) = self.next_job() {
-            self.run_job_safe(job)?;
-        }
-        Ok(())
+        self.run_jobs_in(true)
+    }
+
+    fn run_jobs_in(&mut self, safe: bool) -> Result<(), Error> {
+        // Whoever asks for it goes on afterwards
+        let mut context = [self.async_context()];
+        let r = self.keeping(&mut context, |a| {
+            a.begin_checkpoint();
+            while let Some(job) = a.next_job() {
+                a.run_job_in(job, safe)?;
+            }
+            Ok(())
+        });
+        self.set_async_context(context[0]);
+        r
     }
 
     fn report_rejections(&mut self) -> bool {

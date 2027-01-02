@@ -106,6 +106,11 @@ pub enum Reaction<'scope> {
         module: u32,
         realm: u32,
     },
+    /// One that was made while there was an async context (`Scope::set_async_context`), which comes back for it.
+    Within {
+        reaction: crate::ScopeLocal<'scope, Self>,
+        context: Value<'scope>,
+    },
 }
 
 pub struct HostReaction(pub Box<HostReactionFn>);
@@ -158,5 +163,10 @@ pub enum Job<'scope> {
     Cleanup {
         registry: JsObject<'scope>,
         held: Value<'scope>,
+    },
+    /// As [`Reaction::Within`].
+    Within {
+        job: crate::ScopeLocal<'scope, Self>,
+        context: Value<'scope>,
     },
 }

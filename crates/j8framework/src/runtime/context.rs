@@ -60,6 +60,8 @@ pub struct Agent<'scope> {
     pub rejections: GcQueue<'scope, Rejection<'scope>>,
     pub weak: GcCell<'scope, crate::WeakState<'scope>>,
     pub(crate) checkpoint: GcCell<'scope, Checkpoint<'scope>>,
+    /// See `Scope::set_async_context`.
+    pub(crate) async_context: GcCell<'scope, Value<'scope>>,
     /// The number of its first realm.
     #[collect(require_static)]
     pub first_realm: u32,
@@ -126,6 +128,7 @@ impl<'scope> Agent<'scope> {
             rejections: GcQueue::new(mc),
             weak: GcCell::new(mc, crate::WeakState::default()),
             checkpoint: GcCell::new(mc, Checkpoint { hook: Value::Undefined, fresh: true, due: false }),
+            async_context: GcCell::new(mc, Value::Undefined),
             first_realm,
         })
     }

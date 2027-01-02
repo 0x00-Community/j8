@@ -515,6 +515,12 @@ before them, as Node's `processTicksAndRejections` does. Code run by `EventLoop:
 there only when it leaves microtasks behind. The call is a promise reaction without a promise of its own, so `f`
 catches what its callbacks throw itself.
 
+`Scope::set_async_context(v)` sets a value that follows the code across waits: what goes on after an `await`, in a
+`then` callback or in a module that `import()` loads finds in `Scope::async_context()` the value there was when it began
+to wait. Every task begins with `undefined`, which costs nothing to carry. A host makes `AsyncLocalStorage` from it: `run`
+sets a new value, calls the function and sets the old one again. Its own callbacks (timers, events) come back with their
+value when they go through a promise, or else the host keeps the value with them.
+
 ### 5.7 Running code on the JS thread from another thread
 
 `EventLoop::interrupter()` (or `Runtime::interrupter()`) gives an `Interrupter`, `Clone + Send`. `interrupt(f)` runs
