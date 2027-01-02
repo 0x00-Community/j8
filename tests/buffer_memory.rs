@@ -271,6 +271,20 @@ fn a_steady_set_of_buffers_is_not_collected_every_turn() {
     });
 }
 
+#[test]
+fn small_buffers_in_a_heap_of_many_holes_are_not_collected_for_every_block() {
+    with_loop(false, Some(80 * MIB), |js| {
+        let holes = "globalThis.keep = []; for (let i = 0; i < 60000; i++) { const a = [i, i, i, i]; if (i % 8 === 0) keep.push(a, new Array(150).fill(i)) }";
+        assert!(run(js, holes).is_ok());
+        settled(js);
+        let before = collections(js);
+        let r = run(js, "for (let i = 0; i < 200000; i++) globalThis.n = new ArrayBuffer(64).byteLength");
+        assert!(r.is_ok(), "{:?}", r.err());
+        let collected = collections(js) - before;
+        assert!(collected < 10, "{collected} collections");
+    });
+}
+
 const FILL: &str = "(() => { const o = []; for (;;) { o.push(new Array(1000).fill(o.length)); globalThis.made = o.length } })()";
 
 /// Fill the heap with objects until the limit stops it, after `before` in the same script, and return how many it made.
