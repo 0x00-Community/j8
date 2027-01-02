@@ -267,6 +267,55 @@ fn live_data_past_the_limit_made_while_collection_waits_stops_the_script() {
     });
 }
 
+/// A function the host calls runs with no slice: it is given thousands of steps at a time. Growing by arrays of a million elements, each a few
+/// steps, it would take gigabytes before it looked at the limit again, had the limit to wait for those steps.
+const GROW_IN_BIG_STEPS: &str = "globalThis.hoard = () => { const keep = []; for (let i = 0; i < 64; i++) keep.push(new Array(1 << 20).fill(i)); return keep.length }";
+
+/// About 1.5 times the limit of garbage, three arrays of a million elements (some 16 MiB each), in a function the host calls, where nothing is collected
+/// until it returns.
+const CHURN_IN_BIG_STEPS: &str = "globalThis.churn = () => { let n = 0; for (let i = 0; i < 3; i++) n += new Array(1 << 20).fill(i).length; return n }";
+
+fn host_calls(js: &EventLoop<'_>, name: &str) -> Result<Option<f64>, Error> {
+    js.enter(|a| {
+        let f = a.get_named(Value::Object(a.context.global), name)?;
+        a.call(f, Value::Undefined, &[]).map(Value::as_number)
+    })
+}
+
+#[test]
+fn growing_by_big_arrays_in_a_function_the_host_calls_stops_near_the_limit() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            assert!(run(js, GROW_IN_BIG_STEPS, ScriptKind::Classic).is_ok());
+            let r = host_calls(js, "hoard");
+            assert!(matches!(r, Err(Error::Terminated)), "jit {jit}: {r:?}");
+            assert!(js.heap_used() < LIMIT * 3, "jit {jit}: stopped near the limit, not at the end of the loop: {}", js.heap_used());
+        });
+    }
+}
+
+#[test]
+fn growing_by_big_arrays_in_a_function_the_host_calls_asks_the_callback_until_it_declines() {
+    let calls = Arc::new(Chain::default());
+    limited(false, Some(raising_by_a_little(LIMIT * 2, &calls)), |js| {
+        assert!(run(js, GROW_IN_BIG_STEPS, ScriptKind::Classic).is_ok());
+        let r = host_calls(js, "hoard");
+        assert!(matches!(r, Err(Error::Terminated)), "{r:?}");
+    });
+    assert_eq!(calls.iter().next(), Some(&(LIMIT * 2)), "the callback saw the call it declined: {calls:?}");
+}
+
+#[test]
+fn garbage_in_big_arrays_in_a_function_the_host_calls_runs_to_the_end() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            assert!(run(js, CHURN_IN_BIG_STEPS, ScriptKind::Classic).is_ok());
+            let r = host_calls(js, "churn");
+            assert!(matches!(r, Ok(Some(n)) if n == f64::from(3 << 20)), "jit {jit}: garbage under twice the limit, made where nothing is collected, does not stop it: {r:?}");
+        });
+    }
+}
+
 /// Machine code stays when its function is dropped, so there is only so much of it: what is made later runs interpreted, and right.
 #[test]
 fn compiling_functions_without_end_goes_on_with_the_interpreter() {

@@ -26,6 +26,13 @@ impl<'p> Interrupter<'p> {
         self.queue.push(Box::new(f));
         self.bell.interrupt();
     }
+
+    /// [`Interrupter::interrupt`], for what cannot wait for the steps left in a slice: code that comes back from a native call
+    /// runs `f` before it goes on.
+    pub(crate) fn interrupt_pressing(&self, f: impl for<'e, 'scope, 'x> FnOnce(&Executor<'e>, &mut Scope<'scope, 'x>) + Send + 'p) {
+        self.queue.push(Box::new(f));
+        self.bell.interrupt_pressing();
+    }
 }
 
 impl Executor<'_> {
