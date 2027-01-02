@@ -68,6 +68,8 @@ pub(crate) struct HeapLimit<'p> {
     rooms: RefCell<Option<HeapRoomCallback<'p>>>,
     room: Cell<usize>,
     collected_at: Cell<usize>,
+    /// What the heap's objects took after the last collection, a young one too
+    left: Cell<usize>,
     pending: Cell<bool>,
     stopped: Cell<bool>,
 }
@@ -161,6 +163,17 @@ impl HeapLimit<'_> {
         {
             ask(room, 0);
         }
+    }
+
+    /// A collection left `used` bytes.
+    pub(crate) fn collected(&self, used: usize) {
+        self.left.set(used);
+    }
+
+    /// Whether the garbage made since the last collection could fill what the limit leaves above `used`. In bytes of objects: the blocks taken for them
+    /// say little about a heap of many holes, where a block goes to a few objects.
+    pub(crate) fn is_short(&self, used: usize, external: usize) -> bool {
+        used.saturating_sub(self.left.get()) >= self.bound(external).saturating_sub(used)
     }
 
     pub(crate) fn pending(&self) -> &Cell<bool> {
@@ -341,7 +354,7 @@ impl<'p> Isolate<'p> {
         if self.heap.stats().allocated >= self.heap.collect_threshold() && self.realms.wants_full_collection() {
             self.collect();
         } else if self.heap.collect_if_needed() {
-            self.generation += 1;
+            self.collected();
         }
         self.rearm_heap_limit();
     }
@@ -402,6 +415,7 @@ impl<'p> Isolate<'p> {
                     rooms: RefCell::new(rooms),
                     room: Cell::new(room),
                     collected_at: Cell::new(used),
+                    left: Cell::new(used),
                     pending: Cell::new(false),
                     stopped: Cell::new(false),
                 });
@@ -454,7 +468,14 @@ impl<'p> Isolate<'p> {
 
     pub fn collect(&mut self) {
         self.heap.collect();
+        self.collected();
+    }
+
+    fn collected(&mut self) {
         self.generation += 1;
+        if let Some(limit) = &self.heap_limit {
+            limit.collected(self.heap.effective());
+        }
     }
 }
 

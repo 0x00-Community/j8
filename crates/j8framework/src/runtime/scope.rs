@@ -298,7 +298,7 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Count `bytes` that an object is about to own outside the heap (a buffer's bytes) in the heap's use, or refuse them with a RangeError when they would take
     /// the heap past its limit (see [`crate::Isolate::set_heap_limit`]). Ask before taking the memory, and keep the charge with it: dropping the charge gives
-    /// the bytes back. Under a limit, once the bytes taken since the last collection could fill the room left, the limit asks for a full collection at the
+    /// the bytes back. Under a limit, once the garbage made since the last collection could fill the room left, the limit asks for a full collection at the
     /// next safe point, so that the next buffer is judged on what is live rather than on garbage.
     pub fn charge_external(&self, bytes: usize) -> Result<crate::ExternalCharge, Error> {
         self.try_charge_external(bytes).ok_or_else(|| self.throw(crate::ErrorKind::Range, "Array buffer allocation failed"))
@@ -352,7 +352,7 @@ impl<'scope> Scope<'scope, '_> {
             crate::HeapLimit::arm(gc, bound);
         }
         let charge = gc.charge_external(bytes);
-        if gc.taken_since_collection() >= bound.saturating_sub(gc.effective()) {
+        if limit.is_short(gc.effective(), gc.external()) {
             limit.pending().set(true);
             self.stop.request_collect();
         }
@@ -374,7 +374,9 @@ impl<'scope> Scope<'scope, '_> {
     /// for the collection (`short`), all room past what they hold, so that isolates drawing on the same budget can have it while this one runs on.
     pub fn settle_heap_room(&self, short: bool) {
         if let Some(limit) = self.heap_limit {
-            limit.settle(self.mc.gc_scope().external(), short);
+            let gc = self.mc.gc_scope();
+            limit.collected(gc.effective());
+            limit.settle(gc.external(), short);
         }
     }
 
