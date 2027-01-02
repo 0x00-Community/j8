@@ -150,6 +150,11 @@ impl<'e> Function<'e> {
         self.0.body().code.constants.get(k)
     }
 
+    /// What holds the strings of its string constants, for `Scope::constant_string`.
+    pub fn constant_strings(self, a: &Scope<'_, '_>) -> j8framework::ConstantStringsKey {
+        self.0.constant_strings(a)
+    }
+
     /// The name constant `k`, empty when it is not a string.
     pub fn name(self, k: usize) -> &'e str {
         Executor::name_at(self.0, k)

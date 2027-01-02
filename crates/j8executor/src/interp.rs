@@ -793,9 +793,10 @@ impl Executor<'_> {
     /// The value of pool constant `k`; a constant that is not a JS value (a class, declarations…) is its own index.
     pub(crate) fn pool_value<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, k: usize) -> Value<'scope> {
         let slot = u32::try_from(k).unwrap_or(u32::MAX);
+        let strings = || loaded.constant_strings(a);
         match loaded.body().code.constants.get(k) {
-            Some(Constant::String(s)) => a.constant_string(loaded.id.0, slot, s).into(),
-            Some(Constant::Utf16(u)) => a.constant_units(loaded.id.0, slot, u).into(),
+            Some(Constant::String(s)) => a.constant_string(strings(), slot, s).into(),
+            Some(Constant::Utf16(u)) => a.constant_units(strings(), slot, u).into(),
             Some(c @ (Constant::Number(_) | Constant::BigInt(_) | Constant::AsyncIteratorSymbol)) => Self::constant(a, c),
             _ => Value::Number(k as f64),
         }

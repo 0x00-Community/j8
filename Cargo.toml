@@ -180,6 +180,10 @@ name = "code_gc"
 path = "tests/code_gc.rs"
 
 [[test]]
+name = "string_constants"
+path = "tests/string_constants.rs"
+
+[[test]]
 name = "jit_typeof"
 path = "tests/jit_typeof.rs"
 required-features = ["jit"]

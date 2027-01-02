@@ -14,8 +14,8 @@ use core::ptr::NonNull;
 use crate::compiler::{Deferred, Program};
 use j8bytecode::{Constant, Context, EvalDeclaration, FeedbackKind, FunctionKind, Intrinsic, LiteralValue, Op, Runtime, ScopeInfo, ScopeType, Unit as CodeUnit};
 use j8framework::{
-    Closure, Code, Collect, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy, ObjectData, ObjectKind, Property,
-    Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
+    Closure, Code, Collect, ConstantStrings, ConstantStringsKey, ContextKind, ContextName, ContextShape, Env, Error, ErrorKind, ExternalCharge, FuncId, FunctionInfo, Invoke, JsEnv, JsObject, Lazy,
+    ObjectData, ObjectKind, Property, Resume, Scope, ScopeLocal, ShapeId, ShapeKey, Slot, SmallStr, Step, Value, ValueKind,
 };
 use j8lockfree::SegVec;
 
@@ -264,6 +264,8 @@ struct Loaded {
     instance_size: Cell<u8>,
     /// The `prototype` load of `new`, made on the first construction: most functions are never constructed.
     prototype: OnceCell<Box<ic::Ic>>,
+    /// The strings of its string constants, made the first time one is loaded.
+    strings: OnceCell<ConstantStringsKey>,
     /// Calls since the tier last looked at the function.
     calls: Cell<u32>,
     /// The tier's word (see `JitFunction::tier_word`).
@@ -315,6 +317,11 @@ impl Loaded {
     #[inline]
     fn body(&self) -> &Body {
         self.body.get().expect("a compiled function")
+    }
+
+    /// What holds the strings of its string constants.
+    fn constant_strings(&self, a: &Scope<'_, '_>) -> ConstantStringsKey {
+        *self.strings.get_or_init(|| ConstantStrings::alloc(a.mc, self.body().code.constants.len()))
     }
 
     fn script(&self) -> Option<&source::Script> {
@@ -375,6 +382,7 @@ impl Loaded {
             wraps_this: !func.strict && !matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             instance_size: Cell::new(0),
             prototype: OnceCell::new(),
+            strings: OnceCell::new(),
             calls: Cell::new(0),
             tier: Cell::new(0),
             jit_shapes: RefCell::new(Vec::new()),
@@ -493,6 +501,9 @@ unsafe impl j8framework::Trace for Loaded {
             prepared.ics.iter().for_each(|ic| ic.trace_keys(t));
             prepared.globals.iter().for_each(|ic| ic.trace_keys(t));
             prepared.literals.iter().filter_map(Cell::get).for_each(|k| k.trace(t));
+        }
+        if let Some(strings) = self.strings.get() {
+            strings.trace(t);
         }
         if let Some(prototype) = self.prototype.get() {
             prototype.trace_keys(t);
