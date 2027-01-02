@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering, fence};
 use std::thread::Thread;
 
-use j8framework::{AsyncJob, Backing, ElementKind, External, ObjectData, ObjectKind, Scope, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
+use j8framework::{AsyncJob, Backing, ElementKind, External, JsObject, ObjectData, ObjectKind, Property, Scope, ScopeGlobal, Settle, Value, ValueBrand, ViewData};
 use j8lockfree::{Fifo, Oneshot, PushList, Sender};
 
 use crate::napi::convert::Ffi;
@@ -24,15 +24,27 @@ impl<T> Raw<T> {
     }
 }
 
+const BUFFER_PROTOTYPE: &str = "napi buffer prototype";
+
 impl Env<'_> {
-    fn uint8_array<'scope>(a: &Scope<'scope, '_>, bytes: Backing, charge: j8framework::ExternalCharge) -> j8framework::JsObject<'scope> {
+    pub fn set_buffer_prototype<'scope>(a: &mut Scope<'scope, '_>, prototype: JsObject<'scope>) {
+        a.host_object().define(a.mc, BUFFER_PROTOTYPE, Property::hidden(prototype.into()));
+    }
+
+    fn buffer_view<'scope>(a: &Scope<'scope, '_>, buffer: JsObject<'scope>, offset: usize, length: usize) -> JsObject<'scope> {
+        let registered = (*a.context.host.get()).and_then(|host| host.own(a.mc, BUFFER_PROTOTYPE)).and_then(Value::as_object);
+        let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
+        let view = ViewData { buffer, offset, length: Some(length) };
+        let proto = registered.unwrap_or(a.context.typed_protos[at]);
+        ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc)
+    }
+
+    fn new_buffer<'scope>(a: &Scope<'scope, '_>, bytes: Backing, charge: j8framework::ExternalCharge) -> JsObject<'scope> {
         let len = bytes.len();
         let buffer =
             ObjectData { kind: ObjectKind::ArrayBuffer(Box::new(j8framework::BufferData::new(bytes, None, false, charge))), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }
                 .alloc(a.mc);
-        let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
-        let view = ViewData { buffer, offset: 0, length: Some(len) };
-        ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc)
+        Self::buffer_view(a, buffer, 0, len)
     }
 
     fn spawn(a: &Scope<'_, '_>, ready: impl core::future::Future<Output = ()> + Send + 'static, settle: Settle, keep_alive: bool) -> Result<(), Status> {
@@ -282,7 +294,7 @@ napi! {
         let charge = env.js(a.charge_external(size))?;
         let mut bytes = Backing::zeroed(size).ok_or(Status::GenericFailure)?;
         Ffi::put_opt(data, bytes.as_mut_ptr().cast());
-        env.out(result, Env::uint8_array(a, bytes, charge).into())
+        env.out(result, Env::new_buffer(a, bytes, charge).into())
     }
 
     fn napi_create_buffer_copy(env, length: usize, data: *const c_void, result_data: *mut *mut c_void, result: *mut Handle) {
@@ -293,7 +305,7 @@ napi! {
         bytes.try_reserve_exact(length).map_err(|_| Status::GenericFailure)?;
         bytes.extend_from_slice(source);
         Ffi::put_opt(result_data, bytes.as_mut_ptr().cast());
-        env.out(result, Env::uint8_array(a, bytes.into(), charge).into())
+        env.out(result, Env::new_buffer(a, bytes.into(), charge).into())
     }
 
     fn napi_create_external_buffer(env, length: usize, data: *mut c_void, finalize_cb: Finalize, finalize_hint: *mut c_void, result: *mut Handle) {
@@ -301,7 +313,7 @@ napi! {
         let charge = env.js(a.charge_external(length))?;
         let owner = Box::new(env.finalizer(finalize_cb, data, finalize_hint));
         let e = unsafe { External::from_raw(data.cast(), length, owner) };
-        env.out(result, Env::uint8_array(a, e.into(), charge).into())
+        env.out(result, Env::new_buffer(a, e.into(), charge).into())
     }
 
     fn node_api_create_buffer_from_arraybuffer(env, arraybuffer: Handle, byte_offset: usize, byte_length: usize, result: *mut Handle) {
@@ -315,10 +327,7 @@ napi! {
             env.throw(a.throw(j8framework::ErrorKind::Range, "The byte offset + length is out of range"));
             return Err(Status::PendingException);
         }
-        let at = ElementKind::ALL.iter().position(|&k| k == ElementKind::Uint8).unwrap_or_default();
-        let view = ViewData { buffer, offset: byte_offset, length: Some(byte_length) };
-        let o = ObjectData { kind: ObjectKind::TypedArray(ElementKind::Uint8, view), proto: Some(a.context.typed_protos[at]), ..ObjectData::default() }.alloc(a.mc);
-        env.out(result, o.into())
+        env.out(result, Env::buffer_view(a, buffer, byte_offset, byte_length).into())
     }
 
     fn napi_get_buffer_info(env, value: Handle, data: *mut *mut c_void, length: *mut usize) {
