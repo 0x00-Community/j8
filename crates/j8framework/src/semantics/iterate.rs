@@ -53,6 +53,11 @@ impl<'scope> Scope<'scope, '_> {
         self.iterator_object_in(v, false)
     }
 
+    /// [`Self::iterator_object`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn iterator_object_safe(&mut self, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        self.iterator_object_in(v, true)
+    }
+
     fn iterator_object_in(&mut self, v: Value<'scope>, safe: bool) -> Result<Value<'scope>, Error> {
         self.iterator_or(v, safe, |a, v| {
             let invoke = a.invoke;
@@ -139,10 +144,46 @@ impl<'scope> Scope<'scope, '_> {
     /// [`Self::iterator_step`] of the iterator held at `at` with its `next` after it, which can be collected in: `held` is kept right.
     pub fn iterator_step_held(&mut self, held: &mut [Value<'scope>], at: usize) -> Result<Option<Value<'scope>>, Error> {
         let it = IterRecord { iterator: held[at], next: held[at + 1] };
+        if let Some(r) = self.builtin_step(it) {
+            return r;
+        }
         self.keeping(held, |a| a.iterator_step_in(it, true))
     }
 
-    fn iterator_step_in(&mut self, it: IterRecord<'scope>, safe: bool) -> Result<Option<Value<'scope>>, Error> {
+    /// What the iterator `method` makes of `v` gives until it is done, which can be collected in: `held` is kept right.
+    pub fn listed_by(&mut self, held: &mut [Value<'scope>], method: Value<'scope>, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        self.keeping(held, |a| {
+            if !a.is_callable(method) {
+                return Err(a.throw(ErrorKind::Type, "Symbol.iterator is not a function"));
+            }
+            let iterator = a.call_safe(method, v, &[])?;
+            if iterator.as_object().is_none() {
+                return Err(a.throw(ErrorKind::Type, "Result of the Symbol.iterator method is not an object"));
+            }
+            let next = a.get_named(iterator, "next")?;
+            a.listed(IterRecord { iterator, next })
+        })
+    }
+
+    /// What an iterator gives until it is done. The caller uses nothing it had once this returns: values may have moved.
+    pub fn listed(&mut self, it: IterRecord<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        let at = self.handles.len();
+        self.handles.extend([it.iterator, it.next]);
+        let r = loop {
+            let it = IterRecord { iterator: self.handles[at], next: self.handles[at + 1] };
+            match self.iterator_step_in(it, true) {
+                Ok(Some(v)) => self.handles.push(v),
+                Ok(None) => break Ok(self.handles.split_off(at + 2)),
+                Err(e) => break Err(e),
+            }
+        };
+        self.handles.truncate(at);
+        r
+    }
+
+    /// The step of an iterator over an array or a text whose `next` is the engine's own.
+    #[inline]
+    fn builtin_step(&mut self, it: IterRecord<'scope>) -> Option<Result<Option<Value<'scope>>, Error>> {
         if let (ValueKind::Object(n), ValueKind::Object(o)) = (it.next.kind(), it.iterator.kind()) {
             let [array, string, _] = *self.context.builtin_nexts.get();
             let (is_array, is_string) = match &o.borrow().kind {
@@ -158,8 +199,15 @@ impl<'scope> Scope<'scope, '_> {
                 None
             };
             if builtin.is_some_and(|k| ScopeLocal::ptr_eq(k, n)) {
-                return if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) };
+                return Some(if is_array { self.array_iter_step(o) } else { self.string_iter_step(o) });
             }
+        }
+        None
+    }
+
+    fn iterator_step_in(&mut self, it: IterRecord<'scope>, safe: bool) -> Result<Option<Value<'scope>>, Error> {
+        if let Some(r) = self.builtin_step(it) {
+            return r;
         }
         let r = self.call_in(it.next, it.iterator, &[], safe)?;
         if r.as_object().is_none() {
@@ -235,7 +283,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// The elements of an ordinary array without holes, when going through it gives just those.
-    fn elements_of(&mut self, v: Value<'scope>) -> Result<Option<Vec<Value<'scope>>>, Error> {
+    pub fn elements_of(&mut self, v: Value<'scope>) -> Result<Option<Vec<Value<'scope>>>, Error> {
         let Some(o) = v.as_object().filter(|o| o.is_array()) else { return Ok(None) };
         if !self.iterates_as_array(v)? {
             return Ok(None);
@@ -244,15 +292,16 @@ impl<'scope> Scope<'scope, '_> {
         Ok(if n > o.elements().len() { None } else { (0..n).map(|i| o.elements().get(i)).collect() })
     }
 
-    /// The arguments that `...v` stands for.
-    pub fn spread(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+    /// The arguments that `...v` stands for. When it is `safe`, the caller uses nothing it had once this returns: values may have moved.
+    pub fn spread(&mut self, v: Value<'scope>, safe: bool) -> Result<Vec<Value<'scope>>, Error> {
         if let Some(elements) = self.elements_of(v)? {
             return Ok(elements);
         }
         let iterator =
-            self.iterator_or(v, false, |a, v| if v.is_nullish() { a.not_iterable(v) } else { a.throw(ErrorKind::Type, "Spread syntax requires ...iterable[Symbol.iterator] to be a function") })?;
+            self.iterator_or(v, safe, |a, v| if v.is_nullish() { a.not_iterable(v) } else { a.throw(ErrorKind::Type, "Spread syntax requires ...iterable[Symbol.iterator] to be a function") })?;
         let next = self.get_named(iterator, "next")?;
-        self.drain(IterRecord { iterator, next })
+        let it = IterRecord { iterator, next };
+        if safe { self.listed(it) } else { self.drain(it) }
     }
 
     pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {

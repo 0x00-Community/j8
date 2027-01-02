@@ -63,7 +63,18 @@ impl<'scope> Scope<'scope, '_> {
     /// `DisposeResources`, up to where it awaits: gives the promise to wait for, or None at the end. A promise that is rejected goes to
     /// [`Self::dispose_failed`]; then this is called again.
     pub fn dispose_next(&mut self, stack: JsObject<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        self.dispose_next_in(stack, false)
+    }
+
+    /// [`Self::dispose_next`] for a caller that uses nothing it had once this returns: values may have moved.
+    pub fn dispose_next_safe(&mut self, stack: JsObject<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        self.dispose_next_in(stack, true)
+    }
+
+    fn dispose_next_in(&mut self, stack: JsObject<'scope>, safe: bool) -> Result<Option<JsObject<'scope>>, Error> {
+        let mut held: [Value<'scope>; 1] = [stack.into()];
         loop {
+            let Some(stack) = held[0].as_object() else { unreachable!("held as an object") };
             let (next, waits) = self.with_dispose_stack(stack, |s| {
                 let waits = s.needs_await && !s.has_awaited && s.resources.last().is_none_or(|r| r.how == Disposal::Sync);
                 if waits {
@@ -85,7 +96,8 @@ impl<'scope> Scope<'scope, '_> {
                 self.with_dispose_stack(stack, |s| s.needs_await = true);
                 continue;
             }
-            let called = if adopted { self.call(method, Value::Undefined, &[value]) } else { self.call(method, value, &[]) };
+            let called = self.reenter(safe, &mut held, |a| if adopted { a.call(method, Value::Undefined, &[value]) } else { a.call(method, value, &[]) });
+            let Some(stack) = held[0].as_object() else { unreachable!("held as an object") };
             let promise = match (called, how) {
                 (Ok(_), Disposal::Sync) => continue,
                 (Ok(v), Disposal::Async) => self.promise_resolve(v),

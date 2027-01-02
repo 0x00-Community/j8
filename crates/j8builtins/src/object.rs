@@ -275,50 +275,15 @@ impl Objects {
     }
 
     fn group_by<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let groups = Self::group(a, args.at(0), args.at(1), true)?;
+        let groups = crate::collections::Collections::group(a, args.at(0), args.at(1), true)?;
         let o = ObjectData::default().alloc(a.mc);
-        for (k, items) in groups {
-            let arr = a.array(items);
+        let groups = groups.borrow();
+        let ObjectKind::Map(groups) = &groups.kind else { unreachable!("made as a map") };
+        for &(k, items) in groups.entries().iter().flatten() {
             let key = a.to_property_key(k)?;
-            a.create_data_property_or_throw(o, key.key(), arr.into())?;
+            a.create_data_property_or_throw(o, key.key(), items)?;
         }
         Ok(o.into())
-    }
-
-    pub(crate) fn group<'scope>(a: &mut Scope<'scope, '_>, items: Value<'scope>, callback: Value<'scope>, property: bool) -> Result<Vec<(Value<'scope>, Vec<Value<'scope>>)>, Error> {
-        if items.is_nullish() {
-            return Err(a.throw(ErrorKind::Type, "groupBy called on null or undefined"));
-        }
-        if !a.is_callable(callback) {
-            return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(callback))));
-        }
-        let mut groups: Vec<(Value<'scope>, Vec<Value<'scope>>)> = Vec::new();
-        let it = a.get_iterator(items)?;
-        let mut k = 0.0;
-        while let Some(v) = a.iterator_step(it)? {
-            let key = a.call(callback, Value::Undefined, &[v, k.into()]).and_then(|key| {
-                if property {
-                    a.to_property_key(key).map(Value::from)
-                } else {
-                    Ok(match key.kind() {
-                        ValueKind::Number(0.0) => Value::Number(0.0),
-                        other => Value::from(other),
-                    })
-                }
-            });
-            let key = match key {
-                Ok(key) => key,
-                Err(e) => {
-                    return Err(a.iterator_close_abrupt(it.iterator, e));
-                }
-            };
-            match groups.iter_mut().find(|(g, _)| g.same_value(key)) {
-                Some((_, list)) => list.push(v),
-                None => groups.push((key, alloc::vec![v])),
-            }
-            k += 1.0;
-        }
-        Ok(groups)
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -352,7 +317,7 @@ impl Objects {
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = a.get_named(this, "toString")?;
-        a.call(f, this, &[])
+        a.call_safe(f, this, &[])
     }
 
     fn has_own_property<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -454,7 +419,7 @@ impl Objects {
         if !a.is_callable(this) {
             return Err(a.not_applicable("call", this));
         }
-        a.call(this, args.at(0), args.get(1..).unwrap_or(&[]))
+        a.call_safe(this, args.at(0), args.get(1..).unwrap_or(&[]))
     }
 
     fn apply<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -465,7 +430,7 @@ impl Objects {
             ValueKind::Undefined | ValueKind::Null => Vec::new(),
             v => a.list_from_array_like(Value::from(v))?,
         };
-        a.call(this, args.at(0), &list)
+        a.call_safe(this, args.at(0), &list)
     }
 
     fn bind<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

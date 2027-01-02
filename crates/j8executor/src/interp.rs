@@ -554,7 +554,7 @@ impl Executor<'_> {
                 st.regs[win] = if i == Intrinsic::GetImportMetaObject { self.import_meta(a, loaded.base)? } else { self.intrinsic(a, i, &args)? };
             }
             // ---- iteration and generators ----
-            Op::GetIterator => st.regs[d] = a.iterator_object(st.regs[x])?,
+            Op::GetIterator => st.regs[d] = a.iterator_object_safe(st.regs[x])?,
             Op::ForInEnumerate => {
                 let keys = a.for_in_keys(st.regs[x])?;
                 st.regs[d] = a.array(keys).into();
@@ -669,9 +669,9 @@ impl Executor<'_> {
             }
             Op::CallSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
-                let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                Self::record_call(prepared, f.insn, callee);
+                Self::record_call(prepared, f.insn, st.regs[win]);
                 let args = self.spread_args(a, st, win + 2, argc)?;
+                let (callee, this) = (st.regs[win], st.regs[win + 1]);
                 Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d))
             }
             _ => unreachable!("a call"),
@@ -695,11 +695,11 @@ impl Executor<'_> {
         let flow = match op {
             Op::Construct | Op::ConstructSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
-                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
                 if op == Op::Construct {
-                    Self::record_call(prepared, f.insn, callee);
+                    Self::record_call(prepared, f.insn, st.regs[win]);
                 }
                 let spread = if op == Op::ConstructSpread { Some(self.spread_args(a, st, win + 2, argc)?) } else { None };
+                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
                 let args = spread.as_deref().map_or(Args::Regs { first: win + 2, count: argc }, Args::Values);
                 Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d))
             }
@@ -972,15 +972,16 @@ impl Executor<'_> {
         Ok(cooked)
     }
 
-    /// The arguments `first…first + argc`, the last one spread.
+    /// The arguments `first…first + argc`, the last one spread, which can be collected in.
     fn spread_args<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, first: usize, argc: usize) -> Result<Vec<Value<'scope>>, Error> {
-        let mut args = st.regs[first..first + argc].to_vec();
-        let last = args.pop().unwrap_or_default();
-        if last.is_nullish() {
-            return Err(self.not_spread(a, last));
+        let last = first + argc - 1;
+        let spread = st.regs[last];
+        if spread.is_nullish() {
+            return Err(self.not_spread(a, spread));
         }
-        args.extend(Self::spread(a, last)?);
-        Ok(args)
+        let mut more = a.spread(spread, true)?;
+        more.splice(..0, st.regs[first..last].iter().copied());
+        Ok(more)
     }
 }
 

@@ -90,6 +90,21 @@ for (k, v) in items {
 }
 ```
 
+What such a loop holds in local variables hides from the collector, so nothing is collected before the loop ends.
+`a.repeating` keeps those values among the handles and hands them over in `held`, where they stay right: each call can
+be collected in, and values may have moved after it. An iterator among them is advanced with `calls.step`.
+
+```rust,ignore
+a.repeating([source, out], f, this_arg, |a, calls| {
+    for k in 0..len {
+        let v = a.get_index(calls.held[0], k)?;
+        let r = calls.call(a, &[v, k.into(), calls.held[0]])?;
+        a.set_index(calls.held[1], k, r)?;
+    }
+    Ok(calls.held[1])
+})
+```
+
 ## Error
 
 | Variant | Meaning |

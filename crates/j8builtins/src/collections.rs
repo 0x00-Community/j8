@@ -4,7 +4,7 @@ use j8framework::{Callback, Collection, Error, ErrorKind, IterKind, JsObject, Mu
 
 use crate::{Args, Installer};
 
-struct Collections;
+pub(crate) struct Collections;
 
 struct SetRecord<'scope> {
     set: Value<'scope>,
@@ -227,8 +227,10 @@ impl Collections {
         if let Some(v) = Self::read(a, this, Shape::Map, |c| c.get(key))? {
             return Ok(v);
         }
-        let v = a.call(args.at(1), Value::Undefined, &[key])?;
-        Self::with(a, o, |c| c.set(key, v));
+        let mut held = [o.into(), key];
+        let v = a.holding(&mut held, |a| a.call(args.at(1), Value::Undefined, &[key])).0?;
+        let o = Self::this(a, held[0], Shape::Map, false)?;
+        Self::with(a, o, |c| c.set(held[1], v));
         Ok(v)
     }
 
@@ -373,13 +375,46 @@ impl Collections {
     }
 
     fn group_by<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let groups = crate::object::Objects::group(a, args.at(0), args.at(1), false)?;
-        let m = ObjectData { kind: ObjectKind::Map(Box::new(Collection::new(false))), proto: Some(a.context.map_proto), ..ObjectData::default() }.alloc(a.mc);
-        for (k, items) in groups {
-            let arr = a.array(items);
-            Self::with(a, m, |c| c.set(k, arr.into()));
+        Ok(Self::group(a, args.at(0), args.at(1), false)?.into())
+    }
+
+    /// `GroupBy` (ECMA-262 §7.3.35): a map of the arrays by what `callback` says of their elements, which is made a property key when `property` is set.
+    pub(crate) fn group<'scope>(a: &mut Scope<'scope, '_>, items: Value<'scope>, callback: Value<'scope>, property: bool) -> Result<JsObject<'scope>, Error> {
+        if items.is_nullish() {
+            return Err(a.throw(ErrorKind::Type, "groupBy called on null or undefined"));
         }
-        Ok(m.into())
+        if !a.is_callable(callback) {
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{} is not a function", a.describe(callback))));
+        }
+        let mut callback = [callback];
+        let it = a.keeping(&mut callback, |a| a.get_iterator_safe(items))?;
+        let groups = ObjectData { kind: ObjectKind::Map(Box::new(Collection::new(false))), proto: Some(a.context.map_proto), ..ObjectData::default() }.alloc(a.mc);
+        a.repeating([it.iterator, it.next, groups.into(), Value::Undefined], callback[0], Value::Undefined, |a, calls| {
+            let mut k = 0.0;
+            loop {
+                let Some(v) = calls.step(a, 0)? else {
+                    return Self::this(a, calls.held[2], Shape::Map, false);
+                };
+                calls.held[3] = v;
+                let key = calls.call(a, &[v, k.into()]).and_then(|key| if property { a.to_property_key(key).map(Value::from) } else { Ok(Self::canonical(key)) });
+                let key = match key {
+                    Ok(key) => key,
+                    Err(e) => return Err(a.iterator_close_abrupt(calls.held[0], e)),
+                };
+                let groups = Self::this(a, calls.held[2], Shape::Map, false)?;
+                match Self::with(a, groups, |c| c.get(key)).and_then(Value::as_object) {
+                    Some(list) => {
+                        let len = a.length_of_array_like(list.into())?;
+                        a.create_index(list, len, calls.held[3])?;
+                    }
+                    None => {
+                        let list = a.array(alloc::vec![calls.held[3]]);
+                        Self::with(a, groups, |c| c.set(key, list.into()));
+                    }
+                }
+                k += 1.0;
+            }
+        })
     }
 
     fn set_record<'scope>(a: &mut Scope<'scope, '_>, other: Value<'scope>) -> Result<SetRecord<'scope>, Error> {
@@ -609,8 +644,10 @@ impl Collections {
         if let Some(v) = Self::weak(o, |t| t.get(key)) {
             return Ok(v);
         }
-        let v = a.call(args.at(1), Value::Undefined, &[key])?;
-        Self::weak_mut(a, o, |t, mc| t.set(mc, key, v));
+        let mut held = [o.into(), key];
+        let v = a.holding(&mut held, |a| a.call(args.at(1), Value::Undefined, &[key])).0?;
+        let o = Self::this(a, held[0], Shape::Map, true)?;
+        Self::weak_mut(a, o, |t, mc| t.set(mc, held[1], v));
         Ok(v)
     }
 

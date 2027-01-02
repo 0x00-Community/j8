@@ -1584,7 +1584,7 @@ impl Executor<'_> {
         }
         let g = Value::Object(global);
         if let Some(getter) = cache.getter(scope, global) {
-            return a.call(getter.into(), g, &[]);
+            return a.call_safe(getter.into(), g, &[]);
         }
         if !a.has_property(g, name)? {
             if inside_typeof {
@@ -1592,8 +1592,8 @@ impl Executor<'_> {
             }
             return Err(self.unread(|| a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))));
         }
-        let v = a.get_named(g, name)?;
-        cache.fill(a.mc, scope, global, name, None);
+        let v = a.get_named_safe(g, name)?;
+        cache.fill(a.mc, a.context.script_scope, a.context.global, name, None);
         Ok(v)
     }
 
@@ -2426,10 +2426,6 @@ impl Executor<'_> {
         }
     }
 
-    fn spread<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
-        a.spread(v)
-    }
-
     /// The `arguments` object of the running frame; a sloppy one aliases the parameters held in `env`.
     fn arguments<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, env: Option<JsEnv<'scope>>, strict: bool) -> Result<Value<'scope>, Error> {
         let f = st.f();
@@ -2724,7 +2720,7 @@ impl Executor<'_> {
                         a.add_disposable(stack, arg(1), asynchronous)?;
                     }
                     Runtime::DisposeFailed => a.dispose_failed(stack, arg(1)),
-                    _ => return Ok(a.dispose_next(stack)?.map_or(Value::Undefined, Value::from)),
+                    _ => return Ok(a.dispose_next_safe(stack)?.map_or(Value::Undefined, Value::from)),
                 }
                 Ok(Value::Undefined)
             }

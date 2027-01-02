@@ -775,6 +775,102 @@ const CALLBACKS: &[(&str, &str)] = &[
     ("a list in a template", "`${[{ toString() { return churn('a') } }]}`"),
     ("instanceof", "1 instanceof { [Symbol.hasInstance]() { return churn(true) } }"),
     ("Reflect.construct", "Reflect.construct(function () { churn() }, [])"),
+    ("JSON.stringify toJSON", "JSON.stringify({ toJSON() { return churn(1) } })"),
+    ("JSON.stringify toJSON within", "JSON.stringify([{ a: { toJSON() { return churn(1) } } }])"),
+    ("JSON.stringify replacer", "JSON.stringify([1], (k, v) => churn(v))"),
+    ("JSON.stringify getter", "JSON.stringify({ get a() { return churn(1) } })"),
+    ("JSON.stringify toString", "JSON.stringify(Object.assign(new String('a'), { toString() { return churn('b') } }))"),
+    ("filter", "[1].filter(() => churn())"),
+    ("some", "[1].some(() => churn())"),
+    ("every", "[1].every(() => churn(true))"),
+    ("findIndex", "[1].findIndex(() => churn())"),
+    ("findLast", "[1].findLast(() => churn())"),
+    ("toSorted", "[2, 1].toSorted((a, b) => churn(a - b))"),
+    ("a typed array's map", "new Uint8Array(1).map(() => churn(1))"),
+    ("a typed array's sort", "new Uint8Array(2).sort(() => churn(1))"),
+    ("a typed array's forEach", "new Uint8Array(1).forEach(() => churn(1))"),
+    ("a typed array from", "Uint8Array.from([1], () => churn(1))"),
+    ("Object.groupBy", "Object.groupBy([1], () => churn('a'))"),
+    ("Map.groupBy", "Map.groupBy([1], () => churn('a'))"),
+    ("getOrInsertComputed", "new Map().getOrInsertComputed(1, () => churn(1))"),
+    ("valueOf in a sum", "({ valueOf() { return churn(1) } }) + 1"),
+    ("valueOf in a product", "({ valueOf() { return churn(1) } }) * 2"),
+    ("valueOf compared", "({ valueOf() { return churn(1) } }) < 2"),
+    ("valueOf equal", "({ valueOf() { return churn(1) } }) == 1"),
+    ("valueOf negated", "-({ valueOf() { return churn(1) } })"),
+    ("valueOf incremented", "let x = { valueOf() { return churn(1) } }; x++"),
+    ("toString in a template", "`${{ toString() { return churn('a') } }}`"),
+    ("toPrimitive", "({ [Symbol.toPrimitive]() { return churn(1) } }) + 1"),
+    ("toString of a key", "({})[{ toString() { return churn('a') } }]"),
+    ("toString of an own key", "({ [{ toString() { return churn('a') } }]: 1 })"),
+    ("toString in in", "({ toString() { return churn('a') } }) in {}"),
+    ("parseInt", "parseInt({ toString() { return churn('1') } })"),
+    ("Math.max", "Math.max({ valueOf() { return churn(1) } })"),
+    ("slice of a string", "'abc'.slice({ valueOf() { return churn(1) } })"),
+    ("indexOf a text", "'abc'.indexOf({ toString() { return churn('a') } })"),
+    ("concat of texts", "'abc'.concat({ toString() { return churn('a') } })"),
+    ("toString of an array", "String([{ toString() { return churn('a') } }])"),
+    ("toLocaleString", "[{ toLocaleString() { return churn('a') } }].toLocaleString()"),
+    ("slice of an array", "[1, 2].slice({ valueOf() { return churn(1) } })"),
+    ("fill", "[1, 2].fill(0, { valueOf() { return churn(1) } })"),
+    ("new Date", "new Date({ valueOf() { return churn(1) } })"),
+    ("new Uint8Array of an iterator", "new Uint8Array({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("new Map of an iterator", "new Map({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("new Set of an iterator", "new Set({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("new WeakSet of an iterator", "new WeakSet({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("Object.fromEntries", "Object.fromEntries({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("Promise.all", "Promise.all({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("Promise.race", "Promise.race({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("Array.from an iterator", "Array.from({ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("a spread", "[...{ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) }]"),
+    ("a spread in a call", "((...a) => a)(...{ [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) })"),
+    ("a pattern", "const [a] = { [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) }"),
+    ("return of an iterator", "const [a] = { [Symbol.iterator]: () => ({ next: () => ({ done: false }), return: () => churn({}) }) }"),
+    ("yield*", "function* g() { yield* { [Symbol.iterator]: () => ({ next: () => churn({ done: true }) }) } } [...g()]"),
+    ("for await", "(async () => { for await (const x of { [Symbol.asyncIterator]: () => ({ next: () => churn({ done: true }) }) }); })()"),
+    ("a thenable", "Promise.resolve({ then(f) { churn(); f() } })"),
+    ("await a thenable", "(async () => { await { then(f) { churn(); f() } } })()"),
+    ("Object.assign", "Object.assign({}, { get a() { return churn(1) } })"),
+    ("Object.assign to a setter", "Object.assign({ set a(v) { churn(1) } }, { a: 1 })"),
+    ("a spread object", "({ ...{ get a() { return churn(1) } } })"),
+    ("a rest pattern", "const { b, ...r } = { get a() { return churn(1) } }"),
+    ("Object.entries", "Object.entries({ get a() { return churn(1) } })"),
+    ("Object.values", "Object.values({ get a() { return churn(1) } })"),
+    ("Reflect.get", "Reflect.get({ get a() { return churn(1) } }, 'a')"),
+    ("Reflect.set", "Reflect.set({ set a(v) { churn(1) } }, 'a', 1)"),
+    ("has trap", "'a' in new Proxy({}, { has() { return churn(true) } })"),
+    ("deleteProperty trap", "delete new Proxy({}, { deleteProperty() { return churn(true) } }).a"),
+    ("ownKeys trap", "Object.keys(new Proxy({}, { ownKeys() { return churn([]) } }))"),
+    ("ownKeys trap in for-in", "for (const k in new Proxy({}, { ownKeys() { return churn([]) } }));"),
+    ("getOwnPropertyDescriptor trap", "Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { return churn(undefined) } }), 'a')"),
+    ("defineProperty trap", "Object.defineProperty(new Proxy({}, { defineProperty() { return churn(true) } }), 'a', { value: 1, configurable: true })"),
+    ("getPrototypeOf trap", "Object.getPrototypeOf(new Proxy({}, { getPrototypeOf() { return churn(null) } }))"),
+    ("setPrototypeOf trap", "Object.setPrototypeOf(new Proxy({}, { setPrototypeOf() { return churn(true) } }), null)"),
+    ("isExtensible trap", "Object.isExtensible(new Proxy({}, { isExtensible() { return churn(true) } }))"),
+    ("preventExtensions trap", "Object.preventExtensions(new Proxy({}, { preventExtensions(t) { Object.preventExtensions(t); return churn(true) } }))"),
+    ("a trap through a prototype", "Object.create(new Proxy({}, { get() { return churn(1) } })).a"),
+    ("Symbol.replace", "'a'.replace({ [Symbol.replace]() { return churn('b') } }, 'c')"),
+    ("Symbol.split", "'a'.split({ [Symbol.split]() { return churn([]) } })"),
+    ("Symbol.match", "'a'.match({ [Symbol.match]() { return churn(null) } })"),
+    ("replaceAll text", "'aa'.replaceAll('a', () => churn('b'))"),
+    ("a class's field", "new (class { a = churn(1) })()"),
+    ("a static block", "class A { static { churn() } }"),
+    ("a computed class key", "class A { [(churn(), 'a')]() {} }"),
+    ("an iterator's map", "[1].values().map(() => churn(1)).toArray()"),
+    ("an iterator's filter", "[1].values().filter(() => churn(true)).toArray()"),
+    ("an iterator's forEach", "[1].values().forEach(() => churn(1))"),
+    ("an iterator's reduce", "[1, 2].values().reduce(() => churn(1))"),
+    ("an iterator's some", "[1].values().some(() => churn(true))"),
+    ("an iterator's find", "[1].values().find(() => churn(true))"),
+    ("an iterator's flatMap", "[1].values().flatMap(() => churn([])).toArray()"),
+    ("a tagged template", "((s) => churn(1))`a`"),
+    ("a getter of the global", "Object.defineProperty(globalThis, 'zq', { get() { return churn(1) }, configurable: true }); zq"),
+    ("a stack's disposer", "const s = new DisposableStack(); s.defer(() => churn()); s.dispose()"),
+    ("a disposer", "{ using x = { [Symbol.dispose]() { churn() } } }"),
+    ("a sort's toString", "[{ toString() { return churn('a') } }, 'b'].sort()"),
+    ("includes", "[1].includes(1, { valueOf() { return churn(0) } })"),
+    ("a typed array's set", "new Uint8Array(1).set([{ valueOf() { return churn(1) } }])"),
+    ("a typed array's element", "new Uint8Array(1)[0] = { valueOf() { return churn(1) } }"),
 ];
 
 #[test]
@@ -794,4 +890,23 @@ fn garbage_inside_a_callback_is_collected_before_the_limit_stops_it() {
             });
         }
     });
+}
+
+/// What builtins make of what their callbacks give, as V8 has it, when the heap is collected inside them and moves what the builtins hold.
+#[test]
+fn builtins_go_on_after_a_collection_in_their_callbacks() {
+    for jit in [false, true] {
+        limited(jit, None, |js| {
+            let before = collections(js);
+            let r = run(js, include_str!("collected_callbacks.js"), ScriptKind::Classic);
+            assert!(r.is_ok(), "jit {jit}: {:?}", r.err());
+            assert!(collections(js) - before > 20, "jit {jit}: {} collections", collections(js) - before);
+            let told = js.eval(&Source { text: "told", file: "check.js" }, ScriptKind::Classic).expect("the script ran to its end");
+            let told = js.enter(|a| a.local(&told).as_string().map(|s| String::from(&**s))).expect("a text");
+            for (got, want) in told.lines().zip(include_str!("collected_callbacks.expected").lines()) {
+                assert_eq!(got, want, "jit {jit}");
+            }
+            assert_eq!(told.lines().count(), include_str!("collected_callbacks.expected").lines().count());
+        });
+    }
 }

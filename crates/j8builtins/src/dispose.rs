@@ -73,7 +73,7 @@ impl Stacks {
     fn dispose<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this::<false>(a, this)?;
         if !a.with_dispose_stack(o, |s| core::mem::replace(&mut s.disposed, true)) {
-            a.dispose_next(o)?;
+            a.dispose_next_safe(o)?;
         }
         Ok(Value::Undefined)
     }
@@ -142,7 +142,7 @@ impl Stacks {
     fn dispose_iterator<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = Self::return_method(a, this)?;
         if f != Value::Undefined {
-            a.call(f, this, &[])?;
+            a.call_safe(f, this, &[])?;
         }
         Ok(Value::Undefined)
     }

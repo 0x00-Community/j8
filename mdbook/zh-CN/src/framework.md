@@ -86,6 +86,20 @@ for (k, v) in items {
 }
 ```
 
+这样的循环放在局部变量里的值，回收器看不见，所以循环结束前什么都不会回收。`a.repeating` 把这些值放进句柄表，
+经 `held` 交给循环，并保证它们始终有效：每次调用里都可以回收，调用之后值可能已经移动。其中的迭代器用 `calls.step` 推进。
+
+```rust,ignore
+a.repeating([source, out], f, this_arg, |a, calls| {
+    for k in 0..len {
+        let v = a.get_index(calls.held[0], k)?;
+        let r = calls.call(a, &[v, k.into(), calls.held[0]])?;
+        a.set_index(calls.held[1], k, r)?;
+    }
+    Ok(calls.held[1])
+})
+```
+
 ## Error
 
 | 变体 | 含义 |

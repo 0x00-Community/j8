@@ -249,7 +249,7 @@ impl<'scope> Scope<'scope, '_> {
                         return Ok(false);
                     }
                     if matches!(receiver.kind(), ValueKind::Object(r) if ScopeLocal::ptr_eq(r, cur)) {
-                        self.typed_set(cur, i, value)?;
+                        if put.safe { self.typed_set_safe(cur, i, value) } else { self.typed_set(cur, i, value) }?;
                         return Ok(true);
                     }
                     if !Self::view_has(kind, &view, i) {
@@ -497,7 +497,7 @@ impl<'scope> Scope<'scope, '_> {
             if Self::typed_is_immutable(o) {
                 return Ok(false);
             }
-            self.typed_set(o, x + 0.0, value)?;
+            if put.safe { self.typed_set_safe(o, x + 0.0, value) } else { self.typed_set(o, x + 0.0, value) }?;
             return Ok(true);
         }
         if target.is_nullish() {
@@ -621,6 +621,12 @@ impl<'scope> Scope<'scope, '_> {
             && x.write_index(self.mc, n, v)
         {
             return Ok(());
+        }
+        if let Some(x) = o.as_object()
+            && matches!(x.borrow().kind, ObjectKind::TypedArray(..))
+            && !Self::typed_is_immutable(x)
+        {
+            return self.typed_set(x, i, v);
         }
         self.awake_for_index()?;
         self.set_named(o, &Self::index_key(i), v)

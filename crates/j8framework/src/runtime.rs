@@ -25,6 +25,6 @@ pub use platform::{AsyncJob, ModuleFingerprint, ModuleLoad, ModuleLookup, Platfo
 pub use profiler::{Counter, FuncId, Profiler};
 pub use realm::NO_REALM;
 pub(crate) use realm::Realms;
-pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Kept, Resume, Scope, Step, Visiting};
+pub use scope::{Callback, CallbackRun, CodeKind, Invoke, Kept, Repeated, Resume, Scope, Step, Visiting};
 pub use stack::{CallSite, Captured};
 pub use terminate::{Answer, IsolateHandle, Termination, Wake};

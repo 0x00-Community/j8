@@ -24,6 +24,21 @@ mod slot {
     pub const REMAINING: usize = 4;
 }
 
+/// What a combinator goes on with.
+mod held {
+    /// Its `next` comes after it.
+    pub const ITERATOR: usize = 0;
+    pub const CONSTRUCTOR: usize = 2;
+    pub const RESOLVER: usize = 3;
+    pub const PROMISE: usize = 4;
+    pub const RESOLVE: usize = 5;
+    pub const REJECT: usize = 6;
+    pub const VALUES: usize = 7;
+    pub const REMAINING: usize = 8;
+}
+
+type Held<'scope> = [Value<'scope>; 9];
+
 impl Promises {
     fn is_intrinsic<'scope>(a: &Scope<'scope, '_>, c: Value<'scope>) -> bool {
         matches!(c.kind(), ValueKind::Object(o) if j8framework::ScopeLocal::ptr_eq(o, a.context.promise_ctor))
@@ -177,7 +192,7 @@ impl Promises {
 
     fn catch<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let then = a.get_named(this, "then")?;
-        a.call(then, this, &[Value::Undefined, args.at(0)])
+        a.call_safe(then, this, &[Value::Undefined, args.at(0)])
     }
 
     fn finally<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -187,7 +202,7 @@ impl Promises {
         let (then_f, catch_f): (Value<'scope>, Value<'scope>) =
             if a.is_callable(f) { (Self::closure(a, Self::then_finally, alloc::vec![f, c], 1).into(), Self::closure(a, Self::catch_finally, alloc::vec![f, c], 1).into()) } else { (f, f) };
         let then = a.get_named(p, "then")?;
-        a.call(then, p, &[then_f, catch_f])
+        a.call_safe(then, p, &[then_f, catch_f])
     }
 
     fn finally_step<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, v: Value<'scope>, rethrow: bool) -> Result<Value<'scope>, Error> {
@@ -198,7 +213,7 @@ impl Promises {
         let p = Self::resolve_with(a, c, result)?;
         let thunk = Self::closure(a, if rethrow { Self::thrower } else { Self::value_thunk }, alloc::vec![v], 0);
         let then = a.get_named(p, "then")?;
-        a.call(then, p, &[thunk.into()])
+        a.call_safe(then, p, &[thunk.into()])
     }
 
     fn then_finally<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -254,18 +269,26 @@ impl Promises {
             }
             Err(e) => return Self::reject_on(a, &cap, e),
         };
-        let it = match a.get_iterator(iterable) {
-            Ok(it) => it,
-            Err(e) => return Self::reject_on(a, &cap, e),
-        };
-        let mut done = false;
-        match Self::perform(a, c, resolve, it, &cap, how, &mut done) {
-            Ok(v) => Ok(v),
+        let values = a.array(Vec::new()).into();
+        let remaining = Self::box_value(a, 1.0.into());
+        let mut held = [Value::Undefined, Value::Undefined, c, resolve, cap.promise, cap.resolve, cap.reject, values, remaining];
+        let it = a.keeping(&mut held, |a| a.get_iterator_safe(iterable));
+        let mut done = true;
+        let r = it.and_then(|it| {
+            (held[held::ITERATOR], held[held::ITERATOR + 1], done) = (it.iterator, it.next, false);
+            Self::perform(a, &mut held, how, &mut done)
+        });
+        match r {
+            Ok(()) => Ok(held[held::PROMISE]),
             Err(e) => {
-                let e = if done { e } else { a.iterator_close_abrupt(it.iterator, e) };
-                Self::reject_on(a, &cap, e)
+                let e = if done { e } else { a.iterator_close_abrupt(held[held::ITERATOR], e) };
+                Self::reject_on(a, &Self::held_capability(&held), e)
             }
         }
+    }
+
+    fn held_capability<'scope>(held: &Held<'scope>) -> Capability<'scope> {
+        Capability { promise: held[held::PROMISE], resolve: held[held::RESOLVE], reject: held[held::REJECT] }
     }
 
     fn box_value<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Value<'scope> {
@@ -279,20 +302,20 @@ impl Promises {
         Ok(n + d)
     }
 
-    fn perform<'scope>(
-        a: &mut Scope<'scope, '_>,
-        c: Value<'scope>,
-        resolve: Value<'scope>,
-        it: j8framework::IterRecord<'scope>,
-        cap: &Capability<'scope>,
-        how: Combinator,
-        done: &mut bool,
-    ) -> Result<Value<'scope>, Error> {
-        let values = a.array(Vec::new());
-        let remaining = Self::box_value(a, 1.0.into());
+    /// A call for a combinator, which can be collected in: `held` is kept right. The engine's own functions run no script for the engine's own promises.
+    #[inline]
+    fn call_held<'scope>(a: &mut Scope<'scope, '_>, held: &mut Held<'scope>, f: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if Self::is_intrinsic(a, held[held::CONSTRUCTOR]) && f.as_object().is_some_and(|f| matches!(f.borrow().kind, ObjectKind::Native(_))) {
+            return a.call(f, this, args);
+        }
+        a.holding(held, |a| a.call(f, this, args)).0
+    }
+
+    /// Goes through the promises. It can be collected in: `held` is kept right.
+    fn perform<'scope>(a: &mut Scope<'scope, '_>, held: &mut Held<'scope>, how: Combinator, done: &mut bool) -> Result<(), Error> {
         let mut index = 0.0;
         loop {
-            let next = match a.iterator_step(it) {
+            let next = match a.iterator_step_held(held, held::ITERATOR) {
                 Ok(n) => n,
                 Err(e) => {
                     *done = true;
@@ -301,17 +324,22 @@ impl Promises {
             };
             let Some(v) = next else {
                 *done = true;
-                if how != Combinator::Race && Self::remaining_add(a, remaining, -1.0)? == 0.0 {
-                    Self::finish(a, how, values, cap)?;
+                if how != Combinator::Race && Self::remaining_add(a, held[held::REMAINING], -1.0)? == 0.0 {
+                    return Self::finish(a, how, held[held::VALUES], &Self::held_capability(held));
                 }
-                return Ok(cap.promise);
+                return Ok(());
             };
-            if how != Combinator::Race {
+            if how != Combinator::Race
+                && let Some(values) = held[held::VALUES].as_object()
+            {
                 a.create_index(values, index, Value::Undefined)?;
             }
-            let next_promise = a.call(resolve, c, &[v])?;
+            let (c, resolve) = (held[held::CONSTRUCTOR], held[held::RESOLVER]);
+            let next_promise = Self::call_held(a, held, resolve, c, &[v])?;
+            let cap = Self::held_capability(held);
+            let (values, remaining) = (held[held::VALUES], held[held::REMAINING]);
             let element = |a: &mut Scope<'scope, '_>, f: j8framework::ClosureFn, settle: Value<'scope>, called: Value<'scope>| -> Value<'scope> {
-                Self::closure(a, f, alloc::vec![called, index.into(), values.into(), settle, remaining], 1).into()
+                Self::closure(a, f, alloc::vec![called, index.into(), values, settle, remaining], 1).into()
             };
             let (on_fulfilled, on_rejected) = match how {
                 Combinator::Race => (cap.resolve, cap.reject),
@@ -332,13 +360,13 @@ impl Promises {
                 Self::remaining_add(a, remaining, 1.0)?;
             }
             let then = a.get_named(next_promise, "then")?;
-            a.call(then, next_promise, &[on_fulfilled, on_rejected])?;
+            Self::call_held(a, held, then, next_promise, &[on_fulfilled, on_rejected])?;
             index += 1.0;
         }
     }
 
-    fn finish<'scope>(a: &mut Scope<'scope, '_>, how: Combinator, values: JsObject<'scope>, cap: &Capability<'scope>) -> Result<(), Error> {
-        let list = a.list_from_array_like(values.into())?;
+    fn finish<'scope>(a: &mut Scope<'scope, '_>, how: Combinator, values: Value<'scope>, cap: &Capability<'scope>) -> Result<(), Error> {
+        let list = a.list_from_array_like(values)?;
         let arr = a.array(list);
         if how == Combinator::Any {
             let e = a.error(ErrorKind::Aggregate, "All promises were rejected");
@@ -365,9 +393,9 @@ impl Promises {
             if how == Combinator::Any {
                 let e = a.error(ErrorKind::Aggregate, "All promises were rejected");
                 e.define(a.mc, "errors", Property::hidden(arr.into()));
-                return a.call(s[slot::SETTLE], Value::Undefined, &[e.into()]);
+                return a.call_safe(s[slot::SETTLE], Value::Undefined, &[e.into()]);
             }
-            return a.call(s[slot::SETTLE], Value::Undefined, &[arr.into()]);
+            return a.call_safe(s[slot::SETTLE], Value::Undefined, &[arr.into()]);
         }
         Ok(Value::Undefined)
     }
