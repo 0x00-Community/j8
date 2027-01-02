@@ -50,6 +50,17 @@ scope.set_named(scope.context.global.into(), "addon", exports)?;
 `Env::open` creates the addon's environment (it lives as long as the context's global object), calls the register
 function and returns its exports.
 
+A host with a `Buffer` class of its own gives its prototype once per realm, before the first addon registers (an
+addon may make buffers while it registers):
+
+```rust
+j8binding::Env::set_buffer_prototype(&mut scope, buffer_prototype);
+```
+
+`napi_create_buffer`, `napi_create_buffer_copy`, `napi_create_external_buffer` and
+`node_api_create_buffer_from_arraybuffer` then make `Uint8Array`s with that prototype in that realm; without it they get
+`Uint8Array.prototype`.
+
 ### How it maps onto j8
 
 - `napi_value` is a slot on the environment's handle stack holding the raw value word; handles live within one entry
@@ -64,7 +75,7 @@ function and returns its exports.
 
 - A `napi_ref` whose count drops to 0 stays a strong reference (the heap has no weak references yet).
 - Strings are stored as UTF-8: lone surrogates in UTF-16 input are replaced.
-- Buffers are plain `Uint8Array`s (there is no Node `Buffer` class).
+- Buffers are `Uint8Array`s: j8 has no Node `Buffer` class, the host gives its prototype (`Env::set_buffer_prototype`).
 - Async work and thread-safe functions need an isolate with an event loop (`EventLoopSet`); async work runs on a
   thread of its own. As in Node, a thread-safe function keeps the loop running (`run_until_idle` waits) until it is
   released or `napi_unref_threadsafe_function` is called. There is no libuv loop (`napi_get_uv_event_loop` fails).
