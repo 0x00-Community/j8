@@ -44,6 +44,7 @@ pub struct WasmCtx<'a, 'scope> {
     /// The lowest native stack address machine code calls machine code from (0 outside machine code).
     limit: u64,
     osr: u64,
+    /// Where the address of each global's word is (see `WasmInstance::places`).
     globals: u64,
     /// The innermost `Held` of a call that waits in machine code, 0 for none.
     held: u64,
@@ -51,9 +52,6 @@ pub struct WasmCtx<'a, 'scope> {
     instance: *const WasmInstance<'scope>,
     /// The instances whose machine code waits for that of another, the innermost last.
     callers: Vec<*const WasmInstance<'scope>>,
-    /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
-    /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
-    cells: Vec<u64>,
     /// What `budget` was when what was used was last taken.
     granted: i64,
 }
@@ -144,7 +142,7 @@ impl WasmCtx<'_, '_> {
 }
 
 impl<'a, 'scope> WasmCtx<'a, 'scope> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             budget: Self::CHUNK,
             mem_base: 0,
@@ -158,7 +156,6 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
             store: core::ptr::null_mut(),
             instance: core::ptr::null(),
             callers: Vec::new(),
-            cells: Vec::new(),
             granted: Self::CHUNK,
         }
     }
@@ -240,18 +237,13 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         core::mem::swap(&mut self.held, &mut s.held);
     }
 
-    /// Reloads memory 0's base and length, which a call may have grown, and where the globals are.
+    /// Reloads memory 0's base and length, which a call may have grown, and where the globals are, which a collection may have moved.
     fn refresh(&mut self) {
         if self.instance.is_null() {
             return;
         }
         let instance = unsafe { self.instance() };
-        self.cells.clear();
-        self.cells.extend(instance.globals.iter().map(|g| match g.get().map(j8framework::paragc::ScopeLocal::get) {
-            Some(g) if !matches!(g.ty.content, j8bytecode::WasmValType::Ref(_) | j8bytecode::WasmValType::V128) => g.value.as_ptr() as usize as u64,
-            _ => 0,
-        }));
-        self.globals = self.cells.as_ptr() as usize as u64;
+        self.globals = instance.places(unsafe { self.store() }.mc.generation()).expose_provenance() as u64;
         let m = instance.memories.first().and_then(j8framework::GcSlot::get);
         let (base, len) = m.map_or((0, 0), |m| {
             let d = m.get().data();
@@ -666,16 +658,11 @@ impl WasmJit {
     }
 }
 
-impl<'a, 'scope> WasmStore<'a, 'scope> {
+impl<'a> WasmStore<'a, '_> {
     /// Runs hot functions through `tier`'s machine code.
     #[must_use]
     pub fn with_tier(mut self, tier: &'a dyn Tier) -> Self {
         self.tier = Some(tier);
         self
-    }
-
-    /// Boxed: machine code keeps its address while the store moves.
-    pub(super) fn new_ctx() -> alloc::boxed::Box<WasmCtx<'a, 'scope>> {
-        alloc::boxed::Box::new(WasmCtx::new())
     }
 }

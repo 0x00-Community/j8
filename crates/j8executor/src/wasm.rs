@@ -16,7 +16,7 @@ pub use entity::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmFunc, WasmGlobal, WasmInstance, WasmMemory, WasmTable, WasmTag,
     WasmTypes,
 };
-use entity::{Code, Held, Ptr};
+use entity::{Code, Held, Places, Ptr};
 use gc::{Objects, WasmObject, Word};
 use j8bytecode::{
     Constant, Insn, Op, WasmCatch, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode,
@@ -352,7 +352,20 @@ pub struct WasmStore<'a, 'scope> {
 
 impl<'a, 'scope> WasmStore<'a, 'scope> {
     pub fn new(mc: &'a Mutation<'scope>, types: ScopeLocal<'scope, WasmTypes>, host: &'a mut dyn WasmHost<'scope>) -> Self {
-        Self { mc, types: types.get(), host, stack: Vec::new(), thrown: 0, tier: None, stop: None, ctx: Self::new_ctx(), made: 0, levels: Vec::new(), running: None, signatures: Vec::new() }
+        Self {
+            mc,
+            types: types.get(),
+            host,
+            stack: Vec::new(),
+            thrown: 0,
+            tier: None,
+            stop: None,
+            ctx: alloc::boxed::Box::new(WasmCtx::new()),
+            made: 0,
+            levels: Vec::new(),
+            running: None,
+            signatures: Vec::new(),
+        }
     }
 
     /// For a caller that uses nothing of the heap after [`WasmStore::invoke`] but what that returns and what it told the collector of: see
@@ -581,7 +594,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         }
         let mc = self.mc;
         let slots = funcs.len() + tables.len() + memories.len() + globals.len() + tags.len() + module.elements.len();
-        let lists = slots * size_of::<GcSlot<'scope, WasmFunc<'scope>>>() + size_of_val(&*ids) + module.data.len() * size_of::<IsoCell<bool>>();
+        let places = Places::new(globals.len());
+        let lists = slots * size_of::<GcSlot<'scope, WasmFunc<'scope>>>() + size_of_val(&*ids) + module.data.len() * size_of::<IsoCell<bool>>() + globals.len() * size_of::<IsoCell<u64>>();
         if !self.host.has_room(lists) {
             return Err(WasmInstantiateError::Memory);
         }
@@ -596,6 +610,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             elems: Self::slots(module.elements.len()).into(),
             data: module.data.iter().map(|_| IsoCell::new(false)).collect(),
             js: WordSlot::new(0),
+            places: Static(places),
             held: Static(Held::new(mc, lists)),
         });
         let instance = inst.get();

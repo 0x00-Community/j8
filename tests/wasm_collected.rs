@@ -190,3 +190,46 @@ fn an_instance_that_waits_for_another_one_follows_what_moves() {
         assert!(collections > 100, "{how}: {collections}");
     }
 }
+
+/// Machine code reads and writes the words of a module's many globals in place, while collections under the host's functions move them and another instance
+/// writes one they share.
+#[test]
+fn many_globals_are_found_where_they_moved() {
+    let kinds = ["i32", "i64", "f32", "f64"];
+    let own: Vec<_> = (0..2000)
+        .map(|i| match i % 6 {
+            4 => format!("(global $g{i} (mut externref) (ref.null extern))"),
+            5 => format!("(global $g{i} (mut v128) (v128.const i64x2 {i} 1))"),
+            k => format!("(global $g{i} (export \"g{i}\") (mut {0}) ({0}.const {i}))", kinds[k]),
+        })
+        .collect();
+    let adds: Vec<_> = (0..2000)
+        .filter(|i| i % 6 < 4 && i % 100 < 6)
+        .map(|i| {
+            let (k, g) = (kinds[i % 6], format!("(global.get $g{i})"));
+            format!("(global.set $g{i} ({k}.add {g} ({k}.const 1)))")
+        })
+        .collect();
+    let (own, adds) = (own.concat(), adds.concat());
+    let many = bytes(&format!(
+        r#"(module (import "host" "churn" (func $churn)) (import "host" "shared" (global $shared (mut i32))) (import "other" "add" (func $add)) {own}
+            (func $adds {adds} (global.set $shared (i32.add (global.get $shared) (i32.const 1))))
+            (func (export "run") (param $n i32)
+                (loop $more (call $adds) (call $add) (call $churn) (call $adds)
+                    (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#
+    ));
+    let other = bytes(r#"(module (import "host" "shared" (global $shared (mut i32))) (func (export "add") (global.set $shared (i32.add (global.get $shared) (i32.const 1000)))))"#);
+    let text = format!(
+        "const shared = new WebAssembly.Global({{ value: 'i32', mutable: true }}, 0); let made = [];
+        const host = {{ shared, churn: () => {{ made = []; for (let i = 0; i < 300; i++) made.push({{ i, s: 'n' + i }}); shared.value += 1e6 }} }};
+        const other = new WebAssembly.Instance(new WebAssembly.Module({other}), {{ host }}).exports;
+        const e = new WebAssembly.Instance(new WebAssembly.Module({many}), {{ host, other }}).exports;
+        for (let i = 0; i < 60; i++) e.run(5);
+        const moved = Object.keys(e).filter((k) => k[0] === 'g').map((k) => Number(e[k].value) - Number(k.slice(1)));
+        [shared.value, moved.length, moved.filter((d) => d === 600).length, moved.filter((d) => d === 0).length].join()"
+    );
+    for (how, got, collections) in run(&text, &[64 << 10]) {
+        assert_eq!(got, "300300600,1334,80,1254", "{how}");
+        assert!(collections > 20, "{how}: {collections}");
+    }
+}
